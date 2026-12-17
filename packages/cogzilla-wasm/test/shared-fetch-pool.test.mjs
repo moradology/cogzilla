@@ -142,3 +142,263 @@ test('adaptive split parts must agree on total size even with matching ETags', a
   await assert.rejects(get(pool, '0-7'), /Inconsistent split range totals/);
   assert.equal(pool.stats().originDispatches, 2);
 });
+
+function makeControlledStreamResponse(status, headers) {
+  let ctrl;
+  const body = new ReadableStream({
+    start(c) {
+      ctrl = c;
+    },
+  });
+  return {
+    resp: new Response(body, { status, headers }),
+    push(str) {
+      ctrl.enqueue(new TextEncoder().encode(str));
+    },
+    close() {
+      ctrl.close();
+    },
+    error(err) {
+      ctrl.error(err);
+    },
+  };
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+}
+
+test('terminal span followers wait for EOF framing validation while interior slices wake early (#3399)', async () => {
+  const stream = makeControlledStreamResponse(206, {
+    'Content-Range': 'bytes 0-7/32',
+    'Content-Length': '8',
+    ETag: '"v1"',
+  });
+  const pool = makePool('direct', () => stream.resp);
+
+  let interiorDone = false;
+  let waitingTerminalDone = false;
+  let lateTerminalDone = false;
+
+  const leader = get(pool, '0-7');
+  const interior = get(pool, '0-2').then(async (r) => {
+    interiorDone = true;
+    return r.text();
+  });
+  const waitingTerminal = get(pool, '4-7').then(
+    async (r) => {
+      waitingTerminalDone = true;
+      return { ok: true, text: await r.text() };
+    },
+    (err) => {
+      waitingTerminalDone = true;
+      return { ok: false, err };
+    },
+  );
+
+  // Deliver all 8 advertised bytes, but hold EOF open.
+  stream.push('abcdefgh');
+  await flushMicrotasks();
+
+  // Strictly interior slice wakes early; terminal waiting follower MUST stay pending until EOF.
+  assert.equal(interiorDone, true);
+  assert.equal(await interior, 'abc');
+  assert.equal(waitingTerminalDone, false);
+
+  // Late terminal follower joining after all 8 bytes arrived MUST also stay pending until EOF.
+  const lateTerminal = get(pool, '6-7').then(
+    async (r) => {
+      lateTerminalDone = true;
+      return { ok: true, text: await r.text() };
+    },
+    (err) => {
+      lateTerminalDone = true;
+      return { ok: false, err };
+    },
+  );
+  await flushMicrotasks();
+  assert.equal(lateTerminalDone, false);
+
+  // Now send an erroneous 9th byte -> leader AND both terminal followers MUST reject!
+  stream.push('X');
+  await assert.rejects(leader, /Body exceeds Content-Range/);
+  const wRes = await waitingTerminal;
+  const lRes = await lateTerminal;
+  assert.equal(wRes.ok, false);
+  assert.match(String(wRes.err), /Body exceeds Content-Range/);
+  assert.equal(lRes.ok, false);
+  assert.match(String(lRes.err), /Body exceeds Content-Range/);
+});
+
+test('terminal span followers resolve with exact bytes on clean EOF and reject on stream error (#3399)', async () => {
+  // 1. Clean EOF
+  {
+    const stream = makeControlledStreamResponse(206, {
+      'Content-Range': 'bytes 0-7/32',
+      'Content-Length': '8',
+      ETag: '"v1"',
+    });
+    const pool = makePool('direct', () => stream.resp);
+    let termDone = false;
+    const leader = get(pool, '0-7');
+    const terminal = get(pool, '4-7').then(async (r) => {
+      termDone = true;
+      return r.text();
+    });
+    stream.push('abcdefgh');
+    await flushMicrotasks();
+    assert.equal(termDone, false);
+    stream.close();
+    assert.equal(await (await leader).text(), 'abcdefgh');
+    assert.equal(await terminal, 'efgh');
+  }
+
+  // 2. Stream error before EOF
+  {
+    const stream = makeControlledStreamResponse(206, {
+      'Content-Range': 'bytes 0-7/32',
+      'Content-Length': '8',
+      ETag: '"v1"',
+    });
+    const pool = makePool('direct', () => stream.resp);
+    const leader = get(pool, '0-7');
+    const terminal = get(pool, '4-7');
+    stream.push('abcdefgh');
+    await flushMicrotasks();
+    stream.error(new Error('upstream reset'));
+    await assert.rejects(leader, /upstream reset/);
+    await assert.rejects(terminal, /upstream reset/);
+  }
+});
+
+test('synthetic responses preserve Cache-Control non-reuse and remaining max-age accounting for Age and clock (#3399)', async () => {
+  // 1. no-store and no-cache must survive synthetic _buildResponse & subrangeResponse
+  for (const cc of ['no-store', 'no-cache']) {
+    let calls = 0;
+    const pool = makePool('direct', () => {
+      calls += 1;
+      return partial('abcdefgh', '0-7/32', { ETag: '"v1"', 'Cache-Control': cc });
+    });
+    const r1 = await get(pool, '0-7');
+    assert.equal(r1.headers.get('cache-control'), cc);
+    const r2 = await get(pool, '0-7');
+    assert.equal(r2.headers.get('cache-control'), cc);
+    assert.equal(calls, 2);
+  }
+
+  // 2. max-age=3 with Age: 1 -> initial response has max-age=2; after 1s in pool cache, cached
+  //    hit and subrange responses carry max-age=1.
+  let now = 10_000;
+  let calls = 0;
+  const pool = new SharedFetchPool({
+    now: () => now,
+    baseFetch: () => {
+      calls += 1;
+      return partial('abcdefgh', '0-7/32', {
+        ETag: '"v1"',
+        'Cache-Control': 'public, max-age=3',
+        Age: '1',
+      });
+    },
+  });
+  const first = await get(pool, '0-7');
+  assert.equal(first.headers.get('cache-control'), 'public, max-age=2');
+  now += 1000;
+  const cachedExact = await get(pool, '0-7');
+  assert.equal(cachedExact.headers.get('cache-control'), 'public, max-age=1');
+  const cachedSub = await get(pool, '2-5');
+  assert.equal(cachedSub.headers.get('cache-control'), 'public, max-age=1');
+  assert.equal(calls, 1);
+});
+
+test('body-hedged streaming waits for EOF, body delay does not reset expiry, and adaptive split preserves no-store & pool clock (#3399)', async () => {
+  // 1. Body-hedged streaming (`bodyStallMs: 700`) must wait for EOF and reject overrun 9th byte.
+  {
+    const stream = makeControlledStreamResponse(206, {
+      'Content-Range': 'bytes 0-7/32',
+      'Content-Length': '8',
+      ETag: '"v1"',
+    });
+    const pool = new SharedFetchPool({ bodyStallMs: 700, baseFetch: () => stream.resp });
+    let termDone = false;
+    const leader = get(pool, '0-7');
+    const terminal = get(pool, '4-7').then(
+      () => {
+        termDone = true;
+        return 'ok';
+      },
+      (err) => {
+        termDone = true;
+        return err;
+      },
+    );
+    stream.push('abcdefgh');
+    await flushMicrotasks();
+    assert.equal(termDone, false);
+    stream.push('X');
+    await assert.rejects(leader, /Body exceeds Content-Range/);
+    assert.match(String(await terminal), /Body exceeds Content-Range/);
+    assert.equal(pool.stats().cachedSpans, 0);
+  }
+
+  // 2. Slow body (4s on max-age=3) uses header-receipt expiry, returns max-age=0, and does not cache.
+  {
+    let now = 50_000;
+    const stream = makeControlledStreamResponse(206, {
+      'Content-Range': 'bytes 0-7/32',
+      'Content-Length': '8',
+      ETag: '"v1"',
+      'Cache-Control': 'max-age=3',
+    });
+    const pool = new SharedFetchPool({ now: () => now, baseFetch: () => stream.resp });
+    const leader = get(pool, '0-7');
+    stream.push('abcd');
+    await flushMicrotasks();
+    now += 4000;
+    stream.push('efgh');
+    stream.close();
+    const r = await leader;
+    assert.equal(r.headers.get('cache-control'), 'max-age=0');
+    assert.equal(pool.stats().cachedSpans, 0);
+  }
+
+  // 3. Adaptive split with max-age=60 on part 1 and no-store on part 2 must emit no-store,
+  //    and adaptive buffered/streaming responses must use pool clock (not Date.now()).
+  {
+    let now = 10_000;
+    const pool = new SharedFetchPool({
+      now: () => now,
+      baseFetch: (_, { headers }) =>
+        headers.get('range') === 'bytes=0-3'
+          ? partial('abcd', '0-3/8', { ETag: '"v1"', 'Cache-Control': 'max-age=60' })
+          : partial('efgh', '4-7/8', { ETag: '"v1"', 'Cache-Control': 'no-store' }),
+    });
+    pool.setAdaptiveCoalesce({
+      maxSpanBytes: 8,
+      minSplitSpanBytes: 6,
+      targetParallelSpans: 2,
+      headerFastPath: false,
+    });
+    const resp = await get(pool, '0-7');
+    assert.equal(resp.headers.get('cache-control'), 'no-store');
+    assert.equal(await resp.text(), 'abcdefgh');
+  }
+
+  // 4. Adaptive single-span delivery uses pool clock (not Date.now()) for max-age.
+  {
+    let now = 10_000;
+    const pool = new SharedFetchPool({
+      now: () => now,
+      baseFetch: () =>
+        partial('abcdefgh', '0-7/32', { ETag: '"v1"', 'Cache-Control': 'max-age=3' }),
+    });
+    pool.setAdaptiveCoalesce({
+      maxSpanBytes: 64,
+      minSplitSpanBytes: 128,
+      headerFastPath: false,
+      streaming: false,
+    });
+    const resp = await get(pool, '0-7');
+    assert.equal(resp.headers.get('cache-control'), 'max-age=3');
+  }
+});

@@ -347,10 +347,11 @@ pub(crate) mod wasm_impl {
         extra_waiters: ExtraWaiterList,
     }
 
-    /// Single-threaded async concurrency gate bounding active merged wire spans (`#3357`).
+    /// Single-threaded async concurrency gate bounding active merged wire spans (`#3357`, `#3399`).
     pub(crate) struct SpanConcurrencyGate {
         in_flight: Cell<usize>,
-        waiters: RefCell<std::collections::VecDeque<Waker>>,
+        next_waiter_id: Cell<u64>,
+        waiters: RefCell<std::collections::BTreeMap<u64, Waker>>,
     }
 
     pub(crate) struct SpanConcurrencyPermit {
@@ -367,14 +368,24 @@ pub(crate) mod wasm_impl {
         fn new() -> Rc<Self> {
             Rc::new(Self {
                 in_flight: Cell::new(0),
-                waiters: RefCell::new(std::collections::VecDeque::new()),
+                next_waiter_id: Cell::new(1),
+                waiters: RefCell::new(std::collections::BTreeMap::new()),
             })
+        }
+
+        fn alloc_waiter_id(&self) -> u64 {
+            let id = self.next_waiter_id.get();
+            self.next_waiter_id.set(id.wrapping_add(1).max(1));
+            id
         }
 
         fn release(&self) {
             self.in_flight.set(self.in_flight.get().saturating_sub(1));
-            let mut waiters = self.waiters.borrow_mut();
-            while let Some(w) = waiters.pop_front() {
+            let waiters: Vec<Waker> = {
+                let mut map = self.waiters.borrow_mut();
+                std::mem::take(&mut *map).into_values().collect()
+            };
+            for w in waiters {
                 w.wake();
             }
         }
@@ -388,15 +399,29 @@ pub(crate) mod wasm_impl {
                 gate: Rc<SpanConcurrencyGate>,
                 limit: Option<usize>,
                 flight: Option<Rc<SpanFlight>>,
+                waiter_id: Option<u64>,
+            }
+            impl Drop for AcquireFut {
+                fn drop(&mut self) {
+                    if let Some(id) = self.waiter_id.take() {
+                        self.gate.waiters.borrow_mut().remove(&id);
+                    }
+                }
             }
             impl Future for AcquireFut {
                 type Output = Option<SpanConcurrencyPermit>;
-                fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
                     if self.flight.as_ref().is_some_and(|f| f.is_aborted()) {
+                        if let Some(id) = self.waiter_id.take() {
+                            self.gate.waiters.borrow_mut().remove(&id);
+                        }
                         return Poll::Ready(None);
                     }
                     let cur = self.gate.in_flight.get();
                     if self.limit.is_none_or(|lim| cur < lim.max(1)) {
+                        if let Some(id) = self.waiter_id.take() {
+                            self.gate.waiters.borrow_mut().remove(&id);
+                        }
                         self.gate.in_flight.set(cur + 1);
                         Poll::Ready(Some(SpanConcurrencyPermit {
                             gate: Rc::clone(&self.gate),
@@ -405,7 +430,18 @@ pub(crate) mod wasm_impl {
                         if let Some(ref f) = self.flight {
                             f.set_abort_waker(cx.waker().clone());
                         }
-                        self.gate.waiters.borrow_mut().push_back(cx.waker().clone());
+                        let id = match self.waiter_id {
+                            Some(id) => id,
+                            None => {
+                                let id = self.gate.alloc_waiter_id();
+                                self.waiter_id = Some(id);
+                                id
+                            }
+                        };
+                        self.gate
+                            .waiters
+                            .borrow_mut()
+                            .insert(id, cx.waker().clone());
                         Poll::Pending
                     }
                 }
@@ -414,6 +450,7 @@ pub(crate) mod wasm_impl {
                 gate: Rc::clone(self),
                 limit,
                 flight: flight.cloned(),
+                waiter_id: None,
             }
             .await
         }
@@ -863,9 +900,9 @@ pub(crate) mod wasm_impl {
         let mut slot_index: FxHashMap<(u64, usize), usize> = FxHashMap::default();
         let mut slots: Vec<StreamSlot> = Vec::with_capacity(span_waiters.len());
         let add_waiter = |req: TileByteReq,
-                              w: &Rc<RefCell<WaiterState>>,
-                              slots: &mut Vec<StreamSlot>,
-                              slot_index: &mut FxHashMap<(u64, usize), usize>|
+                          w: &Rc<RefCell<WaiterState>>,
+                          slots: &mut Vec<StreamSlot>,
+                          slot_index: &mut FxHashMap<(u64, usize), usize>|
          -> bool {
             if w.borrow().is_cancelled() {
                 return false;
@@ -888,7 +925,11 @@ pub(crate) mod wasm_impl {
                 complete_waiter(w, Ok(empty));
                 return false;
             }
-            if let Some(&idx) = slot_index.get(&(req.offset, expected_len)) {
+            // Only join an active (non-done) slot so rejoining a previously canceled or completed
+            // offset never strands the waiter in a skipped slot (#3399).
+            if let Some(&idx) = slot_index.get(&(req.offset, expected_len))
+                && !slots[idx].done
+            {
                 slots[idx].waiters.push(Rc::clone(w));
                 false
             } else {
@@ -937,6 +978,17 @@ pub(crate) mod wasm_impl {
                 clean_eof = true;
                 break;
             };
+            // Drain waiters that attached while `next_chunk().await` was suspended BEFORE
+            // advancing `stream_pos` or copying `chunk_buf`, so interior late joiners never miss
+            // the chunk that crosses their offset (#3399).
+            if let Some(extra) = extra_waiters.borrow_mut().as_mut() {
+                for (req, w) in extra.drain(..) {
+                    span_waiters.push((req, Rc::clone(&w)));
+                    if add_waiter(req, &w, &mut slots, &mut slot_index) {
+                        active += 1;
+                    }
+                }
+            }
             let chunk_len = u8arr.length() as usize;
             if chunk_len == 0 {
                 continue;
@@ -955,7 +1007,7 @@ pub(crate) mod wasm_impl {
             stream_pos_cell.set(stream_pos);
             on_remote_bytes(chunk_len as u64);
 
-            for slot in &mut slots {
+            for (slot_idx, slot) in slots.iter_mut().enumerate() {
                 if slot.done {
                     continue;
                 }
@@ -963,6 +1015,9 @@ pub(crate) mod wasm_impl {
                 if slot.waiters.is_empty() {
                     slot.done = true;
                     slot.buf = None;
+                    if slot_index.get(&(slot.start, slot.len)) == Some(&slot_idx) {
+                        slot_index.remove(&(slot.start, slot.len));
+                    }
                     active = active.saturating_sub(1);
                     continue;
                 }
@@ -997,6 +1052,9 @@ pub(crate) mod wasm_impl {
                     && protocol.can_publish_slice(slot.start, slot.len as u64)
                 {
                     slot.done = true;
+                    if slot_index.get(&(slot.start, slot.len)) == Some(&slot_idx) {
+                        slot_index.remove(&(slot.start, slot.len));
+                    }
                     active = active.saturating_sub(1);
                     protocol.mark_prefix_delivered();
                     let completed_bytes = Bytes::from(slot.buf.take().unwrap_or_default());

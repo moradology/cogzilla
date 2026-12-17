@@ -199,9 +199,64 @@ export function parseContentRange(header) {
 
 class TruncatedRangeError extends Error {}
 
+function captureFreshness(headers, nowMs) {
+  const cacheControl = headers?.get('cache-control') || null;
+  const nonReusable = isNonReusable(headers);
+  const maxAgeMs = parseMaxAgeMs(headers);
+  const ageMs = maxAgeMs !== null ? parseAgeMs(headers) : 0;
+  const remainingFreshMs = maxAgeMs !== null ? Math.max(0, maxAgeMs - ageMs) : null;
+  const expiresAt = remainingFreshMs !== null ? nowMs + remainingFreshMs : null;
+  return { cacheControl, nonReusable, expiresAt };
+}
+
+function mergeFreshness(dst, src) {
+  if (!src) return dst;
+  if (src.nonReusable) {
+    dst.nonReusable = true;
+    dst.cacheControl = src.cacheControl || 'no-store';
+    dst.expiresAt = null;
+  } else if (!dst.nonReusable) {
+    if (src.expiresAt != null && (dst.expiresAt == null || src.expiresAt < dst.expiresAt)) {
+      dst.expiresAt = src.expiresAt;
+      dst.cacheControl = src.cacheControl;
+    } else if (!dst.cacheControl && src.cacheControl) {
+      dst.cacheControl = src.cacheControl;
+    }
+  }
+  return dst;
+}
+
+function formatRemainingCacheControl(src, nowMs) {
+  if (!src) return null;
+  if (src.nonReusable) {
+    return src.cacheControl || 'no-store';
+  }
+  if (src.expiresAt != null) {
+    const remSecs = Math.max(0, Math.floor((src.expiresAt - nowMs) / 1000));
+    if (src.cacheControl) {
+      let replaced = false;
+      const updated = src.cacheControl.replace(
+        /(^|[,\s])max-age\s*=\s*"?-?\d+"?(?=$|[\s,;])/gi,
+        (_, prefix) => {
+          replaced = true;
+          return `${prefix}max-age=${remSecs}`;
+        },
+      );
+      return replaced ? updated : `${src.cacheControl}, max-age=${remSecs}`;
+    }
+    return `max-age=${remSecs}`;
+  }
+  return src.cacheControl || null;
+}
+
+function applyFreshnessHeaders(headers, src, nowMs) {
+  const cc = formatRemainingCacheControl(src, nowMs);
+  if (cc) headers.set('cache-control', cc);
+}
+
 // A bounded request can only be shortened by a confirmed EOF. CORS may hide
 // Content-Range, in which case require the entire requested length before reuse.
-function responseRange(resp, requested) {
+function responseRange(resp, requested, nowMs = Date.now()) {
   const raw = resp.headers.get('content-range');
   const range = raw === null
     ? { start: requested.start, end: requested.end, total: null }
@@ -219,13 +274,20 @@ function responseRange(resp, requested) {
     }
     throw new Error('Invalid Content-Range or Content-Length for requested range');
   }
-  return { ...range, etag: resp.headers.get('etag'), lastModified: resp.headers.get('last-modified') };
+  return {
+    ...range,
+    hasContentRange: raw !== null,
+    etag: resp.headers.get('etag'),
+    lastModified: resp.headers.get('last-modified'),
+    ...captureFreshness(resp.headers, nowMs),
+  };
 }
 
-function subrangeResponse(buf, range, item) {
+function subrangeResponse(buf, range, item, nowMs = Date.now()) {
   const headers = new Headers();
   if (range.etag) headers.set('etag', range.etag);
   if (range.lastModified) headers.set('last-modified', range.lastModified);
+  applyFreshnessHeaders(headers, range, nowMs);
   if (range.total !== null && item.start >= range.total) {
     headers.set('content-range', `bytes */${range.total}`);
     return new Response(null, { status: 416, headers });
@@ -705,6 +767,9 @@ export class SharedFetchPool {
           etag: exact.etag,
           lastModified: exact.lastModified,
           contentType: exact.contentType,
+          cacheControl: exact.cacheControl,
+          nonReusable: exact.nonReusable,
+          expiresAt: exact.expiresAt,
         };
       }
     }
@@ -736,6 +801,9 @@ export class SharedFetchPool {
           etag: entry.etag,
           lastModified: entry.lastModified,
           contentType: entry.contentType,
+          cacheControl: entry.cacheControl,
+          nonReusable: entry.nonReusable,
+          expiresAt: entry.expiresAt,
         };
       }
     }
@@ -783,6 +851,7 @@ export class SharedFetchPool {
     if (rec.etag) headers.set('etag', rec.etag);
     if (rec.lastModified) headers.set('last-modified', rec.lastModified);
     if (rec.contentType) headers.set('content-type', rec.contentType);
+    applyFreshnessHeaders(headers, rec, this._now());
     headers.set(
       'content-length',
       String(rec.capped200 && rec.total != null ? rec.total : rec.bytes.byteLength),
@@ -1079,7 +1148,14 @@ export class SharedFetchPool {
             continue;
           }
           const relEnd = w.end - meta.start + 1;
-          if (relEnd <= received) {
+          // Only strictly interior slices of a verified Content-Range span may wake before EOF;
+          // terminal or unverifiable slices must wait for EOF framing validation (#3399).
+          if (
+            meta.hasContentRange &&
+            Number.isSafeInteger(meta.end) &&
+            w.end < meta.end &&
+            relEnd <= received
+          ) {
             spanRec.waiters.splice(i, 1);
             if (received < spanRec.end - spanRec.start + 1) {
               this._stats.streamedEarlyWakeups += 1;
@@ -1111,7 +1187,12 @@ export class SharedFetchPool {
           }
           // Headers received -> browser has completed & cached the OPTIONS preflight.
           releaseGate('warmed');
-          const range = resp.status === 206 && explicitRange ? responseRange(resp, explicitRange) : null;
+          const nowAtHeaders = this._now();
+          const range =
+            resp.status === 206 && explicitRange
+              ? responseRange(resp, explicitRange, nowAtHeaders)
+              : null;
+          const headerFreshness = range ?? captureFreshness(resp.headers, nowAtHeaders);
           const expected = range && range.end - range.start + 1;
           const canStream = range && resp.headers.has('content-range');
           const onProgress = (out, received) => {
@@ -1203,11 +1284,8 @@ export class SharedFetchPool {
                   return m ? Number(m[1]) : null;
                 })()
               : null;
-          const maxAgeMs = parseMaxAgeMs(resp.headers);
-          const ageMs = maxAgeMs !== null ? parseAgeMs(resp.headers) : 0;
           const nowAtStore = this._now();
-          const remainingFreshMs = maxAgeMs !== null ? Math.max(0, maxAgeMs - ageMs) : null;
-          const expiresAt = remainingFreshMs !== null ? nowAtStore + remainingFreshMs : null;
+          const { cacheControl, nonReusable, expiresAt } = headerFreshness;
           const record = {
             bucket,
             start:
@@ -1241,6 +1319,8 @@ export class SharedFetchPool {
             lastModified: resp.headers.get('last-modified'),
             validator,
             contentType: resp.headers.get('content-type'),
+            cacheControl,
+            nonReusable,
             expiresAt,
             capped200,
           };
@@ -1251,7 +1331,7 @@ export class SharedFetchPool {
               this._getExplicitInvalidationGen(bucket) === dispatchExplicitGen &&
               Boolean(record.validator && this._urlVersion.get(bucket) === record.validator);
             if (sameGen || sameValidatorNoExplicitInvalidation) {
-              if (isNonReusable(resp.headers) || (expiresAt !== null && expiresAt <= nowAtStore)) {
+              if (nonReusable || (expiresAt !== null && expiresAt <= nowAtStore)) {
                 this._explicitlyInvalidateBucket(bucket);
               } else if (
                 !capped200 &&
@@ -1342,8 +1422,15 @@ export class SharedFetchPool {
   _joinInFlightSpan(spanRec, explicitRange, signal) {
     if (signal?.aborted) return Promise.reject(makeAbortError());
     const meta = spanRec.streamMeta;
-    if (meta && explicitRange.end - meta.start + 1 <= spanRec.received) {
-      return subrangeResponse(spanRec.buf, meta, explicitRange);
+    // Only strictly interior slices of a verified Content-Range span may resolve before EOF (#3399).
+    if (
+      meta &&
+      meta.hasContentRange &&
+      Number.isSafeInteger(meta.end) &&
+      explicitRange.end < meta.end &&
+      explicitRange.end - meta.start + 1 <= spanRec.received
+    ) {
+      return subrangeResponse(spanRec.buf, meta, explicitRange, this._now());
     }
 
     const flight = spanRec.flight;
@@ -1361,7 +1448,7 @@ export class SharedFetchPool {
           consumer.settled = true;
           signal?.removeEventListener('abort', onAbort);
           flight.removeConsumer(consumer);
-          resolveResponse(resolve, reject, () => subrangeResponse(buf, meta, explicitRange));
+          resolveResponse(resolve, reject, () => subrangeResponse(buf, meta, explicitRange, this._now()));
         },
       };
 
@@ -1384,7 +1471,7 @@ export class SharedFetchPool {
           signal?.removeEventListener('abort', onAbort);
           flight.removeConsumer(consumer);
           resolveResponse(resolve, reject, () => record.status === 206
-            ? subrangeResponse(record.bytes, record, explicitRange)
+            ? subrangeResponse(record.bytes, record, explicitRange, this._now())
             : this._buildResponse(record));
         },
         (err) => {
@@ -1682,10 +1769,6 @@ export class SharedFetchPool {
               received = pos;
               onProgress(out, received);
             }
-            if (pos >= knownLen) {
-              finish(false);
-              return;
-            }
           }
         } catch (err) {
           if (!settled) fail(err);
@@ -1760,7 +1843,11 @@ export class SharedFetchPool {
               hResp.body?.cancel?.().catch(() => {});
               return;
             }
-            const hedgeCr = responseRange(hResp, { start: resumeStart, end: explicitRange.end });
+            const hedgeCr = responseRange(
+              hResp,
+              { start: resumeStart, end: explicitRange.end },
+              this._now(),
+            );
             if (hedgeCr.end !== explicitRange.end ||
                 (explicitRange.total != null && hedgeCr.total != null && hedgeCr.total !== explicitRange.total)) {
               hResp.body.cancel().catch(() => {});
@@ -1773,6 +1860,7 @@ export class SharedFetchPool {
               if (settled) return;
               if (done) {
                 if (hPos >= knownLen) {
+                  mergeFreshness(explicitRange, hedgeCr);
                   received = knownLen;
                   onProgress(out, received);
                   finish(true);
@@ -1789,10 +1877,6 @@ export class SharedFetchPool {
               if (hPos > received) {
                 received = hPos;
                 onProgress(out, received);
-              }
-              if (hPos >= knownLen) {
-                finish(true);
-                return;
               }
             }
           } catch {
@@ -2363,6 +2447,7 @@ export class SharedFetchPool {
           outHdrs.set('content-range', `bytes ${it.start}-${it.start + out.byteLength - 1}/${acc.totalStr}`);
           if (acc.etag) outHdrs.set('etag', acc.etag);
           if (acc.lm) outHdrs.set('last-modified', acc.lm);
+          applyFreshnessHeaders(outHdrs, acc, this._now());
           return new Response(out, { status: 206, headers: outHdrs });
         });
       };
@@ -2374,7 +2459,7 @@ export class SharedFetchPool {
         signal: it.signal,
         aborted: false,
         resolved: false,
-        _onSlice: (slice, etag, lm, totalStr) => {
+        _onSlice: (slice, etag, lm, totalStr, freshness) => {
           if (acc.settled || it.aborted || it.signal?.aborted) return;
           const strongEtag = getStrongEtag(etag);
           // Only a matching strong ETag proves split responses are byte-identical;
@@ -2388,6 +2473,7 @@ export class SharedFetchPool {
             part.reject(new Error('Inconsistent split range totals'));
             return;
           }
+          mergeFreshness(acc, freshness);
           if (acc.validator === undefined) {
             acc.validator = strongEtag;
             acc.etag = etag;
@@ -2476,10 +2562,16 @@ export class SharedFetchPool {
       it._cleanup?.();
       if (it._onSlice && (range.total === null || it.start < range.total)) {
         const offset = it.start - range.start;
-        it._onSlice(buf.subarray(offset, offset + it.len), range.etag, range.lastModified, String(range.total ?? '*'));
+        it._onSlice(
+          buf.subarray(offset, offset + it.len),
+          range.etag,
+          range.lastModified,
+          String(range.total ?? '*'),
+          range,
+        );
         return;
       }
-      resolveResponse(it.resolve, it.reject, () => subrangeResponse(buf, range, it));
+      resolveResponse(it.resolve, it.reject, () => subrangeResponse(buf, range, it, this._now()));
     };
 
     const onStreamChunk = enableStreaming
@@ -2491,7 +2583,15 @@ export class SharedFetchPool {
               continue;
             }
             const relEnd = it.end - range.start + 1;
-            if (relEnd > received) break;
+            // Only strictly interior items of a verified Content-Range span wake before EOF (#3399).
+            if (
+              !range.hasContentRange ||
+              !Number.isSafeInteger(range.end) ||
+              it.end >= range.end ||
+              relEnd > received
+            ) {
+              break;
+            }
             pendingHead += 1;
             if (received < spanEnd - spanStart + 1) {
               this._stats.streamedEarlyWakeups += 1;
@@ -2525,7 +2625,7 @@ export class SharedFetchPool {
         if (isStreamingComplete()) return;
 
         const status = resp.status;
-        const range = status === 206 ? responseRange(resp, ws) : null;
+        const range = status === 206 ? responseRange(resp, ws, this._now()) : null;
         const buf = new Uint8Array(await resp.arrayBuffer());
         for (let i = pendingHead; i < pending.length; i++) {
           const it = pending[i];
