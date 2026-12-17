@@ -625,6 +625,13 @@ async fn planes_tile_picture_formats_and_error_guards() {
         expression: None,
     }];
     let resolve_kind = |st: SampleType, math: bool| if math { SampleType::Float32 } else { st };
+    // `pic!(planes_tile, uri, look)`: render a 4x4 picture of one single-asset scene.
+    macro_rules! pic {
+        ($pt:expr, $uri:expr, $look:expr) => {
+            $pt.picture(&tiler, &[vec![$uri.into()]], 4, 4, $look, resolve_kind)
+                .await
+        };
+    }
 
     // 1. Non-plain per-asset expression is rejected upfront
     let pt_nonplain = make_planes_tile(
@@ -635,17 +642,8 @@ async fn planes_tile_picture_formats_and_error_guards() {
         }],
         make_part_window(bbox, 4, 4, None, false),
     );
-    let np_err = pt_nonplain
-        .picture(
-            &tiler,
-            &[vec![uri_partial.into()]],
-            4,
-            4,
-            &default_look(),
-            resolve_kind,
-        )
-        .await
-        .expect_err("non-plain expr rejected");
+    let np_err =
+        pic!(pt_nonplain, uri_partial, &default_look()).expect_err("non-plain expr rejected");
     assert!(matches!(np_err, TilerError::BadRequest(_)));
 
     // 2. Empty scenes -> transparent PNG
@@ -658,65 +656,25 @@ async fn planes_tile_picture_formats_and_error_guards() {
     assert!(empty_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     // 3. Auto format: full-coverage RGB -> JPEG; partial-coverage -> PNG
-    let (jpeg_bytes, ct_jpeg) = pt
-        .picture(
-            &tiler,
-            &[vec![uri_rgb.into()]],
-            4,
-            4,
-            &default_look(),
-            resolve_kind,
-        )
-        .await
-        .expect("auto jpeg");
+    let (jpeg_bytes, ct_jpeg) = pic!(pt, uri_rgb, &default_look()).expect("auto jpeg");
     assert_eq!(ct_jpeg, "image/jpeg");
     assert!(jpeg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
 
-    let (png_bytes, ct_png) = pt
-        .picture(
-            &tiler,
-            &[vec![uri_partial.into()]],
-            4,
-            4,
-            &default_look(),
-            resolve_kind,
-        )
-        .await
-        .expect("auto png");
+    let (png_bytes, ct_png) = pic!(pt, uri_partial, &default_look()).expect("auto png");
     assert_eq!(ct_png, "image/png");
     assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     // 4. 16-bit PNG path for Uint16 when unshown
     let mut look_png = default_look();
     look_png.asked = Some((OutputFormat::Png, "image/png"));
-    let (png16, ct16) = pt
-        .picture(
-            &tiler,
-            &[vec![uri_u16.into()]],
-            4,
-            4,
-            &look_png,
-            resolve_kind,
-        )
-        .await
-        .expect("16-bit png");
+    let (png16, ct16) = pic!(pt, uri_u16, &look_png).expect("16-bit png");
     assert_eq!(ct16, "image/png");
     assert!(png16.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     // 5. Float64 NPY takes mosaic_f64 path and emits f8 NPY header
     let mut look_npy = default_look();
     look_npy.asked = Some((OutputFormat::Npy, "application/x-binary"));
-    let (npy_f64, ct_npy) = pt
-        .picture(
-            &tiler,
-            &[vec![uri_f64.into()]],
-            4,
-            4,
-            &look_npy,
-            resolve_kind,
-        )
-        .await
-        .expect("f64 npy");
+    let (npy_f64, ct_npy) = pic!(pt, uri_f64, &look_npy).expect("f64 npy");
     assert_eq!(ct_npy, "application/x-binary");
     assert!(npy_f64.starts_with(b"\x93NUMPY"));
     let header = String::from_utf8_lossy(&npy_f64[..128.min(npy_f64.len())]);
@@ -729,17 +687,7 @@ async fn planes_tile_picture_formats_and_error_guards() {
     let mut look_npy_rescaled = default_look();
     look_npy_rescaled.asked = Some((OutputFormat::Npy, "application/x-binary"));
     look_npy_rescaled.rescale = &[(0.0, 255.0)];
-    let (npy_u8, _) = pt
-        .picture(
-            &tiler,
-            &[vec![uri_partial.into()]],
-            4,
-            4,
-            &look_npy_rescaled,
-            resolve_kind,
-        )
-        .await
-        .expect("rescaled npy");
+    let (npy_u8, _) = pic!(pt, uri_partial, &look_npy_rescaled).expect("rescaled npy");
     assert!(npy_u8.starts_with(b"\x93NUMPY"));
 
     // 7. Custom colormap on 3-band source returns BadRequest
@@ -748,17 +696,7 @@ async fn planes_tile_picture_formats_and_error_guards() {
         .expect("non-empty cmap");
     let mut look_cmap = default_look();
     look_cmap.custom = Some(&cmap);
-    let cmap_err = pt
-        .picture(
-            &tiler,
-            &[vec![uri_rgb.into()]],
-            4,
-            4,
-            &look_cmap,
-            resolve_kind,
-        )
-        .await
-        .expect_err("custom cmap on 3-band");
+    let cmap_err = pic!(pt, uri_rgb, &look_cmap).expect_err("custom cmap on 3-band");
     assert!(matches!(cmap_err, TilerError::BadRequest(_)));
 
     // 8. 2-band mosaic encoded as JPEG returns BadRequest
@@ -772,17 +710,7 @@ async fn planes_tile_picture_formats_and_error_guards() {
     );
     let mut look_jpeg = default_look();
     look_jpeg.asked = Some((OutputFormat::Jpeg { quality: 85 }, "image/jpeg"));
-    let jpeg2_err = pt_2b
-        .picture(
-            &tiler,
-            &[vec![uri_rgb.into()]],
-            4,
-            4,
-            &look_jpeg,
-            resolve_kind,
-        )
-        .await
-        .expect_err("2-band jpeg");
+    let jpeg2_err = pic!(pt_2b, uri_rgb, &look_jpeg).expect_err("2-band jpeg");
     assert!(matches!(jpeg2_err, TilerError::BadRequest(_)));
 }
 

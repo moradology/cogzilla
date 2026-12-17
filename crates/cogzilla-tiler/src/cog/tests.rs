@@ -690,42 +690,35 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
         return_mask: false,
         has_embedded_palette: false,
     };
-    assert_eq!(
-        crate::output::select::render_output_format(
-            OutputFormat::Png,
-            "image/png",
-            &q_default,
-            Some(&cog),
-            &style,
-            SampleType::Uint16,
-            true,
-        ),
-        OutputFormat::Png
-    );
-    assert_eq!(
-        crate::output::select::render_output_format(
+    for (label, requested, ct, expected) in [
+        ("png", OutputFormat::Png, "image/png", OutputFormat::Png),
+        (
+            "tif",
             OutputFormat::RawF32,
             crate::output::select::GEOTIFF_CONTENT_TYPE,
-            &q_default,
-            Some(&cog),
-            &style,
-            SampleType::Uint16,
-            true,
+            OutputFormat::RawF32,
         ),
-        OutputFormat::RawF32
-    );
-    assert_eq!(
-        crate::output::select::render_output_format(
+        (
+            "npy",
             OutputFormat::Npy,
             "application/x-binary",
-            &q_default,
-            Some(&cog),
-            &style,
-            SampleType::Uint16,
-            true,
+            OutputFormat::Npy,
         ),
-        OutputFormat::Npy
-    );
+    ] {
+        assert_eq!(
+            crate::output::select::render_output_format(
+                requested,
+                ct,
+                &q_default,
+                Some(&cog),
+                &style,
+                SampleType::Uint16,
+                true,
+            ),
+            expected,
+            "{label}"
+        );
+    }
 
     // 1. Visual PNG preview (matches /cog/preview/2x2.png?resampling=nearest&return_mask=false).
     let png = crate::bbox::render_bbox_with_request(
@@ -1176,80 +1169,65 @@ async fn cpu_render_with_semaphore_gates_heavy_and_bypasses_lightweight_renders(
 
     // Heavy renders (size > 256, non-Nearest/Bilinear resample, or unconditional heavy render)
     // must wait for a permit.
-    let (done_512_tx, mut done_512_rx) = tokio::sync::oneshot::channel();
-    let t_512 = tokio::spawn({
-        let sem = Arc::clone(&sem);
-        async move {
-            let v =
-                run_cpu_render_with_semaphore(&sem, 512, ResampleMode::Nearest, || 512u32).await;
-            let _ = done_512_tx.send(v);
-        }
-    });
+    let heavy_cases = [
+        (
+            "512",
+            "512 Nearest render must wait for semaphore permit",
+            Some((512, ResampleMode::Nearest)),
+            512,
+        ),
+        (
+            "Cubic",
+            "256 Cubic render must wait for semaphore permit",
+            Some((256, ResampleMode::Cubic)),
+            33,
+        ),
+        (
+            "heavy",
+            "unconditional heavy render must wait for semaphore permit",
+            None,
+            99,
+        ),
+    ];
+    let mut pending = Vec::new();
+    for (name, wait_msg, kind, val) in heavy_cases {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let sem = Arc::clone(&sem);
+            async move {
+                let v = match kind {
+                    Some((n, resample)) => {
+                        run_cpu_render_with_semaphore(&sem, n, resample, || val).await
+                    }
+                    None => run_heavy_cpu_render_with_semaphore(&sem, || val).await,
+                };
+                let _ = tx.send(v);
+            }
+        });
+        pending.push((name, wait_msg, val, rx, task));
+    }
 
-    let (done_cubic_tx, mut done_cubic_rx) = tokio::sync::oneshot::channel();
-    let t_cubic = tokio::spawn({
-        let sem = Arc::clone(&sem);
-        async move {
-            let v = run_cpu_render_with_semaphore(&sem, 256, ResampleMode::Cubic, || 33u32).await;
-            let _ = done_cubic_tx.send(v);
-        }
-    });
-
-    let (done_heavy_tx, mut done_heavy_rx) = tokio::sync::oneshot::channel();
-    let t_heavy = tokio::spawn({
-        let sem = Arc::clone(&sem);
-        async move {
-            let v = run_heavy_cpu_render_with_semaphore(&sem, || 99u32).await;
-            let _ = done_heavy_tx.send(v);
-        }
-    });
-
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut done_512_rx)
-            .await
-            .is_err(),
-        "512 Nearest render must wait for semaphore permit"
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut done_cubic_rx)
-            .await
-            .is_err(),
-        "256 Cubic render must wait for semaphore permit"
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut done_heavy_rx)
-            .await
-            .is_err(),
-        "unconditional heavy render must wait for semaphore permit"
-    );
+    for (_, wait_msg, _, rx, _) in &mut pending {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx)
+                .await
+                .is_err(),
+            "{wait_msg}"
+        );
+    }
 
     drop(held);
 
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), done_512_rx)
-            .await
-            .expect("512 render completes after permit release")
-            .expect("512 channel"),
-        512
-    );
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), done_cubic_rx)
-            .await
-            .expect("Cubic render completes after permit release")
-            .expect("Cubic channel"),
-        33
-    );
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), done_heavy_rx)
-            .await
-            .expect("heavy render completes after permit release")
-            .expect("heavy channel"),
-        99
-    );
-
-    t_512.await.expect("join 512 task");
-    t_cubic.await.expect("join cubic task");
-    t_heavy.await.expect("join heavy task");
+    for (name, _, val, rx, task) in pending {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .unwrap_or_else(|_| panic!("{name} render completes after permit release"))
+                .unwrap_or_else(|_| panic!("{name} channel")),
+            val
+        );
+        task.await.unwrap_or_else(|_| panic!("join {name} task"));
+    }
     assert_eq!(sem.available_permits(), 1);
 }
 

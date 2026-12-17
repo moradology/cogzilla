@@ -241,61 +241,15 @@ fn wants_f32_geotiff_respects_visual_overrides_and_styles() {
         colormap: cogzilla_kernel::ColormapName::Grayscale,
     };
     let q = default_inputs();
-    assert!(!wants_f32_geotiff(
-        "image/png",
-        &q,
-        None,
-        &single,
-        SampleType::Float32
-    ));
-    assert!(wants_f32_geotiff(
-        GEOTIFF_CONTENT_TYPE,
-        &q,
-        None,
-        &single,
-        SampleType::Float32
-    ));
-    assert!(!wants_f32_geotiff(
-        GEOTIFF_CONTENT_TYPE,
-        &q,
-        None,
-        &single,
-        SampleType::Uint8
-    ));
-
     let q_unscale = OutputInputs { unscale: true, ..q };
-    assert!(wants_f32_geotiff(
-        GEOTIFF_CONTENT_TYPE,
-        &q_unscale,
-        None,
-        &single,
-        SampleType::Uint8
-    ));
-
     let q_rescale = OutputInputs {
         has_rescale: true,
         ..q
     };
-    assert!(!wants_f32_geotiff(
-        GEOTIFF_CONTENT_TYPE,
-        &q_rescale,
-        None,
-        &single,
-        SampleType::Float32
-    ));
-
     let q_cmap = OutputInputs {
         colormap_explicit: true,
         ..q
     };
-    assert!(!wants_f32_geotiff(
-        GEOTIFF_CONTENT_TYPE,
-        &q_cmap,
-        None,
-        &single,
-        SampleType::Float32
-    ));
-
     let hillshade = RenderStyle::Dem {
         band_1based: 1,
         math: None,
@@ -307,14 +261,6 @@ fn wants_f32_geotiff_respects_visual_overrides_and_styles() {
         rescale: (0.0, 255.0),
         colormap: cogzilla_kernel::ColormapName::Grayscale,
     };
-    assert!(!wants_f32_geotiff(
-        GEOTIFF_CONTENT_TYPE,
-        &q,
-        None,
-        &hillshade,
-        SampleType::Float32
-    ));
-
     let slope = RenderStyle::Dem {
         band_1based: 1,
         math: None,
@@ -322,24 +268,70 @@ fn wants_f32_geotiff_respects_visual_overrides_and_styles() {
         rescale: (0.0, 90.0),
         colormap: cogzilla_kernel::ColormapName::Grayscale,
     };
-    assert!(wants_f32_geotiff(
-        GEOTIFF_CONTENT_TYPE,
-        &q,
-        None,
-        &slope,
-        SampleType::Float32
-    ));
-
     let multi = RenderStyle::MultiBand {
         bands_1based: vec![1, 2],
     };
-    assert!(wants_f32_geotiff(
-        GEOTIFF_CONTENT_TYPE,
-        &q,
-        None,
-        &multi,
-        SampleType::Uint8
-    ));
+    let (f32t, u8t) = (SampleType::Float32, SampleType::Uint8);
+    let cases = [
+        ("png content type", "image/png", &q, &single, f32t, false),
+        (
+            "geotiff f32 single",
+            GEOTIFF_CONTENT_TYPE,
+            &q,
+            &single,
+            f32t,
+            true,
+        ),
+        (
+            "geotiff u8 single",
+            GEOTIFF_CONTENT_TYPE,
+            &q,
+            &single,
+            u8t,
+            false,
+        ),
+        (
+            "unscale u8",
+            GEOTIFF_CONTENT_TYPE,
+            &q_unscale,
+            &single,
+            u8t,
+            true,
+        ),
+        (
+            "rescale f32",
+            GEOTIFF_CONTENT_TYPE,
+            &q_rescale,
+            &single,
+            f32t,
+            false,
+        ),
+        (
+            "explicit colormap f32",
+            GEOTIFF_CONTENT_TYPE,
+            &q_cmap,
+            &single,
+            f32t,
+            false,
+        ),
+        (
+            "hillshade f32",
+            GEOTIFF_CONTENT_TYPE,
+            &q,
+            &hillshade,
+            f32t,
+            false,
+        ),
+        ("slope f32", GEOTIFF_CONTENT_TYPE, &q, &slope, f32t, true),
+        ("multiband u8", GEOTIFF_CONTENT_TYPE, &q, &multi, u8t, true),
+    ];
+    for (label, ct, inputs, style, st, expected) in cases {
+        assert_eq!(
+            wants_f32_geotiff(ct, inputs, None, style, st),
+            expected,
+            "{label}"
+        );
+    }
 }
 
 #[test]
@@ -443,74 +435,58 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
             return_mask: false,
             ..grid_masked
         };
-        // RawRgba -> GeoTIFF
-        let rgba = Bytes::from([255u8, 0, 128, 255].repeat(4));
-        let (tif_rgba, _) = finalize_staged(
-            StagedInput::Rgba8 {
-                bytes: rgba,
-                width: 2,
-                height: 2,
-            },
-            FinalDestination::GeoTiff {
-                grid: grid_masked,
-                nodata: None,
-            },
-        )
-        .unwrap();
-        assert!(tif_rgba.starts_with(b"II*\0"));
-
-        // RawF32 -> GeoTIFF
-        let (tif_f32, _) = finalize_staged(
-            StagedInput::RawF32 {
-                bytes: Bytes::from(f32_bytes.clone()),
-                width: 2,
-                height: 2,
-            },
-            FinalDestination::GeoTiff {
-                grid: grid_masked,
-                nodata: None,
-            },
-        )
-        .unwrap();
-        assert!(tif_f32.starts_with(b"II*\0"));
-
-        // RawF64 -> GeoTIFF
-        let f64_bytes: Vec<u8> = [10.5f64, 20.5, 30.5, 40.5]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let (tif_f64, _) = finalize_staged(
-            StagedInput::RawF64 {
-                bytes: Bytes::from(f64_bytes),
-                width: 2,
-                height: 2,
-            },
-            FinalDestination::GeoTiff {
-                grid: grid_unmasked,
-                nodata: None,
-            },
-        )
-        .unwrap();
-        assert!(tif_f64.starts_with(b"II*\0"));
-
-        // Npy (f32) -> GeoTIFF
         let hdr = cogzilla_kernel::encode_npy_header("<f4", &[1, 2, 2]);
         let mut npy = Vec::with_capacity(hdr.len() + f32_bytes.len());
         npy.extend_from_slice(&hdr);
         npy.extend_from_slice(&f32_bytes);
-        let (tif_npy, _) = finalize_staged(
-            StagedInput::Npy {
-                bytes: Bytes::from(npy),
-                width: 2,
-                height: 2,
-            },
-            FinalDestination::GeoTiff {
-                grid: grid_unmasked,
-                nodata: None,
-            },
-        )
-        .unwrap();
-        assert!(tif_npy.starts_with(b"II*\0"));
+        let (width, height) = (2, 2);
+        let f64_bytes: Vec<u8> = [10.5f64, 20.5, 30.5, 40.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let cases = [
+            (
+                "RawRgba",
+                StagedInput::Rgba8 {
+                    bytes: Bytes::from([255u8, 0, 128, 255].repeat(4)),
+                    width,
+                    height,
+                },
+                grid_masked,
+            ),
+            (
+                "RawF32",
+                StagedInput::RawF32 {
+                    bytes: Bytes::from(f32_bytes.clone()),
+                    width,
+                    height,
+                },
+                grid_masked,
+            ),
+            (
+                "RawF64",
+                StagedInput::RawF64 {
+                    bytes: Bytes::from(f64_bytes),
+                    width,
+                    height,
+                },
+                grid_unmasked,
+            ),
+            (
+                "Npy f32",
+                StagedInput::Npy {
+                    bytes: Bytes::from(npy),
+                    width,
+                    height,
+                },
+                grid_unmasked,
+            ),
+        ];
+        for (label, input, grid) in cases {
+            let (tif, _) =
+                finalize_staged(input, FinalDestination::GeoTiff { grid, nodata: None }).unwrap();
+            assert!(tif.starts_with(b"II*\0"), "{label} -> GeoTIFF");
+        }
     }
     let _ = f32_bytes;
 
