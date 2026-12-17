@@ -4,6 +4,7 @@
 use super::StacRouteMode;
 use super::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs, resolve_feature_target};
 use crate::engine::TileEngine;
+use crate::http::array_resolve::{ArrayAsked, stac_array_in_its_type_opened};
 use crate::http::band_request::BboxDimsQuery;
 use crate::http::format::{default_band_count, widest_sample_type};
 use crate::http::geo::{bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds};
@@ -15,12 +16,12 @@ use crate::http::parsing::{parse_bbox4, parse_pq_ext_format, resolve_input_bbox}
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_feature_polygon_mask;
 use crate::http::stac::helpers::{
-    build_resolved_style_for_assets, check_epochs_intersect_wgs84, compute_epochs_wgs84_bounds,
-    primary_query_dims_with_ortho, primary_resample, render_stac_with_plan,
-    resolve_stac_epochs_for_render, target_grid_asset,
+    StacOpenedForRender, build_resolved_style_for_assets, check_epochs_intersect_wgs84,
+    compute_epochs_wgs84_bounds, primary_query_dims_with_ortho, primary_resample,
+    render_stac_with_plan, resolve_stac_epochs_for_render, target_grid_asset,
 };
 use crate::stac::StacRasterAsset;
-use crate::stac::{StacItem, StacSource};
+use crate::stac::StacSource;
 use crate::stats::PolygonMask;
 use bytes::Bytes;
 use cogzilla_tiler::GeoBox;
@@ -32,7 +33,6 @@ use cogzilla_tiler::stac::route_ops::{
 use cogzilla_tiler::stac::server_render::select_bbox_target_with_coord_crs;
 use cogzilla_tiler::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho;
 use hyper::Request;
-use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(super) struct StacRenderCtx<'a> {
@@ -40,6 +40,7 @@ pub(super) struct StacRenderCtx<'a> {
     pub(super) stac_source: &'a StacSource,
     pub(super) route_mode: StacRouteMode<'a>,
     pub(super) stac_has_typed_retype: bool,
+    pub(super) stac_array: Option<&'a ArrayAsked>,
 }
 
 async fn prepare_render_style(
@@ -85,13 +86,6 @@ async fn prepare_render_style(
     )
 }
 
-struct StacFinalizeSource<'a> {
-    item: &'a Arc<StacItem>,
-    names: Vec<String>,
-    assets: &'a [StacRasterAsset],
-    slot_bands: Option<&'a [u16]>,
-}
-
 struct StacFinalizeTarget<'a> {
     render_bbox: [f64; 4],
     out_bbox: [f64; 4],
@@ -104,11 +98,12 @@ struct StacFinalizeTarget<'a> {
     ortho: &'a cogzilla_tiler::ortho::OrthoOptions,
     out_epsg: u16,
     stac_has_typed_retype: bool,
+    stac_array: Option<&'a ArrayAsked>,
 }
 
 async fn render_and_finalize(
     engine: &TileEngine,
-    src: StacFinalizeSource<'_>,
+    opened: &StacOpenedForRender,
     target: &StacFinalizeTarget<'_>,
     style: &PreparedRenderStyle,
     pq: &ParsedQuery,
@@ -124,10 +119,10 @@ async fn render_and_finalize(
         let plan = style.to_render_plan(pq, target.resample, pq.nodata, target.ortho.clone());
         render_stac_with_plan(
             engine,
-            src.item,
-            src.names,
-            src.assets,
-            src.slot_bands.map(<[u16]>::to_vec),
+            &opened.items[0],
+            opened.names.clone(),
+            &opened.assets,
+            opened.slot_bands.clone(),
             &geobox,
             &plan,
         )
@@ -137,14 +132,14 @@ async fn render_and_finalize(
         if pq.unscale && !eff_style.needs_source_unscale(style.fmt) {
             crate::http::band_request::apply_unscale_cogs(
                 &mut eff_style,
-                src.assets,
-                src.slot_bands,
+                &opened.assets,
+                opened.slot_bands.as_deref(),
             );
         }
         render_stac_raster_bbox_opt_with_ortho(
             &engine.tiler,
-            src.assets,
-            src.slot_bands,
+            &opened.assets,
+            opened.slot_bands.as_deref(),
             &cogzilla_tiler::bbox::BboxRenderRequest {
                 bbox: target.render_bbox,
                 dst_crs: target.dst_crs,
@@ -165,7 +160,7 @@ async fn render_and_finalize(
         )
         .await?
     };
-    style.finalize_output(
+    let (bytes, ct) = style.finalize_output(
         pq,
         data,
         FinalizeOutputSpec {
@@ -177,17 +172,31 @@ async fn render_and_finalize(
             set_geo_meta: true,
         },
         geo_meta,
+    )?;
+    let bytes = stac_array_in_its_type_opened(
+        engine,
+        target.stac_array.cloned(),
+        opened,
+        style.fmt,
+        ct,
+        bytes,
     )
+    .await?;
+    Ok((bytes, ct))
 }
 
 pub(super) async fn handle_map(
-    engine: &TileEngine,
-    stac_source: &StacSource,
-    route_mode: StacRouteMode<'_>,
+    ctx: &StacRenderCtx<'_>,
     mut pq: ParsedQuery,
-    stac_has_typed_retype: bool,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError> {
+    let StacRenderCtx {
+        engine,
+        stac_source,
+        route_mode,
+        stac_has_typed_retype,
+        stac_array,
+    } = *ctx;
     let ortho = pq.ortho_options();
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
     let (dst_crs, dst_epsg) = pq
@@ -248,12 +257,7 @@ pub(super) async fn handle_map(
     let resample = primary_resample(engine, &pq, &r.assets[0], dst_epsg);
     render_and_finalize(
         engine,
-        StacFinalizeSource {
-            item: &r.items[0],
-            names: r.names,
-            assets: &r.assets,
-            slot_bands: r.slot_bands.as_deref(),
-        },
+        &r,
         &StacFinalizeTarget {
             render_bbox: out_bbox,
             out_bbox,
@@ -266,6 +270,7 @@ pub(super) async fn handle_map(
             ortho: &ortho,
             out_epsg: dst_epsg,
             stac_has_typed_retype,
+            stac_array,
         },
         &style,
         &pq,
@@ -324,6 +329,7 @@ pub(super) async fn handle_preview(
         stac_source,
         route_mode,
         stac_has_typed_retype,
+        stac_array,
     } = *ctx;
     let (ortho, auto_fmt) = (
         pq.ortho_options(),
@@ -404,12 +410,7 @@ pub(super) async fn handle_preview(
     };
     render_and_finalize(
         engine,
-        StacFinalizeSource {
-            item: &r.items[0],
-            names: r.names,
-            assets: &r.assets,
-            slot_bands: r.slot_bands.as_deref(),
-        },
+        &r,
         &StacFinalizeTarget {
             render_bbox: plan.render_bbox,
             out_bbox: plan.out_bbox,
@@ -422,6 +423,7 @@ pub(super) async fn handle_preview(
             ortho: &eff_ortho,
             out_epsg: plan.out_epsg,
             stac_has_typed_retype,
+            stac_array,
         },
         &style,
         &pq,
@@ -442,6 +444,7 @@ pub(super) async fn handle_bbox(
         stac_source,
         route_mode,
         stac_has_typed_retype,
+        stac_array,
     } = *ctx;
     let Some((raw_bbox, bbox_ext)) = parse_bbox4(bbox_seg) else {
         return Err(TilerError::BadRequest("invalid bbox".into()));
@@ -505,12 +508,7 @@ pub(super) async fn handle_bbox(
     });
     render_and_finalize(
         engine,
-        StacFinalizeSource {
-            item: &r.items[0],
-            names: r.names,
-            assets: &r.assets,
-            slot_bands: r.slot_bands.as_deref(),
-        },
+        &r,
         &StacFinalizeTarget {
             render_bbox: out_bbox,
             out_bbox,
@@ -523,6 +521,7 @@ pub(super) async fn handle_bbox(
             ortho: &ortho,
             out_epsg: epsg,
             stac_has_typed_retype,
+            stac_array,
         },
         &style,
         &pq,
@@ -548,6 +547,7 @@ where
         stac_source,
         route_mode,
         stac_has_typed_retype,
+        stac_array,
     } = *ctx;
     let (ortho, (explicit_dims, ext_opt)) = (
         pq.ortho_options(),
@@ -599,12 +599,7 @@ where
     });
     render_and_finalize(
         engine,
-        StacFinalizeSource {
-            item: &r.items[0],
-            names: r.names,
-            assets: &r.assets,
-            slot_bands: r.slot_bands.as_deref(),
-        },
+        &r,
         &StacFinalizeTarget {
             render_bbox: out_bbox,
             out_bbox,
@@ -617,6 +612,7 @@ where
             ortho: &ortho,
             out_epsg,
             stac_has_typed_retype,
+            stac_array,
         },
         &style,
         &pq,

@@ -31,22 +31,37 @@ async fn empty_stac_items_preserve_requested_geotiff_encoding() {
             .full_res()
             .is_stripped
     );
-    for result in [
-        stac_items_array_in_its_type(&engine, asked.clone(), &[], stage.clone()).await,
-        stac_source_array_in_its_type(
-            &engine,
-            asked,
-            &StacSource::Urls(vec!["/nonexistent/stac-item.json".into()]),
-            stage,
-        )
-        .await,
-    ] {
-        let index = cogzilla_tiff::parse_cog(&result.unwrap()).unwrap();
-        let ifd = index.full_res();
-        assert_eq!(ifd.compression, cogzilla_tiler::Compression::Deflate);
-        assert!(!ifd.is_stripped);
-        assert_eq!((ifd.tile_width, ifd.tile_height), (128, 128));
-    }
+    let empty_opened = crate::http::stac::helpers::StacOpenedForRender {
+        expanded: cogzilla_tiler::stac::route_ops::ResolvedStacExpanded {
+            items: Vec::new(),
+            names: Vec::new(),
+            assets: Vec::new(),
+            slot_bands: None,
+            slot_epochs: Vec::new(),
+            referenced_epochs: Vec::new(),
+            footprint_mode: crate::stac::EpochFootprintMode::Union,
+            slot_descriptions: None,
+            selection_opts: Vec::new(),
+            rewritten_expr: None,
+        },
+        logical_assets: Vec::new(),
+        single_names: None,
+        raw_rewritten_expr: None,
+    };
+    let result = stac_array_in_its_type_opened(
+        &engine,
+        asked,
+        &empty_opened,
+        fmt,
+        GEOTIFF_CONTENT_TYPE,
+        stage,
+    )
+    .await;
+    let index = cogzilla_tiff::parse_cog(&result.unwrap()).unwrap();
+    let ifd = index.full_res();
+    assert_eq!(ifd.compression, cogzilla_tiler::Compression::Deflate);
+    assert!(!ifd.is_stripped);
+    assert_eq!((ifd.tile_width, ifd.tile_height), (128, 128));
 }
 
 #[tokio::test]
@@ -92,7 +107,32 @@ async fn failed_expression_rescale_never_serves_staged_float_tiff() {
     let asked = array_asked(&pq, Some(&"preview.tif")).unwrap();
     let unresolved = apply_asked(asked.clone(), &cogs, None, stage.clone());
     assert_eq!(status(unresolved), hyper::StatusCode::BAD_REQUEST);
-    let missing = stac_items_array_in_its_type(&engine, Some(asked), &[], stage).await;
+    let empty_opened = crate::http::stac::helpers::StacOpenedForRender {
+        expanded: cogzilla_tiler::stac::route_ops::ResolvedStacExpanded {
+            items: Vec::new(),
+            names: Vec::new(),
+            assets: Vec::new(),
+            slot_bands: None,
+            slot_epochs: Vec::new(),
+            referenced_epochs: Vec::new(),
+            footprint_mode: crate::stac::EpochFootprintMode::Union,
+            slot_descriptions: None,
+            selection_opts: Vec::new(),
+            rewritten_expr: None,
+        },
+        logical_assets: Vec::new(),
+        single_names: None,
+        raw_rewritten_expr: None,
+    };
+    let missing = stac_array_in_its_type_opened(
+        &engine,
+        Some(asked),
+        &empty_opened,
+        OutputFormat::RawF32,
+        GEOTIFF_CONTENT_TYPE,
+        stage,
+    )
+    .await;
     assert_eq!(status(missing), hyper::StatusCode::INTERNAL_SERVER_ERROR);
     let numeric = parse_query(Some("expression=b1;b2&rescale=0,10"));
     for magic in [b"II*\0", b"II+\0"] {

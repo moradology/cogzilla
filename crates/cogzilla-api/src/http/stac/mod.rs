@@ -1,9 +1,6 @@
 //! Thin `/stac/*` route family dispatcher, modularized into `metadata`, `render`, `point`, `stats`, and `tiles`.
 
-use crate::http::array_resolve::{
-    ArrayAsked, array_asked, attach_x_assets, stac_source_array_in_its_type,
-};
-use crate::http::format::may_be_f32_array;
+use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets};
 use crate::http::parsing::parse_wxh_ext;
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
@@ -258,15 +255,14 @@ where
             .await
         }
         (Method::GET, ["map"]) => {
-            render::handle_map(
-                &engine,
-                &stac_source,
+            let rctx = render::StacRenderCtx {
+                engine: &engine,
+                stac_source: &stac_source,
                 route_mode,
-                pq,
                 stac_has_typed_retype,
-                &mut geo_meta,
-            )
-            .await
+                stac_array: stac_array.as_ref(),
+            };
+            render::handle_map(&rctx, pq, &mut geo_meta).await
         }
         (Method::GET, [_, "WMTSCapabilities.xml"]) | (Method::GET, ["WMTSCapabilities.xml"]) => {
             metadata::handle_wmts(
@@ -328,6 +324,7 @@ where
                 stac_source: &stac_source,
                 route_mode,
                 stac_has_typed_retype,
+                stac_array: stac_array.as_ref(),
             };
             render::handle_preview(&rctx, pq, None, p.strip_prefix("preview."), &mut geo_meta).await
         }
@@ -338,6 +335,7 @@ where
                     stac_source: &stac_source,
                     route_mode,
                     stac_has_typed_retype,
+                    stac_array: stac_array.as_ref(),
                 };
                 render::handle_preview(&rctx, pq, Some((w, h)), ext_opt, &mut geo_meta).await
             }
@@ -349,6 +347,7 @@ where
                 stac_source: &stac_source,
                 route_mode,
                 stac_has_typed_retype,
+                stac_array: stac_array.as_ref(),
             };
             render::handle_bbox(&rctx, pq, bbox_seg, None, &mut geo_meta).await
         }
@@ -358,6 +357,7 @@ where
                 stac_source: &stac_source,
                 route_mode,
                 stac_has_typed_retype,
+                stac_array: stac_array.as_ref(),
             };
             render::handle_bbox(&rctx, pq, bbox_seg, Some(dims_ext), &mut geo_meta).await
         }
@@ -367,6 +367,7 @@ where
                 stac_source: &stac_source,
                 route_mode,
                 stac_has_typed_retype,
+                stac_array: stac_array.as_ref(),
             };
             render::handle_feature(&rctx, pq, Some(dims_ext), None, req, &mut geo_meta).await
         }
@@ -376,6 +377,7 @@ where
                 stac_source: &stac_source,
                 route_mode,
                 stac_has_typed_retype,
+                stac_array: stac_array.as_ref(),
             };
             render::handle_feature(
                 &rctx,
@@ -391,19 +393,6 @@ where
             Some(allow) => return crate::http::ogc::method_not_allowed_resp(allow),
             None => Err(TilerError::NotFound(path.to_string())),
         },
-    };
-
-    let res = match res {
-        Ok((data, ct)) if stac_array.is_some() && may_be_f32_array(&data) => {
-            let source = stac_item_hdr.as_ref().map_or_else(
-                || StacSource::Urls(stac_urls_hdr.clone()),
-                |i| StacSource::Item(i.clone()),
-            );
-            stac_source_array_in_its_type(&engine, stac_array, &source, data)
-                .await
-                .map(|data| (data, ct))
-        }
-        res => res,
     };
 
     #[cfg(feature = "pgstac")]

@@ -140,14 +140,9 @@
     "ExecutionReceipt::from_render_path": [],
     "coalescer.submit": [],
     "may_be_f32_array": [
-      "crates/cogzilla-api/src/http/array_resolve.rs::stac_items_array_in_its_type",
-      "crates/cogzilla-api/src/http/array_resolve.rs::stac_source_array_in_its_type",
-      "crates/cogzilla-api/src/http/stac/mod.rs::handle",
-      "crates/cogzilla-tiler/src/output/array.rs::apply_array_asked",
       "crates/cogzilla-tiler/src/output/array.rs::apply_mosaic_array_asked"
     ],
     "try_wrap_geotiff_fmt_with_nodata": [
-      "crates/cogzilla-api/src/http/cog.rs::handle_cog_map",
       "crates/cogzilla-api/src/http/mosaic_bitemporal/mod.rs::encode_temporal_selected_output",
       "crates/cogzilla-api/src/http/mosaic_composite.rs::render_mosaic_scenes_bbox_composite",
       "crates/cogzilla-api/src/http/mosaicjson/tiles.rs::handle_empty_mosaic_tile",

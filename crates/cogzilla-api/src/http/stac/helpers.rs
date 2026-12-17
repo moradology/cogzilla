@@ -440,11 +440,29 @@ pub(super) fn apply_epoch_selection(pq: &mut ParsedQuery, expanded: &ResolvedSta
     }
 }
 
+/// Opened STAC assets bundled with both the pre-expansion logical view (for per-asset dtype
+/// rules) and the post-expansion slot view (for rendering and per-slot fills), eliminating
+/// post-render STAC reopens (#3388).
+#[derive(Debug)]
+pub(in crate::http) struct StacOpenedForRender {
+    pub(in crate::http) expanded: ResolvedStacExpanded,
+    pub(in crate::http) logical_assets: Vec<StacRasterAsset>,
+    pub(in crate::http) single_names: Option<Vec<String>>,
+    pub(in crate::http) raw_rewritten_expr: Option<String>,
+}
+
+impl std::ops::Deref for StacOpenedForRender {
+    type Target = ResolvedStacExpanded;
+    fn deref(&self) -> &Self::Target {
+        &self.expanded
+    }
+}
+
 fn expand_raw_stac_for_render(
     raw: ResolvedStacRaw,
     pq: &mut ParsedQuery,
     route_mode: StacRouteMode<'_>,
-) -> Result<ResolvedStacExpanded, TilerError> {
+) -> Result<StacOpenedForRender, TilerError> {
     match raw {
         ResolvedStacRaw::Single {
             item,
@@ -452,31 +470,39 @@ fn expand_raw_stac_for_render(
             resolved,
             rewritten_expr,
         } => {
+            let raw_rewritten_expr = rewritten_expr.clone();
             let rewritten_expr = if route_mode.is_pgstac_item() {
                 pq.expr_raw.clone()
             } else {
                 rewritten_expr
             };
             let selection_opts = stac_entry_options(pq, &names);
+            let logical_assets = resolved.as_polymorphic();
             let (assets, slot_bands) = expand_stac_asset_bidx(
                 pq,
                 &names,
-                resolved.as_polymorphic(),
+                logical_assets.clone(),
                 rewritten_expr,
                 !route_mode.is_pgstac_item(),
             )?;
             let slot_epochs = vec![1usize; assets.len()];
-            Ok(ResolvedStacExpanded {
-                items: vec![item],
-                names,
-                assets,
-                slot_bands,
-                slot_epochs,
-                referenced_epochs: vec![1],
-                footprint_mode: EpochFootprintMode::Union,
-                slot_descriptions: None,
-                selection_opts,
-                rewritten_expr: pq.expr_raw.clone(),
+            let single_names = Some(names.clone());
+            Ok(StacOpenedForRender {
+                expanded: ResolvedStacExpanded {
+                    items: vec![item],
+                    names,
+                    assets,
+                    slot_bands,
+                    slot_epochs,
+                    referenced_epochs: vec![1],
+                    footprint_mode: EpochFootprintMode::Union,
+                    slot_descriptions: None,
+                    selection_opts,
+                    rewritten_expr: pq.expr_raw.clone(),
+                },
+                logical_assets,
+                single_names,
+                raw_rewritten_expr,
             })
         }
         ResolvedStacRaw::Multi(multi) => {
@@ -486,7 +512,14 @@ fn expand_raw_stac_for_render(
                 pq.asset_as_band,
             )?;
             apply_epoch_selection(pq, &expanded);
-            Ok(expanded)
+            let logical_assets = expanded.assets.clone();
+            let raw_rewritten_expr = expanded.rewritten_expr.clone();
+            Ok(StacOpenedForRender {
+                expanded,
+                logical_assets,
+                single_names: None,
+                raw_rewritten_expr,
+            })
         }
     }
 }
@@ -605,7 +638,7 @@ pub(super) async fn open_stac_tile_plan_for_render(
     pq: &mut ParsedQuery,
     route_mode: StacRouteMode<'_>,
     require_pinned: bool,
-) -> Result<ResolvedStacExpanded, TilerError> {
+) -> Result<StacOpenedForRender, TilerError> {
     let raw = match <[_; 1]>::try_from(plan.items) {
         Ok([item]) => {
             let slot_opts = stac_zarr_slot_opts(pq, &plan.names);
@@ -646,7 +679,7 @@ pub(in crate::http) async fn resolve_stac_epochs_for_render_items(
     pq: &mut ParsedQuery,
     route_mode: StacRouteMode<'_>,
     require_pinned: bool,
-) -> Result<ResolvedStacExpanded, TilerError> {
+) -> Result<StacOpenedForRender, TilerError> {
     let raw = resolve_stac_epochs_raw_from_items(
         engine,
         items,
@@ -665,7 +698,7 @@ pub(in crate::http) async fn resolve_stac_epochs_for_render(
     pq: &mut ParsedQuery,
     route_mode: StacRouteMode<'_>,
     require_pinned: bool,
-) -> Result<ResolvedStacExpanded, TilerError> {
+) -> Result<StacOpenedForRender, TilerError> {
     let items = stac_source.load_epochs(engine).await?;
     resolve_stac_epochs_for_render_items(engine, items, pq, route_mode, require_pinned).await
 }

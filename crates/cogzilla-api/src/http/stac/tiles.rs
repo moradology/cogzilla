@@ -4,7 +4,7 @@
 use super::StacRouteMode;
 use crate::engine::TileEngine;
 use crate::http::Resp;
-use crate::http::array_resolve::{ArrayAsked, stac_tile_in_its_type};
+use crate::http::array_resolve::{ArrayAsked, stac_array_in_its_type_opened};
 use crate::http::band_request::resolve_resample;
 use crate::http::format::{
     FormatRequest, FormatSource, data_band_count, default_band_count, target_grid_cog,
@@ -143,58 +143,57 @@ pub(super) async fn handle_tile(
         .get_or_render_with_policy(cache_key, cache_policy, || async move {
             let mut extra_headers = TileHeaders::new();
             extra_headers.push_assets(&plan.names);
-            let (bytes, ct, auto_etag) =
-                stac_tile_in_its_type(engine, stac_array.clone(), stac_source, async {
-                    let mut pq_stac = pq;
-                    let Some((z, x, y, sc, ext)) = parsed_xyz else {
-                        return Err(TilerError::BadRequest("invalid z/x/y tile coord".into()));
-                    };
-                    crate::http::ogc::prevalidate_tile_grid_for_tms(
-                        &pq_stac,
-                        TileCoord::new(z, x, y),
-                        sc,
-                        ext,
-                        tms,
-                    )?;
-                    let r = open_stac_tile_plan_for_render(
-                        engine,
-                        plan,
-                        &mut pq_stac,
-                        route_mode,
-                        true,
-                    )
-                    .await?;
-                    let all_cog = r
-                        .assets
-                        .iter()
-                        .all(|a| matches!(a, StacRasterAsset::Cog(_)));
-                    let (slot_bands, ortho, item_route) = (
-                        r.slot_bands,
-                        pq_stac.ortho_options(),
-                        route_mode.is_pgstac_item(),
-                    );
-                    let item_auto_format =
-                        item_route && FormatRequest::is_auto_request(ext, &pq_stac);
-                    let (coord, first_cog) = (
-                        TileCoord::new(z, x, y),
-                        r.assets[0].as_cog().map(|c| c.as_ref()),
-                    );
-                    let db = default_band_count(&r.assets);
-                    let st = widest_sample_type(&r.assets);
-                    let vector_alg = pq_stac
-                        .algorithm
-                        .as_deref()
-                        .and_then(cogzilla_tiler::vector_field_algorithm);
-                    if let Some(alg) = vector_alg {
-                        if !all_cog {
-                            return Err(TilerError::BadRequest(format!(
-                                "algorithm '{alg}' reads its (U, V) assets as COGs"
-                            )));
-                        }
-                        pq_stac.vector_field_route = true;
+            let (bytes, ct, auto_etag) = {
+                let mut pq_stac = pq;
+                let Some((z, x, y, sc, ext)) = parsed_xyz else {
+                    return Err(TilerError::BadRequest("invalid z/x/y tile coord".into()));
+                };
+                crate::http::ogc::prevalidate_tile_grid_for_tms(
+                    &pq_stac,
+                    TileCoord::new(z, x, y),
+                    sc,
+                    ext,
+                    tms,
+                )?;
+                let r = open_stac_tile_plan_for_render(
+                    engine,
+                    plan,
+                    &mut pq_stac,
+                    route_mode,
+                    true,
+                )
+                .await?;
+                let all_cog = r
+                    .assets
+                    .iter()
+                    .all(|a| matches!(a, StacRasterAsset::Cog(_)));
+                let (slot_bands, ortho, item_route) = (
+                    r.slot_bands.clone(),
+                    pq_stac.ortho_options(),
+                    route_mode.is_pgstac_item(),
+                );
+                let item_auto_format =
+                    item_route && FormatRequest::is_auto_request(ext, &pq_stac);
+                let (coord, first_cog) = (
+                    TileCoord::new(z, x, y),
+                    r.assets[0].as_cog().map(|c| c.as_ref()),
+                );
+                let db = default_band_count(&r.assets);
+                let st = widest_sample_type(&r.assets);
+                let vector_alg = pq_stac
+                    .algorithm
+                    .as_deref()
+                    .and_then(cogzilla_tiler::vector_field_algorithm);
+                if let Some(alg) = vector_alg {
+                    if !all_cog {
+                        return Err(TilerError::BadRequest(format!(
+                            "algorithm '{alg}' reads its (U, V) assets as COGs"
+                        )));
                     }
+                    pq_stac.vector_field_route = true;
+                }
 
-                    let (treq, ct, auto_etag) = if all_cog {
+                let (treq, ct, auto_etag) = if all_cog {
                         let cogs: Vec<_> = r
                             .assets
                             .iter()
@@ -328,9 +327,9 @@ pub(super) async fn handle_tile(
                                 render_stac_with_plan(
                                     engine,
                                     &r.items[0],
-                                    r.names,
+                                    r.names.clone(),
                                     &r.assets,
-                                    slot_bands,
+                                    slot_bands.clone(),
                                     &geobox,
                                     &plan,
                                 )
@@ -338,12 +337,12 @@ pub(super) async fn handle_tile(
                             },
                         )
                         .await?;
-                        return Ok((out, ct, auto_etag));
+                        return Ok((out, ct, auto_etag, extra_headers));
                     }
                     let data = render_stac_with_plan(
                         engine,
                         &r.items[0],
-                        r.names,
+                        r.names.clone(),
                         &r.assets,
                         slot_bands,
                         &geobox,
@@ -366,6 +365,7 @@ pub(super) async fn handle_tile(
                             ),
                             "image/png",
                             auto_etag,
+                            extra_headers,
                         ));
                     }
                     let geotiff_nodata = resolve_geotiff_nodata(&pq_stac, first_cog);
@@ -379,9 +379,17 @@ pub(super) async fn handle_tile(
                         pq_stac.return_mask,
                         geotiff_nodata.as_deref(),
                     )?;
-                    Ok((out_bytes, out_ct, auto_etag))
-                })
-                .await?;
+                    let out_bytes = stac_array_in_its_type_opened(
+                        engine,
+                        stac_array.clone(),
+                        &r,
+                        rf.render_fmt(),
+                        out_ct,
+                        out_bytes,
+                    )
+                    .await?;
+                    (out_bytes, out_ct, auto_etag)
+            };
             Ok((bytes, ct, auto_etag, extra_headers))
         })
         .await;
