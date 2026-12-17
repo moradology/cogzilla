@@ -7,17 +7,18 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use cogzilla_io::test_store::{Gate, HookByteStore, Op, Peak};
 use cogzilla_io::{
     BatchingBudget, ByteStore, ByteStoreExt, CoalesceConfig, ConditionalBytes, DiskBlockCache,
     FreshnessPolicy, IoError, MaybeSend, MemoryByteStore, OriginLimiterPool, RangeResponse,
     RemoteValidator, TileByteReq, UpstreamWaitTracker, UrlAllowlist, scope_upstream_wait,
     with_batching_budget,
 };
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -268,71 +269,15 @@ async fn cached_store_zero_copy_hits_partial_batches_and_validator_refresh() {
     assert_eq!(mem.requests(), 1);
 }
 
-#[derive(Clone)]
-struct BarrierStore {
-    inner: MemoryByteStore,
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-    calls: Arc<AtomicUsize>,
-}
-
-impl ByteStore for BarrierStore {
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            this.calls.fetch_add(1, Ordering::SeqCst);
-            this.entered.notify_waiters();
-            this.release.notified().await;
-            this.inner.get_range(&uri_owned, offset, len).await
-        }
-    }
-
-    fn get_suffix(
-        &self,
-        uri: &str,
-        suffix_len: u64,
-    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
-        self.inner.get_suffix(uri, suffix_len)
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        self.inner.get_size(uri)
-    }
-
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        self.inner.get_bytes_capped(uri, max_bytes)
-    }
-}
-
 #[tokio::test]
 async fn cached_store_singleflight_deduplicates_concurrent_misses() {
     let mem = MemoryByteStore::new();
     let uri = "mem://sf/obj.bin";
     mem.insert(uri, sample_bytes(1024));
 
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let calls = Arc::new(AtomicUsize::new(0));
-    let barrier = BarrierStore {
-        inner: mem,
-        entered: Arc::clone(&entered),
-        release: Arc::clone(&release),
-        calls: Arc::clone(&calls),
-    };
-    let store = barrier.with_cache(1024 * 1024);
+    let gate = Arc::new(Gate::default());
+    let barrier = HookByteStore::new(mem).gate(Op::Range, &gate);
+    let store = barrier.clone().with_cache(1024 * 1024);
 
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -340,9 +285,9 @@ async fn cached_store_singleflight_deduplicates_concurrent_misses() {
         handles.push(tokio::spawn(async move { s.get_range(uri, 64, 128).await }));
     }
 
-    entered.notified().await;
+    gate.entered.notified().await;
     tokio::time::sleep(Duration::from_millis(15)).await;
-    release.notify_waiters();
+    gate.release.notify_waiters();
 
     let mut ptrs = Vec::new();
     for h in handles {
@@ -351,7 +296,7 @@ async fn cached_store_singleflight_deduplicates_concurrent_misses() {
         ptrs.push(resp.bytes.as_ptr());
     }
     assert_eq!(
-        calls.load(Ordering::SeqCst),
+        barrier.count(Op::Range),
         1,
         "8 concurrent misses on the same range must collapse into 1 inner fetch"
     );
@@ -365,67 +310,24 @@ async fn cached_store_singleflight_deduplicates_concurrent_misses() {
 // 3. LimitedStore: concurrency bound, AIMD backoff/recovery, origin isolation
 // ============================================================================
 
-#[derive(Clone)]
-struct ControlledStore {
-    inner: MemoryByteStore,
+/// Delays every range read (tracked by `peak`) and answers `429` for URIs under `fail_429`.
+fn controlled(
+    mem: MemoryByteStore,
     delay: Duration,
-    in_flight: Arc<AtomicUsize>,
-    peak_in_flight: Arc<AtomicUsize>,
-    fail_429_prefix: Option<String>,
-}
-
-impl ByteStore for ControlledStore {
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
+    peak: &Arc<Peak>,
+    fail_429: Option<&'static str>,
+) -> HookByteStore {
+    let peak = Arc::clone(peak);
+    HookByteStore::new(mem).on(Op::Range, move |url| {
+        let peak = Arc::clone(&peak);
         async move {
-            let cur = this.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            this.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
-            if !this.delay.is_zero() {
-                tokio::time::sleep(this.delay).await;
+            peak.hold(delay).await;
+            match fail_429 {
+                Some(p) if url.starts_with(p) => Err(IoError::HttpStatus { status: 429, url }),
+                _ => Ok(()),
             }
-            this.in_flight.fetch_sub(1, Ordering::SeqCst);
-            if this
-                .fail_429_prefix
-                .as_deref()
-                .is_some_and(|p| uri_owned.starts_with(p))
-            {
-                return Err(IoError::HttpStatus {
-                    status: 429,
-                    url: uri_owned,
-                });
-            }
-            this.inner.get_range(&uri_owned, offset, len).await
         }
-    }
-
-    fn get_suffix(
-        &self,
-        uri: &str,
-        suffix_len: u64,
-    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
-        self.inner.get_suffix(uri, suffix_len)
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        self.inner.get_size(uri)
-    }
-
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        self.inner.get_bytes_capped(uri, max_bytes)
-    }
+    })
 }
 
 #[tokio::test]
@@ -434,15 +336,13 @@ async fn limited_store_bounds_concurrency_and_isolates_throttled_origins() {
     mem.insert("https://origin-a.example/file.bin", sample_bytes(256));
     mem.insert("https://origin-b.example/file.bin", sample_bytes(256));
 
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let controlled = ControlledStore {
-        inner: mem,
-        delay: Duration::from_millis(15),
-        in_flight: Arc::clone(&in_flight),
-        peak_in_flight: Arc::clone(&peak),
-        fail_429_prefix: Some("https://origin-b.example/".into()),
-    };
+    let peak = Arc::new(Peak::default());
+    let controlled = controlled(
+        mem,
+        Duration::from_millis(15),
+        &peak,
+        Some("https://origin-b.example/"),
+    );
 
     let pool = OriginLimiterPool::new(1, 3);
     let store = controlled.with_limiter(pool);
@@ -460,9 +360,9 @@ async fn limited_store_bounds_concurrency_and_isolates_throttled_origins() {
         h.await.expect("join").expect("origin-a ok");
     }
     assert!(
-        peak.load(Ordering::SeqCst) <= 3,
+        peak.max() <= 3,
         "peak concurrency {} exceeded limit 3",
-        peak.load(Ordering::SeqCst)
+        peak.max()
     );
     assert_eq!(store.pool().in_flight(), 0, "no leaked permits");
 
@@ -694,67 +594,6 @@ async fn coalesced_store_enforces_eof_and_truncation_invariants() {
     );
 }
 
-#[derive(Clone)]
-struct CancelSpyStore {
-    inner: MemoryByteStore,
-    started: Arc<Notify>,
-    aborted: Arc<AtomicBool>,
-    release: Arc<Notify>,
-    calls: Arc<AtomicUsize>,
-}
-
-struct AbortFlagGuard(Arc<AtomicBool>, bool);
-impl Drop for AbortFlagGuard {
-    fn drop(&mut self) {
-        if !self.1 {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
-impl ByteStore for CancelSpyStore {
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            this.calls.fetch_add(1, Ordering::SeqCst);
-            let mut guard = AbortFlagGuard(Arc::clone(&this.aborted), false);
-            this.started.notify_waiters();
-            this.release.notified().await;
-            guard.1 = true;
-            this.inner.get_range(&uri_owned, offset, len).await
-        }
-    }
-
-    fn get_suffix(
-        &self,
-        uri: &str,
-        suffix_len: u64,
-    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
-        self.inner.get_suffix(uri, suffix_len)
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        self.inner.get_size(uri)
-    }
-
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        self.inner.get_bytes_capped(uri, max_bytes)
-    }
-}
-
 #[tokio::test]
 async fn coalesced_store_cancellation_aborts_only_when_last_waiter_drops() {
     let mem = MemoryByteStore::new();
@@ -762,18 +601,11 @@ async fn coalesced_store_cancellation_aborts_only_when_last_waiter_drops() {
     mem.insert(uri, sample_bytes(4096));
 
     // Part A: cancelling 1 of 2 waiters preserves the in-flight inner fetch for the survivor.
-    let started = Arc::new(Notify::new());
-    let aborted = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(Notify::new());
-    let calls = Arc::new(AtomicUsize::new(0));
-    let spy = CancelSpyStore {
-        inner: mem.clone(),
-        started: Arc::clone(&started),
-        aborted: Arc::clone(&aborted),
-        release: Arc::clone(&release),
-        calls: Arc::clone(&calls),
-    };
-    let store = spy.with_coalescing(CoalesceConfig::fixed(Duration::from_millis(5)));
+    let gate = Arc::new(Gate::default());
+    let spy = HookByteStore::new(mem.clone()).gate(Op::Range, &gate);
+    let store = spy
+        .clone()
+        .with_coalescing(CoalesceConfig::fixed(Duration::from_millis(5)));
 
     let (drop_tx, drop_rx) = oneshot::channel::<()>();
     let s1 = store.clone();
@@ -786,13 +618,13 @@ async fn coalesced_store_cancellation_aborts_only_when_last_waiter_drops() {
     let s2 = store.clone();
     let t2 = tokio::spawn(async move { s2.get_range(uri, 128, 128).await });
 
-    started.notified().await;
+    gate.entered.notified().await;
     // Cancel caller 1 while caller 2 is still waiting.
     let _ = drop_tx.send(());
     assert!(t1.await.expect("t1").is_none());
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert!(
-        !aborted.load(Ordering::SeqCst),
+        !gate.aborted(),
         "inner fetch must NOT abort while caller 2 is still waiting"
     );
 
@@ -801,38 +633,31 @@ async fn coalesced_store_cancellation_aborts_only_when_last_waiter_drops() {
     let t3 = tokio::spawn(async move { s3.get_range(uri, 64, 64).await });
     tokio::time::sleep(Duration::from_millis(5)).await;
 
-    release.notify_waiters();
+    gate.release.notify_waiters();
     assert_eq!(t2.await.expect("t2").expect("t2 ok").bytes.len(), 128);
     assert_eq!(t3.await.expect("t3").expect("t3 ok").bytes.len(), 64);
     assert_eq!(
-        calls.load(Ordering::SeqCst),
+        spy.count(Op::Range),
         1,
         "late arrival must attach to active flight without a 2nd inner GET"
     );
 
     // Part B: cancelling ALL waiters aborts the in-flight inner fetch immediately.
-    let started2 = Arc::new(Notify::new());
-    let aborted2 = Arc::new(AtomicBool::new(false));
-    let release2 = Arc::new(Notify::new());
-    let spy2 = CancelSpyStore {
-        inner: mem,
-        started: Arc::clone(&started2),
-        aborted: Arc::clone(&aborted2),
-        release: Arc::clone(&release2),
-        calls: Arc::new(AtomicUsize::new(0)),
-    };
-    let store2 = spy2.with_coalescing(CoalesceConfig::fixed(Duration::from_millis(5)));
+    let gate2 = Arc::new(Gate::default());
+    let store2 = HookByteStore::new(mem)
+        .gate(Op::Range, &gate2)
+        .with_coalescing(CoalesceConfig::fixed(Duration::from_millis(5)));
 
     let s_only = store2.clone();
     let handle = tokio::spawn(async move { s_only.get_range(uri, 0, 256).await });
-    started2.notified().await;
+    gate2.entered.notified().await;
     handle.abort();
     let _ = handle.await;
 
     // Wait briefly for the flusher's select! to observe poll_cancelled -> Ready.
     let mut observed = false;
     for _ in 0..50 {
-        if aborted2.load(Ordering::SeqCst) {
+        if gate2.aborted() {
             observed = true;
             break;
         }
@@ -1136,79 +961,6 @@ async fn disk_cached_store_persists_across_reopen_and_refreshes_validators() {
 //    overflow safety, adaptive sparse/low-RTT bypass, and UpstreamWaitTracker.
 // ============================================================================
 
-#[derive(Clone)]
-struct ObjectBarrierStore {
-    inner: MemoryByteStore,
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-    object_calls: Arc<AtomicUsize>,
-    cond_calls: Arc<AtomicUsize>,
-}
-
-impl ByteStore for ObjectBarrierStore {
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        self.inner.get_range(uri, offset, len)
-    }
-
-    fn get_suffix(
-        &self,
-        uri: &str,
-        suffix_len: u64,
-    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
-        self.inner.get_suffix(uri, suffix_len)
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        self.inner.get_size(uri)
-    }
-
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            this.object_calls.fetch_add(1, Ordering::SeqCst);
-            this.entered.notify_waiters();
-            this.release.notified().await;
-            this.inner.get_bytes_capped(&uri_owned, max_bytes).await
-        }
-    }
-
-    fn get_object_conditional(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-        _validator: Option<&RemoteValidator>,
-    ) -> impl Future<Output = Result<ConditionalBytes, IoError>> + MaybeSend {
-        let this = self.clone();
-        let uri_owned = uri.to_string();
-        async move {
-            this.cond_calls.fetch_add(1, Ordering::SeqCst);
-            this.entered.notify_waiters();
-            this.release.notified().await;
-            let bytes = this.inner.get_bytes_capped(&uri_owned, max_bytes).await?;
-            Ok(ConditionalBytes::Modified {
-                bytes,
-                validator: Some(RemoteValidator {
-                    etag: Some("\"zmeta-v1\"".into()),
-                    last_modified: None,
-                }),
-            })
-        }
-    }
-}
-
 #[tokio::test]
 async fn cached_store_unified_budget_and_singleflight_objects() {
     // Part A: unified budget never exceeds max_bytes across mixed range + object entries.
@@ -1241,18 +993,12 @@ async fn cached_store_unified_budget_and_singleflight_objects() {
         Bytes::from_static(b"{\"zarr_format\":3}"),
     );
 
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let object_calls = Arc::new(AtomicUsize::new(0));
-    let cond_calls = Arc::new(AtomicUsize::new(0));
-    let barrier = ObjectBarrierStore {
-        inner: meta_mem,
-        entered: Arc::clone(&entered),
-        release: Arc::clone(&release),
-        object_calls: Arc::clone(&object_calls),
-        cond_calls: Arc::clone(&cond_calls),
-    };
-    let sf_store = barrier.with_cache(1024 * 1024);
+    let gate = Arc::new(Gate::default());
+    let barrier = HookByteStore::new(meta_mem)
+        .gate(Op::Object, &gate)
+        .gate(Op::Conditional, &gate)
+        .etag("\"zmeta-v1\"");
+    let sf_store = barrier.clone().with_cache(1024 * 1024);
 
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -1261,9 +1007,9 @@ async fn cached_store_unified_budget_and_singleflight_objects() {
             s.get_bytes_capped("mem://zarr/.zmetadata", 1024).await
         }));
     }
-    entered.notified().await;
+    gate.entered.notified().await;
     tokio::time::sleep(Duration::from_millis(10)).await;
-    release.notify_waiters();
+    gate.release.notify_waiters();
     for h in handles {
         assert_eq!(
             h.await.expect("join").expect("ok").as_ref(),
@@ -1271,7 +1017,7 @@ async fn cached_store_unified_budget_and_singleflight_objects() {
         );
     }
     assert_eq!(
-        object_calls.load(Ordering::SeqCst),
+        barrier.count(Op::Object),
         1,
         "8 concurrent cold get_bytes_capped calls must collapse into 1 inner fetch"
     );
@@ -1285,9 +1031,9 @@ async fn cached_store_unified_budget_and_singleflight_objects() {
                 .await
         }));
     }
-    entered.notified().await;
+    gate.entered.notified().await;
     tokio::time::sleep(Duration::from_millis(10)).await;
-    release.notify_waiters();
+    gate.release.notify_waiters();
     for h in cond_handles {
         match h.await.expect("join").expect("ok") {
             ConditionalBytes::Modified { bytes, validator } => {
@@ -1298,90 +1044,30 @@ async fn cached_store_unified_budget_and_singleflight_objects() {
         }
     }
     assert_eq!(
-        cond_calls.load(Ordering::SeqCst),
+        barrier.count(Op::Conditional),
         1,
         "8 concurrent unconditional get_object_conditional calls must collapse into 1 inner fetch"
     );
 }
 
-#[derive(Clone)]
-struct HeadSpyStore {
-    inner: MemoryByteStore,
-    delay: Duration,
-    in_flight: Arc<AtomicUsize>,
-    peak: Arc<AtomicUsize>,
-}
-
-impl ByteStore for HeadSpyStore {
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        self.inner.get_range(uri, offset, len)
-    }
-
-    fn get_suffix(
-        &self,
-        uri: &str,
-        suffix_len: u64,
-    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
-        self.inner.get_suffix(uri, suffix_len)
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        self.inner.get_size(uri)
-    }
-
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        self.inner.get_bytes_capped(uri, max_bytes)
-    }
-
-    fn head_validator(&self, _uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
-        let this = self.clone();
-        async move {
-            let cur = this.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            this.peak.fetch_max(cur, Ordering::SeqCst);
-            tokio::time::sleep(this.delay).await;
-            this.in_flight.fetch_sub(1, Ordering::SeqCst);
-            Some("\"v1\"".into())
-        }
-    }
-
-    fn is_unchanged(
-        &self,
-        _uri: &str,
-        _validator: &RemoteValidator,
-    ) -> impl Future<Output = bool> + MaybeSend {
-        let this = self.clone();
-        async move {
-            let cur = this.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            this.peak.fetch_max(cur, Ordering::SeqCst);
-            tokio::time::sleep(this.delay).await;
-            this.in_flight.fetch_sub(1, Ordering::SeqCst);
-            true
-        }
-    }
-}
-
 #[tokio::test]
 async fn limited_store_gates_head_validator_and_is_unchanged() {
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let spy = HeadSpyStore {
-        inner: MemoryByteStore::new(),
-        delay: Duration::from_millis(12),
-        in_flight: Arc::clone(&in_flight),
-        peak: Arc::clone(&peak),
+    let peak = Arc::new(Peak::default());
+    let hold = |p: &Arc<Peak>| {
+        let p = Arc::clone(p);
+        move |_| {
+            let p = Arc::clone(&p);
+            async move {
+                p.hold(Duration::from_millis(12)).await;
+                Ok(())
+            }
+        }
     };
+    let spy = HookByteStore::new(MemoryByteStore::new())
+        .etag("\"v1\"")
+        .unchanged(true)
+        .on(Op::Head, hold(&peak))
+        .on(Op::Unchanged, hold(&peak));
     let store = spy.with_limiter(OriginLimiterPool::new(1, 2));
     let uri = "https://head-gate.example/scene.tif";
     let val = RemoteValidator {
@@ -1405,9 +1091,9 @@ async fn limited_store_gates_head_validator_and_is_unchanged() {
         h.await.expect("join");
     }
     assert!(
-        peak.load(Ordering::SeqCst) <= 2,
+        peak.max() <= 2,
         "head_validator/is_unchanged peak concurrency {} exceeded limit 2",
-        peak.load(Ordering::SeqCst)
+        peak.max()
     );
     assert_eq!(store.pool().in_flight(), 0);
 }
@@ -1498,13 +1184,7 @@ async fn coalesced_and_limited_stores_track_upstream_wait() {
     let uri = "https://wait-track.example/scene.tif";
     mem.insert(uri, sample_bytes(1024));
 
-    let delayed = ControlledStore {
-        inner: mem,
-        delay: Duration::from_millis(20),
-        in_flight: Arc::new(AtomicUsize::new(0)),
-        peak_in_flight: Arc::new(AtomicUsize::new(0)),
-        fail_429_prefix: None,
-    };
+    let delayed = controlled(mem, Duration::from_millis(20), &Arc::default(), None);
 
     // 1. LimitedStore charges wait time to UpstreamWaitTracker.
     let limited = delayed.clone().with_limiter(OriginLimiterPool::new(1, 4));

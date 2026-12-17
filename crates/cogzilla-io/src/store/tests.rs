@@ -1,5 +1,37 @@
 use super::*;
 
+/// Unique scratch directory removed on drop (even when the test panics).
+struct TmpDir(std::path::PathBuf);
+
+impl TmpDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cogzilla-{tag}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for TmpDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TmpDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Build a minimal sparse 1-tile tiled TIFF in memory with the given tile size, bit depth,
 /// and TIFF SampleFormat (1=uint, 2=int, 3=float). `TileByteCounts` is 0 so the buffer is
 /// ~200 bytes regardless of tile dimensions.
@@ -27,8 +59,7 @@ fn write_sparse_tiled_tiff(
 
 #[tokio::test]
 async fn decoded_bytes_cap_uses_exact_bytes_per_sample_for_f64_and_i8() {
-    let dir = std::env::temp_dir().join(format!("cogzilla-io-cap-475-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpDir::new("cogzilla-io-cap-475");
 
     // Float64 (8 bytes/sample), 512x512 tiles => 2 MiB per block.
     // 129 blocks = 258 MiB > 256 MiB cap => must be refused (previously under-counted as 129 MiB).
@@ -95,8 +126,6 @@ async fn decoded_bytes_cap_uses_exact_bytes_per_sample_for_f64_and_i8() {
         store.get_blocks(&i32_cog, 0, &over_cap).await.is_err(),
         "129 Int32 blocks decode to 258 MiB of BandData::F64 and must exceed the 256 MiB cap"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -614,8 +643,7 @@ async fn byte_store_validated_ranges_use_configured_gap_and_span() {
 async fn byte_store_batch_read_observes_atomic_replace_while_opened_cog_stays_pinned() {
     use crate::byte_store::ByteStore;
 
-    let dir = std::env::temp_dir().join(format!("cogzilla-io-pinned-batch-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpDir::new("cogzilla-io-pinned-batch");
     let path = dir.join("pinned.tif");
     let replacement = dir.join("pinned.tif.new");
     let original = build_sparse_tiled_tiff(16, 8, 1);
@@ -653,7 +681,6 @@ async fn byte_store_batch_read_observes_atomic_replace_while_opened_cog_stays_pi
     assert_eq!(batch[0].as_ref(), scalar.as_ref());
     let blocks = store.get_blocks(&cog, 0, &[Some(0)]).await.unwrap();
     assert!(blocks[0].is_some());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -834,9 +861,7 @@ fn sample_valid_rpc(lat_off: f64) -> cogzilla_tiff::RpcCoeffs {
 
 #[tokio::test]
 async fn with_rpc_memoizes_view_id_hits_block_cache_and_clears_on_invalidation() {
-    let dir =
-        std::env::temp_dir().join(format!("cogzilla-io-rpc-views-1225-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpDir::new("cogzilla-io-rpc-views-1225");
     let path_a = dir.join("a.tif");
     let path_b = dir.join("b.tif");
     std::fs::write(&path_a, build_non_sparse_tiled_u8_tiff(16)).unwrap();
@@ -919,17 +944,11 @@ async fn with_rpc_memoizes_view_id_hits_block_cache_and_clears_on_invalidation()
     // clear_open_uris clears remaining rpc_views cleanly.
     store.clear_open_uris();
     assert!(store.inner.rpc_views.is_empty());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn with_nodata_evicts_lru_without_clearing_warm_views() {
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla-io-nodata-lru-1022-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpDir::new("cogzilla-io-nodata-lru-1022");
     let path = dir.join("a.tif");
     std::fs::write(&path, build_non_sparse_tiled_u8_tiff(16)).unwrap();
 
@@ -973,14 +992,11 @@ async fn with_nodata_evicts_lru_without_clearing_warm_views() {
             .is_none()),
         "at least one cold entry must have been evicted"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn with_rpc_evicts_lru_without_clearing_warm_views() {
-    let dir = std::env::temp_dir().join(format!("cogzilla-io-rpc-lru-1022-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpDir::new("cogzilla-io-rpc-lru-1022");
     let path = dir.join("a.tif");
     std::fs::write(&path, build_non_sparse_tiled_u8_tiff(16)).unwrap();
 
@@ -1022,8 +1038,6 @@ async fn with_rpc_evicts_lru_without_clearing_warm_views() {
         }),
         "at least one cold RPC entry must have been evicted"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const TEST_CA_PEM_1: &str = "\
@@ -1113,8 +1127,7 @@ fn custom_ca_bundle_env_var_priority_and_deduplication() {
 
 #[test]
 fn custom_ca_bundle_missing_and_invalid_files_emit_warnings_without_panicking() {
-    let dir = std::env::temp_dir().join(format!("cogzilla_ca_bundle_test_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpDir::new("cogzilla_ca_bundle_test");
     let valid_path = dir.join("valid-ca.pem");
     let invalid_path = dir.join("invalid-ca.pem");
     let missing_path = dir.join("does-not-exist.pem");
@@ -1148,8 +1161,6 @@ fn custom_ca_bundle_missing_and_invalid_files_emit_warnings_without_panicking() 
             .contains("failed to parse PEM CA certificates"),
         "unexpected error: {err}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1251,48 +1262,19 @@ fn build_two_tile_u8_tiff(tile_dim: u32, fill: u8) -> Vec<u8> {
 
 #[tokio::test]
 async fn weak_validators_reopen_on_ttl_expiry_and_isolate_disk_blocks() {
-    #[derive(Clone)]
-    struct WeakStore(bytes::Bytes);
-
-    impl crate::ByteStore for WeakStore {
-        async fn get_range(
-            &self,
-            uri: &str,
-            offset: u64,
-            len: u64,
-        ) -> Result<crate::RangeResponse, IoError> {
-            let end = (offset + len).min(self.0.len() as u64);
-            Ok(crate::RangeResponse {
-                bytes: self.0.slice(offset as usize..end as usize),
-                etag: uri.ends_with("weak.tif").then(|| "W/\"same\"".into()),
-                last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
-                total_size: Some(self.0.len() as u64),
-            })
-        }
-
-        async fn get_suffix(
-            &self,
-            _: &str,
-            _: u64,
-        ) -> Result<Option<crate::RangeResponse>, IoError> {
-            Ok(None)
-        }
-
-        async fn get_size(&self, _: &str) -> Result<Option<u64>, IoError> {
-            Ok(Some(self.0.len() as u64))
-        }
-
-        async fn get_bytes_capped(&self, _: &str, _: usize) -> Result<bytes::Bytes, IoError> {
-            unreachable!()
-        }
-
-        async fn is_unchanged(&self, _: &str, _: &crate::RemoteValidator) -> bool {
-            // Model a 304 from an origin using weak comparison.
-            true
-        }
+    let mem = crate::MemoryByteStore::new();
+    for name in ["weak", "date"] {
+        mem.insert(
+            format!("mem://test/{name}.tif"),
+            build_two_tile_u8_tiff(16, 10),
+        );
     }
-
-    let origin = WeakStore(build_two_tile_u8_tiff(16, 10).into());
+    let origin = crate::test_store::HookByteStore::new(mem)
+        .unchanged(true) // Model a 304 from an origin using weak comparison.
+        .tweak(|uri, r| {
+            r.etag = uri.ends_with("weak.tif").then(|| "W/\"same\"".into());
+            r.last_modified = Some("Wed, 21 Oct 2015 07:28:00 GMT".into());
+        });
     let mut store = CogStore::builder()
         .register_scheme_store("mem", origin)
         .unwrap()
@@ -1340,14 +1322,7 @@ async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache(
     .await;
     let addr = server.addr();
 
-    let disk_dir = std::env::temp_dir().join(format!(
-        "cogzilla_s3_reval_dc_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let disk_dir = TmpDir::new("cogzilla_s3_reval_dc");
     let make_store = |ttl: Duration, dc_dir: &std::path::Path| {
         let mut s = CogStore::builder()
             .cache_mb(4)
@@ -1449,7 +1424,6 @@ async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache(
     assert!(px_z2.iter().all(|&p| p == 77));
 
     drop(server);
-    let _ = std::fs::remove_dir_all(&disk_dir);
 }
 
 #[tokio::test]
@@ -1715,56 +1689,15 @@ fn stash_gap_blocks_indexed_handles_64k_monotone_and_shuffled_with_admission_che
 #[tokio::test]
 async fn byte_store_get_ranges_validated_rejects_switched_validator_1626() {
     use crate::byte_store::ByteStore;
-    use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+    use crate::test_store::HookByteStore;
 
-    #[derive(Clone)]
-    struct SwitchingStore {
-        etag: Arc<std::sync::Mutex<String>>,
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl ByteStore for SwitchingStore {
-        fn get_range(
-            &self,
-            _uri: &str,
-            offset: u64,
-            len: u64,
-        ) -> impl std::future::Future<Output = Result<crate::RangeResponse, IoError>> + crate::MaybeSend
-        {
-            let etag = self.etag.lock().unwrap().clone();
-            self.calls.fetch_add(1, AOrd::Relaxed);
-            async move {
-                Ok(crate::RangeResponse {
-                    bytes: bytes::Bytes::from(vec![offset as u8; len as usize]),
-                    etag: Some(etag),
-                    last_modified: None,
-                    total_size: Some(1024),
-                })
-            }
-        }
-        async fn get_suffix(
-            &self,
-            _uri: &str,
-            _suffix_len: u64,
-        ) -> Result<Option<crate::RangeResponse>, IoError> {
-            Ok(None)
-        }
-        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
-            Ok(Some(1024))
-        }
-        async fn get_bytes_capped(
-            &self,
-            _uri: &str,
-            _max_bytes: usize,
-        ) -> Result<bytes::Bytes, IoError> {
-            Ok(bytes::Bytes::new())
-        }
-    }
-
-    let store = SwitchingStore {
-        etag: Arc::new(std::sync::Mutex::new("\"v1\"".to_string())),
-        calls: Arc::new(AtomicUsize::new(0)),
-    };
+    let etag = Arc::new(std::sync::Mutex::new("\"v1\"".to_string()));
+    let mem = crate::MemoryByteStore::new();
+    mem.insert("https://ex/a.tif", vec![0u8; 1024]);
+    let store = HookByteStore::new(mem).tweak({
+        let etag = Arc::clone(&etag);
+        move |_, r| r.etag = Some(etag.lock().unwrap().clone())
+    });
     let pinned = crate::RemoteValidator {
         etag: Some("\"v1\"".to_string()),
         last_modified: None,
@@ -1790,7 +1723,7 @@ async fn byte_store_get_ranges_validated_rejects_switched_validator_1626() {
     assert_eq!(ok.len(), 2);
 
     // Origin switches to v2: default `get_ranges_validated` rejects with SourceChanged!
-    *store.etag.lock().unwrap() = "\"v2\"".to_string();
+    *etag.lock().unwrap() = "\"v2\"".to_string();
     let err = store
         .get_ranges_validated("https://ex/a.tif", &reqs, 2, Some(&pinned))
         .await
@@ -2102,8 +2035,7 @@ async fn planar_gray_alpha_tiff_block_and_cog_store_agree_with_and_without_mask_
         b.build()
     }
 
-    let dir = std::env::temp_dir().join(format!("cogzilla_1698_planar_ga_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = TmpDir::new("cogzilla_1698_planar_ga");
     let store = CogStore::new(1024 * 1024);
 
     // Case 1: Planar Gray+Alpha, no mask IFD -> [valid(7), invalid(7)].
@@ -2176,8 +2108,6 @@ async fn planar_gray_alpha_tiff_block_and_cog_store_agree_with_and_without_mask_
         7.0,
         "mask=255 must keep pixel 1 valid in CogStore"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2203,8 +2133,7 @@ async fn local_single_block_sync_preserves_internal_mask_over_chunky_alpha_and_c
         )
         .build();
 
-    let dir = std::env::temp_dir().join(format!("cogzilla_1698_sync_mask_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = TmpDir::new("cogzilla_1698_sync_mask");
     let path = dir.join("chunky_ga_mask255.tif");
     std::fs::write(&path, &buf).unwrap();
 
@@ -2232,8 +2161,6 @@ async fn local_single_block_sync_preserves_internal_mask_over_chunky_alpha_and_c
         7.0,
         "cached hit after try_get_blocks_sync must still preserve color=7 as valid"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2281,11 +2208,7 @@ async fn planar_alpha_direct_band_read_ignores_gdal_nodata_255_in_tiff_block_and
     );
 
     // 2. CogStore direct read of planar alpha tile (tile_idx = 1) via both local & ByteStore paths.
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla_1698_planar_alpha_nd_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = TmpDir::new("cogzilla_1698_planar_alpha_nd");
     let path = dir.join("planar_ga_nd255.tif");
     std::fs::write(&path, &buf).unwrap();
 
@@ -2299,8 +2222,6 @@ async fn planar_alpha_direct_band_read_ignores_gdal_nodata_255_in_tiff_block_and
         "CogStore direct planar alpha read must keep alpha=255 valid even with GDAL_NODATA=255"
     );
     assert_eq!(alpha_band.data.get_f32(1), 0.0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -2331,68 +2252,19 @@ async fn probe_block_cache_missing_tile_offset_leaves_zero_inflight_1662() {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn fetch_cog_blocks_with_store_rechecks_take_outcome_on_cache_none_1662() {
-    use crate::byte_store::ByteStore;
-    use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+    use crate::test_store::{HookByteStore, Op};
 
-    #[derive(Clone)]
-    struct CountingTiffStore {
-        tiff: Arc<Vec<u8>>,
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl ByteStore for CountingTiffStore {
-        fn get_range(
-            &self,
-            _uri: &str,
-            offset: u64,
-            len: u64,
-        ) -> impl std::future::Future<Output = Result<crate::RangeResponse, IoError>> + crate::MaybeSend
-        {
-            let tiff = self.tiff.clone();
-            self.calls.fetch_add(1, AOrd::SeqCst);
-            async move {
-                let start = offset as usize;
-                let end = (start + len as usize).min(tiff.len());
-                Ok(crate::RangeResponse {
-                    bytes: bytes::Bytes::copy_from_slice(&tiff[start..end]),
-                    etag: None,
-                    last_modified: None,
-                    total_size: Some(tiff.len() as u64),
-                })
-            }
-        }
-        async fn get_suffix(
-            &self,
-            _uri: &str,
-            _suffix_len: u64,
-        ) -> Result<Option<crate::RangeResponse>, IoError> {
-            Ok(None)
-        }
-        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
-            Ok(Some(self.tiff.len() as u64))
-        }
-        async fn get_bytes_capped(
-            &self,
-            _uri: &str,
-            _max_bytes: usize,
-        ) -> Result<bytes::Bytes, IoError> {
-            Ok(bytes::Bytes::new())
-        }
-    }
-
-    let tiff = Arc::new(build_non_sparse_tiled_u8_tiff(16));
+    let tiff = build_non_sparse_tiled_u8_tiff(16);
     let idx = parse_cog(&tiff).unwrap();
+    let mem = crate::MemoryByteStore::new();
+    mem.insert("mem://take-outcome-1662.tif", tiff);
+    let store = HookByteStore::new(mem);
     let cog = Arc::new(OpenedCog::from_index(
         1662,
         "mem://take-outcome-1662.tif",
         idx,
     ));
     let cache = Arc::new(SingleflightBlockCache::new(1024 * 1024));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let store = CountingTiffStore {
-        tiff,
-        calls: calls.clone(),
-    };
     let key = BlockKey {
         dataset_id: cog.id,
         ifd_idx: 0,
@@ -2428,7 +2300,7 @@ async fn fetch_cog_blocks_with_store_rechecks_take_outcome_on_cache_none_1662() 
         IoError::HttpStatus { status: 503, .. }
     ));
     assert_eq!(
-        calls.load(AOrd::SeqCst),
+        store.count(Op::Range),
         0,
         "failed leader must not trigger retry"
     );
@@ -2471,7 +2343,7 @@ async fn fetch_cog_blocks_with_store_rechecks_take_outcome_on_cache_none_1662() 
     let got = tiles[0].as_ref().expect("expected decoded tile");
     assert!(Arc::ptr_eq(got, &expected_tile));
     assert_eq!(
-        calls.load(AOrd::SeqCst),
+        store.count(Op::Range),
         0,
         "completed+cleared leader must not trigger retry"
     );
@@ -2498,7 +2370,7 @@ async fn fetch_cog_blocks_with_store_rechecks_take_outcome_on_cache_none_1662() 
         .expect("waiter must take over after leader cancellation");
     assert!(tiles[0].is_some());
     assert_eq!(
-        calls.load(AOrd::SeqCst),
+        store.count(Op::Range),
         1,
         "cancelled leader must trigger exactly 1 retry"
     );
@@ -3055,14 +2927,7 @@ fn merge_remote_fetch_error_source_changed_and_cancelled_precedence_3357() {
 
 #[tokio::test]
 async fn fallback_providers_isolate_shared_disk_cache_with_equal_strong_etags_3400() {
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla-fallback-disk-3400-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = TmpDir::new("cogzilla-fallback-disk-3400");
     let disk = Arc::new(
         crate::disk_cache::DiskBlockCache::open(&dir, 4 * 1024 * 1024).expect("open disk cache"),
     );
@@ -3101,23 +2966,13 @@ async fn fallback_providers_isolate_shared_disk_cache_with_equal_strong_etags_34
         77.0,
         "provider B must read B's pixels rather than colliding with provider A's disk entry"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn fresh_uri_reads_observe_local_atomic_rename_and_deletion_3400() {
     use crate::byte_store::ByteStore;
 
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla-local-rename-3400-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpDir::new("cogzilla-local-rename-3400");
     let path = dir.join("sample.tif");
     let tmp_eq = dir.join("sample.tmp1");
     let tmp_big = dir.join("sample.tmp2");
@@ -3160,6 +3015,4 @@ async fn fresh_uri_reads_observe_local_atomic_rename_and_deletion_3400() {
     // Explicitly opened handle remains pinned to its original FD.
     let pinned = store.get_blocks(&opened_a, 0, &[Some(0)]).await.unwrap();
     assert_eq!(pinned[0].as_ref().unwrap().bands[0].data.get_f32(0), 10.0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
