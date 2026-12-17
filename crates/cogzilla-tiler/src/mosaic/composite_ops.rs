@@ -155,7 +155,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         &RenderStyle,
         Option<&CustomColormapLookup>,
     ) -> Result<Vec<u8>, TilerError>,
-    wrap_output: impl Fn(Bytes, OutputFormat, bool) -> Bytes,
+    wrap_output: impl Fn(Bytes, OutputFormat, bool) -> Result<Bytes, TilerError>,
 ) -> Result<(Bytes, Vec<String>, Vec<String>), TilerError> {
     let probe = crate::work::current_cancel_probe();
     probe.check()?;
@@ -336,7 +336,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 continue;
             };
             return Ok((
-                wrap_output(d, scene_fmt, true),
+                wrap_output(d, scene_fmt, true)?,
                 scene.clone(),
                 tracker.failed_assets,
             ));
@@ -644,7 +644,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         let body = if matches!(final_fmt, OutputFormat::NpyF64) && ct != GEOTIFF_CONTENT_TYPE {
             encoded
         } else {
-            wrap_output(encoded, final_fmt, true)
+            wrap_output(encoded, final_fmt, true)?
         };
         return Ok((body, used_assets, failed_assets));
     }
@@ -701,7 +701,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     opts.return_mask,
                 );
                 let out = if ct == "image/jxl" {
-                    wrap_output(npy, OutputFormat::Npy, true)
+                    wrap_output(npy, OutputFormat::Npy, true)?
                 } else {
                     npy
                 };
@@ -712,7 +712,11 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             } else {
                 final_fmt
             };
-            return Ok((wrap_output(raw, wrap_fmt, true), used_assets, failed_assets));
+            return Ok((
+                wrap_output(raw, wrap_fmt, true)?,
+                used_assets,
+                failed_assets,
+            ));
         }
         let fallback_bands = RenderStyle::SingleBand {
             band_1based: 1,
@@ -739,7 +743,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             opts.return_mask,
         );
         return Ok((
-            wrap_output(data, final_fmt, false),
+            wrap_output(data, final_fmt, false)?,
             used_assets,
             failed_assets,
         ));
@@ -764,7 +768,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         opts.return_mask,
     );
     Ok((
-        wrap_output(data, final_fmt, false),
+        wrap_output(data, final_fmt, false)?,
         used_assets,
         failed_assets,
     ))

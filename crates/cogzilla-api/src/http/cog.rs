@@ -1692,7 +1692,28 @@ where
         )
     });
     let eff_nodata = effective_nodata_override(&r.cogs, pq.nodata);
-    let data = if pq.shape_mask {
+    let data = if pq.shape_mask && pq.registered_algorithm.is_some() {
+        let geobox = GeoBox::from_bbox(out_bbox, dst_crs, out_w, out_h)?;
+        let mut plan = r
+            .render
+            .to_render_plan(pq, resample, eff_nodata, r.ortho.clone());
+        plan.format = TilerOutputFormat::Raster(r.read_format(pq));
+        plan.return_mask |= pq.colormap_2d.is_some();
+        let out = if r.cogs.len() == 1 {
+            let reader = cogzilla_tiler::CogReader::from_opened(
+                Arc::clone(&engine.tiler),
+                Arc::clone(&r.cogs[0]),
+            );
+            cogzilla_tiler::render_via_read_with_poly_mask(&reader, &geobox, &plan, Some(&mask))
+                .await?
+        } else {
+            let reader =
+                cogzilla_tiler::MultiCogReader::new(Arc::clone(&engine.tiler), r.cogs.clone());
+            cogzilla_tiler::render_via_read_with_poly_mask(&reader, &geobox, &plan, Some(&mask))
+                .await?
+        };
+        out.bytes
+    } else if pq.shape_mask {
         let mut mask_style = r.render.style.clone();
         if pq.unscale && !mask_style.needs_source_unscale(r.read_format(pq)) {
             apply_unscale_cogs(&mut mask_style, &r.cogs, None);
