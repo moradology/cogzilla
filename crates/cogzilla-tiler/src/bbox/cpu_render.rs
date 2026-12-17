@@ -132,22 +132,6 @@ fn write_rgb_px(dst: &mut [u8], rgb: [f32; 3], ramps: [cogzilla_raster::RescaleS
     dst[3] = 255;
 }
 
-fn paint_rgb_planes_strict(
-    valid: impl Fn(f32) -> bool,
-    rgba: &mut [u8],
-    planes: [&[f32]; 3],
-    rescale_min: [f32; 3],
-    rescale_max: [f32; 3],
-) {
-    let ramps = cogzilla_raster::RescaleSpec::rgb(rescale_min, rescale_max);
-    for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
-        let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
-        if [r, g, b].into_iter().all(&valid) {
-            write_rgb_px(dst, [r, g, b], ramps);
-        }
-    }
-}
-
 /// Render `bands` directly into a single contiguous `(C, H, W)` [`AlignedF32Slab`],
 /// avoiding intermediate `BytesMut` serialization and 3-plane temporary vectors.
 pub(super) fn render_cpu_f32_slab(
@@ -567,12 +551,13 @@ pub(super) fn render_cpu_rgba(
         } => {
             if progs.iter().any(|p| p.halo_pixels() > 0) {
                 let ch: [Vec<f32>; 3] = std::array::from_fn(|c| sampler.eval_expr_plane(&progs[c]));
-                paint_rgb_planes_strict(
-                    f32::is_finite,
+                crate::encode::paint_rgb_planes_rgba(
                     &mut rgba,
                     [&ch[0], &ch[1], &ch[2]],
                     *rescale_min,
                     *rescale_max,
+                    None,
+                    crate::encode::RgbValidity::AllFinite,
                 );
             } else {
                 let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
@@ -644,13 +629,14 @@ pub(super) fn render_cpu_rgba(
         } => {
             let [r_plane, g_plane, b_plane] =
                 sampler.eval_pansharpen_planes(bands_1based, *band_count, params, *ms_resample);
-            paint_rgb_planes_strict(
-                |v| !v.is_nan(),
-                &mut rgba,
-                [&r_plane, &g_plane, &b_plane],
-                *rescale_min,
-                *rescale_max,
-            );
+            // Inf channels still paint here, so neither `RgbValidity` is bit-exact.
+            let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
+            for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
+                let px = [r_plane[i], g_plane[i], b_plane[i]];
+                if !px.iter().any(|v| v.is_nan()) {
+                    write_rgb_px(dst, px, ramps);
+                }
+            }
         }
         RenderStyle::MultiBand { .. }
         | RenderStyle::ExprMulti { .. }
@@ -703,14 +689,12 @@ pub(super) fn render_cpu_rgba(
         }
     }
 
-    if !formula_applied && let Some(cf) = color_formula {
-        cf.apply_rgba(
-            rgba.as_chunks_mut::<4>().0,
-            cogzilla_kernel::color_formula::Transparent::Skip,
+    if !formula_applied {
+        crate::encode::apply_post_rgba_color_formula(
+            &mut rgba,
+            color_formula,
+            bands.terrain_nodata_fill(),
         );
-        if let Some(fill) = bands.terrain_nodata_fill() {
-            crate::encode::fill_clear_pixels(&mut rgba, fill);
-        }
     }
 
     if return_mask && let Some(alpha) = continuous_alpha {

@@ -169,23 +169,12 @@ pub(super) fn wrap_raw_or_npy(
     format: OutputFormat,
     return_mask: bool,
 ) -> Result<Bytes, TilerError> {
-    if !matches!(
-        format,
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-    ) {
-        return Ok(raw);
-    }
-    let shape = crate::buffer::ChwShape::new(nb, h, w);
-    let raw_chw = crate::buffer::RawChw::from_f32_bytes(shape, raw)?;
     match format {
-        OutputFormat::Npy => Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
-            raw_chw.into_bytes(),
-            nb,
-            h as u32,
-            w as u32,
-            return_mask,
-        )),
+        // The typed f64 encoder masks any non-NaN pixel (`inf` included), unlike
+        // `RawChw::encode_npy_f64_with_alpha_mask`, so it stays separate.
         OutputFormat::NpyF64 => {
+            let shape = crate::buffer::ChwShape::new(nb, h, w);
+            let raw_chw = crate::buffer::RawChw::from_f32_bytes(shape, raw)?;
             let vals: Vec<f64> = raw_chw
                 .bytes
                 .as_chunks::<4>()
@@ -203,14 +192,50 @@ pub(super) fn wrap_raw_or_npy(
                 return_mask,
             ))
         }
-        OutputFormat::RawF64 => Ok(raw_chw.widen_f32_to_f64()?.into_bytes()),
-        _ => Ok(raw_chw.into_bytes()),
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy => {
+            encode_f32_float_sink(raw, nb, h, w, format, None, return_mask)
+        }
+        _ => Ok(raw),
     }
 }
 
-pub(crate) fn collect_needed_bands(
+/// Wrap raw little-endian CHW `f32` bytes as the requested float output format.
+pub(super) fn encode_f32_float_sink(
+    raw: Bytes,
+    bands: usize,
+    height: usize,
+    width: usize,
+    format: OutputFormat,
+    continuous_alpha: Option<&[f32]>,
+    return_mask: bool,
+) -> Result<Bytes, TilerError> {
+    let shape = crate::buffer::ChwShape::new(bands, height, width);
+    let raw_chw = crate::buffer::RawChw::from_f32_bytes(shape, raw)?;
+    match format {
+        OutputFormat::RawF32 => Ok(raw_chw.into_bytes()),
+        OutputFormat::Npy => Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
+            raw_chw.into_bytes(),
+            bands,
+            height as u32,
+            width as u32,
+            continuous_alpha,
+            return_mask,
+        )),
+        OutputFormat::RawF64 => Ok(raw_chw.widen_f32_to_f64()?.into_bytes()),
+        OutputFormat::NpyF64 => {
+            raw_chw.encode_npy_f64_with_alpha_mask(continuous_alpha, return_mask)
+        }
+        other => Err(TilerError::BadRequest(format!(
+            "unexpected non-float format {other:?} in float sink"
+        ))),
+    }
+}
+
+/// Validate `bands` (pansharpen band count, then each source band through `map`) and collect
+/// the mapped source bands, deduplicated in first-visit order.
+pub(super) fn dedup_source_bands(
     bands: &RenderStyle,
-    max_b: u16,
+    mut map: impl FnMut(u16) -> Result<u16, TilerError>,
 ) -> Result<Vec<u16>, TilerError> {
     if let RenderStyle::Pansharpen { band_count, .. } = bands
         && !matches!(band_count, 4 | 5)
@@ -219,19 +244,29 @@ pub(crate) fn collect_needed_bands(
             "pansharpen requires 4 or 5 bands, got {band_count}"
         )));
     }
-    let mut needed: Vec<u16> = Vec::new();
+    let mut out: Vec<u16> = Vec::new();
     bands.try_visit_source_bands(|b| {
+        let v = map(b)?;
+        if !out.contains(&v) {
+            out.push(v);
+        }
+        Ok::<(), TilerError>(())
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn collect_needed_bands(
+    bands: &RenderStyle,
+    max_b: u16,
+) -> Result<Vec<u16>, TilerError> {
+    dedup_source_bands(bands, |b| {
         if b == 0 || b > max_b {
             return Err(TilerError::BadRequest(format!(
                 "band {b} out of range (dataset has {max_b} assets)"
             )));
         }
-        if !needed.contains(&b) {
-            needed.push(b);
-        }
-        Ok(())
-    })?;
-    Ok(needed)
+        Ok(b)
+    })
 }
 
 /// Compute native CRS and native bounding box for a COG's full-resolution IFD.
