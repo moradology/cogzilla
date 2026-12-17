@@ -455,7 +455,7 @@ impl<T: Sample> OpenFold<T> {
 
 impl<T: Sample> ClosedFold<T> {
     /// Finalize on CPU, returning `(Selected<T>, first_st, widest_st)`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", not(feature = "native-io")), allow(dead_code))]
     pub(crate) fn finish_cpu(self) -> Option<(Selected<T>, SampleType, SampleType)> {
         let Self {
             fold,

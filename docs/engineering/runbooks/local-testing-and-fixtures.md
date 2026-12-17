@@ -67,10 +67,10 @@ python3 scripts/check_breakout.py --consumer-only /path/to/checkout
 cargo test -p cogzilla-catalog --lib --locked parquet_fixture::catalog_reads_brotli_pages
 ```
 
-Pull requests also compile the test targets under each reduced feature set (`feature-matrix` job in [.github/workflows/ci.yml](../../../.github/workflows/ci.yml); `main` runs them). A test that needs an optional feature must be gated on it. The largest set:
+Pull requests also compile the test targets under each reduced feature set (`feature-matrix` job in [.github/workflows/ci.yml](../../../.github/workflows/ci.yml); `main` runs them). A test that needs an optional feature must be gated on it. Run all canonical native + WASM feature profiles locally with:
 
 ```bash
-cargo check -p cogzilla-tiler --no-default-features --features full-codecs,expr-vm,vector,writer --tests --locked
+./scripts/check_features.sh
 ```
 
 ## 4. Python bindings (`cogzilla-py`)

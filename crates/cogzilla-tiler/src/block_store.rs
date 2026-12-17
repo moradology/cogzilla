@@ -27,7 +27,7 @@ pub(crate) const DEFAULT_MAX_OPEN_URIS: usize = 1024;
 /// Allocate a process-unique [`OpenedCog::id`] for generic [`CogBlockStore`] views and
 /// standalone opens, from the same counter every other opener uses.
 #[inline]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn next_block_store_cog_id() -> u64 {
     cogzilla_io::internal::next_dataset_id()
 }

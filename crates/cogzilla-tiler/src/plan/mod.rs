@@ -469,6 +469,7 @@ impl RenderStyle {
     /// When folding a non-`First` mosaic with [`RenderStyle::Terrain`] (`terrarium`/`terrainrgb`),
     /// return the 1-band scalar elevation style to acquire per scene BEFORE compositing so
     /// `pixel_selection` composites elevations rather than base-256 RGB bytes (#3294).
+    #[cfg_attr(not(feature = "native-io"), allow(dead_code))]
     pub(crate) fn terrain_elevation_scene_style(&self) -> Option<Self> {
         match self {
             Self::Terrain {

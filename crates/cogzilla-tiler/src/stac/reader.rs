@@ -845,7 +845,7 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                         })
                     };
                     return if use_wide_f64 {
-                        Ok(crate::reader::encode_geotiff_f64_chw_output(
+                        crate::reader::encode_geotiff_f64_chw_output(
                             &target_geobox,
                             target_grid.envelope(),
                             epsg,
@@ -855,7 +855,7 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                             plan.return_mask,
                             gt_opts,
                             RenderPath::FusedCpu,
-                        ))
+                        )
                     } else {
                         crate::reader::encode_geotiff_f32_chw_output(
                             &target_geobox,
