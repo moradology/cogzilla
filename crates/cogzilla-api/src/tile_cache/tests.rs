@@ -947,3 +947,66 @@ async fn evict_for_unverified_uris_preserves_live_non_cog_flights_while_evict_ur
     }
     permit_c.abort();
 }
+
+#[tokio::test]
+async fn publication_outcomes_distinguish_epoch_mismatch_stale_slot_oversize_and_abandoned() {
+    let cache = TileCache::new(1024);
+    let mk_tile = |bytes: &'static [u8]| CachedTile {
+        bytes: Bytes::from_static(bytes),
+        content_type: "image/png",
+        etag: None,
+        has_failed_assets: false,
+        extra_headers: Arc::from([]),
+    };
+
+    // 1. Full clear during flight -> EpochMismatch (NOT StaleSlot).
+    let k1: Arc<str> = Arc::from("/cog/tiles/0/0/0.png?url=https://a.test/1.tif");
+    let TileClaim::Lead(p1) = cache.claim(Arc::clone(&k1), true) else {
+        panic!("expected Lead");
+    };
+    cache.clear();
+    p1.publish(mk_tile(b"v1"), true, None);
+
+    // 2. Scoped evict_uris during flight -> StaleSlot.
+    let k2: Arc<str> = Arc::from("/cog/tiles/0/0/1.png?url=https://a.test/2.tif");
+    let TileClaim::Lead(p2) = cache.claim(Arc::clone(&k2), true) else {
+        panic!("expected Lead");
+    };
+    cache.evict_uris(&["https://a.test/2.tif"]);
+    p2.publish(mk_tile(b"v2"), true, None);
+
+    // 3. Oversize tile -> Oversize.
+    let k3: Arc<str> = Arc::from("/cog/tiles/0/0/2.png?url=https://a.test/3.tif");
+    let TileClaim::Lead(p3) = cache.claim(Arc::clone(&k3), true) else {
+        panic!("expected Lead");
+    };
+    p3.publish(
+        CachedTile {
+            bytes: Bytes::from(vec![0u8; 2048]),
+            content_type: "image/png",
+            etag: None,
+            has_failed_assets: false,
+            extra_headers: Arc::from([]),
+        },
+        true,
+        None,
+    );
+
+    // 4. Dropped permit -> Abandoned.
+    let k4: Arc<str> = Arc::from("/cog/tiles/0/0/3.png?url=https://a.test/4.tif");
+    let TileClaim::Lead(p4) = cache.claim(Arc::clone(&k4), true) else {
+        panic!("expected Lead");
+    };
+    p4.abort();
+
+    let snap = cache.telemetry_snapshot();
+    assert_eq!(snap.claims[CacheClaim::Lead.index()], 4);
+    assert_eq!(
+        snap.publications[PublicationResult::EpochMismatch.index()],
+        1
+    );
+    assert_eq!(snap.publications[PublicationResult::StaleSlot.index()], 1);
+    assert_eq!(snap.publications[PublicationResult::Oversize.index()], 1);
+    assert_eq!(snap.publications[PublicationResult::Abandoned.index()], 1);
+    assert_eq!(snap.publications[PublicationResult::Inserted.index()], 0);
+}

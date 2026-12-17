@@ -71,6 +71,8 @@ struct OriginPermitMetrics {
     wait: [AtomicHistogram<16>; 2],
     waiters: AtomicUsize,
     timeouts: [AtomicU64; 3],
+    active_in_flight: AtomicUsize,
+    throttle_events: AtomicU64,
 }
 
 impl OriginPermitMetrics {
@@ -79,6 +81,8 @@ impl OriginPermitMetrics {
             wait: std::array::from_fn(|_| AtomicHistogram::new()),
             waiters: AtomicUsize::new(0),
             timeouts: std::array::from_fn(|_| AtomicU64::new(0)),
+            active_in_flight: AtomicUsize::new(0),
+            throttle_events: AtomicU64::new(0),
         }
     }
 
@@ -298,6 +302,9 @@ impl AimdLimiter {
             };
             if tx.send(()).is_ok() {
                 st.in_flight += 1;
+                if let Some(m) = &self.metrics {
+                    m.active_in_flight.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
     }
@@ -310,6 +317,9 @@ impl AimdLimiter {
             let mut st = self.state.lock();
             if st.waiters.is_empty() && st.in_flight < self.effective_limit(st.limit) {
                 st.in_flight += 1;
+                if let Some(m) = &self.metrics {
+                    m.active_in_flight.fetch_add(1, Ordering::AcqRel);
+                }
                 return self.permit();
             }
             let (tx, rx) = oneshot::channel();
@@ -373,6 +383,9 @@ impl AimdLimiter {
             let mut st = self.state.lock();
             if st.waiters.is_empty() && st.in_flight < self.effective_limit(st.limit) {
                 st.in_flight += 1;
+                if let Some(m) = &self.metrics {
+                    m.active_in_flight.fetch_add(1, Ordering::AcqRel);
+                }
                 return Ok(self.permit());
             }
             let limit = self.effective_limit(st.limit);
@@ -453,12 +466,20 @@ impl AimdLimiter {
 
     fn release(&self, outcome: Outcome) {
         let mut st = self.state.lock();
-        st.in_flight = st.in_flight.saturating_sub(1);
+        if st.in_flight > 0 {
+            st.in_flight -= 1;
+            if let Some(m) = &self.metrics {
+                m.active_in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         match outcome {
             Outcome::Neutral => {}
             Outcome::Success => st.limit = (st.limit + 0.25).min(self.max_limit as f64),
             Outcome::Throttle => {
                 st.throttles += 1;
+                if let Some(m) = &self.metrics {
+                    m.throttle_events.fetch_add(1, Ordering::Relaxed);
+                }
                 st.limit = (st.limit * 0.7).max(self.min_limit as f64);
             }
         }
@@ -516,9 +537,8 @@ struct OriginPoolState {
     /// Weak handles to evicted-but-still-referenced limiters so any live `CogSource` holding
     /// an `Arc<AimdLimiter>` shares the exact same limiter instance (`Arc::ptr_eq`) if the
     /// origin is requested again before all holders drop it (#1631).
-    retained: HashMap<String, (std::sync::Weak<AimdLimiter>, u64)>,
+    retained: HashMap<String, std::sync::Weak<AimdLimiter>>,
     tick: u64,
-    evicted_throttles: u64,
 }
 
 /// Bounded per-origin pool of [`AimdLimiter`] instances.
@@ -545,12 +565,8 @@ impl std::fmt::Debug for OriginLimiterPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let st = self.state.lock();
         let origins = st.entries.len();
-        let in_flight: usize = st.entries.values().map(|e| e.limiter.in_flight()).sum();
-        let throttles = st.evicted_throttles
-            + st.entries
-                .values()
-                .map(|e| e.limiter.throttle_events())
-                .sum::<u64>();
+        let in_flight = self.in_flight();
+        let throttles = self.throttle_events();
         let current_limit = if st.entries.is_empty() {
             self.max_limit
         } else {
@@ -588,7 +604,6 @@ impl OriginLimiterPool {
                 entries: HashMap::new(),
                 retained: HashMap::new(),
                 tick: 0,
-                evicted_throttles: 0,
             }),
             metrics: Arc::new(OriginPermitMetrics::new()),
         }
@@ -651,24 +666,20 @@ impl OriginLimiterPool {
                 // rather than splitting an active origin across two limiters.
                 break;
             };
-            if let Some(removed) = st.entries.remove(&key) {
-                let evicted_count = removed.limiter.throttle_events();
-                st.evicted_throttles = st.evicted_throttles.saturating_add(evicted_count);
-                if Arc::strong_count(&removed.limiter) > 1 {
-                    st.retained
-                        .insert(key, (Arc::downgrade(&removed.limiter), evicted_count));
-                }
+            if let Some(removed) = st.entries.remove(&key)
+                && Arc::strong_count(&removed.limiter) > 1
+            {
+                st.retained.insert(key, Arc::downgrade(&removed.limiter));
             }
         }
         // Opportunistically prune dead weak handles so `retained` stays bounded.
         if st.retained.len() > self.max_origins.saturating_mul(2) {
-            st.retained.retain(|_, (w, _)| w.strong_count() > 0);
+            st.retained.retain(|_, w| w.strong_count() > 0);
         }
 
-        let limiter = if let Some((weak, counted_throttles)) = st.retained.remove(origin)
+        let limiter = if let Some(weak) = st.retained.remove(origin)
             && let Some(live) = weak.upgrade()
         {
-            st.evicted_throttles = st.evicted_throttles.saturating_sub(counted_throttles);
             live
         } else {
             Arc::new(AimdLimiter::with_deadlines_and_metrics(
@@ -706,21 +717,14 @@ impl OriginLimiterPool {
         }
     }
 
-    /// Total in-flight upstream requests across all tracked origins.
+    /// Total in-flight upstream requests across all tracked and retained-but-evicted origins.
     pub fn in_flight(&self) -> usize {
-        let st = self.state.lock();
-        st.entries.values().map(|e| e.limiter.in_flight()).sum()
+        self.metrics.active_in_flight.load(Ordering::Acquire)
     }
 
-    /// Monotonic total throttle events across all tracked and previously evicted origins.
+    /// Monotonic total throttle events across all tracked, retained, and previously evicted origins.
     pub fn throttle_events(&self) -> u64 {
-        let st = self.state.lock();
-        st.evicted_throttles.saturating_add(
-            st.entries
-                .values()
-                .map(|e| e.limiter.throttle_events())
-                .sum(),
-        )
+        self.metrics.throttle_events.load(Ordering::Relaxed)
     }
 
     /// Number of origins currently tracked in the pool.

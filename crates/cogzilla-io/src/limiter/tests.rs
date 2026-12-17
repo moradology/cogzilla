@@ -270,11 +270,24 @@ async fn permit_wait_metrics_track_handoff_abandonment_timeouts_and_evicted_limi
         "dropped handed-off permit must be released"
     );
 
-    // Evict origin-a from pool1 LRU while `lim` is still live, then observe a late timeout.
+    // Evict origin-a from pool1 LRU while `lim` is still live, then observe late in-flight,
+    // timeout, and throttle after eviction — and verify throttle retention after dropping `lim`.
     let _lim_b = pool1.for_origin("https://origin-b.example");
     let p_late = lim.acquire().await;
+    assert_eq!(
+        pool1.in_flight(),
+        1,
+        "evicted-but-retained limiter must still contribute to pool in_flight gauge"
+    );
     assert!(lim.acquire_timeout(Duration::ZERO).await.is_err());
-    p_late.on_success();
+    p_late.on_throttle();
+    drop(lim);
+    assert_eq!(pool1.in_flight(), 0);
+    assert_eq!(
+        pool1.throttle_events(),
+        1,
+        "throttle on evicted-then-dropped limiter must be permanently retained by pool"
+    );
 
     let s = pool1.permit_wait_snapshot();
     assert_eq!(s.waiters, 0);

@@ -67,8 +67,47 @@ pub(super) fn preflight_response() -> Resp {
     resp
 }
 
-/// Apply after compression so a replacement 406 also gets timing and CORS.
-pub(super) fn headers(resp: &mut Resp, dur_ms: f64, is_post: bool) {
+/// Private typed response extension carrying request-local cache disposition and leader-only
+/// execution receipt for opt-in HTTP diagnostics (`COGZILLA_DIAGNOSTICS_HEADERS=1`).
+/// Extracted before any `406 Not Acceptable` replacement and never forwarded on the wire unless
+/// diagnostics are explicitly enabled.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::http) struct RequestDiagnostics {
+    pub(in crate::http) cache: Option<crate::tile_cache::TileCacheDisposition>,
+    pub(in crate::http) leader_receipt: Option<cogzilla_tiler::ExecutionReceipt>,
+}
+
+/// Merge `tokens` into `Access-Control-Expose-Headers` case-insensitively without dropping
+/// existing exposed headers.
+pub(super) fn merge_expose_headers(headers: &mut hyper::HeaderMap, tokens: &[&str]) {
+    let mut existing: Vec<String> = headers
+        .get_all(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for &tok in tokens {
+        if !existing.iter().any(|e| e.eq_ignore_ascii_case(tok)) {
+            existing.push(tok.to_string());
+        }
+    }
+    if let Ok(hv) = HeaderValue::from_str(&existing.join(", ")) {
+        headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, hv);
+    }
+}
+
+/// Apply standard response headers (`Server-Timing`, `Timing-Allow-Origin`, `Vary`, CORS exposure)
+/// and, when `diag_enabled` is `true`, opt-in bounded diagnostics (`flight;dur=...`,
+/// `X-Cogzilla-Cache`, and leader-only `X-Cogzilla-Render` / `X-Cogzilla-GPU`).
+pub(super) fn headers_with_diagnostics(
+    resp: &mut Resp,
+    dur_ms: f64,
+    is_post: bool,
+    diag_enabled: bool,
+    diag: Option<RequestDiagnostics>,
+) {
     if resp.status() == StatusCode::NO_CONTENT {
         resp.headers_mut().remove(header::CONTENT_TYPE);
     }
@@ -76,15 +115,54 @@ pub(super) fn headers(resp: &mut Resp, dur_ms: f64, is_post: bool) {
     if headers.get_all(header::VARY).iter().nth(1).is_some() {
         append_vary_tokens(headers, &[]);
     }
+    let mut extra_expose: Vec<&'static str> = Vec::new();
     {
-        let mut st_buf = [0u8; 40];
+        use std::io::Write;
+        let mut st_buf = [0u8; 96];
         let mut cur = std::io::Cursor::new(&mut st_buf[..]);
-        if std::io::Write::write_fmt(&mut cur, format_args!("total;dur={dur_ms:.2}")).is_ok() {
+        let mut ok = write!(&mut cur, "total;dur={dur_ms:.2}").is_ok();
+        if ok
+            && diag_enabled
+            && let Some(d) = diag
+            && let Some(cache) = d.cache
+            && !cache.flight_wait.is_zero()
+        {
+            let flight_ms = cache.flight_wait.as_secs_f64() * 1000.0;
+            ok = write!(&mut cur, ", flight;dur={flight_ms:.2}").is_ok();
+        }
+        if ok {
             let n = cur.position() as usize;
             if let Ok(hv) = HeaderValue::from_bytes(&st_buf[..n]) {
                 headers.insert("server-timing", hv);
                 headers.insert("timing-allow-origin", HeaderValue::from_static("*"));
             }
+        }
+    }
+    if diag_enabled
+        && let Some(d) = diag
+        && let Some(cache) = d.cache
+    {
+        headers.insert(
+            "x-cogzilla-cache",
+            HeaderValue::from_static(cache.claim.as_str()),
+        );
+        extra_expose.push("X-Cogzilla-Cache");
+        // Leader-only execution diagnostics: never fabricate render/GPU headers on followers or hits.
+        if matches!(
+            cache.claim,
+            crate::tile_cache::CacheClaim::Lead | crate::tile_cache::CacheClaim::Bypass
+        ) && let Some(receipt) = d.leader_receipt
+        {
+            headers.insert(
+                "x-cogzilla-render",
+                HeaderValue::from_static(receipt.path.as_str()),
+            );
+            headers.insert(
+                "x-cogzilla-gpu",
+                HeaderValue::from_static(receipt.gpu.as_str()),
+            );
+            extra_expose.push("X-Cogzilla-Render");
+            extra_expose.push("X-Cogzilla-GPU");
         }
     }
     if !headers.contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS) {
@@ -97,5 +175,8 @@ pub(super) fn headers(resp: &mut Resp, dur_ms: f64, is_post: bool) {
             (false, false) => HeaderValue::from_static("X-Request-Id"),
         };
         headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
+    }
+    if !extra_expose.is_empty() {
+        merge_expose_headers(headers, &extra_expose);
     }
 }

@@ -694,7 +694,7 @@ fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
 
     // Case 1: Simulate map timeout while the real map_async is pending/completed on frame 0.
     let (req1, rx1) = mk_req(Arc::clone(&slab));
-    assert!(state.submit_batch(0, vec![req1]));
+    assert_eq!(state.submit_batch(0, vec![req1]), 1);
     // Poll so the real staging buffer actually becomes mapped (worst-case for reuse bug!).
     let _ = state.gpu.device.poll(wgpu::PollType::wait_indefinitely());
     // Replace map_rx with a channel whose sender stays alive so recv_timeout genuinely times out.
@@ -731,7 +731,7 @@ fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
     // Reuse the exact same ring frame 0 for a new batch — must allocate a fresh staging
     // buffer and succeed without "Buffer is still mapped" / "Buffer is already mapped".
     let (req2, rx2) = mk_req(Arc::clone(&slab));
-    assert!(state.submit_batch(0, vec![req2]));
+    assert_eq!(state.submit_batch(0, vec![req2]), 1);
     assert_eq!(state.drain_completed(true), 1);
     let bytes2 = rx2.recv().unwrap().unwrap();
     assert_eq!(bytes2.len(), 4 * 4 * 4);
@@ -742,7 +742,7 @@ fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
 
     // Case 2: Simulate map_async callback returning Err(BufferAsyncError).
     let (req3, rx3) = mk_req(Arc::clone(&slab));
-    assert!(state.submit_batch(0, vec![req3]));
+    assert_eq!(state.submit_batch(0, vec![req3]), 1);
     let _ = state.gpu.device.poll(wgpu::PollType::wait_indefinitely());
     let (err_tx, err_rx) = mpsc::channel();
     err_tx.send(Err(wgpu::BufferAsyncError)).unwrap();
@@ -772,7 +772,7 @@ fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
 
     // Reuse frame 0 once more and verify clean output.
     let (req4, rx4) = mk_req(slab);
-    assert!(state.submit_batch(0, vec![req4]));
+    assert_eq!(state.submit_batch(0, vec![req4]), 1);
     assert_eq!(state.drain_completed(true), 1);
     let bytes4 = rx4.recv().unwrap().unwrap();
     assert_eq!(bytes4, bytes2);
@@ -1214,7 +1214,7 @@ fn drain_completed_non_blocking_reaps_expired_stalled_frame_at_depth_2() {
         enqueued_at: Instant::now(),
     };
     let frame_idx = state.select_any_free_frame().unwrap();
-    assert!(state.submit_batch(frame_idx, vec![req]));
+    assert_eq!(state.submit_batch(frame_idx, vec![req]), 1);
 
     // Simulate a permanently stalled frame with an already-expired deadline while another
     // ring frame is still free (so the worker only calls `drain_completed(false)`).
@@ -1417,7 +1417,11 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
     ];
 
     let frame0 = state.select_any_free_frame().unwrap();
-    assert!(state.submit_batch(frame0, batch0), "batch0 must submit");
+    assert_eq!(
+        state.submit_batch(frame0, batch0),
+        3,
+        "batch0 must submit all 3 surviving jobs"
+    );
 
     {
         let batch = state.frames[frame0].state.mapping_batch().unwrap();
@@ -1462,18 +1466,21 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
     let (tx_e, rx_e) = mpsc::channel();
     let frame1 = state.select_any_free_frame().unwrap();
     assert_ne!(frame0, frame1);
-    assert!(state.submit_batch(
-        frame1,
-        vec![PendingRequest {
-            work_class: WorkClass::Auto,
-            job: make_job_f32(slab_e, 4).into(),
-            reply: Box::new(move |r| {
-                let _ = tx_e.send(r);
-            }),
-            cancelled: None,
-            enqueued_at: Instant::now(),
-        }],
-    ));
+    assert_eq!(
+        state.submit_batch(
+            frame1,
+            vec![PendingRequest {
+                work_class: WorkClass::Auto,
+                job: make_job_f32(slab_e, 4).into(),
+                reply: Box::new(move |r| {
+                    let _ = tx_e.send(r);
+                }),
+                cancelled: None,
+                enqueued_at: Instant::now(),
+            }],
+        ),
+        1
+    );
 
     // Poll until frame1 drains while frame0 stays held (generous 10s budget for Lavapipe).
     let mut drained_f1 = 0usize;
@@ -1531,18 +1538,21 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
         "frame1 drained first and should rotate ahead of frame0"
     );
     let (tx_f, rx_f) = mpsc::channel();
-    assert!(state.submit_batch(
-        frame0,
-        vec![PendingRequest {
-            work_class: WorkClass::Auto,
-            job: make_job_f32(slab_f, 4).into(),
-            reply: Box::new(move |r| {
-                let _ = tx_f.send(r);
-            }),
-            cancelled: None,
-            enqueued_at: Instant::now(),
-        }],
-    ));
+    assert_eq!(
+        state.submit_batch(
+            frame0,
+            vec![PendingRequest {
+                work_class: WorkClass::Auto,
+                job: make_job_f32(slab_f, 4).into(),
+                reply: Box::new(move |r| {
+                    let _ = tx_f.send(r);
+                }),
+                cancelled: None,
+                enqueued_at: Instant::now(),
+            }],
+        ),
+        1
+    );
     assert_eq!(state.drain_completed(true), 1);
     assert_eq!(
         rx_f.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
@@ -1615,29 +1625,32 @@ fn coalescer_telemetry_tracks_grow_idle_shrink_peak_and_prep_failure() {
         lut_u32: [0u32; 256],
         output: CoalescedOutput::Rgba8,
     };
-    assert!(state.submit_batch(
-        0,
-        vec![
-            PendingRequest {
-                work_class: WorkClass::Auto,
-                job: bad_job.into(),
-                reply: Box::new(move |r| {
-                    let _ = tx_bad.send(r);
-                }),
-                cancelled: None,
-                enqueued_at: Instant::now(),
-            },
-            PendingRequest {
-                work_class: WorkClass::Auto,
-                job: small_job(Arc::clone(&slab)).into(),
-                reply: Box::new(move |r| {
-                    let _ = tx_ok.send(r);
-                }),
-                cancelled: None,
-                enqueued_at: Instant::now(),
-            },
-        ]
-    ));
+    assert_eq!(
+        state.submit_batch(
+            0,
+            vec![
+                PendingRequest {
+                    work_class: WorkClass::Auto,
+                    job: bad_job.into(),
+                    reply: Box::new(move |r| {
+                        let _ = tx_bad.send(r);
+                    }),
+                    cancelled: None,
+                    enqueued_at: Instant::now(),
+                },
+                PendingRequest {
+                    work_class: WorkClass::Auto,
+                    job: small_job(Arc::clone(&slab)).into(),
+                    reply: Box::new(move |r| {
+                        let _ = tx_ok.send(r);
+                    }),
+                    cancelled: None,
+                    enqueued_at: Instant::now(),
+                },
+            ]
+        ),
+        1
+    );
     assert_eq!(state.drain_completed(true), 1);
     assert!(rx_bad.recv().unwrap().is_err());
     assert!(rx_ok.recv().unwrap().is_ok());
@@ -1651,30 +1664,33 @@ fn coalescer_telemetry_tracks_grow_idle_shrink_peak_and_prep_failure() {
     let max_buf = ctx.device.limits().max_buffer_size;
     if ((big_dim * big_dim * 4) as u64) <= max_buf / 2 {
         let (tx_big, rx_big) = mpsc::channel();
-        assert!(state.submit_batch(
-            0,
-            vec![PendingRequest {
-            work_class: WorkClass::Auto,
-                job: CoalescedJob::Colormap {
-                    slab: Arc::clone(&slab),
-                    plan: OwnedCoordPlan::Separable1D {
-                        u: vec![0.0; big_dim],
-                        v: vec![0.0; big_dim],
-                    },
-                    mode: GpuColormapMode::Nearest,
-                    rescale_min: 0.0,
-                    rescale_max: 1.0,
-                    lut_u32: [0u32; 256],
-                    output: CoalescedOutput::Rgba8,
-                }
-                .into(),
-                reply: Box::new(move |r| {
-                    let _ = tx_big.send(r);
-                }),
-                cancelled: None,
-                enqueued_at: Instant::now(),
-            }]
-        ));
+        assert_eq!(
+            state.submit_batch(
+                0,
+                vec![PendingRequest {
+                    work_class: WorkClass::Auto,
+                    job: CoalescedJob::Colormap {
+                        slab: Arc::clone(&slab),
+                        plan: OwnedCoordPlan::Separable1D {
+                            u: vec![0.0; big_dim],
+                            v: vec![0.0; big_dim],
+                        },
+                        mode: GpuColormapMode::Nearest,
+                        rescale_min: 0.0,
+                        rescale_max: 1.0,
+                        lut_u32: [0u32; 256],
+                        output: CoalescedOutput::Rgba8,
+                    }
+                    .into(),
+                    reply: Box::new(move |r| {
+                        let _ = tx_big.send(r);
+                    }),
+                    cancelled: None,
+                    enqueued_at: Instant::now(),
+                }]
+            ),
+            1
+        );
         assert_eq!(state.drain_completed(true), 1);
         assert!(rx_big.recv().unwrap().is_ok());
         assert_eq!(
@@ -1686,18 +1702,21 @@ fn coalescer_telemetry_tracks_grow_idle_shrink_peak_and_prep_failure() {
 
         for _ in 0..crate::wgpu_util::IDLE_SHRINK_COMPLETIONS {
             let (tx_s, rx_s) = mpsc::channel();
-            assert!(state.submit_batch(
-                0,
-                vec![PendingRequest {
-                    work_class: WorkClass::Auto,
-                    job: small_job(Arc::clone(&slab)).into(),
-                    reply: Box::new(move |r| {
-                        let _ = tx_s.send(r);
-                    }),
-                    cancelled: None,
-                    enqueued_at: Instant::now(),
-                }]
-            ));
+            assert_eq!(
+                state.submit_batch(
+                    0,
+                    vec![PendingRequest {
+                        work_class: WorkClass::Auto,
+                        job: small_job(Arc::clone(&slab)).into(),
+                        reply: Box::new(move |r| {
+                            let _ = tx_s.send(r);
+                        }),
+                        cancelled: None,
+                        enqueued_at: Instant::now(),
+                    }]
+                ),
+                1
+            );
             assert_eq!(state.drain_completed(true), 1);
             assert!(rx_s.recv().unwrap().is_ok());
         }

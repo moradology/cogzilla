@@ -134,6 +134,9 @@ struct MetricsSnapshot {
     core: [MetricEntry; 17],
     aimd: [MetricEntry; 13],
     working_memory: [MetricEntry; 9],
+    tile_cache_telemetry: crate::tile_cache::TileCacheTelemetrySnapshot,
+    render_outputs: [[u64; 3]; 5],
+    stream_completions: [u64; 3],
     disk_cache: Option<DiskCacheSnapshot>,
     gpu: Option<GpuSnapshot>,
     #[cfg(feature = "pgstac")]
@@ -232,19 +235,19 @@ impl MetricsSnapshot {
             MetricEntry::gauge(
                 "upstream_in_flight",
                 "cogzilla_upstream_in_flight",
-                "Current in-flight upstream range requests.",
+                "Current in-flight upstream requests.",
                 engine.store.upstream_limiter.in_flight() as u64,
             ),
             MetricEntry::counter(
                 "upstream_throttles",
                 "cogzilla_upstream_throttles_total",
-                "Total upstream 429/503 throttle events.",
+                "Total upstream throttle events (429/503 and timeouts).",
                 engine.store.upstream_limiter.throttle_events(),
             ),
             MetricEntry::counter(
                 "remote_range_requests",
                 "cogzilla_remote_range_requests_total",
-                "Total remote HTTP/S3/GCS/Azure range requests.",
+                "Total remote HTTP/S3/GCS/Azure upstream request attempts.",
                 engine
                     .store
                     .metrics
@@ -531,6 +534,9 @@ impl MetricsSnapshot {
             core,
             aimd: aimd_entries,
             working_memory,
+            tile_cache_telemetry: engine.tile_cache.telemetry_snapshot(),
+            render_outputs: engine.stats.render_outputs_snapshot(),
+            stream_completions: engine.http_telemetry.snapshot().stream_completions,
             disk_cache,
             gpu,
             #[cfg(feature = "pgstac")]
@@ -1219,6 +1225,49 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
         "pmtiles".into(),
         super::pmtiles::pmtiles_stats_json(&engine.tiler.pmtiles),
     );
+    {
+        let mut claims = serde_json::Map::new();
+        for claim in crate::tile_cache::CacheClaim::ALL {
+            claims.insert(
+                claim.as_str().into(),
+                serde_json::Value::from(snap.tile_cache_telemetry.claims[claim.index()]),
+            );
+        }
+        let mut pubs = serde_json::Map::new();
+        for res in crate::tile_cache::PublicationResult::ALL {
+            pubs.insert(
+                res.as_str().into(),
+                serde_json::Value::from(snap.tile_cache_telemetry.publications[res.index()]),
+            );
+        }
+        let mut streams = serde_json::Map::new();
+        for outcome in crate::engine::StreamCompletionOutcome::ALL {
+            streams.insert(
+                outcome.as_str().into(),
+                serde_json::Value::from(snap.stream_completions[outcome.index()]),
+            );
+        }
+        let mut renders = serde_json::Map::new();
+        for path in cogzilla_tiler::PathChoice::ALL {
+            let mut by_gpu = serde_json::Map::new();
+            for gpu in cogzilla_tiler::GpuDecision::ALL {
+                by_gpu.insert(
+                    gpu.as_str().into(),
+                    serde_json::Value::from(snap.render_outputs[path.index()][gpu.index()]),
+                );
+            }
+            renders.insert(path.as_str().into(), serde_json::Value::Object(by_gpu));
+        }
+        root.insert(
+            "owner_telemetry".into(),
+            serde_json::json!({
+                "tile_cache_claims": claims,
+                "tile_publications": pubs,
+                "render_outputs": renders,
+                "stream_completions": streams,
+            }),
+        );
+    }
 
     serde_json::Value::Object(root).to_string()
 }
@@ -1276,7 +1325,57 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
         append_gpu_extended_metrics(gpu, &mut out);
     }
     append_http_budget_origin_zarr_metrics(engine, &zarr_stats, &mut out);
+    append_owner_transition_metrics(&snap, &mut out);
     out
+}
+
+fn append_owner_transition_metrics(snap: &MetricsSnapshot, out: &mut String) {
+    use std::fmt::Write;
+    out.push_str("# HELP cogzilla_tile_cache_claims_total Tile cache singleflight/warm-cache claims by disposition.\n");
+    out.push_str("# TYPE cogzilla_tile_cache_claims_total counter\n");
+    for claim in crate::tile_cache::CacheClaim::ALL {
+        let _ = writeln!(
+            out,
+            "cogzilla_tile_cache_claims_total{{claim=\"{}\"}} {}",
+            claim.as_str(),
+            snap.tile_cache_telemetry.claims[claim.index()]
+        );
+    }
+    out.push_str(
+        "# HELP cogzilla_tile_publications_total Terminal outcomes of tile cache PublishPermits.\n",
+    );
+    out.push_str("# TYPE cogzilla_tile_publications_total counter\n");
+    for res in crate::tile_cache::PublicationResult::ALL {
+        let _ = writeln!(
+            out,
+            "cogzilla_tile_publications_total{{result=\"{}\"}} {}",
+            res.as_str(),
+            snap.tile_cache_telemetry.publications[res.index()]
+        );
+    }
+    out.push_str("# HELP cogzilla_render_outputs_total Completed render outputs by execution path and GPU decision.\n");
+    out.push_str("# TYPE cogzilla_render_outputs_total counter\n");
+    for path in cogzilla_tiler::PathChoice::ALL {
+        for gpu in cogzilla_tiler::GpuDecision::ALL {
+            let _ = writeln!(
+                out,
+                "cogzilla_render_outputs_total{{path=\"{}\",gpu=\"{}\"}} {}",
+                path.as_str(),
+                gpu.as_str(),
+                snap.render_outputs[path.index()][gpu.index()]
+            );
+        }
+    }
+    out.push_str("# HELP cogzilla_stream_completions_total Streaming HTTP response body completions by terminal outcome.\n");
+    out.push_str("# TYPE cogzilla_stream_completions_total counter\n");
+    for outcome in crate::engine::StreamCompletionOutcome::ALL {
+        let _ = writeln!(
+            out,
+            "cogzilla_stream_completions_total{{outcome=\"{}\"}} {}",
+            outcome.as_str(),
+            snap.stream_completions[outcome.index()]
+        );
+    }
 }
 
 #[cfg(test)]

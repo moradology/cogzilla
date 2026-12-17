@@ -4011,7 +4011,7 @@ impl WorkerState {
 
     /// Non-blocking submission of a batch into `frame_idx`. Returns `true` if work was submitted
     /// to the GPU (transitioning `frame_idx` from `FrameState::Free` to `FrameState::Mapping`).
-    fn submit_batch(&mut self, frame_idx: usize, batch: Vec<PendingRequest>) -> bool {
+    fn submit_batch(&mut self, frame_idx: usize, batch: Vec<PendingRequest>) -> usize {
         // Re-check cancellation right before GPU slot allocation and encoding so jobs cancelled
         // during the micro-batch wait window consume zero GPU work (#1627).
         let mut live = Vec::with_capacity(batch.len());
@@ -4026,7 +4026,7 @@ impl WorkerState {
             }
         }
         if live.is_empty() {
-            return false;
+            return 0;
         }
         let wait_now = Instant::now();
         for req in &live {
@@ -4050,7 +4050,7 @@ impl WorkerState {
             for req in batch {
                 (req.reply)(Err(GpuError::DeviceLost(msg.clone())));
             }
-            return false;
+            return 0;
         }
         let frame = &mut self.frames[frame_idx];
         if !frame.state.is_free() {
@@ -4059,7 +4059,7 @@ impl WorkerState {
                     "ring frame already in flight".into(),
                 )));
             }
-            return false;
+            return 0;
         }
         while frame.slots.len() < batch.len() {
             match JobSlot::new(&gpu.device) {
@@ -4069,7 +4069,7 @@ impl WorkerState {
                     for req in batch {
                         (req.reply)(Err(GpuError::DeviceError(msg.clone())));
                     }
-                    return false;
+                    return 0;
                 }
             }
         }
@@ -4119,11 +4119,11 @@ impl WorkerState {
         }
 
         if prepared.is_empty() {
-            return false;
+            return 0;
         }
 
         let FrameState::Free(ref mut staging_opt) = frame.state else {
-            return false;
+            return 0;
         };
         let staging = match staging_opt.take() {
             Some(s) if total_staging_words <= s.words_cap() => s,
@@ -4165,7 +4165,7 @@ impl WorkerState {
                         for job in prepared {
                             (job.reply)(Err(GpuError::DeviceError(msg.clone())));
                         }
-                        return false;
+                        return 0;
                     }
                 }
             }
@@ -4177,15 +4177,16 @@ impl WorkerState {
             for job in prepared {
                 (job.reply)(Err(GpuError::DeviceLost(msg.clone())));
             }
-            return false;
+            return 0;
         }
 
+        let submitted_count = prepared.len();
         // Encode ALL heterogeneous jobs into ONE CommandEncoder -> ONE non-blocking submit!
         let cmd = gpu.encode_batch(&frame.slots, staging.buffer(), &prepared);
         let _sub_idx = gpu.queue.submit(Some(cmd));
         self.telemetry
             .batch_size
-            .observe(&COALESCER_BATCH_SIZE_BOUNDS, prepared.len() as u64);
+            .observe(&COALESCER_BATCH_SIZE_BOUNDS, submitted_count as u64);
         self.telemetry
             .ring_in_flight
             .fetch_add(1, Ordering::Relaxed);
@@ -4220,7 +4221,7 @@ impl WorkerState {
                 deadline: Instant::now() + gpu.readback_timeout,
             },
         };
-        true
+        submitted_count
     }
 
     /// Complete a single in-flight ring frame by waiting up to `timeout` for its `map_async`
@@ -4893,13 +4894,13 @@ impl GpuCoalescer {
                         continue;
                     };
 
-                    let k = batch.len();
                     let to_run = std::mem::take(&mut batch);
-                    if state.submit_batch(frame_idx, to_run) {
-                        in_burst = run_interactive && k > 1;
+                    let submitted = state.submit_batch(frame_idx, to_run);
+                    if submitted > 0 {
+                        in_burst = run_interactive && submitted > 1;
                         b_stat.fetch_add(1, Ordering::Relaxed);
-                        j_stat.fetch_add(k as u64, Ordering::Relaxed);
-                        m_stat.fetch_max(k, Ordering::Relaxed);
+                        j_stat.fetch_add(submitted as u64, Ordering::Relaxed);
+                        m_stat.fetch_max(submitted, Ordering::Relaxed);
                     } else {
                         state.frames[frame_idx].freed_seq = state.next_free_seq;
                         state.next_free_seq += 1;
