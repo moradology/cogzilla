@@ -677,3 +677,115 @@ fn aimd_high_concurrency_sparse_slow_completions_still_back_off() {
         "sparse slow completions 2s apart with 24 requests still in flight must back off"
     );
 }
+
+#[test]
+fn aimd_permit_linear_settlement_and_feedback_sequences() {
+    // Exercise every ownership/feedback transition on AimdPermit -> OwnedAimdPermit:
+    // 1) Borrowed drop with RTT feedback (1 sample)
+    // 2) Borrowed drop with ignore_rtt (0 samples)
+    // 3) Borrowed with overlapping upstream waits + transfer -> finish_stream (1 sample)
+    // 4) Transfer -> drop before EOF with an outstanding wait + late exit (0 samples, no leak)
+    // 5) ignore_rtt -> transfer -> drop without finish_stream (blocking compression: 0 samples)
+    let mut engine_val = crate::engine::TileEngine::new(16 * 1024 * 1024);
+    engine_val.aimd = AimdLimiter::new(true, 16, 4, 32, 150);
+    let engine = Arc::new(engine_val);
+    let sample_count = || {
+        let snap = engine.aimd.latency_snapshot_class(WorkloadClass::Tile).0;
+        snap.bins.iter().sum::<u64>() + snap.overflow
+    };
+    let total_in_flight = || engine.aimd.total_in_flight.load(Ordering::Acquire);
+
+    assert_eq!(sample_count(), 0);
+    assert_eq!(total_in_flight(), 0);
+
+    // 1. Borrowed drop -> records 1 RTT sample, releases 1 slot.
+    {
+        let _p = engine
+            .aimd
+            .try_acquire_class(WorkloadClass::Tile)
+            .expect("admit 1");
+        assert_eq!(engine.aimd.snapshot().in_flight, 1);
+        assert_eq!(total_in_flight(), 1);
+    }
+    assert_eq!(engine.aimd.snapshot().in_flight, 0);
+    assert_eq!(total_in_flight(), 0);
+    assert_eq!(sample_count(), 1);
+
+    // 2. Borrowed ignore_rtt -> records 0 samples, releases 1 slot.
+    {
+        let mut p = engine
+            .aimd
+            .try_acquire_class(WorkloadClass::Tile)
+            .expect("admit 2");
+        p.ignore_rtt();
+    }
+    assert_eq!(engine.aimd.snapshot().in_flight, 0);
+    assert_eq!(total_in_flight(), 0);
+    assert_eq!(sample_count(), 1);
+
+    // 3. Overlapping upstream waits + transfer -> finish_stream -> records 1 sample, releases 1 slot.
+    {
+        let mut p = engine
+            .aimd
+            .try_acquire_class(WorkloadClass::Tile)
+            .expect("admit 3");
+        let tracker = p.track_upstream_waits();
+        tracker.enter();
+        tracker.enter();
+        assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).waiting, 1);
+        tracker.exit();
+        assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).waiting, 1);
+        tracker.exit();
+        assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).waiting, 0);
+        p.record_upstream_wait(Duration::from_millis(5));
+        let owned = p.into_owned(Arc::clone(&engine));
+        // Transfer must NOT release the slot prematurely.
+        assert_eq!(engine.aimd.snapshot().in_flight, 1);
+        assert_eq!(total_in_flight(), 1);
+        assert_eq!(sample_count(), 1);
+        owned.finish_stream();
+    }
+    assert_eq!(engine.aimd.snapshot().in_flight, 0);
+    assert_eq!(total_in_flight(), 0);
+    assert_eq!(engine.aimd.snapshot().waiting, 0);
+    assert_eq!(sample_count(), 2);
+
+    // 4. Transfer -> drop before EOF while an upstream wait is still open, followed by late exit.
+    {
+        let mut p = engine
+            .aimd
+            .try_acquire_class(WorkloadClass::Tile)
+            .expect("admit 4");
+        let tracker = p.track_upstream_waits();
+        tracker.enter();
+        assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).waiting, 1);
+        let owned = p.into_owned(Arc::clone(&engine));
+        assert_eq!(total_in_flight(), 1);
+        drop(owned);
+        assert_eq!(engine.aimd.snapshot().in_flight, 0);
+        assert_eq!(total_in_flight(), 0);
+        assert_eq!(engine.aimd.snapshot().waiting, 0);
+        // Late exit after permit settlement must be a safe no-op.
+        tracker.exit();
+    }
+    assert_eq!(engine.aimd.snapshot().in_flight, 0);
+    assert_eq!(total_in_flight(), 0);
+    assert_eq!(engine.aimd.snapshot().waiting, 0);
+    assert_eq!(sample_count(), 2);
+
+    // 5. ignore_rtt -> transfer -> drop without finish_stream (blocking compression path) -> 0 samples.
+    {
+        let mut p = engine
+            .aimd
+            .try_acquire_class(WorkloadClass::Tile)
+            .expect("admit 5");
+        p.ignore_rtt();
+        let _owned = p.into_owned(Arc::clone(&engine));
+        assert_eq!(total_in_flight(), 1);
+    }
+    assert_eq!(engine.aimd.snapshot().in_flight, 0);
+    assert_eq!(total_in_flight(), 0);
+    assert_eq!(engine.aimd.snapshot().waiting, 0);
+    assert_eq!(sample_count(), 2);
+    assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).admitted, 5);
+}

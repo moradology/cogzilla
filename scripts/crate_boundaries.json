@@ -126,5 +126,38 @@
     "cogstore_in_non_io_signatures": 7,
     "url_vocab_in_lib_signatures": 0,
     "frontend_direct_lower_crate_deps": 0
+  },
+  "legacy_caller_allowlists": {
+    "ExecutionReceipt::from_render_path": [
+      "crates/cogzilla-tiler/src/bbox/mod.rs::render_bbox_style_with_ortho_and_affine",
+      "crates/cogzilla-tiler/src/bbox/mod.rs::render_bbox_to_slab_with_ortho_and_affine",
+      "crates/cogzilla-tiler/src/cog_reader.rs::render_cog_slice_with_receipt"
+    ],
+    "coalescer.submit": [
+      "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_dem_f32_input",
+      "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_dem_shaded_relief_f32_input",
+      "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_terrain_f32_input",
+      "crates/cogzilla-tiler/src/gpu_backend/expr_translate.rs::try_render_bbox_instrs_f32",
+      "crates/cogzilla-tiler/src/gpu_backend/mod.rs::submit_coalesced_sync",
+      "crates/cogzilla-tiler/src/gpu_backend/speckle_rgb.rs::try_render_bbox_expr_rgb_f32",
+      "crates/cogzilla-tiler/src/gpu_backend/speckle_rgb.rs::try_render_bbox_lupton_rgb_f32"
+    ],
+    "may_be_f32_array": [
+      "crates/cogzilla-api/src/http/array_resolve.rs::cog_array_in_its_type",
+      "crates/cogzilla-api/src/http/array_resolve.rs::stac_items_array_in_its_type",
+      "crates/cogzilla-api/src/http/array_resolve.rs::stac_source_array_in_its_type",
+      "crates/cogzilla-api/src/http/stac/mod.rs::handle",
+      "crates/cogzilla-tiler/src/output/array.rs::apply_array_asked",
+      "crates/cogzilla-tiler/src/output/array.rs::apply_mosaic_array_asked"
+    ],
+    "try_wrap_geotiff_fmt_with_nodata": [
+      "crates/cogzilla-api/src/http/cog.rs::handle_cog_map",
+      "crates/cogzilla-api/src/http/mosaic_bitemporal/mod.rs::encode_temporal_selected_output",
+      "crates/cogzilla-api/src/http/mosaic_composite.rs::render_mosaic_scenes_bbox_composite",
+      "crates/cogzilla-api/src/http/mosaicjson/tiles.rs::handle_empty_mosaic_tile",
+      "crates/cogzilla-tiler/src/output/finalize.rs::try_finalize_image_output_with_nodata",
+      "crates/cogzilla-tiler/src/output/select.rs::try_wrap_geotiff_fmt",
+      "crates/cogzilla-tiler/src/pgstac_ops/tile_ops.rs::render_web_mercator_mosaic_tile"
+    ]
   }
 }
