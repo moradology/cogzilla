@@ -9,7 +9,7 @@ async fn empty_stac_items_preserve_requested_geotiff_encoding() {
     let typed = matches!(asked, Some(ArrayAsked::Typed(..)));
     assert!(typed);
     let fmt = OutputFormat::RawF32;
-    let (stage, _) = try_finalize_image_output(
+    let (stage, _) = finalize_route_output(
         Bytes::from(1f32.to_le_bytes().repeat(4)),
         GEOTIFF_CONTENT_TYPE,
         fmt,
@@ -21,6 +21,7 @@ async fn empty_stac_items_preserve_requested_geotiff_encoding() {
         4326,
         85,
         pq.return_mask,
+        None,
         geotiff_stage_options(&pq, fmt, GEOTIFF_CONTENT_TYPE, typed),
     )
     .unwrap();
@@ -68,7 +69,7 @@ async fn empty_stac_items_preserve_requested_geotiff_encoding() {
 async fn failed_expression_rescale_never_serves_staged_float_tiff() {
     let engine = TileEngine::new(0);
     let pq = parse_query(Some("expression=b1;b2&rescale=p2,p98"));
-    let (stage, _) = try_finalize_image_output(
+    let (stage, _) = finalize_route_output(
         Bytes::from(1f32.to_le_bytes().repeat(8)),
         GEOTIFF_CONTENT_TYPE,
         OutputFormat::RawF32,
@@ -80,6 +81,7 @@ async fn failed_expression_rescale_never_serves_staged_float_tiff() {
         4326,
         85,
         true,
+        None,
         GeoTiffWriteOptions::default(),
     )
     .unwrap();

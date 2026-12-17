@@ -1363,7 +1363,7 @@ async fn handle_cog_map(
             resample,
         )
         .await?;
-    let (data, ct) = cogzilla_tiler::output::finalize::try_finalize_image_output_with_nodata(
+    let (data, ct) = crate::http::array_resolve::finalize_route_output(
         r.paint(pq, data, out_w, out_h)?,
         r.render.ct,
         r.render.fmt,

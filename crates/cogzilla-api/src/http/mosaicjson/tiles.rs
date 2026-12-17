@@ -4,7 +4,7 @@
 use crate::engine::TileEngine;
 use crate::http::Resp;
 use crate::http::array_resolve::{
-    ArrayAsked, array_asked, mosaic_array_in_its_type, try_finalize_image_output_with_nodata,
+    ArrayAsked, array_asked, finalize_route_output, mosaic_array_in_its_type,
 };
 use crate::http::format::{ScientificJxlKind, wants_scientific_jxl};
 use crate::http::geo::bbox_to_wgs84;
@@ -128,7 +128,7 @@ fn handle_empty_mosaic_tile(
             pq.nodata,
             pq.return_mask,
         );
-        return try_finalize_image_output_with_nodata(
+        return finalize_route_output(
             npy,
             ct,
             OutputFormat::NpyF64,
@@ -174,7 +174,7 @@ fn handle_empty_mosaic_tile(
         OutputFormat::Npy => ScientificJxlKind::Uint16,
         _ => ScientificJxlKind::Float32,
     });
-    try_finalize_image_output_with_nodata(
+    finalize_route_output(
         b,
         ct,
         fmt,
@@ -728,7 +728,7 @@ pub(super) async fn finalize_mosaic_tile_output<I: Iterator<Item = String>>(
     } else {
         crate::http::ogc::resolve_mosaic_nodata(pq, spec.common)
     };
-    let (data, out_ct) = try_finalize_image_output_with_nodata(
+    let (data, out_ct) = finalize_route_output(
         raw,
         spec.ct,
         spec.fmt,

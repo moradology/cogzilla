@@ -12,9 +12,53 @@ use cogzilla_tiler::output::array as tiler_ar;
 use hyper::Response;
 use std::sync::Arc;
 pub(super) type ArrayAsked = tiler_ar::ArrayAsked<ParsedQuery>;
-pub(super) use cogzilla_tiler::output::finalize::{
-    try_finalize_image_output, try_finalize_image_output_with_nodata,
-};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_route_output(
+    data: Bytes,
+    ct: &'static str,
+    fmt: OutputFormat,
+    jxl_kind: Option<cogzilla_tiler::output::select::ScientificJxlKind>,
+    auto_fmt: bool,
+    out_w: u32,
+    out_h: u32,
+    bbox: [f64; 4],
+    epsg: u16,
+    jpeg_quality: u8,
+    return_mask: bool,
+    nodata: Option<&str>,
+    tiff_options: GeoTiffWriteOptions,
+) -> Result<(Bytes, &'static str), TilerError> {
+    let grid = cogzilla_tiler::output::finalize::FinalGrid {
+        width: out_w,
+        height: out_h,
+        bbox,
+        epsg,
+        return_mask,
+        tiff_options,
+    };
+    let dst = cogzilla_tiler::output::finalize::FinalDestination::from_route_output(
+        ct,
+        fmt,
+        jxl_kind,
+        auto_fmt,
+        grid,
+        jpeg_quality,
+        nodata,
+    )?;
+    let input = if auto_fmt {
+        cogzilla_tiler::output::finalize::StagedInput::Rgba8 {
+            bytes: data,
+            width: out_w,
+            height: out_h,
+        }
+    } else {
+        cogzilla_tiler::output::finalize::StagedInput::from_output_format(
+            data, fmt, ct, out_w, out_h,
+        )
+    };
+    cogzilla_tiler::output::finalize::finalize_staged(input, dst)
+}
 pub(super) fn array_asked(pq: &ParsedQuery, last: Option<&&str>) -> Option<ArrayAsked> {
     let folded;
     let pq = if pq.asset_exprs.is_empty() {

@@ -29,7 +29,7 @@ use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::TilerError;
 
 use super::Resp;
-use crate::http::array_resolve::try_finalize_image_output;
+use crate::http::array_resolve::finalize_route_output;
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::format::ScientificJxlKind;
 use crate::http::geo::bbox_to_wgs84;
@@ -284,7 +284,7 @@ pub(in crate::http) fn encode_temporal_selected_output(
             pq.return_mask,
         )
     };
-    try_finalize_image_output(
+    finalize_route_output(
         encoded,
         ct,
         fmt,
@@ -296,6 +296,7 @@ pub(in crate::http) fn encode_temporal_selected_output(
         epsg,
         pq.jpeg_quality,
         pq.return_mask,
+        None,
         pq.geotiff_write_options(),
     )
 }

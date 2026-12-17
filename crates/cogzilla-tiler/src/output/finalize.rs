@@ -8,7 +8,7 @@ use cogzilla_kernel::OutputFormat;
 use cogzilla_raster::SampleType;
 
 use crate::TilerError;
-use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_auto_image, png_of_16_bits};
+use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_auto_image};
 use crate::output::select::{
     ScientificJxlKind, png16_from_raw_f32, try_encode_scientific_jxl_from_staged,
 };
@@ -52,6 +52,46 @@ pub enum StagedInput {
     },
 }
 
+impl StagedInput {
+    /// Construct a typed [`StagedInput`] directly from the [`OutputFormat`] a producer rendered
+    /// into, without magic-byte sniffing (#3434).
+    #[inline]
+    pub fn from_output_format(
+        bytes: Bytes,
+        fmt: OutputFormat,
+        content_type: &'static str,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        match fmt {
+            OutputFormat::RawRgba => Self::Rgba8 {
+                bytes,
+                width,
+                height,
+            },
+            OutputFormat::RawF32 => Self::RawF32 {
+                bytes,
+                width,
+                height,
+            },
+            OutputFormat::RawF64 => Self::RawF64 {
+                bytes,
+                width,
+                height,
+            },
+            OutputFormat::Npy | OutputFormat::NpyF64 => Self::Npy {
+                bytes,
+                width,
+                height,
+            },
+            _ => Self::Final {
+                bytes,
+                content_type,
+            },
+        }
+    }
+}
+
 /// Grid placement and writer options for final GeoTIFF encoding (#3387).
 #[derive(Debug, Clone, Copy)]
 pub struct FinalGrid {
@@ -83,6 +123,53 @@ pub enum FinalDestination<'a> {
         grid: FinalGrid,
         nodata: Option<&'a str>,
     },
+}
+
+impl<'a> FinalDestination<'a> {
+    /// Resolve the typed [`FinalDestination`] for a route's requested content type, staging
+    /// format, and auto-image flag (#3434).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_route_output(
+        ct: &'static str,
+        fmt: OutputFormat,
+        jxl_kind: Option<ScientificJxlKind>,
+        auto_fmt: bool,
+        grid: FinalGrid,
+        jpeg_quality: u8,
+        nodata: Option<&'a str>,
+    ) -> Result<Self, TilerError> {
+        if auto_fmt {
+            return Ok(Self::AutoImage {
+                jpeg_quality,
+                return_mask: grid.return_mask,
+            });
+        }
+        if ct == GEOTIFF_CONTENT_TYPE {
+            return Ok(Self::GeoTiff { grid, nodata });
+        }
+        if ct == "image/png" && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
+            return Ok(Self::Png16 {
+                return_mask: grid.return_mask,
+            });
+        }
+        if ct == "image/jxl" && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
+            let kind = jxl_kind.ok_or_else(|| {
+                TilerError::Io(
+                    cogzilla_codec::CodecError::Jxl(
+                        "missing explicit ScientificJxlKind for staged scientific JXL output"
+                            .into(),
+                    )
+                    .into(),
+                )
+            })?;
+            return Ok(Self::ScientificJxl {
+                kind,
+                return_mask: grid.return_mask,
+                nodata,
+            });
+        }
+        Ok(Self::Passthrough(ct))
+    }
 }
 
 /// Synchronous, fallible typed finalization core (#3387).
@@ -366,189 +453,6 @@ fn input_kind_name(input: &StagedInput) -> &'static str {
     }
 }
 
-/// Legacy compatibility adapter used by `try_finalize_image_output_with_nodata` and
-/// `try_wrap_geotiff_fmt` while remaining route callers migrate directly to [`finalize_staged`]
-/// (#3387).
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-pub(crate) fn finalize_legacy_output(
-    data: Bytes,
-    ct: &'static str,
-    fmt: OutputFormat,
-    jxl_kind: Option<ScientificJxlKind>,
-    auto_fmt: bool,
-    out_w: u32,
-    out_h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    jpeg_quality: u8,
-    return_mask: bool,
-    nodata: Option<&str>,
-    tiff_options: GeoTiffWriteOptions,
-) -> Result<(Bytes, &'static str), TilerError> {
-    if auto_fmt {
-        return finalize_staged(
-            StagedInput::Rgba8 {
-                bytes: data,
-                width: out_w,
-                height: out_h,
-            },
-            FinalDestination::AutoImage {
-                jpeg_quality,
-                return_mask,
-            },
-        );
-    }
-
-    if ct == GEOTIFF_CONTENT_TYPE {
-        #[cfg(not(feature = "writer"))]
-        {
-            let _ = (data, fmt, out_w, out_h, bbox, epsg, return_mask, nodata, tiff_options);
-            return Ok((Bytes::new(), ct));
-        }
-        #[cfg(feature = "writer")]
-        {
-            let grid = FinalGrid {
-                width: out_w,
-                height: out_h,
-                bbox,
-                epsg,
-                return_mask,
-                tiff_options,
-            };
-            let input = match fmt {
-                OutputFormat::NpyF64 => {
-                    return Ok((
-                        cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_nodata_and_options(
-                            &data,
-                            bbox,
-                            epsg,
-                            return_mask,
-                            nodata,
-                            tiff_options,
-                        )
-                        .unwrap_or_default(),
-                        ct,
-                    ));
-                }
-                OutputFormat::RawF64 => StagedInput::RawF64 {
-                    bytes: data,
-                    width: out_w,
-                    height: out_h,
-                },
-                OutputFormat::Npy => {
-                    if data.starts_with(b"\x93NUMPY") {
-                        StagedInput::Npy {
-                            bytes: data,
-                            width: out_w,
-                            height: out_h,
-                        }
-                    } else {
-                        StagedInput::RawF32 {
-                            bytes: data,
-                            width: out_w,
-                            height: out_h,
-                        }
-                    }
-                }
-                OutputFormat::RawF32 => StagedInput::RawF32 {
-                    bytes: data,
-                    width: out_w,
-                    height: out_h,
-                },
-                _ => StagedInput::Rgba8 {
-                    bytes: data,
-                    width: out_w,
-                    height: out_h,
-                },
-            };
-            return finalize_staged(input, FinalDestination::GeoTiff { grid, nodata });
-        }
-    }
-
-    if ct == "image/png" && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
-        if fmt == OutputFormat::Npy
-            && data.len() >= 33
-            && data.starts_with(b"\x89PNG\r\n\x1a\n")
-            && &data[12..16] == b"IHDR"
-        {
-            return Ok((data, ct));
-        }
-        let input = if fmt == OutputFormat::Npy && data.starts_with(b"\x93NUMPY") {
-            StagedInput::Npy {
-                bytes: data,
-                width: out_w,
-                height: out_h,
-            }
-        } else {
-            StagedInput::RawF32 {
-                bytes: data,
-                width: out_w,
-                height: out_h,
-            }
-        };
-        return match finalize_staged(input, FinalDestination::Png16 { return_mask }) {
-            Ok(out) => Ok(out),
-            Err(_) => {
-                debug_assert!(
-                    false,
-                    "finalize_legacy_output: unexpected {fmt:?} buffer for {out_w}x{out_h} 16-bit PNG"
-                );
-                Ok((
-                    png_of_16_bits(
-                        &[],
-                        1,
-                        out_w.max(1) as usize,
-                        out_h.max(1) as usize,
-                        return_mask,
-                    ),
-                    ct,
-                ))
-            }
-        };
-    }
-
-    if ct == "image/jxl" && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
-        let kind = jxl_kind.ok_or_else(|| {
-            TilerError::Io(
-                cogzilla_codec::CodecError::Jxl(
-                    "missing explicit ScientificJxlKind for staged scientific JXL output".into(),
-                )
-                .into(),
-            )
-        })?;
-        let input = if fmt == OutputFormat::Npy {
-            StagedInput::Npy {
-                bytes: data,
-                width: out_w,
-                height: out_h,
-            }
-        } else {
-            StagedInput::RawF32 {
-                bytes: data,
-                width: out_w,
-                height: out_h,
-            }
-        };
-        return finalize_staged(
-            input,
-            FinalDestination::ScientificJxl {
-                kind,
-                return_mask,
-                nodata,
-            },
-        );
-    }
-
-    finalize_staged(
-        StagedInput::Final {
-            bytes: data,
-            content_type: ct,
-        },
-        FinalDestination::Passthrough(ct),
-    )
-}
-
 /// GeoTIFF options for staged GeoTIFF output: emit an uncompressed single-strip stage
 /// when a downstream typed retype pass will rewrite the final GeoTIFF (fallback paths that keep
 /// staged bytes apply the requested options via `reencode_staged_geotiff_if_needed`).
@@ -570,71 +474,6 @@ pub fn geotiff_stage_options(
     } else {
         base_options
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn try_finalize_image_output(
-    data: Bytes,
-    ct: &'static str,
-    fmt: OutputFormat,
-    jxl_kind: Option<ScientificJxlKind>,
-    auto_fmt: bool,
-    out_w: u32,
-    out_h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    jpeg_quality: u8,
-    return_mask: bool,
-    tiff_options: GeoTiffWriteOptions,
-) -> Result<(Bytes, &'static str), TilerError> {
-    try_finalize_image_output_with_nodata(
-        data,
-        ct,
-        fmt,
-        jxl_kind,
-        auto_fmt,
-        out_w,
-        out_h,
-        bbox,
-        epsg,
-        jpeg_quality,
-        return_mask,
-        None,
-        tiff_options,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn try_finalize_image_output_with_nodata(
-    data: Bytes,
-    ct: &'static str,
-    fmt: OutputFormat,
-    jxl_kind: Option<ScientificJxlKind>,
-    auto_fmt: bool,
-    out_w: u32,
-    out_h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    jpeg_quality: u8,
-    return_mask: bool,
-    nodata: Option<&str>,
-    tiff_options: GeoTiffWriteOptions,
-) -> Result<(Bytes, &'static str), TilerError> {
-    finalize_legacy_output(
-        data,
-        ct,
-        fmt,
-        jxl_kind,
-        auto_fmt,
-        out_w,
-        out_h,
-        bbox,
-        epsg,
-        jpeg_quality,
-        return_mask,
-        nodata,
-        tiff_options,
-    )
 }
 
 #[cfg(test)]
