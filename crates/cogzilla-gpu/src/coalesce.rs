@@ -136,8 +136,7 @@ impl ExprParams {
         dst_h: usize,
         resample_mode: u32,
         coord_mode: u32,
-        scale_x: f32,
-        scale_y: f32,
+        (scale_x, scale_y): (f32, f32),
     ) -> Self {
         Self {
             src_w: slab.width,
@@ -164,6 +163,17 @@ impl ExprParams {
             scale_y,
             _pad2: 0,
             _pad3: 0,
+        }
+    }
+
+    /// Per-channel RGB rescale window (`rgb_min`/`rgb_max`/`rgb_inv_255`).
+    #[inline]
+    fn rgb_rescale(self, min: [f32; 3], max: [f32; 3]) -> Self {
+        Self {
+            rgb_min: [min[0], min[1], min[2], 0.0],
+            rgb_max: [max[0], max[1], max[2], 0.0],
+            rgb_inv_255: crate::wgpu_util::rgb_inv_255(min, max),
+            ..self
         }
     }
 }
@@ -1375,9 +1385,22 @@ const COAL_SCRATCH_SPEC: BufSpec = BufSpec {
     usage: COAL_OUT_SPEC.usage.union(wgpu::BufferUsages::COPY_DST),
     ..COAL_OUT_SPEC
 };
+/// TPI aux scratch: shrinks all the way back to its 16-byte placeholder once idle.
+const COAL_AUX_SPEC: BufSpec = BufSpec {
+    label: "cogzilla-coal-aux",
+    elem_bytes: 4,
+    min_bytes: 16,
+    usage: wgpu::BufferUsages::STORAGE,
+    max_retained: 4,
+};
 
 fn word_capacity(buf: &Option<wgpu::Buffer>) -> u64 {
     buf.as_ref().map_or(0, |buf| buf.size() / 4)
+}
+
+/// Largest storage-buffer binding the device accepts, in 32-bit words.
+fn max_binding_words(device: &wgpu::Device) -> usize {
+    (device.limits().max_storage_buffer_binding_size / 4) as usize
 }
 
 fn grow_lazy_words(
@@ -1387,8 +1410,9 @@ fn grow_lazy_words(
     spec: BufSpec,
 ) -> Result<(), GpuError> {
     if word_capacity(buf) < words.max(1) as u64 {
-        let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
-        let capacity = words.next_power_of_two().min(max_words.max(words));
+        let capacity = words
+            .next_power_of_two()
+            .min(max_binding_words(device).max(words));
         *buf = Some(with_error_scopes(device, || spec.alloc(device, capacity))?);
     }
     Ok(())
@@ -1401,6 +1425,8 @@ impl JobSlot {
         with_error_scopes(device, || {
             let init_coord = 512usize;
             let init_words = 256 * 256;
+            let coord =
+                || ShrinkableBuffer::new(COAL_COORD_SPEC.alloc(device, init_coord), init_coord);
             Self {
                 cm_params_buf: create_buf(
                     device,
@@ -1435,21 +1461,12 @@ impl JobSlot {
                     16,
                     wgpu::BufferUsages::STORAGE,
                 ),
-                aux_buf: ShrinkableBuffer::new(
-                    create_buf(device, "cogzilla-coal-aux", 16, wgpu::BufferUsages::STORAGE),
-                    4,
-                ),
-                u_buf: ShrinkableBuffer::new(COAL_COORD_SPEC.alloc(device, init_coord), init_coord),
-                v_buf: ShrinkableBuffer::new(COAL_COORD_SPEC.alloc(device, init_coord), init_coord),
+                aux_buf: ShrinkableBuffer::new(COAL_AUX_SPEC.alloc(device, 4), 4),
+                u_buf: coord(),
+                v_buf: coord(),
                 pan_params_buf: create_uniform_buf::<PanParams>(device, "cogzilla-coal-pan-params"),
-                pan_u_buf: ShrinkableBuffer::new(
-                    COAL_COORD_SPEC.alloc(device, init_coord),
-                    init_coord,
-                ),
-                pan_v_buf: ShrinkableBuffer::new(
-                    COAL_COORD_SPEC.alloc(device, init_coord),
-                    init_coord,
-                ),
+                pan_u_buf: coord(),
+                pan_v_buf: coord(),
                 out_buf: ShrinkableBuffer::new(COAL_OUT_SPEC.alloc(device, init_words), init_words),
                 scratch_slab_buf: None,
                 jpeg_params_buf: create_uniform_buf::<crate::jpeg::JpegParams>(
@@ -1470,39 +1487,34 @@ impl JobSlot {
         })
     }
 
+    /// Grows the coord + output buffers to hold the plan's `u`/`v` byte slices and `out_words`.
     fn ensure_caps(
         &mut self,
         device: &wgpu::Device,
-        u_len: usize,
-        v_len: usize,
+        u_slice: &[u8],
+        v_slice: &[u8],
         out_words: usize,
     ) -> Result<(), GpuError> {
-        if u_len > MAX_RETAINED_SLOT_COORD_WORDS
-            || v_len > MAX_RETAINED_SLOT_COORD_WORDS
-            || out_words > MAX_RETAINED_SLOT_OUT_WORDS
-        {
-            self.used_oversized_this_frame = true;
-        }
-        let max_words = Some((device.limits().max_storage_buffer_binding_size / 4) as usize);
+        let (u_len, v_len) = (u_slice.len() / 4, v_slice.len() / 4);
+        self.used_oversized_this_frame |= u_len.max(v_len) > MAX_RETAINED_SLOT_COORD_WORDS
+            || out_words > MAX_RETAINED_SLOT_OUT_WORDS;
+        let max_words = Some(max_binding_words(device));
         COAL_COORD_SPEC.grow_pow2(device, &mut self.u_buf, u_len, max_words)?;
         COAL_COORD_SPEC.grow_pow2(device, &mut self.v_buf, v_len, max_words)?;
-        COAL_OUT_SPEC.grow_pow2(device, &mut self.out_buf, out_words, max_words)?;
-        Ok(())
+        COAL_OUT_SPEC.grow_pow2(device, &mut self.out_buf, out_words, max_words)
     }
 
     fn ensure_pan_caps(
         &mut self,
         device: &wgpu::Device,
-        pan_u_len: usize,
-        pan_v_len: usize,
+        pan_u_slice: &[u8],
+        pan_v_slice: &[u8],
     ) -> Result<(), GpuError> {
-        if pan_u_len > MAX_RETAINED_SLOT_COORD_WORDS || pan_v_len > MAX_RETAINED_SLOT_COORD_WORDS {
-            self.used_oversized_this_frame = true;
-        }
-        let max_words = Some((device.limits().max_storage_buffer_binding_size / 4) as usize);
-        COAL_COORD_SPEC.grow_pow2(device, &mut self.pan_u_buf, pan_u_len, max_words)?;
-        COAL_COORD_SPEC.grow_pow2(device, &mut self.pan_v_buf, pan_v_len, max_words)?;
-        Ok(())
+        let (u_len, v_len) = (pan_u_slice.len() / 4, pan_v_slice.len() / 4);
+        self.used_oversized_this_frame |= u_len.max(v_len) > MAX_RETAINED_SLOT_COORD_WORDS;
+        let max_words = Some(max_binding_words(device));
+        COAL_COORD_SPEC.grow_pow2(device, &mut self.pan_u_buf, u_len, max_words)?;
+        COAL_COORD_SPEC.grow_pow2(device, &mut self.pan_v_buf, v_len, max_words)
     }
 
     fn ensure_jpeg_caps(
@@ -1510,9 +1522,7 @@ impl JobSlot {
         device: &wgpu::Device,
         jpeg_words: usize,
     ) -> Result<(), GpuError> {
-        if jpeg_words > MAX_RETAINED_SLOT_JPEG_WORDS {
-            self.used_oversized_this_frame = true;
-        }
+        self.used_oversized_this_frame |= jpeg_words > MAX_RETAINED_SLOT_JPEG_WORDS;
         grow_lazy_words(device, &mut self.jpeg_out_buf, jpeg_words, COAL_OUT_SPEC)
     }
 
@@ -1560,47 +1570,19 @@ impl JobSlot {
             self.scratch_slab_buf = None;
         }
         if self.aux_buf.capacity() > MAX_RETAINED_SLOT_AUX_WORDS {
-            self.aux_buf.shrink_to(4, |_| {
-                create_buffer_checked(
-                    device,
-                    &wgpu::BufferDescriptor {
-                        label: Some("cogzilla-coal-aux"),
-                        size: 16,
-                        usage: wgpu::BufferUsages::STORAGE,
-                        mapped_at_creation: false,
-                    },
-                )
-            });
+            COAL_AUX_SPEC.shrink(device, &mut self.aux_buf);
         }
     }
 
     fn ensure_scratch_slab(&mut self, device: &wgpu::Device, words: usize) -> Result<(), GpuError> {
-        if words > MAX_RETAINED_SLOT_OUT_WORDS {
-            self.used_oversized_this_frame = true;
-        }
+        self.used_oversized_this_frame |= words > MAX_RETAINED_SLOT_OUT_WORDS;
         grow_lazy_words(device, &mut self.scratch_slab_buf, words, COAL_SCRATCH_SPEC)
     }
 
     fn ensure_aux_caps(&mut self, device: &wgpu::Device, words: usize) -> Result<(), GpuError> {
-        if words > MAX_RETAINED_SLOT_AUX_WORDS {
-            self.used_oversized_this_frame = true;
-        }
-        let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
-        if words > self.aux_buf.capacity() {
-            let next_cap = words.next_power_of_two().min(max_words.max(words));
-            self.aux_buf.grow_to(next_cap, |cap| {
-                create_buffer_checked(
-                    device,
-                    &wgpu::BufferDescriptor {
-                        label: Some("cogzilla-coal-aux"),
-                        size: (cap.max(1) * std::mem::size_of::<u32>()) as u64,
-                        usage: wgpu::BufferUsages::STORAGE,
-                        mapped_at_creation: false,
-                    },
-                )
-            })?;
-        }
-        Ok(())
+        self.used_oversized_this_frame |= words > MAX_RETAINED_SLOT_AUX_WORDS;
+        let max_words = Some(max_binding_words(device));
+        COAL_AUX_SPEC.grow_pow2(device, &mut self.aux_buf, words, max_words)
     }
 }
 
@@ -1933,6 +1915,20 @@ impl PreparedOutput {
         self.staging_words() * std::mem::size_of::<u32>()
     }
 
+    /// 16x16 workgroup grid over the output (packed words for `IndexedU8`, pixels otherwise).
+    fn wg(&self, wg_z: u32) -> [u32; 3] {
+        let (w, h) = match *self {
+            Self::IndexedU8 {
+                words_per_row,
+                dst_h,
+                ..
+            } => (words_per_row, dst_h),
+            Self::Rgba8 { dst_w, dst_h } | Self::RawF32 { dst_w, dst_h, .. } => (dst_w, dst_h),
+            Self::JpegCoeffs { .. } | Self::Stats { .. } => unreachable!("pixel outputs only"),
+        };
+        [(w as u32).div_ceil(16), (h as u32).div_ceil(16), wg_z]
+    }
+
     fn extract_bytes(&self, mapped_slice: &[u8]) -> Vec<u8> {
         match *self {
             Self::IndexedU8 {
@@ -1948,13 +1944,13 @@ impl PreparedOutput {
     }
 }
 
+type PrePass = ([u32; 3], PipeKind, wgpu::BindGroup);
+
 struct PreparedDispatch {
     slot_idx: usize,
     output: PreparedOutput,
-    pre_passes: Vec<(u32, u32, u32, PipeKind, wgpu::BindGroup)>,
-    wg_x: u32,
-    wg_y: u32,
-    wg_z: u32,
+    pre_passes: Vec<PrePass>,
+    wg: [u32; 3],
     pipe_kind: PipeKind,
     bind_group: wgpu::BindGroup,
     pan_bind_group: Option<wgpu::BindGroup>,
@@ -1965,9 +1961,7 @@ impl PreparedDispatch {
     fn single(
         slot_idx: usize,
         output: PreparedOutput,
-        wg_x: u32,
-        wg_y: u32,
-        wg_z: u32,
+        wg: [u32; 3],
         pipe_kind: PipeKind,
         bind_group: wgpu::BindGroup,
     ) -> Self {
@@ -1975,44 +1969,25 @@ impl PreparedDispatch {
             slot_idx,
             output,
             pre_passes: Vec::new(),
-            wg_x,
-            wg_y,
-            wg_z,
+            wg,
             pipe_kind,
             bind_group,
             pan_bind_group: None,
         }
     }
-
-    fn into_job(self, staging_byte_off: u64, reply: ReplyFn) -> PreparedJob {
-        PreparedJob {
-            slot_idx: self.slot_idx,
-            staging_byte_off,
-            output: self.output,
-            pre_passes: self.pre_passes,
-            wg_x: self.wg_x,
-            wg_y: self.wg_y,
-            wg_z: self.wg_z,
-            pipe_kind: self.pipe_kind,
-            bind_group: self.bind_group,
-            pan_bind_group: self.pan_bind_group,
-            reply,
-        }
-    }
 }
 
 struct PreparedJob {
-    slot_idx: usize,
+    dispatch: PreparedDispatch,
     staging_byte_off: u64,
-    output: PreparedOutput,
-    pre_passes: Vec<(u32, u32, u32, PipeKind, wgpu::BindGroup)>,
-    wg_x: u32,
-    wg_y: u32,
-    wg_z: u32,
-    pipe_kind: PipeKind,
-    bind_group: wgpu::BindGroup,
-    pan_bind_group: Option<wgpu::BindGroup>,
     reply: ReplyFn,
+}
+
+impl std::ops::Deref for PreparedJob {
+    type Target = PreparedDispatch;
+    fn deref(&self) -> &PreparedDispatch {
+        &self.dispatch
+    }
 }
 
 enum CoalescerMsg {
@@ -2304,101 +2279,67 @@ impl WorkerGpu {
         let poller = ctx.poller();
         let readback_timeout = poller.timeout();
 
-        let cm_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cogzilla-coal-cm-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::COLORMAP_WGSL.into()),
-        });
-        let tr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cogzilla-coal-tr-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::TERRAIN_WGSL.into()),
-        });
-        let speckle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cogzilla-coal-speckle-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::SPECKLE_WGSL.into()),
-        });
-        let expr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cogzilla-coal-expr-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::EXPR_WGSL.as_str().into()),
-        });
+        let shader = |label, src: &str| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            })
+        };
+        let cm_shader = shader("cogzilla-coal-cm-wgsl", crate::shaders::COLORMAP_WGSL);
+        let tr_shader = shader("cogzilla-coal-tr-wgsl", crate::shaders::TERRAIN_WGSL);
+        let speckle_shader = shader("cogzilla-coal-speckle-wgsl", crate::shaders::SPECKLE_WGSL);
+        let expr_shader = shader(
+            "cogzilla-coal-expr-wgsl",
+            crate::shaders::EXPR_WGSL.as_str(),
+        );
 
-        // 6-binding layout shared by colormap.wgsl and speckle.wgsl:
-        // 0: uniform params, 1: slab, 2: u_coords, 3: v_coords, 4: lut, 5: dst_words
         use crate::wgpu_util::{
             bgl_storage_ro, bgl_storage_rw, bgl_uniform, create_compute_pipeline,
         };
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cogzilla-coal-bgl"),
-            entries: &[
-                bgl_uniform(0),
-                bgl_storage_ro(1),
-                bgl_storage_ro(2),
-                bgl_storage_ro(3),
-                bgl_storage_ro(4),
-                bgl_storage_rw(5),
-            ],
-        });
-
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cogzilla-coal-pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-
+        let bgl_of = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries,
+            })
+        };
+        let layout = |label, bgls: &[Option<&wgpu::BindGroupLayout>]| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: bgls,
+                immediate_size: 0,
+            })
+        };
+        let (ro, rw) = (bgl_storage_ro, bgl_storage_rw);
+        // 6-binding layout shared by colormap.wgsl and speckle.wgsl:
+        // 0: uniform params, 1: slab, 2: u_coords, 3: v_coords, 4: lut, 5: dst_words
+        let bgl = bgl_of(
+            "cogzilla-coal-bgl",
+            &[bgl_uniform(0), ro(1), ro(2), ro(3), ro(4), rw(5)],
+        );
         // 7-binding layout for terrain.wgsl (adds binding 6: aux_words for TPI(r=2..32)):
-        let tr_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cogzilla-coal-tr-bgl"),
-            entries: &[
-                bgl_uniform(0),
-                bgl_storage_ro(1),
-                bgl_storage_ro(2),
-                bgl_storage_ro(3),
-                bgl_storage_ro(4),
-                bgl_storage_rw(5),
-                bgl_storage_ro(6),
-            ],
-        });
-        let tr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cogzilla-coal-tr-pl"),
-            bind_group_layouts: &[Some(&tr_bgl)],
-            immediate_size: 0,
-        });
-
+        let tr_bgl = bgl_of(
+            "cogzilla-coal-tr-bgl",
+            &[bgl_uniform(0), ro(1), ro(2), ro(3), ro(4), rw(5), ro(6)],
+        );
         // 7-binding layout for expr.wgsl:
         // 0: uniform ExprParams, 1: multi-band slab, 2: u, 3: v, 4: instrs, 5: lut, 6: dst_words
-        let expr_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cogzilla-coal-expr-bgl"),
-            entries: &[
-                bgl_uniform(0),
-                bgl_storage_ro(1),
-                bgl_storage_ro(2),
-                bgl_storage_ro(3),
-                bgl_storage_ro(4),
-                bgl_storage_ro(5),
-                bgl_storage_rw(6),
-            ],
-        });
-        let expr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cogzilla-coal-expr-pl"),
-            bind_group_layouts: &[Some(&expr_bgl)],
-            immediate_size: 0,
-        });
-
+        let expr_bgl = bgl_of(
+            "cogzilla-coal-expr-bgl",
+            &[bgl_uniform(0), ro(1), ro(2), ro(3), ro(4), ro(5), rw(6)],
+        );
         // 4-binding @group(1) layout for dual-CoordPlan pansharpening:
         // 0: uniform PanParams, 1: pan_slab, 2: pan_u_coords, 3: pan_v_coords
-        let pan_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cogzilla-coal-pan-bgl"),
-            entries: &[
-                bgl_uniform(0),
-                bgl_storage_ro(1),
-                bgl_storage_ro(2),
-                bgl_storage_ro(3),
-            ],
-        });
-        let pansharpen_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cogzilla-coal-pansharpen-pl"),
-            bind_group_layouts: &[Some(&expr_bgl), Some(&pan_bgl)],
-            immediate_size: 0,
-        });
+        let pan_bgl = bgl_of(
+            "cogzilla-coal-pan-bgl",
+            &[bgl_uniform(0), ro(1), ro(2), ro(3)],
+        );
+        let pl = layout("cogzilla-coal-pl", &[Some(&bgl)]);
+        let tr_pl = layout("cogzilla-coal-tr-pl", &[Some(&tr_bgl)]);
+        let expr_pl = layout("cogzilla-coal-expr-pl", &[Some(&expr_bgl)]);
+        let pansharpen_pl = layout(
+            "cogzilla-coal-pansharpen-pl",
+            &[Some(&expr_bgl), Some(&pan_bgl)],
+        );
 
         let pipelines = std::array::from_fn(|i| {
             let (_, group, label, entry) = PipeKind::SPECS[i];
@@ -2437,10 +2378,25 @@ impl WorkerGpu {
         Ok((dst_w, dst_h, coord_mode, u_slice, v_slice))
     }
 
+    /// Grow the slot's coord/output buffers for this plan and upload its coords.
     #[inline]
-    fn upload_coords(&self, slot: &JobSlot, u_slice: &[u8], v_slice: &[u8]) {
+    fn stage(
+        &self,
+        slot: &mut JobSlot,
+        u_slice: &[u8],
+        v_slice: &[u8],
+        out_words: usize,
+    ) -> Result<(), GpuError> {
+        slot.ensure_caps(&self.device, u_slice, v_slice, out_words)?;
         self.queue.write_buffer(slot.u_buf.get(), 0, u_slice);
         self.queue.write_buffer(slot.v_buf.get(), 0, v_slice);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_lut(&self, slot: &JobSlot, lut_u32: &[u32; 256]) {
+        self.queue
+            .write_buffer(&slot.lut_buf, 0, bytemuck::cast_slice(lut_u32));
     }
 
     #[inline]
@@ -2602,12 +2558,7 @@ impl WorkerGpu {
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
         let out = PreparedOutput::pixels(output, dst_w, dst_h, 1);
-        slot.ensure_caps(
-            &self.device,
-            u_slice.len() / 4,
-            v_slice.len() / 4,
-            out.staging_words(),
-        )?;
+        self.stage(slot, u_slice, v_slice, out.staging_words())?;
 
         let inv_range_255 = crate::wgpu_util::scale_255(rescale_min, rescale_max);
         let params = ColormapParams {
@@ -2627,10 +2578,8 @@ impl WorkerGpu {
         };
         self.queue
             .write_buffer(&slot.cm_params_buf, 0, bytemuck::bytes_of(&params));
-        self.upload_coords(slot, u_slice, v_slice);
         if output == CoalescedOutput::Rgba8 {
-            self.queue
-                .write_buffer(&slot.lut_buf, 0, bytemuck::cast_slice(&lut_u32));
+            self.write_lut(slot, &lut_u32);
         }
 
         let bind_group = self.bind_group_6(
@@ -2640,21 +2589,14 @@ impl WorkerGpu {
             slot,
             slot.out_buf.get(),
         );
-        let (pipe_kind, wg_x) = match out {
-            PreparedOutput::Rgba8 { .. } => (PipeKind::CmRgba8, (dst_w as u32).div_ceil(16)),
-            PreparedOutput::IndexedU8 { words_per_row, .. } => {
-                (PipeKind::CmIndexed, (words_per_row as u32).div_ceil(16))
-            }
-            _ => (PipeKind::CmF32, (dst_w as u32).div_ceil(16)),
+        let pipe_kind = match out {
+            PreparedOutput::Rgba8 { .. } => PipeKind::CmRgba8,
+            PreparedOutput::IndexedU8 { .. } => PipeKind::CmIndexed,
+            _ => PipeKind::CmF32,
         };
+        let wg = out.wg(1);
         Ok(PreparedDispatch::single(
-            slot_idx,
-            out,
-            wg_x,
-            (dst_h as u32).div_ceil(16),
-            1,
-            pipe_kind,
-            bind_group,
+            slot_idx, out, wg, pipe_kind, bind_group,
         ))
     }
 
@@ -2805,12 +2747,7 @@ impl WorkerGpu {
             1
         };
         let out = PreparedOutput::pixels(output, dst_w, dst_h, out_channels);
-        slot.ensure_caps(
-            &self.device,
-            u_slice.len() / 4,
-            v_slice.len() / 4,
-            out.staging_words(),
-        )?;
+        self.stage(slot, u_slice, v_slice, out.staging_words())?;
         if let Some(r) = tpi_window_r {
             // Horizontal difference sum, finite count, and reference elevation.
             let aux_words = dst_w * (dst_h + 2 * r) * 3;
@@ -2831,8 +2768,7 @@ impl WorkerGpu {
                         slab.height as usize,
                         0,
                         0,
-                        1.0,
-                        1.0,
+                        (1.0, 1.0),
                     )
                 };
                 self.queue
@@ -2849,9 +2785,7 @@ impl WorkerGpu {
                     scratch_buf,
                 );
                 pre_passes.push((
-                    slab.width.div_ceil(16),
-                    slab.height.div_ceil(16),
-                    1,
+                    [slab.width.div_ceil(16), slab.height.div_ceil(16), 1],
                     PipeKind::ExprSlabF32,
                     expr_bg,
                 ));
@@ -2920,13 +2854,11 @@ impl WorkerGpu {
         };
         self.queue
             .write_buffer(&slot.tr_params_buf, 0, bytemuck::bytes_of(&params));
-        self.upload_coords(slot, u_slice, v_slice);
         if is_shaded_relief
             || alg.is_contours()
             || (!is_pointwise && output == CoalescedOutput::Rgba8)
         {
-            self.queue
-                .write_buffer(&slot.lut_buf, 0, bytemuck::cast_slice(&lut_u32));
+            self.write_lut(slot, &lut_u32);
         }
 
         if let Some(r) = tpi_window_r {
@@ -2938,9 +2870,7 @@ impl WorkerGpu {
                 &slot.dummy_ro_buf,
             );
             pre_passes.push((
-                (dst_w as u32).div_ceil(256),
-                (dst_h + 2 * r) as u32,
-                1,
+                [(dst_w as u32).div_ceil(256), (dst_h + 2 * r) as u32, 1],
                 PipeKind::TpiHoriz,
                 horiz_bg,
             ));
@@ -2960,15 +2890,14 @@ impl WorkerGpu {
         );
 
         Ok(PreparedDispatch {
-            slot_idx,
-            output: out,
             pre_passes,
-            wg_x: (dst_w as u32).div_ceil(16),
-            wg_y: (dst_h as u32).div_ceil(16),
-            wg_z: 1,
-            pipe_kind,
-            bind_group,
-            pan_bind_group: None,
+            ..PreparedDispatch::single(
+                slot_idx,
+                out,
+                [(dst_w as u32).div_ceil(16), (dst_h as u32).div_ceil(16), 1],
+                pipe_kind,
+                bind_group,
+            )
         })
     }
 
@@ -2980,11 +2909,9 @@ impl WorkerGpu {
         slab: &GpuMultiBandSlab,
         params: &ExprParams,
         instrs: Option<&[GpuInstr]>,
-        u_slice: &[u8],
-        v_slice: &[u8],
         bg_label: &str,
         out: PreparedOutput,
-        wg: (u32, u32, u32),
+        wg_z: u32,
         pipe_kind: PipeKind,
     ) -> PreparedDispatch {
         self.queue
@@ -2993,9 +2920,9 @@ impl WorkerGpu {
             self.queue
                 .write_buffer(&slot.instr_buf, 0, bytemuck::cast_slice(ops));
         }
-        self.upload_coords(slot, u_slice, v_slice);
         let bind_group = self.bind_group_expr(bg_label, &slab.buffer, slot, slot.out_buf.get());
-        PreparedDispatch::single(slot_idx, out, wg.0, wg.1, wg.2, pipe_kind, bind_group)
+        let wg = out.wg(wg_z);
+        PreparedDispatch::single(slot_idx, out, wg, pipe_kind, bind_group)
     }
 
     fn prepare_expr(
@@ -3024,14 +2951,9 @@ impl WorkerGpu {
                 crate::expr::GPU_MAX_OPS,
             )));
         }
-        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
+        let scale = Self::checked_widened_scale(&plan, mode)?;
         let out = PreparedOutput::pixels(output, dst_w, dst_h, 1);
-        slot.ensure_caps(
-            &self.device,
-            u_slice.len() / 4,
-            v_slice.len() / 4,
-            out.staging_words(),
-        )?;
+        self.stage(slot, u_slice, v_slice, out.staging_words())?;
 
         let inv_range_255 = crate::wgpu_util::scale_255(rescale_min, rescale_max);
         let params = ExprParams {
@@ -3040,26 +2962,15 @@ impl WorkerGpu {
             rescale_max,
             inv_range_255,
             nodata_merged: indexed_nodata_merged(output, &lut_u32),
-            ..ExprParams::base(
-                &slab,
-                dst_w,
-                dst_h,
-                mode.as_u32(),
-                coord_mode,
-                scale_x,
-                scale_y,
-            )
+            ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale)
         };
         if matches!(output, CoalescedOutput::Rgba8) {
-            self.queue
-                .write_buffer(&slot.lut_buf, 0, bytemuck::cast_slice(&lut_u32));
+            self.write_lut(slot, &lut_u32);
         }
-        let (wg_x, pipe_kind) = match out {
-            PreparedOutput::Rgba8 { .. } => ((dst_w as u32).div_ceil(16), PipeKind::ExprRgba8),
-            PreparedOutput::IndexedU8 { words_per_row, .. } => {
-                ((words_per_row as u32).div_ceil(16), PipeKind::ExprIndexed)
-            }
-            _ => ((dst_w as u32).div_ceil(16), PipeKind::ExprF32),
+        let pipe_kind = match out {
+            PreparedOutput::Rgba8 { .. } => PipeKind::ExprRgba8,
+            PreparedOutput::IndexedU8 { .. } => PipeKind::ExprIndexed,
+            _ => PipeKind::ExprF32,
         };
         Ok(self.finish_expr_dispatch(
             slot_idx,
@@ -3067,11 +2978,9 @@ impl WorkerGpu {
             &slab,
             &params,
             Some(&instrs),
-            u_slice,
-            v_slice,
             "coal-expr-bg",
             out,
-            (wg_x, (dst_h as u32).div_ceil(16), 1),
+            1,
             pipe_kind,
         ))
     }
@@ -3151,14 +3060,9 @@ impl WorkerGpu {
                 "Rgb RawF32 requires lupton params; IndexedU8 unsupported".into(),
             ));
         }
-        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
+        let scale = Self::checked_widened_scale(&plan, mode)?;
         let out = PreparedOutput::pixels(output, dst_w, dst_h, 3);
-        slot.ensure_caps(
-            &self.device,
-            u_slice.len() / 4,
-            v_slice.len() / 4,
-            out.staging_words(),
-        )?;
+        self.stage(slot, u_slice, v_slice, out.staging_words())?;
 
         let (mut flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
         let rgb_inv_255 = if let Some([q, stretch]) = lupton {
@@ -3171,43 +3075,20 @@ impl WorkerGpu {
             num_bands: min_bands,
             formula_flags: flags,
             saturation,
-            rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
-            rgb_max: [rescale_max[0], rescale_max[1], rescale_max[2], 0.0],
             rgb_inv_255,
             rgb_nodata_fill: [nodata_fill[0], nodata_fill[1], nodata_fill[2], 0.0],
-            ..ExprParams::base(
-                &slab,
-                dst_w,
-                dst_h,
-                mode.as_u32(),
-                coord_mode,
-                scale_x,
-                scale_y,
-            )
+            ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale)
+                .rgb_rescale(rescale_min, rescale_max)
         };
-        let pipe_kind = if is_sar {
-            PipeKind::SarRgbFormula
+        let (bg_label, pipe_kind) = if is_sar {
+            ("coal-sar-rgb-bg", PipeKind::SarRgbFormula)
         } else if output == CoalescedOutput::RawF32 {
-            PipeKind::LuptonRgbF32
+            ("coal-rgb-bg", PipeKind::LuptonRgbF32)
         } else {
-            PipeKind::RgbFormula
+            ("coal-rgb-bg", PipeKind::RgbFormula)
         };
         Ok(self.finish_expr_dispatch(
-            slot_idx,
-            slot,
-            &slab,
-            &params,
-            None,
-            u_slice,
-            v_slice,
-            if is_sar {
-                "coal-sar-rgb-bg"
-            } else {
-                "coal-rgb-bg"
-            },
-            out,
-            ((dst_w as u32).div_ceil(16), (dst_h as u32).div_ceil(16), 1),
-            pipe_kind,
+            slot_idx, slot, &slab, &params, None, bg_label, out, 1, pipe_kind,
         ))
     }
 
@@ -3257,7 +3138,7 @@ impl WorkerGpu {
                 crate::expr::GPU_MAX_OPS,
             )));
         }
-        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
+        let scale = Self::checked_widened_scale(&plan, mode)?;
         let out = if visual.is_some() {
             PreparedOutput::Rgba8 { dst_w, dst_h }
         } else {
@@ -3267,33 +3148,20 @@ impl WorkerGpu {
                 planes: 3,
             }
         };
-        slot.ensure_caps(
-            &self.device,
-            u_slice.len() / 4,
-            v_slice.len() / 4,
-            out.staging_words(),
-        )?;
+        self.stage(slot, u_slice, v_slice, out.staging_words())?;
 
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
         let mut params = ExprParams {
             num_instrs: packed_lens,
-            ..ExprParams::base(
-                &slab,
-                dst_w,
-                dst_h,
-                mode.as_u32(),
-                coord_mode,
-                scale_x,
-                scale_y,
-            )
+            ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale)
         };
         let (bg_label, pipe_kind) = if let Some((rescale_min, rescale_max, formula)) = visual {
             let (flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
-            params.formula_flags = flags;
-            params.saturation = saturation;
-            params.rgb_min = [rescale_min[0], rescale_min[1], rescale_min[2], 0.0];
-            params.rgb_max = [rescale_max[0], rescale_max[1], rescale_max[2], 0.0];
-            params.rgb_inv_255 = crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max);
+            params = ExprParams {
+                formula_flags: flags,
+                saturation,
+                ..params.rgb_rescale(rescale_min, rescale_max)
+            };
             ("coal-expr-rgb-bg", PipeKind::ExprRgbFormula)
         } else {
             ("coal-expr-rgb-f32-bg", PipeKind::ExprRgbF32)
@@ -3304,11 +3172,9 @@ impl WorkerGpu {
             &slab,
             &params,
             Some(&instrs),
-            u_slice,
-            v_slice,
             bg_label,
             out,
-            ((dst_w as u32).div_ceil(16), (dst_h as u32).div_ceil(16), 1),
+            1,
             pipe_kind,
         ))
     }
@@ -3327,43 +3193,24 @@ impl WorkerGpu {
                 "multiband_f32 job requires non-zero dims and 1..=8 bands".into(),
             ));
         }
-        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
+        let scale = Self::checked_widened_scale(&plan, mode)?;
         let out = PreparedOutput::RawF32 {
             dst_w,
             dst_h,
             planes: slab.num_bands as usize,
         };
-        slot.ensure_caps(
-            &self.device,
-            u_slice.len() / 4,
-            v_slice.len() / 4,
-            out.staging_words(),
-        )?;
+        self.stage(slot, u_slice, v_slice, out.staging_words())?;
 
-        let params = ExprParams::base(
-            &slab,
-            dst_w,
-            dst_h,
-            mode.as_u32(),
-            coord_mode,
-            scale_x,
-            scale_y,
-        );
+        let params = ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale);
         Ok(self.finish_expr_dispatch(
             slot_idx,
             slot,
             &slab,
             &params,
             None,
-            u_slice,
-            v_slice,
             "coal-mb-f32-bg",
             out,
-            (
-                (dst_w as u32).div_ceil(16),
-                (dst_h as u32).div_ceil(16),
-                slab.num_bands,
-            ),
+            slab.num_bands,
             PipeKind::MbResampleF32,
         ))
     }
@@ -3428,12 +3275,7 @@ impl WorkerGpu {
             _ => 1,
         };
         let out = PreparedOutput::pixels(output, dst_w, dst_h, out_channels);
-        slot.ensure_caps(
-            &self.device,
-            u_slice.len() / 4,
-            v_slice.len() / 4,
-            out.staging_words(),
-        )?;
+        self.stage(slot, u_slice, v_slice, out.staging_words())?;
 
         let inv_range_255 = crate::wgpu_util::scale_255(rescale_min[0], rescale_max[0]);
         let speckle_to_db = u32::from(matches!(post, GpuSpecklePost::None) && alg.to_db());
@@ -3458,12 +3300,12 @@ impl WorkerGpu {
         };
         self.queue
             .write_buffer(&slot.speckle_params_buf, 0, bytemuck::bytes_of(&sp_params));
-        self.upload_coords(slot, u_slice, v_slice);
 
+        // Speckle grids always span pixels (even for `IndexedU8`), one z-slice per band for f32.
+        let (wg_w, wg_h) = ((dst_w as u32).div_ceil(16), (dst_h as u32).div_ceil(16));
         if !needs_post_pass {
             if output == CoalescedOutput::Rgba8 {
-                self.queue
-                    .write_buffer(&slot.lut_buf, 0, bytemuck::cast_slice(&lut_u32));
+                self.write_lut(slot, &lut_u32);
             }
             let bind_group = self.bind_group_6(
                 "coal-speckle-bg",
@@ -3477,14 +3319,9 @@ impl WorkerGpu {
                 CoalescedOutput::IndexedU8 => (PipeKind::SpeckleIndexed, 1),
                 CoalescedOutput::RawF32 => (PipeKind::SpeckleF32, slab.num_bands),
             };
+            let wg = [wg_w, wg_h, wg_z];
             return Ok(PreparedDispatch::single(
-                slot_idx,
-                out,
-                (dst_w as u32).div_ceil(16),
-                (dst_h as u32).div_ceil(16),
-                wg_z,
-                pipe_kind,
-                bind_group,
+                slot_idx, out, wg, pipe_kind, bind_group,
             ));
         }
 
@@ -3502,9 +3339,7 @@ impl WorkerGpu {
             scratch_buf,
         );
         let pre_passes = vec![(
-            (dst_w as u32).div_ceil(16),
-            (dst_h as u32).div_ceil(16),
-            slab.num_bands,
+            [wg_w, wg_h, slab.num_bands],
             PipeKind::SpeckleF32,
             sp_pre_bg,
         )];
@@ -3515,8 +3350,7 @@ impl WorkerGpu {
             self.upload_color_formula(&slot.lut_buf, 0, &formula)
         } else {
             if matches!(output, CoalescedOutput::Rgba8) {
-                self.queue
-                    .write_buffer(&slot.lut_buf, 0, bytemuck::cast_slice(&lut_u32));
+                self.write_lut(slot, &lut_u32);
             }
             (0, 1.0)
         };
@@ -3540,14 +3374,15 @@ impl WorkerGpu {
             inv_range_255,
             nodata_merged: indexed_nodata_merged(output, &lut_u32),
             saturation,
-            rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
-            rgb_max: [rescale_max[0], rescale_max[1], rescale_max[2], 0.0],
-            rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
             ..ExprParams::base(
-                &slab, dst_w, dst_h, 3, // Nearest exact 1:1 read from scratch_buf
+                &slab,
+                dst_w,
+                dst_h,
+                3, // Nearest exact 1:1 read from scratch_buf
                 5, // Identity (px, py)
-                1.0, 1.0,
+                (1.0, 1.0),
             )
+            .rgb_rescale(rescale_min, rescale_max)
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&ep));
@@ -3558,34 +3393,23 @@ impl WorkerGpu {
             slot,
             slot.out_buf.get(),
         );
-        let wg_w = (dst_w as u32).div_ceil(16);
-        let (wg_x, pipe_kind) = match (&post, &out) {
-            (GpuSpecklePost::SarRgb, PreparedOutput::RawF32 { .. }) => (wg_w, PipeKind::SarRgbF32),
-            (GpuSpecklePost::SarRgb, PreparedOutput::Rgba8 { .. }) => {
-                (wg_w, PipeKind::SarRgbFormula)
-            }
-            (GpuSpecklePost::None, PreparedOutput::Rgba8 { .. }) => (wg_w, PipeKind::RgbFormula),
-            (GpuSpecklePost::Expr(_), PreparedOutput::Rgba8 { .. }) => (wg_w, PipeKind::ExprRgba8),
-            (GpuSpecklePost::Expr(_), PreparedOutput::IndexedU8 { words_per_row, .. }) => {
-                ((*words_per_row as u32).div_ceil(16), PipeKind::ExprIndexed)
-            }
-            (GpuSpecklePost::Expr(_), PreparedOutput::RawF32 { .. }) => (wg_w, PipeKind::ExprF32),
+        let pipe_kind = match (&post, &out) {
+            (GpuSpecklePost::SarRgb, PreparedOutput::RawF32 { .. }) => PipeKind::SarRgbF32,
+            (GpuSpecklePost::SarRgb, PreparedOutput::Rgba8 { .. }) => PipeKind::SarRgbFormula,
+            (GpuSpecklePost::None, PreparedOutput::Rgba8 { .. }) => PipeKind::RgbFormula,
+            (GpuSpecklePost::Expr(_), PreparedOutput::Rgba8 { .. }) => PipeKind::ExprRgba8,
+            (GpuSpecklePost::Expr(_), PreparedOutput::IndexedU8 { .. }) => PipeKind::ExprIndexed,
+            (GpuSpecklePost::Expr(_), PreparedOutput::RawF32 { .. }) => PipeKind::ExprF32,
             _ => {
                 return Err(GpuError::Unsupported(
                     "unsupported speckle post-op and output format combination".into(),
                 ));
             }
         };
+        let wg = out.wg(1);
         Ok(PreparedDispatch {
-            slot_idx,
-            output: out,
             pre_passes,
-            wg_x,
-            wg_y: (dst_h as u32).div_ceil(16),
-            wg_z: 1,
-            pipe_kind,
-            bind_group,
-            pan_bind_group: None,
+            ..PreparedDispatch::single(slot_idx, out, wg, pipe_kind, bind_group)
         })
     }
 
@@ -3630,13 +3454,8 @@ impl WorkerGpu {
             .gpu_mode()
             .ok_or_else(|| GpuError::Unsupported("unsupported GPU pansharpen method".into()))?;
         let out = PreparedOutput::pixels(output, dst_w, dst_h, 3);
-        slot.ensure_caps(
-            &self.device,
-            ms_u_slice.len() / 4,
-            ms_v_slice.len() / 4,
-            out.staging_words(),
-        )?;
-        slot.ensure_pan_caps(&self.device, pan_u_slice.len() / 4, pan_v_slice.len() / 4)?;
+        self.stage(slot, ms_u_slice, ms_v_slice, out.staging_words())?;
+        slot.ensure_pan_caps(&self.device, pan_u_slice, pan_v_slice)?;
 
         let (flags, saturation) = if output == CoalescedOutput::Rgba8 {
             self.upload_color_formula(&slot.lut_buf, 0, &formula)
@@ -3647,18 +3466,15 @@ impl WorkerGpu {
             num_bands: expected_ms_bands,
             formula_flags: flags,
             saturation,
-            rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
-            rgb_max: [rescale_max[0], rescale_max[1], rescale_max[2], 0.0],
-            rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
             ..ExprParams::base(
                 &ms_slab,
                 dst_w,
                 dst_h,
                 ms_mode.as_u32(),
                 ms_coord_mode,
-                1.0,
-                1.0,
+                (1.0, 1.0),
             )
+            .rgb_rescale(rescale_min, rescale_max)
         };
         let pp = PanParams {
             pan_src_w: pan_slab.width,
@@ -3677,7 +3493,6 @@ impl WorkerGpu {
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&ep));
-        self.upload_coords(slot, ms_u_slice, ms_v_slice);
         self.queue
             .write_buffer(&slot.pan_params_buf, 0, bytemuck::bytes_of(&pp));
         self.queue
@@ -3707,16 +3522,10 @@ impl WorkerGpu {
         } else {
             PipeKind::PansharpenRgba8
         };
+        let wg = out.wg(1);
         Ok(PreparedDispatch {
-            slot_idx,
-            output: out,
-            pre_passes: Vec::new(),
-            wg_x: (dst_w as u32).div_ceil(16),
-            wg_y: (dst_h as u32).div_ceil(16),
-            wg_z: 1,
-            pipe_kind,
-            bind_group,
             pan_bind_group: Some(pan_bind_group),
+            ..PreparedDispatch::single(slot_idx, out, wg, pipe_kind, bind_group)
         })
     }
 
@@ -3838,7 +3647,7 @@ impl WorkerGpu {
                 timestamp_writes: None,
             });
             for job in prepared {
-                if let Some((wx, wy, wz, kind, bg)) = job.pre_passes.get(pass_idx) {
+                if let Some(([wx, wy, wz], kind, bg)) = job.pre_passes.get(pass_idx) {
                     pass.set_pipeline(self.pipeline_for(*kind));
                     pass.set_bind_group(0, bg, &[]);
                     pass.dispatch_workgroups(*wx, *wy, *wz);
@@ -3856,7 +3665,8 @@ impl WorkerGpu {
                 if let Some(ref pbg) = job.pan_bind_group {
                     pass.set_bind_group(1, pbg, &[]);
                 }
-                pass.dispatch_workgroups(job.wg_x, job.wg_y, job.wg_z);
+                let [wx, wy, wz] = job.wg;
+                pass.dispatch_workgroups(wx, wy, wz);
             }
         }
         // Pass 2 (fused VRAM-only): chain jpeg_dct.wgsl directly onto slot.out_buf -> slot.jpeg_out_buf
@@ -4112,7 +3922,11 @@ impl WorkerState {
                 Ok(dispatch) => {
                     let staging_byte_off = (total_staging_words * 4) as u64;
                     total_staging_words += dispatch.output.staging_words();
-                    prepared.push(dispatch.into_job(staging_byte_off, reply));
+                    prepared.push(PreparedJob {
+                        dispatch,
+                        staging_byte_off,
+                        reply,
+                    });
                 }
                 Err(e) => reply(Err(e)),
             }

@@ -355,14 +355,21 @@ impl GpuBackend {
         self.fallbacks[reason.index()].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// `Some(())` when the device is healthy; otherwise records an `Unhealthy` fallback.
+    #[inline]
+    fn healthy(&self) -> Option<()> {
+        let ok = self.ctx.is_healthy();
+        if !ok {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
+        }
+        ok.then_some(())
+    }
+
     /// Single admission gate: health check (recording `Unhealthy`) plus `in_flight` accounting.
     /// Pair with [`Self::decide_at_load`] so policy units cannot drift between call sites.
     #[inline]
     fn admit(&self) -> Option<GpuTicket<'_>> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
+        self.healthy()?;
         let (active, _guard) = self.enter_in_flight();
         Some(GpuTicket { active, _guard })
     }
@@ -763,6 +770,21 @@ fn styled_pixel_output_for_lut(
         return_mask,
         force_rgba || !lut_supports_indexed_u8(rgb),
     )
+}
+
+/// GPU JPEG supports `1..=65535` pixels per side.
+fn jpeg_dims_ok(dst_w: usize, dst_h: usize) -> bool {
+    (1..=65535).contains(&dst_w) && (1..=65535).contains(&dst_h)
+}
+
+/// Huffman-encode fused GPU JPEG DCT coefficients into a JFIF image.
+fn jpeg_from_coeffs(coeffs: &[u8], dst_w: usize, dst_h: usize, quality: u8) -> Bytes {
+    Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
+        coeffs,
+        dst_w as u32,
+        dst_h as u32,
+        quality,
+    ))
 }
 
 fn build_plte_nodata(rgb: &[[u8; 3]; 256]) -> [u8; 768] {
@@ -1268,10 +1290,7 @@ impl GpuBackend {
         warm: Option<Arc<GpuSlab>>,
         src: &BandSource<'_>,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
+        self.healthy()?;
         if let Some((slice, _, _, stride)) = src.single_block_flat() {
             // Cached slab geometry is absolute, independent of the requesting plan.
             let base_col = src.tx0().checked_mul(src.tile_w())?;
@@ -1349,29 +1368,31 @@ impl GpuBackend {
         (active, InFlightGuard(&self.in_flight))
     }
 
+    /// [`Self::decide_at_load`] for a slab-resolution `gate` with `slab_upload_bytes` of band data.
+    fn decide_gate(&self, gate: PolicyGate, slab_upload_bytes: usize) -> bool {
+        self.decide_at_load(
+            gate.active,
+            GateRequest {
+                op: gate.op,
+                dst_pixels: gate.dst_pixels,
+                upload_bytes: slab_upload_bytes + gate.coord_upload_bytes,
+                readback_bytes: gate.readback_bytes,
+                batch_size: gate.active.min(IN_FLIGHT_UNIT),
+            },
+        )
+    }
+
     fn gate_and_resolve_single_band(
         &self,
         cache_key: Option<SlabCacheKey>,
         src: &BandSource<'_>,
         gate: PolicyGate,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
+        self.healthy()?;
         self.require(GpuEligibility::sources(std::slice::from_ref(src), gate.op))?;
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k.raw));
-        let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src) + gate.coord_upload_bytes;
-        if !self.decide_at_load(
-            gate.active,
-            GateRequest {
-                op: gate.op,
-                dst_pixels: gate.dst_pixels,
-                upload_bytes,
-                readback_bytes: gate.readback_bytes,
-                batch_size: gate.active.min(IN_FLIGHT_UNIT),
-            },
-        ) {
+        let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src);
+        if !self.decide_gate(gate, upload_bytes) {
             return None;
         }
         self.resolve_source_slab(cache_key, warm_slab, src)
@@ -1383,10 +1404,7 @@ impl GpuBackend {
         srcs: &[BandSource<'_>],
         gate: PolicyGate,
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
+        self.healthy()?;
         // Hard shader cap (`1..=8` bands) enforced BEFORE `decide_gpu` so even
         // `PolicyOverride::Always` cannot dispatch unsupported band counts.
         if GpuEligibility::bands(srcs.len()).is_err() {
@@ -1402,16 +1420,7 @@ impl GpuBackend {
                 .map(|s| Self::estimate_upload_bytes(&None, s))
                 .sum()
         };
-        if !self.decide_at_load(
-            gate.active,
-            GateRequest {
-                op: gate.op,
-                dst_pixels: gate.dst_pixels,
-                upload_bytes: band_upload_bytes + gate.coord_upload_bytes,
-                readback_bytes: gate.readback_bytes,
-                batch_size: gate.active.min(IN_FLIGHT_UNIT),
-            },
-        ) {
+        if !self.decide_gate(gate, band_upload_bytes) {
             return None;
         }
         self.resolve_multiband_slab(cache_key, warm_slab, srcs)
@@ -1422,10 +1431,7 @@ impl GpuBackend {
         job: impl Into<cogzilla_gpu::CoalescedSubmission>,
         work_class: cogzilla_gpu::WorkClass,
     ) -> Option<Vec<u8>> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
+        self.healthy()?;
         self.map_gpu_result(self.coalescer.submit_with_class(job, work_class))
     }
 
@@ -1618,6 +1624,15 @@ impl GpuBackend {
                     lut_u32,
                     output: cogzilla_gpu::CoalescedOutput::RawF32,
                 } => {
+                    let job = |plan| CoalescedJob::Colormap {
+                        slab: Arc::clone(&slab),
+                        plan,
+                        mode,
+                        rescale_min,
+                        rescale_max,
+                        lut_u32,
+                        output: cogzilla_gpu::CoalescedOutput::RawF32,
+                    };
                     let (dst_w, dst_h) = plan.dst_dims();
                     let total_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
                     if let Some(strip_rows) = bulk_strip_rows(&plan, mode, total_bytes) {
@@ -1625,18 +1640,10 @@ impl GpuBackend {
                         let mut y0 = 0usize;
                         while y0 < dst_h {
                             let y1 = (y0 + strip_rows).min(dst_h);
-                            let strip_plan = plan.slice_rows(y0, y1)?;
+                            let strip_job = job(plan.slice_rows(y0, y1)?);
                             let strip_raw = self
                                 .submit_coalesced_async_with_class(
-                                    CoalescedJob::Colormap {
-                                        slab: Arc::clone(&slab),
-                                        plan: strip_plan,
-                                        mode,
-                                        rescale_min,
-                                        rescale_max,
-                                        lut_u32,
-                                        output: cogzilla_gpu::CoalescedOutput::RawF32,
-                                    },
+                                    strip_job,
                                     cogzilla_gpu::WorkClass::Bulk,
                                 )
                                 .await?;
@@ -1649,18 +1656,7 @@ impl GpuBackend {
                         });
                     }
                     let raw = self
-                        .submit_coalesced_async_with_class(
-                            CoalescedJob::Colormap {
-                                slab,
-                                plan,
-                                mode,
-                                rescale_min,
-                                rescale_max,
-                                lut_u32,
-                                output: cogzilla_gpu::CoalescedOutput::RawF32,
-                            },
-                            gpu_work_class,
-                        )
+                        .submit_coalesced_async_with_class(job(plan), gpu_work_class)
                         .await?;
                     Some(CompletedGpuBboxJob {
                         raw,
@@ -1729,12 +1725,7 @@ impl GpuBackend {
                 dst_w,
                 dst_h,
                 quality,
-            } => Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
-                &completed.raw,
-                dst_w as u32,
-                dst_h as u32,
-                quality,
-            )),
+            } => jpeg_from_coeffs(&completed.raw, dst_w, dst_h, quality),
         }
     }
 
@@ -1753,10 +1744,7 @@ impl GpuBackend {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + '_>> {
         let job = job.into();
         Box::pin(async move {
-            if !self.ctx.is_healthy() {
-                self.record_fallback(GpuFallbackReason::Unhealthy);
-                return None;
-            }
+            self.healthy()?;
             struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
             impl Drop for CancelOnDrop {
                 fn drop(&mut self) {
@@ -1831,10 +1819,7 @@ impl GpuBackend {
         return_mask: bool,
     ) -> Bytes {
         if let OutputFormat::Jpeg { quality } = format
-            && dst_w > 0
-            && dst_h > 0
-            && dst_w <= 65535
-            && dst_h <= 65535
+            && jpeg_dims_ok(dst_w, dst_h)
             && let Some(_ticket) = self.admit()
             && self.decide_deterministic_gpu(GpuOp::Jpeg, dst_w.saturating_mul(dst_h), 1)
             && let Ok(mut enc) = self.jpeg.lock()
@@ -1847,12 +1832,7 @@ impl GpuBackend {
 
     /// Non-recording query used when estimating readback bytes before the primary dispatch gate.
     fn would_use_fused_jpeg(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> bool {
-        if !matches!(format, OutputFormat::Jpeg { .. })
-            || dst_w == 0
-            || dst_h == 0
-            || dst_w > 65535
-            || dst_h > 65535
-        {
+        if !matches!(format, OutputFormat::Jpeg { .. }) || !jpeg_dims_ok(dst_w, dst_h) {
             return false;
         }
         self.policy
@@ -1868,16 +1848,35 @@ impl GpuBackend {
     }
 
     fn fused_jpeg_quality(&self, dst_w: usize, dst_h: usize, format: OutputFormat) -> Option<u8> {
-        if let OutputFormat::Jpeg { quality } = format
-            && dst_w > 0
-            && dst_h > 0
-            && dst_w <= 65535
-            && dst_h <= 65535
-            && self.decide_deterministic_gpu(GpuOp::Jpeg, dst_w.saturating_mul(dst_h), 1)
-        {
-            return Some(quality);
+        match format {
+            OutputFormat::Jpeg { quality }
+                if jpeg_dims_ok(dst_w, dst_h)
+                    && self.decide_deterministic_gpu(
+                        GpuOp::Jpeg,
+                        dst_w.saturating_mul(dst_h),
+                        1,
+                    ) =>
+            {
+                Some(quality)
+            }
+            _ => None,
         }
-        None
+    }
+
+    /// Raw RGBA bytes as-is for `RawRgba`, otherwise encoded to `format`.
+    fn finish_rgba(
+        &self,
+        raw: Vec<u8>,
+        dst_w: usize,
+        dst_h: usize,
+        format: OutputFormat,
+        return_mask: bool,
+    ) -> Bytes {
+        if format == OutputFormat::RawRgba {
+            Bytes::from(raw)
+        } else {
+            self.encode_rgba_output(dst_w, dst_h, &raw, format, return_mask)
+        }
     }
 
     fn submit_rgba(
@@ -1891,19 +1890,10 @@ impl GpuBackend {
         if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
             let coeffs =
                 self.submit_coalesced_sync(job.with_jpeg(quality), cogzilla_gpu::WorkClass::Auto)?;
-            return Some(Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
-                &coeffs,
-                dst_w as u32,
-                dst_h as u32,
-                quality,
-            )));
+            return Some(jpeg_from_coeffs(&coeffs, dst_w, dst_h, quality));
         }
         let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
-        Some(if format == OutputFormat::RawRgba {
-            Bytes::from(raw)
-        } else {
-            self.encode_rgba_output(dst_w, dst_h, &raw, format, return_mask)
-        })
+        Some(self.finish_rgba(raw, dst_w, dst_h, format, return_mask))
     }
 
     async fn submit_rgba_async(
@@ -1916,19 +1906,10 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
             let coeffs = self.submit_coalesced_async(job.with_jpeg(quality)).await?;
-            return Some(Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
-                &coeffs,
-                dst_w as u32,
-                dst_h as u32,
-                quality,
-            )));
+            return Some(jpeg_from_coeffs(&coeffs, dst_w, dst_h, quality));
         }
         let raw = self.submit_coalesced_async(job).await?;
-        Some(if format == OutputFormat::RawRgba {
-            Bytes::from(raw)
-        } else {
-            self.encode_rgba_output(dst_w, dst_h, &raw, format, return_mask)
-        })
+        Some(self.finish_rgba(raw, dst_w, dst_h, format, return_mask))
     }
 
     fn submit_styled(
@@ -1985,11 +1966,7 @@ impl GpuBackend {
                 encode_indexed_u8_png(&raw, dst_w as u32, dst_h as u32, out.rgb_lut)
             }
             GpuPixelOutput::Rgba8 => {
-                if out.style.format == OutputFormat::RawRgba {
-                    Bytes::from(raw)
-                } else {
-                    self.encode_rgba_output(dst_w, dst_h, &raw, out.style.format, out.return_mask)
-                }
+                self.finish_rgba(raw, dst_w, dst_h, out.style.format, out.return_mask)
             }
         }
     }
@@ -2044,10 +2021,7 @@ impl GpuBackend {
         warm_slab: Option<Arc<cogzilla_gpu::GpuMultiBandSlab>>,
         srcs: &[BandSource<'_>],
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
+        self.healthy()?;
         if let Some(slab) = warm_slab {
             let (bc, br, _, _) = stitch_band_source_geom(&srcs[0])?;
             return Some((slab, bc, br));
