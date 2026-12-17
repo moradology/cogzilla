@@ -762,3 +762,235 @@ async fn zarr_unscale_without_cf_transform_preserves_uint32_nodata() {
     let (offset, len) = ifd.tile_byte_range(0, 0, 0).unwrap();
     assert_eq!(&tif[offset as usize..offset as usize + len as usize], raw);
 }
+
+#[tokio::test]
+async fn zarr_wide_u32_and_i32_cast_preserves_exact_values_without_f32_rounding_3392() {
+    // Regression for #3392: casting -2 and -257 to uint32 (and 2^24+1 to int32) must not
+    // round through intermediate f32 (which turned -2 -> 4_294_967_295 and -257 -> 4_294_967_040).
+    let samples: [f64; 4] = [-1.0, -2.0, -257.0, 16_777_217.0];
+    let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let store = build_2x2_v3_store("float64", "\"NaN\"", raw);
+
+    let hier = ZarrHierarchy::open(&store).await.unwrap();
+    let group = hier.group(None).unwrap();
+    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
+    let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
+    let dst_crs = CrsModel::from_epsg(4326).unwrap();
+    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
+    let caches = ZarrCaches::new();
+    let selection = ZarrBandSelection::Single(vec![]);
+    let caps = ZarrCaps::from_env();
+    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
+    let ctx = ZarrExecCtx::new(
+        ZarrVarCtx::new(&store, &caches, &sel_var),
+        None,
+        None,
+        "mem://wide-cast",
+        &test_rev,
+    );
+
+    for return_mask in [false, true] {
+        let opts = ZarrRenderOpts {
+            resample: ResampleMode::Nearest,
+            return_mask,
+            ..ZarrRenderOpts::default()
+        };
+        let u32_spec = ZarrRenderSpec {
+            alg: Some(ZarrAlg::Cast {
+                target: SampleType::Uint32,
+            }),
+            ..ZarrRenderSpec::default()
+        };
+        let make_target = |fmt| ZarrCoordsTarget {
+            geo: &geo,
+            selection: &selection,
+            dst_crs: &dst_crs,
+            dst_bounds,
+            dst_epsg: 4326,
+            out_w: 2,
+            out_h: 2,
+            poly_mask: None,
+            opts: &opts,
+            spec: &u32_spec,
+            fmt,
+        };
+
+        let (npy, _) = render_zarr_coords_with_ctx(ctx, &make_target(OutputFormat::Npy), &caps)
+            .await
+            .unwrap();
+        let (hdr, body) = parse_npy_header_and_body(&npy);
+        assert!(hdr.contains("'<u4'"), "expected '<u4', got {hdr}");
+        let words: Vec<u32> = body
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            &words[..4],
+            &[4_294_967_295, 4_294_967_294, 4_294_967_039, 16_777_217],
+            "return_mask={return_mask}"
+        );
+
+        let (tif, _) = render_zarr_coords_with_ctx(ctx, &make_target(OutputFormat::RawF32), &caps)
+            .await
+            .unwrap();
+        let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
+        assert_eq!(cog.ifds[0].sample_type, SampleType::Uint32);
+        let (off, len) = cog.ifds[0].tile_byte_range(0, 0, 0).unwrap();
+        let tif_words: Vec<u32> = tif[off as usize..off as usize + len as usize]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            tif_words,
+            vec![4_294_967_295, 4_294_967_294, 4_294_967_039, 16_777_217]
+        );
+
+        // Also verify direct f32 plane encoding via encode_zarr_plane_with_halo_typed.
+        let f32_npy = encode_zarr_plane_with_halo_typed(
+            &[-1.0_f32, -2.0, -257.0, f32::NAN],
+            2,
+            2,
+            0,
+            dst_bounds,
+            4326,
+            &opts,
+            &u32_spec,
+            OutputFormat::Npy,
+            SampleType::Float32,
+            false,
+        )
+        .unwrap();
+        let (f32_hdr, f32_body) = parse_npy_header_and_body(&f32_npy);
+        assert!(f32_hdr.contains("'<u4'"), "expected '<u4', got {f32_hdr}");
+        let f32_words: Vec<u32> = f32_body
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(&f32_words[..3], &[4_294_967_295, 4_294_967_294, 4_294_967_039]);
+        if return_mask {
+            assert_eq!(&f32_words[4..8], &[u32::MAX, u32::MAX, u32::MAX, 0]);
+        }
+
+        // Int32 preserves exact 2^24+1 without rounding.
+        let i32_spec = ZarrRenderSpec {
+            alg: Some(ZarrAlg::Cast {
+                target: SampleType::Int32,
+            }),
+            ..ZarrRenderSpec::default()
+        };
+        let i32_target = ZarrCoordsTarget {
+            spec: &i32_spec,
+            ..make_target(OutputFormat::Npy)
+        };
+        let (i32_npy, _) = render_zarr_coords_with_ctx(ctx, &i32_target, &caps)
+            .await
+            .unwrap();
+        let (i32_hdr, i32_body) = parse_npy_header_and_body(&i32_npy);
+        assert!(i32_hdr.contains("'<i4'"), "expected '<i4', got {i32_hdr}");
+        let i32_words: Vec<i32> = i32_body
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(&i32_words[..4], &[-1, -2, -257, 16_777_217]);
+    }
+}
+
+#[tokio::test]
+async fn zarr_derived_wide_expr_clears_source_nodata_tag_so_valid_zero_survives_3393() {
+    // Regression for #3393: Float64 [7, 0, 9, 0] with source nodata 0 and expression `b1 - 7`
+    // produces valid derived 0 at pixel 0 and missing NaN at pixel 1. The unmasked GeoTIFF
+    // must NOT inherit source nodata 0 (which would invalidate pixel 0).
+    let samples: [f64; 4] = [7.0, 0.0, 9.0, 0.0];
+    let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let store = build_2x2_v3_store("float64", "0", raw);
+
+    let hier = ZarrHierarchy::open(&store).await.unwrap();
+    let group = hier.group(None).unwrap();
+    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
+    let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
+    let dst_crs = CrsModel::from_epsg(4326).unwrap();
+    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
+    let caches = ZarrCaches::new();
+    let selection = ZarrBandSelection::Single(vec![]);
+    let caps = ZarrCaps::from_env();
+    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
+    let ctx = ZarrExecCtx::new(
+        ZarrVarCtx::new(&store, &caches, &sel_var),
+        None,
+        None,
+        "mem://derived-nodata",
+        &test_rev,
+    );
+
+    let expr_spec = ZarrRenderSpec {
+        expr: Some(crate::shims::ExprProgram::compile("b1 - 7").unwrap()),
+        ..ZarrRenderSpec::default()
+    };
+    for return_mask in [false, true] {
+        let opts = ZarrRenderOpts {
+            resample: ResampleMode::Nearest,
+            return_mask,
+            ..ZarrRenderOpts::default()
+        };
+        let target = ZarrCoordsTarget {
+            geo: &geo,
+            selection: &selection,
+            dst_crs: &dst_crs,
+            dst_bounds,
+            dst_epsg: 4326,
+            out_w: 2,
+            out_h: 2,
+            poly_mask: None,
+            opts: &opts,
+            spec: &expr_spec,
+            fmt: OutputFormat::RawF32,
+        };
+        let (tif, _) = render_zarr_coords_with_ctx(ctx, &target, &caps)
+            .await
+            .unwrap();
+        let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
+        assert_eq!(cog.ifds[0].sample_type, SampleType::Float64);
+        assert!(
+            cog.nodata.is_none() && cog.nodata_f64.is_none(),
+            "derived expression must not inherit source nodata 0 (return_mask={return_mask})"
+        );
+        let (off, len) = cog.ifds[0].tile_byte_range(0, 0, 0).unwrap();
+        let vals: Vec<f64> = tif[off as usize..off as usize + len as usize]
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals[0], 0.0);
+        assert!(vals[1].is_nan());
+        assert_eq!(vals[2], 2.0);
+        assert!(vals[3].is_nan());
+    }
+
+    // Control: direct non-derived read still preserves source nodata 0 on unmasked GeoTIFF.
+    let direct_opts = ZarrRenderOpts {
+        resample: ResampleMode::Nearest,
+        return_mask: false,
+        ..ZarrRenderOpts::default()
+    };
+    let direct_spec = ZarrRenderSpec::default();
+    let (direct_tif, _) = render_zarr_coords_with_ctx(
+        ctx,
+        &ZarrCoordsTarget {
+            geo: &geo,
+            selection: &selection,
+            dst_crs: &dst_crs,
+            dst_bounds,
+            dst_epsg: 4326,
+            out_w: 2,
+            out_h: 2,
+            poly_mask: None,
+            opts: &direct_opts,
+            spec: &direct_spec,
+            fmt: OutputFormat::RawF32,
+        },
+        &caps,
+    )
+    .await
+    .unwrap();
+    let direct_cog = cogzilla_tiff::parse_cog(&direct_tif).unwrap();
+    assert_eq!(direct_cog.nodata_f64, Some(0.0));
+}

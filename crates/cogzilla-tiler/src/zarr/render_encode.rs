@@ -113,10 +113,17 @@ pub fn zarr_wide_f64_dtype(
 ) -> Option<SampleType> {
     let has_cf_unscale =
         opts.unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some();
-    if (!meta.dtype.needs_f64() && (!has_cf_unscale || spec.expr.is_some()))
+    let cast_target = match spec.alg {
+        Some(ZarrAlg::Cast { target }) => Some(target),
+        Some(_) => return None,
+        None => None,
+    };
+    let needs_wide = meta.dtype.needs_f64()
+        || (has_cf_unscale && spec.expr.is_none())
+        || cast_target.is_some_and(SampleType::needs_f64);
+    if !needs_wide
         || selection.is_temporal()
         || spec.expr.as_ref().is_some_and(|p| p.pointwise().is_none())
-        || spec.alg.is_some()
         || opts.rescale.is_some()
         || opts.colormap_explicit
         || spec.custom_cmap.is_some()
@@ -124,7 +131,9 @@ pub fn zarr_wide_f64_dtype(
     {
         return None;
     }
-    if has_cf_unscale || spec.expr.is_some() || opts.complex_mode.is_some() {
+    if let Some(target) = cast_target {
+        Some(target)
+    } else if has_cf_unscale || spec.expr.is_some() || opts.complex_mode.is_some() {
         Some(SampleType::Float64)
     } else {
         Some(meta.dtype)
@@ -780,6 +789,45 @@ pub fn encode_zarr_plane_with_halo_typed(
     spec.validate_expr()?;
     let w = out_w as usize;
     let h = out_h as usize;
+    let is_styled = opts.rescale.is_some()
+        || opts.colormap_explicit
+        || spec.custom_cmap.is_some()
+        || spec.color_formula.is_some();
+    // Preserve exact wide integer cast values (e.g., u32/i32) without rounding through f32 (#3392).
+    if halo == 0
+        && !is_styled
+        && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
+        && let Some(ZarrAlg::Cast { target }) = spec.alg
+        && target.needs_f64()
+    {
+        let mut base = Cow::Borrowed(plane);
+        if let Some(prog) = &spec.expr {
+            super::ops::eval_single_band_expr(base.to_mut(), prog);
+        }
+        let vals: Vec<f64> = base
+            .iter()
+            .map(|&v| {
+                if v.is_finite() {
+                    crate::array_type::astype_exact_f64(target, f64::from(v))
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect();
+        return Ok(encode_zarr_f64_plane(&ZarrF64EncodeParams {
+            vals: &vals,
+            out_w,
+            out_h,
+            dst_bounds,
+            dst_epsg,
+            out_dtype: target,
+            nodata: None,
+            return_mask: opts.return_mask,
+            tiff_options: opts.tiff_options,
+            fmt,
+        }));
+    }
+
     let (final_plane, default_rescale, default_cmap) = match eval_zarr_plane_with_halo(
         plane, out_w, out_h, halo, dst_bounds, dst_epsg, opts, spec,
     ) {
@@ -796,10 +844,6 @@ pub fn encode_zarr_plane_with_halo_typed(
     };
     let final_plane: &[f32] = &final_plane;
 
-    let is_styled = opts.rescale.is_some()
-        || opts.colormap_explicit
-        || spec.custom_cmap.is_some()
-        || spec.color_formula.is_some();
     if let Some(jxl_kind) = zarr_scientific_jxl_kind(src_dtype, opts, spec, fmt, is_temporal)? {
         return encode_zarr_scientific_jxl(final_plane, out_w, out_h, opts, jxl_kind);
     }
