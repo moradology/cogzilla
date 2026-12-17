@@ -140,9 +140,6 @@
     "ExecutionReceipt::from_render_path": [],
     "coalescer.submit": [],
     "may_be_f32_array": [],
-    "try_wrap_geotiff_fmt_with_nodata": [
-      "crates/cogzilla-api/src/http/mosaic_bitemporal/mod.rs::encode_temporal_selected_output",
-      "crates/cogzilla-tiler/src/pgstac_ops/tile_ops.rs::render_web_mercator_mosaic_tile"
-    ]
+    "try_wrap_geotiff_fmt_with_nodata": []
   }
 }

@@ -16,7 +16,6 @@ use crate::mosaic::fold::{add_f32_le_bytes_to_fold, add_f64_le_bytes_to_fold, rg
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
 use crate::output::select::{
     JxlStyling, ScientificJxlKind, has_source_palette, is_unstyled, parse_ext_format_with_quality,
-    try_wrap_geotiff_fmt_with_nodata,
 };
 use crate::plan::RenderStyle;
 use crate::plan::dims::{has_embedded_palette, reads_whole_numbers};
@@ -504,20 +503,21 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                         ScientificJxlKind::Float32
                     },
                 );
-                let made = try_wrap_geotiff_fmt_with_nodata(
+                return crate::output::finalize::try_finalize_image_output_with_nodata(
                     made,
                     content_type,
                     treq.format,
                     jxl_kind,
+                    false,
                     dim as u32,
                     dim as u32,
                     lies,
                     3857,
+                    p.jpeg_quality,
                     p.return_mask,
                     None,
                     p.geotiff_opts,
-                )?;
-                return Ok((made, content_type));
+                );
             }
             treq.format = OutputFormat::RawRgba;
             tiler.render_mosaic_scenes_serial(p.scenes, &treq, p.reproject).await?.to_vec()

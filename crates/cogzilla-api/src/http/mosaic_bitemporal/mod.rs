@@ -31,7 +31,7 @@ use cogzilla_tiler::TilerError;
 use super::Resp;
 use crate::http::array_resolve::try_finalize_image_output;
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::format::{ScientificJxlKind, try_wrap_geotiff_fmt_with_nodata};
+use crate::http::format::ScientificJxlKind;
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_render::MAX_MEDIAN_BUFFER_BYTES;
 use crate::http::ogc::{TileRequestParams, build_tile_request};
@@ -192,22 +192,44 @@ pub(in crate::http) fn encode_temporal_selected_output(
         } else {
             ScientificJxlKind::Float32
         });
-        return Ok((
-            try_wrap_geotiff_fmt_with_nodata(
-                data,
-                ct,
-                fmt,
-                jxl_kind,
-                out_w,
-                out_h,
-                bbox,
-                epsg,
-                pq.return_mask,
-                None,
-                pq.geotiff_write_options(),
-            )?,
-            ct,
-        ));
+        let input = match fmt {
+            OutputFormat::Npy => cogzilla_tiler::output::finalize::StagedInput::Npy {
+                bytes: data,
+                width: out_w,
+                height: out_h,
+            },
+            _ => cogzilla_tiler::output::finalize::StagedInput::RawF32 {
+                bytes: data,
+                width: out_w,
+                height: out_h,
+            },
+        };
+        let dst = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE {
+            cogzilla_tiler::output::finalize::FinalDestination::GeoTiff {
+                grid: cogzilla_tiler::output::finalize::FinalGrid {
+                    width: out_w,
+                    height: out_h,
+                    bbox,
+                    epsg,
+                    return_mask: pq.return_mask,
+                    tiff_options: pq.geotiff_write_options(),
+                },
+                nodata: None,
+            }
+        } else if ct == "image/png" {
+            cogzilla_tiler::output::finalize::FinalDestination::Png16 {
+                return_mask: pq.return_mask,
+            }
+        } else if let Some(kind) = jxl_kind {
+            cogzilla_tiler::output::finalize::FinalDestination::ScientificJxl {
+                kind,
+                return_mask: pq.return_mask,
+                nodata: None,
+            }
+        } else {
+            cogzilla_tiler::output::finalize::FinalDestination::Passthrough(ct)
+        };
+        return cogzilla_tiler::output::finalize::finalize_staged(input, dst);
     }
     if !(selected.bands == 1 || selected.bands == 3) {
         return Err(TilerError::BadRequest(format!(
