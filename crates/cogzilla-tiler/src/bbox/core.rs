@@ -429,11 +429,35 @@ pub(crate) fn render_style_output_bands(style: &RenderStyle) -> usize {
 
 /// Estimate peak transient working bytes with an explicit mask element width in bytes
 /// (`0` = no mask, `1` = 8-bit visual mask, `4` = `.npy` f32 mask plane, `8` = `.npy` f64 mask plane).
+#[cfg(test)]
 pub(crate) fn estimate_bbox_working_bytes_with_mask_width(
     width: u32,
     height: u32,
     style: &RenderStyle,
     use_exact_f64: bool,
+    widen_to_f64: bool,
+    mask_elem_bytes: usize,
+) -> Option<u64> {
+    estimate_bbox_working_bytes_with_coords(
+        width,
+        height,
+        style,
+        use_exact_f64,
+        use_exact_f64,
+        widen_to_f64,
+        mask_elem_bytes,
+    )
+}
+
+/// Representation-aware working-memory estimate (#3398): charges `16 * (W + H)` for separable
+/// `ExactCoords::Axes` (64 KiB at 4096²) and `16 * W * H` (256 MiB at 4096²) only when dense
+/// per-pixel coordinates are required (rotated/reprojected/masked grids).
+pub(crate) fn estimate_bbox_working_bytes_with_coords(
+    width: u32,
+    height: u32,
+    style: &RenderStyle,
+    use_exact_f64: bool,
+    dense_exact_coords: bool,
     widen_to_f64: bool,
     mask_elem_bytes: usize,
 ) -> Option<u64> {
@@ -449,9 +473,12 @@ pub(crate) fn estimate_bbox_working_bytes_with_mask_width(
     } else {
         0
     };
-    // Exact f64 path allocates two f64 coordinate maps (`2 * 8 * est_px`) alongside the sample plane.
     let coord_map_bytes = if use_exact_f64 {
-        (est_px as u64).checked_mul(16)?
+        if dense_exact_coords {
+            (est_px as u64).checked_mul(16)?
+        } else {
+            ((est_w + est_h) as u64).checked_mul(16)?
+        }
     } else {
         0
     };
@@ -578,11 +605,21 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                 _ => 1,
             }
         };
-        let est_working_bytes = estimate_bbox_working_bytes_with_mask_width(
+        let dense_exact_coords = use_exact_f64
+            && (dst_affine.is_some()
+                || poly_mask.is_some()
+                || cogs.iter().any(|c| c.index.rpc.is_some())
+                || (!native_preview
+                    && cogs
+                        .first()
+                        .and_then(|c| c.index.epsg())
+                        .is_none_or(|epsg| dst_crs.epsg() != Some(u32::from(epsg)))));
+        let est_working_bytes = estimate_bbox_working_bytes_with_coords(
             width,
             height,
             bands,
             use_exact_f64,
+            dense_exact_coords,
             widen_to_f64,
             mask_elem_bytes,
         )

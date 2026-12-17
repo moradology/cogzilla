@@ -427,6 +427,13 @@ fn estimate_bbox_working_bytes_clamps_dims_and_accounts_for_mask_and_exact_f64()
         estimate_bbox_working_bytes(9999, 8192, &style, false, false, true),
         estimate_bbox_working_bytes(4096, 4096, &style, false, false, true)
     );
+    // Representation-aware ExactCoords accounting (#3398): separable axes reserve 16*(W+H)
+    // (128 KiB at 4096^2) vs dense 16*W*H (256 MiB at 4096^2).
+    let axes = estimate_bbox_working_bytes_with_coords(4096, 4096, &style, true, false, false, 0)
+        .unwrap();
+    let dense = estimate_bbox_working_bytes_with_coords(4096, 4096, &style, true, true, false, 0)
+        .unwrap();
+    assert_eq!(dense - axes, 4096 * 4096 * 16 - (4096 + 4096) * 16);
 }
 
 #[test]

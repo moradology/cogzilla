@@ -345,9 +345,19 @@ pub(crate) async fn render_pansharpen_strips_with_receipt<S: CogBlockStore>(
     let ramps = cogzilla_raster::RescaleSpec::rgb(rescale_min, rescale_max);
 
     let npix = w * h;
-    // Admit both backends once for the full output plus one strip. The GPU resolves
-    // grids directly and CPU strip renders use the same lease via the preleased path.
-    let out_bytes = cogzilla_rt::checked_working_bytes(&[npix, if is_float { 12 } else { 4 }])
+    // Admit both backends once for the full output plus one strip. Float outputs peak at
+    // 2× full RGB planes during encode (`out_planes` -> flattened/NPY buffer, plus optional
+    // NPY mask plane; #3397).
+    let out_bytes_per_px: usize = if is_float {
+        if matches!(format, OutputFormat::Npy | OutputFormat::NpyF64) && return_mask {
+            28
+        } else {
+            24
+        }
+    } else {
+        4
+    };
+    let out_bytes = cogzilla_rt::checked_working_bytes(&[npix, out_bytes_per_px])
         .ok_or_else(|| {
             TilerError::Work(
                 ctx.working_mem
@@ -529,6 +539,9 @@ pub(crate) async fn render_pansharpen_strips_with_receipt<S: CogBlockStore>(
                 out.put_slice(&v.to_le_bytes());
             }
         }
+        // Release the 3× f32 planes (192 MiB at 4096²) BEFORE allocating the final NPY/masked
+        // buffer so all three full-frame buffers never coexist simultaneously (#3397).
+        drop(out_planes);
         return Ok((
             wrap_raw_or_npy(out.freeze(), 3, w, h, format, return_mask)?,
             receipt,
