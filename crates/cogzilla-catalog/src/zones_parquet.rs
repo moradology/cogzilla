@@ -735,7 +735,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
                                   rg: &mut Option<DecodedRowGroup>|
                  -> Result<Option<Vec<Option<f64>>>, IoError> {
                     match rg.as_mut().and_then(|g| g.take(li)) {
-                        Some(dc) => dc.into_flat_f64().map(Some).map_err(|e| {
+                        Some(dc) => dc.read::<Vec<Option<f64>>>().map(Some).map_err(|e| {
                             IoError::InvalidZone(format!("GeoParquet bbox decode error: {e}"))
                         }),
                         None => Ok(None),
@@ -932,28 +932,28 @@ fn decode_prop_values(
 
     match leaf.physical_type() {
         PhysicalType::Boolean => {
-            let vals = dc.into_flat_bool().map_err(map_err)?;
+            let vals = dc.read::<Vec<Option<bool>>>().map_err(map_err)?;
             Ok(vals
                 .into_iter()
                 .map(|o| o.map_or(ZoneValue::Null, ZoneValue::Bool))
                 .collect())
         }
         PhysicalType::Int32 | PhysicalType::Int64 if leaf.is_unsigned_int() => {
-            let vals = dc.into_flat_u64().map_err(map_err)?;
+            let vals = dc.read::<Vec<Option<u64>>>().map_err(map_err)?;
             Ok(vals
                 .into_iter()
                 .map(|o| o.map_or(ZoneValue::Null, ZoneValue::UInt))
                 .collect())
         }
         PhysicalType::Int32 | PhysicalType::Int64 => {
-            let vals = dc.into_flat_i64().map_err(map_err)?;
+            let vals = dc.read::<Vec<Option<i64>>>().map_err(map_err)?;
             Ok(vals
                 .into_iter()
                 .map(|o| o.map_or(ZoneValue::Null, ZoneValue::Int))
                 .collect())
         }
         PhysicalType::Float | PhysicalType::Double => {
-            let vals = dc.into_flat_f64().map_err(map_err)?;
+            let vals = dc.read::<Vec<Option<f64>>>().map_err(map_err)?;
             Ok(vals
                 .into_iter()
                 .map(|o| o.map_or(ZoneValue::Null, ZoneValue::Float))

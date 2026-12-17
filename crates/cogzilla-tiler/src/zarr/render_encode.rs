@@ -507,7 +507,7 @@ fn eval_zarr_plane_with_halo<'a>(
             } else {
                 cogzilla_kernel::parse_catalog_name("terrain").unwrap_or(ColormapName::Viridis)
             };
-            let lut_rgb = cmap.lut().rgb();
+            let lut_rgb = cmap.lut().rgb_table();
             let (dx_m, dy_m) = if alg.uses_horizon_lighting() {
                 let g = crate::algorithms::ResolvedDemGrid::from_bbox_epsg(
                     alg,
@@ -707,7 +707,7 @@ fn encode_zarr_scientific_jxl(
     opts: &ZarrRenderOpts,
     jxl_kind: ScientificJxlKind,
 ) -> Result<Bytes, cogzilla_zarr::ZarrError> {
-    use cogzilla_codec::jxl_encode::{JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes};
+    use cogzilla_codec::jxl_encode::{AlphaMode, JxlPlanes, JxlQuality, encode_jxl_planes};
 
     let encoded = if jxl_kind == ScientificJxlKind::Uint16 {
         use crate::output::scientific_jxl::{IntegerDepth, encode_integer_planes};
@@ -724,8 +724,8 @@ fn encode_zarr_scientific_jxl(
             JxlPlanes::F32(&[final_plane]),
             out_w,
             out_h,
-            JxlBitDepth::Float32,
-            JxlEncodeOptions::lossless(),
+            AlphaMode::None,
+            JxlQuality::Lossless,
         )
     };
     encoded

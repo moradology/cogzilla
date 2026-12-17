@@ -96,7 +96,7 @@ pub(super) fn decode_datetime_intervals_column(
             })
             .collect(),
         TypedValues::Int64(_) | TypedValues::Int32(_) => {
-            let ints = dc.into_flat_i64()?;
+            let ints = dc.read::<Vec<Option<i64>>>()?;
             let unit_opt = leaf.timestamp_unit();
             let is_date = leaf.is_date();
             Ok(ints

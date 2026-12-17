@@ -246,7 +246,7 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
-        let (lon, lat) = geo.crs.model.to_lonlat_deg(sx, sy);
+        let (lon, lat) = geo.crs.model.to_lonlat_deg_raw(sx, sy);
         if !lon.is_finite() || !lat.is_finite() {
             return None;
         }
@@ -258,7 +258,7 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
         } else {
             lat
         };
-        let (dx, dy) = dst_crs.from_lonlat_deg(lon, clat);
+        let (dx, dy) = dst_crs.from_lonlat_deg_raw(lon, clat);
         (dx.is_finite() && dy.is_finite()).then_some((dx, dy))
     };
 
@@ -292,8 +292,8 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
         wgs[3]
     };
     let span_res = if matches!(dst_crs, CrsModel::WEB_MERCATOR) {
-        let (ax, ay) = CrsModel::WEB_MERCATOR.from_lonlat_deg(wgs[0], min_lat);
-        let (bx, by) = CrsModel::WEB_MERCATOR.from_lonlat_deg(wgs[2], max_lat);
+        let (ax, ay) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(wgs[0], min_lat);
+        let (bx, by) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(wgs[2], max_lat);
         let diag = (bx - ax).hypot(by - ay);
         if diag.is_finite() && diag > 0.0 {
             Some(diag / wf.hypot(hf))
@@ -301,8 +301,8 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
             None
         }
     } else {
-        let (ax, ay) = dst_crs.from_lonlat_deg(wgs[0], min_lat);
-        let (bx, by) = dst_crs.from_lonlat_deg(wgs[2], max_lat);
+        let (ax, ay) = dst_crs.from_lonlat_deg_raw(wgs[0], min_lat);
+        let (bx, by) = dst_crs.from_lonlat_deg_raw(wgs[2], max_lat);
         let diag = (bx - ax).hypot(by - ay);
         if diag.is_finite() && diag > 0.0 {
             Some(diag / wf.hypot(hf))
@@ -367,7 +367,7 @@ pub fn zarr_geo_covers_bbox(geo: &ZarrGeo, dst_crs: &CrsModel, dst_bounds: [f64;
         let fy = min_y + (max_y - min_y) * (py as f64 / samples as f64);
         for px in 0..=samples {
             let fx = min_x + (max_x - min_x) * (px as f64 / samples as f64);
-            let (lon, lat) = dst_crs.to_lonlat_deg(fx, fy);
+            let (lon, lat) = dst_crs.to_lonlat_deg_raw(fx, fy);
             if !lon.is_finite() || !lat.is_finite() {
                 continue;
             }
@@ -463,11 +463,11 @@ pub fn multiscale_downsample_factor(
     let cx = 0.5 * (tile_bounds[0] + tile_bounds[2]);
     let cy = 0.5 * (tile_bounds[1] + tile_bounds[3]);
     let project = |dx: f64, dy: f64| -> Option<(f64, f64)> {
-        let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+        let (lon, lat) = dst_crs.to_lonlat_deg_raw(dx, dy);
         if !lon.is_finite() || !lat.is_finite() {
             return None;
         }
-        let (sx, sy) = base_crs.from_lonlat_deg(lon, lat);
+        let (sx, sy) = base_crs.from_lonlat_deg_raw(lon, lat);
         (sx.is_finite() && sy.is_finite()).then_some((sx, sy))
     };
     if let (Some((x0, y0)), Some((x1, y1)), Some((x2, y2))) = (

@@ -108,7 +108,7 @@ impl Default for ZoneStreamOptions {
 /// Parse an EPSG / OGC CRS string (`EPSG:3857`, `OGC:CRS84`, `http://www.opengis.net/def/crs/EPSG/0/4326`, etc.).
 pub fn parse_crs_identifier(raw: &str) -> Result<CrsModel, TilerError> {
     let s = raw.trim();
-    if let Ok((model, _)) = CrsModel::from_user_str(s) {
+    if let Ok(model) = CrsModel::from_user_str(s) {
         return Ok(model);
     }
     if let Ok(code) = s.parse::<u16>() {
@@ -303,7 +303,7 @@ fn resolve_geoparquet_crs(
             return Ok((!model.is_wgs84_degrees()).then_some(model));
         }
         if s.contains('[') || s.contains('(') {
-            let (model, _) = CrsModel::from_wkt(s).map_err(|e| {
+            let model = CrsModel::from_wkt(s).map_err(|e| {
                 TilerError::BadRequest(format!(
                     "invalid GeoParquet WKT CRS: {e} (specify coord_crs)"
                 ))
@@ -373,7 +373,7 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
         return Ok((!model.is_wgs84_degrees()).then_some(model));
     }
     if let Some(wkt) = trimmed_wkt {
-        let (model, _) = CrsModel::from_wkt(wkt).map_err(|e| {
+        let model = CrsModel::from_wkt(wkt).map_err(|e| {
             TilerError::BadRequest(format!("FlatGeobuf WKT CRS error: {e}; specify coord_crs"))
         })?;
         return Ok((!model.is_wgs84_degrees()).then_some(model));

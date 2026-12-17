@@ -250,7 +250,7 @@ pub(in crate::http) fn item_drawn_placed(
 }
 
 pub(in crate::http) fn check_item_band_math_names(expression: &str) -> Result<(), TilerError> {
-    Program::parse(expression, MAX_BANDS_PER_ITEM)
+    Program::compile(expression, MAX_BANDS_PER_ITEM)
         .map(|_| ())
         .map_err(|e| TilerError::BadRequest(e.to_string()))
 }

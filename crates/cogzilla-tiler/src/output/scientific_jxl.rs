@@ -1,9 +1,7 @@
 //! Integer scientific JXL data and straight alpha from band-major f32 planes.
 
 use cogzilla_codec::CodecError;
-use cogzilla_codec::jxl_encode::{
-    AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
-};
+use cogzilla_codec::jxl_encode::{AlphaMode, JxlPlanes, JxlQuality, encode_jxl_planes};
 
 pub(crate) enum IntegerDepth {
     U8,
@@ -32,16 +30,23 @@ pub(crate) fn encode_integer_planes(
     let nodata = nodata.filter(|v| v.is_finite()).unwrap_or_default();
     match depth {
         IntegerDepth::U8 => {
-            let (planes, opts) = convert(bands, alpha, return_mask, nodata, u8::MAX.into(), |v| {
-                v as u8
-            });
+            let (planes, alpha_mode) =
+                convert(bands, alpha, return_mask, nodata, u8::MAX.into(), |v| {
+                    v as u8
+                });
             let refs: Vec<_> = planes.iter().map(Vec::as_slice).collect();
-            encode_jxl_planes(JxlPlanes::U8(&refs), w, h, JxlBitDepth::Uint8, opts)
+            encode_jxl_planes(JxlPlanes::U8(&refs), w, h, alpha_mode, JxlQuality::Lossless)
         }
         IntegerDepth::U16 => {
-            let (planes, opts) = convert(bands, alpha, return_mask, nodata, u16::MAX, |v| v);
+            let (planes, alpha_mode) = convert(bands, alpha, return_mask, nodata, u16::MAX, |v| v);
             let refs: Vec<_> = planes.iter().map(Vec::as_slice).collect();
-            encode_jxl_planes(JxlPlanes::U16(&refs), w, h, JxlBitDepth::Uint16, opts)
+            encode_jxl_planes(
+                JxlPlanes::U16(&refs),
+                w,
+                h,
+                alpha_mode,
+                JxlQuality::Lossless,
+            )
         }
     }
 }
@@ -53,12 +58,12 @@ fn convert<T: Copy>(
     nodata: f64,
     max: u16,
     pack: impl Fn(u16) -> T,
-) -> (Vec<Vec<T>>, JxlEncodeOptions) {
+) -> (Vec<Vec<T>>, AlphaMode) {
     let pixels = bands[0].len();
     let fill = pack(nodata.round().clamp(0.0, f64::from(max)) as u16);
     let mut data: Vec<_> = bands.iter().map(|_| Vec::with_capacity(pixels)).collect();
     let mut mask = Vec::new();
-    let mut opts = JxlEncodeOptions::lossless();
+    let mut alpha_mode = AlphaMode::None;
     for i in 0..pixels {
         let coverage = alpha.map_or(255.0, |a| a[i]);
         let a = if coverage.is_finite() && bands.iter().any(|b| b[i].is_finite()) {
@@ -69,7 +74,7 @@ fn convert<T: Copy>(
         if return_mask {
             mask.push(pack(a));
             if a < max {
-                opts = opts.with_alpha(AlphaMode::Trailing);
+                alpha_mode = AlphaMode::Trailing;
             }
         }
         for (src, dst) in bands.iter().zip(&mut data) {
@@ -81,10 +86,10 @@ fn convert<T: Copy>(
             });
         }
     }
-    if opts.alpha() == AlphaMode::Trailing {
+    if alpha_mode == AlphaMode::Trailing {
         data.push(mask);
     }
-    (data, opts)
+    (data, alpha_mode)
 }
 
 #[cfg(test)]
@@ -98,8 +103,8 @@ mod tests {
             &[f32::NAN, 3.0, 4.0, f32::INFINITY, 5.0],
         ];
         let alpha = [127.5, 255.0, 255.0, 255.0, f32::NAN];
-        let (planes, opts) = convert(bands, Some(&alpha), true, 42.5, u16::MAX, |v| v);
-        assert_eq!(opts.alpha(), AlphaMode::Trailing);
+        let (planes, alpha_mode) = convert(bands, Some(&alpha), true, 42.5, u16::MAX, |v| v);
+        assert_eq!(alpha_mode, AlphaMode::Trailing);
         assert_eq!(planes[0], [2, 0, 65535, 43, 43]);
         assert_eq!(planes[1], [43, 3, 4, 43, 43]);
         assert_eq!(planes[2], [32768, 65535, 65535, 0, 0]);

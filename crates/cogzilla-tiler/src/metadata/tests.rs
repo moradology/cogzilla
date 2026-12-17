@@ -207,7 +207,7 @@ fn validate_gdal_ghost_header() {
         edited[at..at + 4].copy_from_slice(b"YES\n");
         let index = cogzilla_tiff::parse_cog(&edited).unwrap();
         check_validation(index, Some("KNOWN_INCOMPATIBLE_EDITION=YES"));
-        let header = cogzilla_tiff::HeaderBytes::with_chunk(0, edited);
+        let header = cogzilla_tiff::HeaderBytes::with_chunk(0, edited).unwrap();
         let cogzilla_tiff::HeaderParse::Complete(index) = header.parse().unwrap() else {
             panic!("complete fixture");
         };

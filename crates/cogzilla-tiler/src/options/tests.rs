@@ -147,7 +147,7 @@ fn expression_presets_multi_expr_and_sar_rgb() {
 #[test]
 fn hillshade_defaults_to_identity_unless_gray_is_requested() {
     let gray = cogzilla_kernel::parse_catalog_name("gray").unwrap();
-    assert_eq!(gray.lut().rgb()[33], [32; 3]);
+    assert_eq!(gray.lut().rgb_table()[33], [32; 3]);
     for name in ["hillshade", "multidirectional_hillshade"] {
         for (colormap, expected) in [(None, ColormapName::Grayscale), (Some("gray".into()), gray)] {
             let plan = RenderOptions {

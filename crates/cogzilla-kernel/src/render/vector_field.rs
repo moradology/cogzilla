@@ -529,8 +529,8 @@ mod tests {
     fn polar_stereographic_grid_vector_rotates_to_east() {
         let crs = CrsModel::from_epsg(3413).unwrap();
         let (lon, lat) = (10.0, 70.0);
-        let (x, y) = crs.from_lonlat_deg(lon, lat);
-        let (xe, ye) = crs.from_lonlat_deg(lon + 1e-4, lat);
+        let (x, y) = crs.from_lonlat_deg_raw(lon, lat);
+        let (xe, ye) = crs.from_lonlat_deg_raw(lon + 1e-4, lat);
         let len = (xe - x).hypot(ye - y);
         // A unit east wind expressed along the grid axes.
         let (gu, gv) = (((xe - x) / len) as f32, ((ye - y) / len) as f32);

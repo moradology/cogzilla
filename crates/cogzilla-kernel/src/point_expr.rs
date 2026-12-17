@@ -14,7 +14,7 @@ pub fn apply(
     values: &[Option<f64>],
     descriptions: &[String],
 ) -> Result<(Vec<Option<f64>>, Vec<String>), CompileError> {
-    let program = NumexprProgram::parse(expression, values.len())?;
+    let program = NumexprProgram::compile(expression, values.len())?;
     let bands: Vec<f64> = values.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
     let out = program
         .outputs()

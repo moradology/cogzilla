@@ -39,12 +39,12 @@ pub fn reconstruct_predictor3(
             deltiff::Layout::new(tile_w as usize, tile_h as usize, 1).map_err(map_deltiff_err)?;
         let mut slab = AlignedF32Slab::new_uninit(pixels);
         let mut stats = [deltiff::F32Stats::EMPTY];
-        deltiff::stats::decode_f32_predictor3_to_planar_with_stats(
+        deltiff::stats::decode_predictor3_in_place(
             raw,
             layout,
-            finite_nodata,
             &mut [slab.as_mut_slice()],
             &mut stats,
+            finite_nodata,
         )
         .map_err(map_deltiff_err)?;
         return Ok(vec![DecodedBand {
@@ -64,12 +64,12 @@ pub fn reconstruct_predictor3(
         let layout = deltiff::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile)
             .map_err(map_deltiff_err)?;
         let mut dst_slices: Vec<&mut [f32]> = slabs.iter_mut().map(|s| s.as_mut_slice()).collect();
-        deltiff::stats::decode_f32_predictor3_to_planar_with_stats(
+        deltiff::stats::decode_predictor3_in_place(
             raw,
             layout,
-            finite_nodata,
             &mut dst_slices,
             &mut stats,
+            finite_nodata,
         )
         .map_err(map_deltiff_err)?;
     }
@@ -623,16 +623,16 @@ fn encode_predictor3_le(
     let width = deltiff::FloatWidth::try_from(bytes_per_sample).map_err(map_err)?;
     let layout =
         deltiff::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile).map_err(map_err)?;
-    let needed_scratch = deltiff::predictor3::scratch_len(layout, width);
+    let codec = deltiff::Predictor3::new(layout);
+    let needed_scratch = codec.scratch_len(width);
     // Reuse a bounded thread-local scanline scratch buffer instead of allocating per tile.
     PRED3_ENCODE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         if scratch.len() < needed_scratch {
             scratch.resize(needed_scratch, 0);
         }
-        let res = deltiff::predictor3::encode_chunky_in_place(
+        let res = codec.encode_chunky_in_place(
             buf,
-            layout,
             width,
             deltiff::ByteOrder::Little,
             &mut scratch[..needed_scratch],

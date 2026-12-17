@@ -117,5 +117,8 @@ pub use exactcover::{
 /// Maximum total vertices of one zone geometry.
 pub const MAX_POLYGON_VERTICES: usize = exactcover::PolygonMask::MAX_VERTICES;
 
+pub use exactcover::PIXEL_SET_EPS;
 pub use exactcover::support::{snap_count, snap_near_int, weighted_valid_percent_and_masked};
-pub use exactcover::{COV_EPS, PIXEL_SET_EPS};
+
+/// Ignore coverage residue at aligned boundaries, matching exactcover 0.3.
+pub const COV_EPS: f64 = 1e-12;

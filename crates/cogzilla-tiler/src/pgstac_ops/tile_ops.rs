@@ -157,7 +157,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
         let full = first.index.full_res();
         let formula = p
             .color_formula
-            .map(ColorFormula::parse)
+            .map(str::parse::<ColorFormula>)
             .transpose()
             .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         let mut one_grid = true;

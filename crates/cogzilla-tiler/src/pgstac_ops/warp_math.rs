@@ -121,8 +121,8 @@ pub fn asset_bands(
     as_band: bool,
 ) -> Result<(AssetBands, Vec<String>), TilerError> {
     let (out, mut descriptions) = if let Some(expression) = &spec.expression {
-        let program =
-            Program::parse(expression, bands).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+        let program = Program::compile(expression, bands)
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         let descriptions: Vec<String> = program
             .outputs()
             .map(|part| format!("{}_{}", spec.name, part.source()))
@@ -227,7 +227,7 @@ fn band_math_typed<T: Copy + Into<f64>>(
     nan: T,
     from_finite: impl Fn(f64) -> T,
 ) -> Result<Vec<Vec<T>>, TilerError> {
-    let program = Program::parse(expression, bands.len())
+    let program = Program::compile(expression, bands.len())
         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     if !program.arithmetic_only() {
         return Err(TilerError::BadRequest(format!(
@@ -439,7 +439,7 @@ pub fn warped_resolution_crs(crs: &CrsModel, cog: &OpenedCog, dst_crs: &CrsModel
     let (w, h) = (f64::from(full.width), f64::from(full.height));
     let lonlat = |fraction: f64| {
         let (x, y) = full.pixel_to_crs_pt(fraction * w, fraction * h);
-        crs.to_lonlat_deg(x, y)
+        crs.to_lonlat_deg_raw(x, y)
     };
     let (lon0, lat0) = lonlat(0.0);
     let (mut lon1, lat1) = lonlat(1.0);
@@ -451,8 +451,8 @@ pub fn warped_resolution_crs(crs: &CrsModel, cog: &OpenedCog, dst_crs: &CrsModel
         }
         lon1 = cogzilla_proj::unwrap_lon_near(lon1, prev);
     }
-    let ul = dst_crs.from_lonlat_deg(lon0, lat0);
-    let lr = dst_crs.from_lonlat_deg(lon1, lat1);
+    let ul = dst_crs.from_lonlat_deg_raw(lon0, lat0);
+    let lr = dst_crs.from_lonlat_deg_raw(lon1, lat1);
     let res = (lr.0 - ul.0).hypot(lr.1 - ul.1) / w.hypot(h);
     (res.is_finite() && res > 0.0).then_some(res)
 }
@@ -486,7 +486,7 @@ pub fn warped_grid(crs: &CrsModel, cog: &OpenedCog, mercator: bool) -> Option<Wg
         let f = f64::from(i) / f64::from(steps);
         for (col, row) in [(f * w, 0.0), (f * w, h), (0.0, f * h), (w, f * h)] {
             let (x, y) = full.pixel_to_crs.forward(col, row);
-            let (lon, lat) = crs.to_lonlat_deg(x, y);
+            let (lon, lat) = crs.to_lonlat_deg_raw(x, y);
             let (across, up) = if mercator {
                 lonlat_deg_to_mercator(lon, lat)
             } else {

@@ -323,7 +323,7 @@ fn resolve_export_geobox(cog: &OpenedCog, req: &CogExportRequest) -> Result<GeoB
         } else {
             src_crs
                 .transformer_to(&dst_crs)
-                .bounds(b.into())
+                .bounds(b)
                 .ok()
                 .map(|out| out.to_array())
                 .ok_or_else(|| {
@@ -337,7 +337,7 @@ fn resolve_export_geobox(cog: &OpenedCog, req: &CogExportRequest) -> Result<GeoB
         } else {
             nat_crs
                 .transformer_to(&dst_crs)
-                .bounds(native_bounds.into())
+                .bounds(native_bounds)
                 .ok()
                 .map(|out| out.to_array())
                 .ok_or_else(|| {
@@ -396,7 +396,7 @@ fn resolve_export_geobox(cog: &OpenedCog, req: &CogExportRequest) -> Result<GeoB
                     } else {
                         nat_crs
                             .transformer_to(&dst_crs)
-                            .bounds(native_bounds.into())
+                            .bounds(native_bounds)
                             .ok()
                             .map(|out| out.to_array())
                     }

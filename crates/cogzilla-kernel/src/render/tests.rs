@@ -276,7 +276,7 @@ fn a_nodata_palette_keeps_the_colour_map_s_colours() {
             let at = usize::from(pal.index(v));
             assert!(at >= 1, "index 0 is the transparent one");
             let got = &plte[at * 3..at * 3 + 3];
-            let want = lut.rgb()[usize::from(v)];
+            let want = lut.rgb_table()[usize::from(v)];
             if got != want {
                 off += 1;
                 assert_eq!(v, merged, "only the merged entry may take another colour");
@@ -3962,7 +3962,7 @@ fn terrain_and_shaded_relief_encode_numeric_rgb_planes() {
             let relief = render_dem_algorithm(&plan, src, flat_relief(), 1.0, &style);
             for (bytes, rgb) in [
                 (terrain, [1, 134, 160]),
-                (relief, style.colormap.lut().rgb()[0]),
+                (relief, style.colormap.lut().rgb_table()[0]),
             ] {
                 let mut expected = header.clone();
                 for ch in rgb {

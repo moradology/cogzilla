@@ -442,7 +442,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             let input_bands = planes.len();
             let (program, descriptions) = match params.expression {
                 Some(expression) => {
-                    let parsed = Program::parse(expression, input_bands)
+                    let parsed = Program::compile(expression, input_bands)
                         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
                     let described = cogzilla_kernel::point_expr::describe(&parsed, &names);
                     (Some(parsed), described)
@@ -780,7 +780,7 @@ pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
             continue;
         }
         let mut descs = if let Some(expr) = expression {
-            let parsed = Program::parse(expr, names.len())
+            let parsed = Program::compile(expr, names.len())
                 .map_err(|e| TilerError::BadRequest(e.to_string()))?;
             cogzilla_kernel::point_expr::describe(&parsed, &names)
         } else {

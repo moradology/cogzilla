@@ -359,7 +359,7 @@ fn insert_option<T>(
 }
 
 /// Maximum distinct `(band_count, asset_count)` base [`RenderPlan`] entries cached per compiled
-/// handle (eliminates per-tile expression VM compilation, `ColorFormula::parse`, and option string
+/// handle (eliminates per-tile expression VM compilation, `ColorFormula::from_str`, and option string
 /// cloning on warm handle renders; `#1323`).
 const MAX_COMPILED_BASE_PLANS: usize = 4;
 

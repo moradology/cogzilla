@@ -668,7 +668,7 @@ impl PreparedPointTimeseries {
             let src_crs = CrsModel::from_epsg(u32::from(epsg)).map_err(|e| {
                 TilerError::BadRequest(format!("unsupported coord_crs EPSG:{epsg}: {e}"))
             })?;
-            src_crs.to_lonlat_deg(px, py)
+            src_crs.to_lonlat_deg_raw(px, py)
         } else {
             (px, py)
         };

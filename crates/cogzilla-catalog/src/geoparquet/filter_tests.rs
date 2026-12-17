@@ -148,10 +148,7 @@ fn fixture(group_size: usize, stats: bool) -> Vec<u8> {
             ByteArray,
             &[],
             &geom,
-            vec![
-                parqour::wkb::encode_wkb_point(0.5, 0.5);
-                geom.iter().filter(|&&d| d == 1).count()
-            ],
+            vec![crate::wkb::encode_wkb_point(0.5, 0.5); geom.iter().filter(|&&d| d == 1).count()],
         );
 
         for nested in [false, true] {
@@ -329,14 +326,14 @@ fn repeated_stats_bound_elements_without_counting_scene_nulls() {
     ] {
         let filter = Cql2Filter::parse(expr, None).unwrap();
         assert_eq!(
-            filter.prune_row_group(meta, rg, &|_| Some(li)),
+            filter.prune_row_group(&file, 2, &|_| Some(li)),
             PruneDecision::MaybeMatch,
             "{expr}"
         );
     }
     let miss = Cql2Filter::parse("x > 1", None).unwrap();
     assert_eq!(
-        miss.prune_row_group(meta, rg, &|_| Some(li)),
+        miss.prune_row_group(&file, 2, &|_| Some(li)),
         PruneDecision::DefiniteSkip
     );
 

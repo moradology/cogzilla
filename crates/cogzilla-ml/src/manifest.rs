@@ -6,8 +6,8 @@ use std::path::Path;
 use crate::geoparquet_writer::{
     Column, ColumnData, GeoParquetSpec, Values, WriterOptions, write_geoparquet,
 };
+use cogzilla_tiler::wkb::{encode_wkb_bbox_polygon, encode_wkb_multipolygon};
 use cogzilla_tiler::{Affine2D, CrsModel, GeoBox, LonSpan};
-use parqour::wkb::{encode_wkb_bbox_polygon, encode_wkb_multipolygon};
 use parqour::{
     DecodeOptions, FileMetaData, LogicalType, ParquetFile, PhysicalType, Repetition, Unbounded,
 };
@@ -392,7 +392,11 @@ fn decode_scene_ids(
             })?);
         }
     } else {
-        for (row, json) in column.into_flat_strings()?.into_iter().enumerate() {
+        for (row, json) in column
+            .read::<Vec<Option<String>>>()?
+            .into_iter()
+            .enumerate()
+        {
             let ids = match json {
                 None => Vec::new(),
                 Some(s) => serde_json::from_str(&s).map_err(|e| {
@@ -474,24 +478,24 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         let mut cols = file
             .plan(rg_idx, &want_leaves)?
             .admit(&Unbounded)?
-            .decode_file_bytes(bytes, &DecodeOptions::new())?;
+            .decode_slice(bytes, &DecodeOptions::new())?;
         let mut take_req = |li: usize| {
             cols.take(li)
                 .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))
         };
 
-        let pids = take_req(leaf_pid)?.into_flat_strings()?;
-        let epsgs = take_req(leaf_epsg)?.into_flat_i64()?;
-        let affines = take_req(leaf_affine)?.into_flat_strings()?;
-        let widths = take_req(leaf_w)?.into_flat_i64()?;
-        let heights = take_req(leaf_h)?.into_flat_i64()?;
+        let pids = take_req(leaf_pid)?.read::<Vec<Option<String>>>()?;
+        let epsgs = take_req(leaf_epsg)?.read::<Vec<Option<i64>>>()?;
+        let affines = take_req(leaf_affine)?.read::<Vec<Option<String>>>()?;
+        let widths = take_req(leaf_w)?.read::<Vec<Option<i64>>>()?;
+        let heights = take_req(leaf_h)?.read::<Vec<Option<i64>>>()?;
         let n_rows = pids.len();
 
         let scenes = decode_scene_ids(leaf_scenes.map(take_req).transpose()?, rg_idx, n_rows)?;
 
         let mut opt_f64 = |li: Option<usize>| -> Result<Vec<Option<f64>>, MlError> {
             match li.and_then(|i| cols.take(i)) {
-                Some(dc) => Ok(dc.into_flat_f64()?),
+                Some(dc) => Ok(dc.read::<Vec<Option<f64>>>()?),
                 None => Ok(vec![None; n_rows]),
             }
         };
@@ -500,7 +504,7 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         let xmaxs = opt_f64(leaf_xmax)?;
         let ymaxs = opt_f64(leaf_ymax)?;
         let timestamps = match leaf_ts.and_then(|i| cols.take(i)) {
-            Some(dc) => dc.into_flat_strings()?,
+            Some(dc) => dc.read::<Vec<Option<String>>>()?,
             None => vec![None; n_rows],
         };
 

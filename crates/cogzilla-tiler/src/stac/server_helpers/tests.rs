@@ -9,8 +9,8 @@ fn reproject_wgs84_bounds_geographic_and_epsg3857() {
     assert_eq!(reproject_wgs84_bounds(wgs, &CrsModel::WGS84).unwrap(), wgs);
 
     let merc = reproject_wgs84_bounds(wgs, &CrsModel::WEB_MERCATOR).unwrap();
-    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(wgs[0], wgs[1]);
-    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(wgs[2], wgs[3]);
+    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(wgs[0], wgs[1]);
+    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(wgs[2], wgs[3]);
     assert!((merc[0] - x0).abs() < 1e-6);
     assert!((merc[1] - y0).abs() < 1e-6);
     assert!((merc[2] - x1).abs() < 1e-6);
@@ -39,13 +39,13 @@ fn reproject_wgs84_bounds_utm_and_antimeridian() {
         proj,
         crate::geo::reproject_wgs84_bounds(wgs, &utm18n).unwrap()
     );
-    let (cx, cy) = utm18n.from_lonlat_deg(-75.0, 40.5);
+    let (cx, cy) = utm18n.from_lonlat_deg_raw(-75.0, 40.5);
     assert!(cx > proj[0] && cx < proj[2] && cy > proj[1] && cy < proj[3]);
 
     // Antimeridian-crossing Fiji bounds in UTM 01S stay compact (< 1000 km wide).
     let utm01s = CrsModel::from_epsg(32701).unwrap();
     let fiji = reproject_wgs84_bounds([177.0, -20.0, -178.0, -16.0], &utm01s).unwrap();
-    let (fx, fy) = utm01s.from_lonlat_deg(179.5, -18.0);
+    let (fx, fy) = utm01s.from_lonlat_deg_raw(179.5, -18.0);
     assert!(fx >= fiji[0] && fx <= fiji[2] && fy >= fiji[1] && fy <= fiji[3]);
     assert!((fiji[2] - fiji[0]) < 1_000_000.0);
 }

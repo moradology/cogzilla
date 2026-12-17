@@ -16,7 +16,7 @@ pub enum ColormapKeys {
     /// The raw pixel value is the key (no explicit `rescale`: classified rasters, TIFF palettes).
     Raw,
     /// The value is rescaled from the request's range into `0..=255` first; discrete maps
-    /// take the truncated byte, as rio-tiler casts to `uint8`.
+    /// round to the nearest byte.
     Rescaled,
 }
 
@@ -36,7 +36,7 @@ impl ColormapKeys {
 pub struct CustomColormapLookup {
     map: CustomColormap,
     keys: ColormapKeys,
-    /// Discrete maps take the truncated rescaled byte; ramps and intervals the unrounded one.
+    /// Discrete maps take the nearest rescaled byte; ramps and intervals the unrounded one.
     discrete: bool,
 }
 
@@ -77,7 +77,7 @@ impl CustomColormapLookup {
         match self.map.view() {
             ColormapView::Discrete { dense, .. } => {
                 for (i, dst) in out.iter_mut().enumerate() {
-                    *dst = dense.rgba(i as u8);
+                    *dst = dense.rgba_at(i as u8);
                 }
             }
             _ => {
@@ -154,15 +154,10 @@ impl CustomColormapLookup {
         } else {
             ((f64::from(v) - f64::from(min)) * f64::from(inv_range)).clamp(0.0, 255.0)
         };
-        self.byte_key(x)
-    }
-
-    /// Colour for an already-rescaled key `x` in `0.0..=255.0` (or NaN).
-    #[inline]
-    fn byte_key(&self, x: f64) -> [u8; 4] {
-        if self.discrete {
-            // Truncate like a `uint8` cast (NaN -> 0).
-            self.map.color_at(f64::from(x as u8))
+        if self.discrete && !x.is_nan() {
+            // Round the product at the precision of the supplied reciprocal first.
+            // For example, 500 * (255 / 1000) is 127.5 in f32.
+            self.map.color_at(f64::from((x as f32).round()))
         } else {
             self.map.color_at(x)
         }
@@ -193,9 +188,11 @@ mod tests {
     }
 
     #[test]
-    fn rescaled_discrete_keys_truncate_and_ramps_do_not() {
-        let classes = CustomColormap::discrete([(127, [5, 5, 5, 255])]).unwrap();
+    fn rescaled_discrete_keys_round_to_nearest() {
+        let classes =
+            CustomColormap::discrete([(127, [1, 1, 1, 255]), (128, [5, 5, 5, 255])]).unwrap();
         let lookup = CustomColormapLookup::new(classes, ColormapKeys::Rescaled);
+        assert_eq!(lookup.color(499.0, 0.0, 1000.0), [1, 1, 1, 255]);
         assert_eq!(lookup.color(500.0, 0.0, 1000.0), [5, 5, 5, 255]);
         assert_eq!(
             lookup.color_scaled(500.0, 0.0, 255.0 / 1000.0),
@@ -244,8 +241,8 @@ mod tests {
         let lookup = CustomColormapLookup::from_rgba_lut(&entries);
         assert_eq!(lookup.keys(), ColormapKeys::Rescaled);
         assert_eq!(lookup.to_rgba_lut(), entries);
-        // Rescaled lookup: 50.0 in [0, 100] -> index 127
-        assert_eq!(lookup.color(50.0, 0.0, 100.0), entries[127]);
+        // Rescaled lookup: 50 / 100 × 255 = 127.5, rounded to 128.
+        assert_eq!(lookup.color(50.0, 0.0, 100.0), entries[128]);
 
         // Linear ramp to_rgba_lut + with_space
         let lin = CustomColormapLookup::new(ramp(), ColormapKeys::Rescaled);

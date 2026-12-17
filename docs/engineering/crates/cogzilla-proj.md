@@ -21,7 +21,7 @@ paths:
 ## Key types and entrypoints
 
 - `CrsModel::from_epsg` / `from_user_str` — resolve a CRS from an EPSG code or string
-- `CrsModel::transform_point` / `to_lonlat_deg` — transform to and from WGS84 lon/lat
+- `CrsModel::transform_point` / `to_lonlat_deg_raw` — transform to and from WGS84 lon/lat
 - `parse_coord_crs_with_epsg`, `extract_epsg_from_wkt` — WKT and EPSG extraction
 - `validate_wkt_against_epsg` — checks declared WKT parameters against an EPSG definition
 - `lookup_epsg` / `EpsgDef` — built-in EPSG projection definitions

@@ -5,7 +5,9 @@ use super::*;
 use crate::zone_types::ZoneGeometry;
 
 fn web_mercator_xy(lon: f64, lat: f64) -> (f64, f64) {
-    CrsModel::from_epsg(3857).unwrap().from_lonlat_deg(lon, lat)
+    CrsModel::from_epsg(3857)
+        .unwrap()
+        .from_lonlat_deg_raw(lon, lat)
 }
 
 #[test]
@@ -311,9 +313,7 @@ fn assert_mask_grid(
 
 fn check_planar(code: u32, bounds: [f64; 4], geometry: ZoneGeometry) {
     let source = CrsModel::from_epsg(code).unwrap();
-    let dst = CrsModel::from_wkt(&format!(r#"PROJCRS["test",ID["EPSG",{code}]]"#))
-        .unwrap()
-        .0;
+    let dst = CrsModel::from_wkt(&format!(r#"PROJCRS["test",ID["EPSG",{code}]]"#)).unwrap();
     assert!(same_crs(&source, &dst));
     let oracle = exactcover::PolygonMask::from_geometry(&geometry).unwrap();
     for (mask, _) in [
@@ -391,8 +391,8 @@ fn planar_empty_and_cross_crs() {
         .0;
     let original = exactcover::PolygonMask::from_geometry(&geometry).unwrap();
     let convert = |x, y| {
-        let (lon, lat) = src.to_lonlat_deg(x, y);
-        Some(dst.from_lonlat_deg(lon, lat))
+        let (lon, lat) = src.to_lonlat_deg_raw(x, y);
+        Some(dst.from_lonlat_deg_raw(lon, lat))
     };
     let grid = Grid::from_bbox(bounds, 65, 63, GridKind::Planar).unwrap();
     let expected = original.rasterize_all_touched_with(&grid, convert).unwrap();

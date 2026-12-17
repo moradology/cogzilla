@@ -57,7 +57,7 @@ impl GpuBackend {
         if out_ch == 1 {
             let out = StyledOutput {
                 style: spec.single_style,
-                rgb_lut: spec.single_style.colormap.lut().rgb(),
+                rgb_lut: spec.single_style.colormap.lut().rgb_table(),
                 return_mask: true,
             };
             let (job, out_kind, dst_w, dst_h) =
@@ -106,7 +106,7 @@ impl GpuBackend {
         let active = ticket.active();
         let out = StyledOutput {
             style,
-            rgb_lut: style.colormap.lut().rgb(),
+            rgb_lut: style.colormap.lut().rgb_table(),
             return_mask: true,
         };
         let (job, out_kind, dst_w, dst_h) =
@@ -162,7 +162,7 @@ impl GpuBackend {
         let active = ticket.active();
         let styled = StyledOutput {
             style,
-            rgb_lut: style.colormap.lut().rgb(),
+            rgb_lut: style.colormap.lut().rgb_table(),
             return_mask: true,
         };
         let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem_input(
@@ -303,7 +303,7 @@ impl GpuBackend {
         let active = ticket.active();
         let out = StyledOutput {
             style,
-            rgb_lut: style.colormap.lut().rgb(),
+            rgb_lut: style.colormap.lut().rgb_table(),
             return_mask: true,
         };
         let (job, out_kind, dst_w, dst_h) =
@@ -330,7 +330,7 @@ impl GpuBackend {
         let active = ticket.active();
         let out = StyledOutput {
             style,
-            rgb_lut: style.colormap.lut().rgb(),
+            rgb_lut: style.colormap.lut().rgb_table(),
             return_mask: true,
         };
         let (job, out_kind, dst_w, dst_h) =
@@ -434,8 +434,12 @@ impl GpuBackend {
             );
         }
         let gpu_mode = gpu_mode?;
-        let out_kind =
-            styled_pixel_output_for_lut(style.format, true, false, style.colormap.lut().rgb())?;
+        let out_kind = styled_pixel_output_for_lut(
+            style.format,
+            true,
+            false,
+            style.colormap.lut().rgb_table(),
+        )?;
 
         let key = source_slab_key(
             source_id.cog_id,
@@ -488,7 +492,7 @@ impl GpuBackend {
             .collect();
 
         let lut = style.colormap.lut();
-        let lut_u32 = pack_rgb_lut(lut.rgb());
+        let lut_u32 = pack_rgb_lut(lut.rgb_table());
         let raw = self.map_gpu_result(self.lock_or_fallback(&self.batcher)?.render_batch(
             &slab,
             &slices,
@@ -514,7 +518,7 @@ impl GpuBackend {
                         chunk,
                         tile_size as u32,
                         tile_size as u32,
-                        lut.rgb(),
+                        lut.rgb_table(),
                     ));
                 }
             }

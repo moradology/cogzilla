@@ -123,8 +123,8 @@ fn build_synthetic_dem_cog(width: u32, height: u32, origin_x: f64, origin_y: f64
 /// Build a GeoParquet v1.1 building-footprint label dataset in WGS84 covering the center of the COG.
 fn build_synthetic_labels_geoparquet(origin_x: f64, origin_y: f64) -> Vec<u8> {
     let crs = CrsModel::from_epsg(32610).unwrap();
-    let (lon0, lat0) = crs.to_lonlat_deg(origin_x + 80.0, origin_y - 560.0);
-    let (lon1, lat1) = crs.to_lonlat_deg(origin_x + 560.0, origin_y - 80.0);
+    let (lon0, lat0) = crs.to_lonlat_deg_raw(origin_x + 80.0, origin_y - 560.0);
+    let (lon1, lat1) = crs.to_lonlat_deg_raw(origin_x + 560.0, origin_y - 80.0);
     let bb = [
         lon0.min(lon1),
         lat0.min(lat1),

@@ -70,7 +70,7 @@ fn batched_16_tiles_match_cpu_exact() {
         .collect();
 
     let lut = ColormapName::Viridis.lut();
-    let lut_u32 = pack_rgb_lut(lut.rgb());
+    let lut_u32 = pack_rgb_lut(lut.rgb_table());
     let rmin = 500.0f32;
     let rmax = 1500.0f32;
     let inv255 = 255.0 / (rmax - rmin);
@@ -270,7 +270,7 @@ fn tile_coord_slice_preserves_borrowed_coords_on_copy() {
 
 #[test]
 fn batch_render_options_preserves_fields_on_copy() {
-    let lut = pack_rgb_lut(ColormapName::Viridis.lut().rgb());
+    let lut = pack_rgb_lut(ColormapName::Viridis.lut().rgb_table());
     let opts = BatchRenderOptions {
         mode: GpuColormapMode::Nearest,
         rescale_min: -10.0,

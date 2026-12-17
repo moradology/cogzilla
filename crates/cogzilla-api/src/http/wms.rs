@@ -435,7 +435,7 @@ async fn handle_cog_wms_inner(
                     Err(e) => return Err(e),
                 };
                 let body =
-                    feature_info_body(&point, kind, info_format, dst_crs.to_lonlat_deg(x, y));
+                    feature_info_body(&point, kind, info_format, dst_crs.to_lonlat_deg_raw(x, y));
                 return Ok(WmsOutcome::Payload(Bytes::from(body), info_format));
             }
             let full = cogs[0].index.full_res();

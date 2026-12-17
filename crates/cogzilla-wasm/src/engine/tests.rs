@@ -284,20 +284,40 @@ fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
     assert_eq!(&rgba[0..4], &[0, 0, 0, 0], "NaN must be transparent");
     assert_eq!(
         &rgba[4..8],
-        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255],
+        &[
+            lut.rgb_table()[0][0],
+            lut.rgb_table()[0][1],
+            lut.rgb_table()[0][2],
+            255
+        ],
         "-inf must clamp to LUT index 0"
     );
     assert_eq!(
         &rgba[8..12],
-        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+        &[
+            lut.rgb_table()[0][0],
+            lut.rgb_table()[0][1],
+            lut.rgb_table()[0][2],
+            255
+        ]
     );
     assert_eq!(
         &rgba[16..20],
-        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
+        &[
+            lut.rgb_table()[255][0],
+            lut.rgb_table()[255][1],
+            lut.rgb_table()[255][2],
+            255
+        ]
     );
     assert_eq!(
         &rgba[20..24],
-        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255],
+        &[
+            lut.rgb_table()[255][0],
+            lut.rgb_table()[255][1],
+            lut.rgb_table()[255][2],
+            255
+        ],
         "+inf must clamp to LUT index 255"
     );
 
@@ -308,15 +328,30 @@ fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
     assert_eq!(&zero_w[0..4], &[0, 0, 0, 0]);
     assert_eq!(
         &zero_w[8..12],
-        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+        &[
+            lut.rgb_table()[0][0],
+            lut.rgb_table()[0][1],
+            lut.rgb_table()[0][2],
+            255
+        ]
     );
     assert_eq!(
         &zero_w[12..16],
-        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+        &[
+            lut.rgb_table()[0][0],
+            lut.rgb_table()[0][1],
+            lut.rgb_table()[0][2],
+            255
+        ]
     );
     assert_eq!(
         &zero_w[16..20],
-        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+        &[
+            lut.rgb_table()[0][0],
+            lut.rgb_table()[0][1],
+            lut.rgb_table()[0][2],
+            255
+        ]
     );
 
     // Inverted rescale [100, 0]: 0.0 -> 255, 100.0 -> 0, -inf -> 255, +inf -> 0.
@@ -325,19 +360,39 @@ fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
     assert_eq!(&inv[0..4], &[0, 0, 0, 0]);
     assert_eq!(
         &inv[4..8],
-        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
+        &[
+            lut.rgb_table()[255][0],
+            lut.rgb_table()[255][1],
+            lut.rgb_table()[255][2],
+            255
+        ]
     );
     assert_eq!(
         &inv[8..12],
-        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
+        &[
+            lut.rgb_table()[255][0],
+            lut.rgb_table()[255][1],
+            lut.rgb_table()[255][2],
+            255
+        ]
     );
     assert_eq!(
         &inv[16..20],
-        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+        &[
+            lut.rgb_table()[0][0],
+            lut.rgb_table()[0][1],
+            lut.rgb_table()[0][2],
+            255
+        ]
     );
     assert_eq!(
         &inv[20..24],
-        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+        &[
+            lut.rgb_table()[0][0],
+            lut.rgb_table()[0][1],
+            lut.rgb_table()[0][2],
+            255
+        ]
     );
 
     // PNG encoding succeeds with valid PNG signature and rejects dimension mismatch / bad cmap.

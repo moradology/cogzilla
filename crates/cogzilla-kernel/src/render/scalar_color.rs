@@ -69,7 +69,7 @@ impl<'a> ScalarColorizer<'a> {
                     let levels = formula_levels(cf);
                     let mut table = Box::new([[0u8; 4]; 256]);
                     for (slot, &mapped) in table.iter_mut().zip(&levels) {
-                        let [r, g, b] = lut.rgb()[usize::from(mapped)];
+                        let [r, g, b] = lut.rgb_table()[usize::from(mapped)];
                         *slot = [r, g, b, 255];
                     }
                     ColorizerMode::NamedWithFormula(table)
@@ -96,7 +96,8 @@ impl<'a> ScalarColorizer<'a> {
         }
         match &self.mode {
             ColorizerMode::Named(lut) => {
-                let [r, g, b] = lut.rgb()[usize::from(rescale_byte(val, self.rmin, self.rmax))];
+                let [r, g, b] =
+                    lut.rgb_table()[usize::from(rescale_byte(val, self.rmin, self.rmax))];
                 [r, g, b, 255]
             }
             ColorizerMode::NamedWithFormula(table) => {
@@ -149,7 +150,7 @@ impl<'a> ScalarColorizer<'a> {
                 let (rmin, rmax) = (self.rmin, self.rmax);
                 for (px, &val) in active.chunks_exact_mut(4).zip(plane) {
                     if val.is_finite() {
-                        let [r, g, b] = lut.rgb()[usize::from(rescale_byte(val, rmin, rmax))];
+                        let [r, g, b] = lut.rgb_table()[usize::from(rescale_byte(val, rmin, rmax))];
                         px.copy_from_slice(&[r, g, b, 255]);
                     } else {
                         px.copy_from_slice(&[0; 4]);

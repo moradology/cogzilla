@@ -16,7 +16,7 @@ use crate::png_fast::{
 
 #[inline]
 fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
-    lut.rgb().as_flattened()
+    lut.rgb_table().as_flattened()
 }
 
 /// Checked `(pw, ph, pw * ph)` for a `(w + 2*halo) x (h + 2*halo)` padded plane.

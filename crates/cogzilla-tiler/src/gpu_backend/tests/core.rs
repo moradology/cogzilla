@@ -233,7 +233,7 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
         &src,
         StyledOutput {
             style: &style,
-            rgb_lut: style.colormap.lut().rgb(),
+            rgb_lut: style.colormap.lut().rgb_table(),
             return_mask: true,
         },
     ) {
@@ -247,7 +247,7 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
                 let ci = ((v - 500.0) * inv255).clamp(0.0, 255.0) as usize;
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
-                max_diff = max_diff.max(rgb_diff(&lut.rgb()[ci], &rgba[off..]));
+                max_diff = max_diff.max(rgb_diff(&lut.rgb_table()[ci], &rgba[off..]));
             }
         }
         assert!(
@@ -326,9 +326,9 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
 
     // Metadata-vs-eligibility agreement: 8 distinct bands & high-numbered single slot succeed;
     // 9 bands fails with `GPU_MAX_BANDS`; 256 ops succeeds, 257 fails with `GPU_MAX_OPS`.
-    use cogzilla_kernel::expr_vm::{Backend, GPU_MAX_BANDS, GPU_MAX_OPS, OpBudget};
-    assert_eq!(Backend::GpuWgsl.max_bands(), Some(GPU_MAX_BANDS));
-    assert_eq!(Backend::GpuWgsl.max_ops(), OpBudget::Hard(GPU_MAX_OPS));
+    use cogzilla_kernel::expr_vm::{GPU_MAX_BANDS, GPU_MAX_OPS};
+    assert_eq!(GPU_MAX_BANDS, 8);
+    assert_eq!(GPU_MAX_OPS, 256);
 
     let p_8 = ExprProgram::compile("b1+b2+b3+b4+b5+b6+b7+b8").unwrap();
     assert!(GpuBackend::compile_expr_to_gpu(&p_8).is_ok());
@@ -648,7 +648,7 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
         &src,
         StyledOutput {
             style: &style,
-            rgb_lut: style.colormap.lut().rgb(),
+            rgb_lut: style.colormap.lut().rgb_table(),
             return_mask: true,
         },
     ) {
@@ -676,7 +676,7 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
                         ResampleMode::Lanczos,
                     );
                     let ci = (v * inv255).clamp(0.0, 255.0) as usize;
-                    max_diff = max_diff.max(rgb_diff(&lut.rgb()[ci], &rgba[off..]));
+                    max_diff = max_diff.max(rgb_diff(&lut.rgb_table()[ci], &rgba[off..]));
                     checked_inside += 1;
                 }
             }
@@ -695,10 +695,14 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
         gpu = GpuBackend::try_init_test_exclusive(64 * 1024 * 1024),
         "GPU RGB color_formula test"
     );
-    let cf = ColorFormula::parse("Gamma RGB 1.5 Sigmoidal RGB 15 0.35 Saturation 1.2").unwrap();
+    let cf = "Gamma RGB 1.5 Sigmoidal RGB 15 0.35 Saturation 1.2"
+        .parse::<ColorFormula>()
+        .unwrap();
     assert!(cf.as_single_pass().is_some());
     // Multi-stage post-saturation LUT must fall back cleanly to CPU
-    let cf_complex = ColorFormula::parse("Saturation 1.2 Gamma RGB 1.5").unwrap();
+    let cf_complex = "Saturation 1.2 Gamma RGB 1.5"
+        .parse::<ColorFormula>()
+        .unwrap();
     assert!(cf_complex.as_single_pass().is_none());
 
     let w = 256u32;
@@ -972,7 +976,7 @@ fn gpu_indexed_png_palette_matches_cpu_for_all_named_colormaps() {
     for (label, cmap) in named {
         let lut = cmap.lut();
         let cpu_plte = lut.nodata_palette().plte();
-        let gpu_plte = build_plte_nodata(lut.rgb());
+        let gpu_plte = build_plte_nodata(lut.rgb_table());
         assert_eq!(
             &gpu_plte, cpu_plte,
             "GPU indexed-PNG nodata palette drifted from CPU colormap for {label}"
@@ -1066,7 +1070,7 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
                 &src,
                 StyledOutput {
                     style: &style,
-                    rgb_lut: lut.rgb(),
+                    rgb_lut: lut.rgb_table(),
                     return_mask: true,
                 },
             )

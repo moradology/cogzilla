@@ -293,7 +293,7 @@ pub fn try_gpu_weighted_polygon_exprs(
             .map(|(gs, (desc, prog))| {
                 let dtype = opts
                     .hist_dtype
-                    .unwrap_or(HistDtype::for_expression(desc, band_dtype));
+                    .unwrap_or(crate::statistics::expression_hist_dtype(desc, band_dtype));
                 weighted_gpu_stats_to_json(
                     gs,
                     WeightedGpuStatsFormat {

@@ -532,7 +532,7 @@ async fn stats_planes_first_early_exit_and_last_asset_absent_as_1902() {
 
 #[test]
 fn semicolon_stats_skip_incomplete_scene_pixels_before_mosaicking() {
-    let program = Program::parse("b1;B2", 3).unwrap();
+    let program = Program::compile("b1;B2", 3).unwrap();
     let mut canvas = vec![vec![f64::NAN; 2]; 2];
     let probe = crate::work::current_cancel_probe();
     for planes in [

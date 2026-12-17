@@ -215,7 +215,9 @@ fn terrain_single_band_rgba_lut_custom_cmap_and_color_formula() {
     assert_eq!(&rgba_custom[8..12], &[240, 240, 240, 255]);
     assert_eq!(&rgba_custom[12..16], &[0, 0, 0, 0]);
 
-    let cf = ColorFormula::parse("Gamma RGB 2.0").expect("valid formula");
+    let cf = "Gamma RGB 2.0"
+        .parse::<ColorFormula>()
+        .expect("valid formula");
     let rgba_cf = render_pmtiles_general_terrain(
         &src,
         &bands,
@@ -437,7 +439,7 @@ fn terrain_dem_algorithms_cover_stencil_tpi_horizon_and_shaded_relief() {
         colormap: ColormapName::Terrain,
         math: None,
     };
-    let cf = ColorFormula::parse("Gamma RGB 1.2").expect("formula");
+    let cf = "Gamma RGB 1.2".parse::<ColorFormula>().expect("formula");
     let sr_rgba = render_pmtiles_general_terrain(
         &src,
         &sr_plain,
@@ -681,7 +683,7 @@ fn raster_rgb_single_multiband_alpha_and_error_paths() {
     )
     .unwrap()
     .unwrap();
-    let cf = ColorFormula::parse("Gamma RGB 2.0").expect("formula");
+    let cf = "Gamma RGB 2.0".parse::<ColorFormula>().expect("formula");
     let single_req = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 255.0),

@@ -1,8 +1,8 @@
 use bytemuck::Zeroable;
 use cogzilla_kernel::expr_vm::wire::{Arity, Pow2};
 use cogzilla_kernel::expr_vm::{
-    Arithmetic, Backend, Band, DIV_EPSILON, GPU_MAX_BANDS as KERNEL_GPU_MAX_BANDS,
-    GPU_MAX_OPS as KERNEL_GPU_MAX_OPS, Op, OpBudget, PointwiseProgram, wire,
+    Band, DIV_EPSILON, GPU_MAX_BANDS as KERNEL_GPU_MAX_BANDS, GPU_MAX_OPS as KERNEL_GPU_MAX_OPS,
+    Op, PointwiseProgram, wire,
 };
 
 /// Whether the CPU VM accepts bytecode whose stack peaks at `depth` (`depth` constants
@@ -16,7 +16,7 @@ fn cpu_accepts_stack_depth(depth: usize) -> bool {
 use super::{GPU_MAX_BANDS, GPU_MAX_OPS, GpuColorFormula, GpuInstr};
 
 /// Pin that every `case <N>u:` in `common_expr_vm.wgsl` is in exact 1-to-1 bijection
-/// with `wire::OPCODES` and that WGSL VM constants match `Backend::GpuWgsl`.
+/// with `wire::OPCODES` and that WGSL VM constants match the wire format.
 #[test]
 fn wgsl_switch_matches_kernel_wire_opcodes() {
     // Review the shader dispatch and operand encoding before accepting a wire version bump.
@@ -32,7 +32,7 @@ fn wgsl_switch_matches_kernel_wire_opcodes() {
 
     let wgsl = crate::shaders::COMMON_EXPR_VM_WGSL.as_str();
 
-    // Verify WGSL VM constants match `Backend::GpuWgsl` and kernel limits.
+    // Verify WGSL VM constants match the wire format and kernel limits.
     let parse_wgsl_const = |name: &str| -> String {
         wgsl.lines()
             .find_map(|line| {
@@ -54,17 +54,9 @@ fn wgsl_switch_matches_kernel_wire_opcodes() {
     assert_eq!(GPU_MAX_BANDS, KERNEL_GPU_MAX_BANDS);
     assert_eq!(GPU_MAX_OPS, KERNEL_GPU_MAX_OPS);
     assert_eq!(wgsl_max_bands, GPU_MAX_BANDS);
-    assert_eq!(Backend::GpuWgsl.max_bands(), Some(wgsl_max_bands));
-    assert_eq!(Backend::GpuWgsl.max_ops(), OpBudget::Hard(GPU_MAX_OPS));
     // The WGSL stack is exactly as deep as the deepest program the CPU VM accepts.
     assert!(cpu_accepts_stack_depth(wgsl_stack_depth));
     assert!(!cpu_accepts_stack_depth(wgsl_stack_depth + 1));
-    assert_eq!(
-        Backend::GpuWgsl.arithmetic(),
-        Arithmetic::Tile {
-            div_epsilon: wgsl_div_eps
-        }
-    );
     assert_eq!(wgsl_div_eps, DIV_EPSILON);
     let mut wgsl_cases: Vec<(String, u32)> = Vec::new();
     for line in wgsl.lines() {

@@ -282,7 +282,7 @@ fn centered_utm_constructs_snapped_metric_grid() {
 
     // Center of GeoBox projects back close to San Francisco
     let (cx, cy) = gb.pixel_ul(128, 128);
-    let (lon, lat) = gb.crs.to_lonlat_deg(cx, cy);
+    let (lon, lat) = gb.crs.to_lonlat_deg_raw(cx, cy);
     assert!((lon - (-122.4194)).abs() < 1e-3);
     assert!((lat - 37.7749).abs() < 1e-3);
 }

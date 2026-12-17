@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 fn lonlat_to_utm(epsg: u16, lon: f64, lat: f64) -> (f64, f64) {
     CrsModel::from_epsg(u32::from(epsg))
         .unwrap()
-        .from_lonlat_deg(lon, lat)
+        .from_lonlat_deg_raw(lon, lat)
 }
 
 #[tokio::test]

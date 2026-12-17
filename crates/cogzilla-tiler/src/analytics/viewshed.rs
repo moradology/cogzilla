@@ -223,7 +223,7 @@ fn encode_wgs84_tif(
     let mut out = Vec::with_capacity(w * h);
     for r in 0..h {
         for c in 0..w {
-            let (x, y) = crs.from_lonlat_deg(
+            let (x, y) = crs.from_lonlat_deg_raw(
                 bbox[0] + (c as f64 + 0.5) * dlon,
                 bbox[3] - (r as f64 + 0.5) * dlat,
             );

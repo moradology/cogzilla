@@ -1057,7 +1057,7 @@ fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u32, ZarrError> {
                 return Ok(code);
             }
             if !trimmed.is_empty() {
-                match CrsModel::from_wkt(trimmed) {
+                match CrsModel::from_wkt_with_authority(trimmed) {
                     Ok((model, Some(code)))
                         if !matches!(model.projection(), Projection::Mollweide(_)) =>
                     {
@@ -1107,7 +1107,7 @@ fn parse_wkt_attr_outcome(attr: &str, val: &Value) -> WktOrProjJsonOutcome {
                     detail: format!("{attr} attribute is empty"),
                 });
             }
-            match CrsModel::from_wkt(trimmed) {
+            match CrsModel::from_wkt_with_authority(trimmed) {
                 Ok((model, code)) => {
                     let code = code.unwrap_or(0);
                     if code != 0 && !matches!(model.projection(), Projection::Mollweide(_)) {

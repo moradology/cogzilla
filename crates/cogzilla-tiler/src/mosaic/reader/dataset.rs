@@ -277,8 +277,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             };
             let post_bands = if self.query.pixel_selection == Selection::Count {
                 Some(1)
-            } else if self.query.pixel_selection.by_last_band()
-                && self.query.quality_expr.is_none()
+            } else if self.query.pixel_selection.by_last_band() && self.query.quality_expr.is_none()
             {
                 requested_bands.map(|n| n.saturating_sub(1))
             } else {

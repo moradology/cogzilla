@@ -203,7 +203,7 @@ fn native_midpoint_tracks_ellipsoidal_distance_in_projected_cell() {
         .lonlat_pts
         .iter()
         .map(|&(lon, lat)| {
-            let (_, y) = CrsModel::WEB_MERCATOR.from_lonlat_deg(lon, lat);
+            let (_, y) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(lon, lat);
             ((grid.f - y) / -grid.e).floor() as i32
         })
         .collect();

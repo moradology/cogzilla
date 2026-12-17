@@ -21,8 +21,8 @@ use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, try_write_geotiff_tiled_with_options,
 };
 use cogzilla_tiler::vector_grid::polygon_rings;
+use cogzilla_tiler::wkb::{encode_wkb_multipolygon, encode_wkb_polygon};
 use cogzilla_tiler::{ContourGrid, CrsModel};
-use parqour::wkb::{encode_wkb_multipolygon, encode_wkb_polygon};
 use serde_json::{Value, json};
 
 use crate::MlError;
@@ -1595,7 +1595,7 @@ fn reproject_polygons(
                 let (lon, lat) = if src_crs.is_wgs84_degrees() {
                     (x, y)
                 } else {
-                    src_crs.to_lonlat_deg(x, y)
+                    src_crs.to_lonlat_deg_raw(x, y)
                 };
                 xmin = xmin.min(lon);
                 ymin = ymin.min(lat);

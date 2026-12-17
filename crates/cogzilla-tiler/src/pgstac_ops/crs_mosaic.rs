@@ -168,7 +168,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
 ) -> Result<(Bytes, &'static str), TilerError> {
     let formula = p
         .color_formula
-        .map(ColorFormula::parse)
+        .map(str::parse::<ColorFormula>)
         .transpose()
         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     let (mut width, mut height) = p.fixed_dims.unwrap_or((0, 0));

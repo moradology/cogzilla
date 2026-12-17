@@ -314,7 +314,7 @@ fn main() {
     let utm = lookup_epsg(32610).expect("EPSG:32610 present in bundled table");
     assert_eq!(utm.code, 32610);
     let model = CrsModel::from_epsg(32610).expect("CrsModel::from_epsg(32610)");
-    let (lon, lat) = model.to_lonlat_deg(551_000.0, 4_180_000.0);
+    let (lon, lat) = model.to_lonlat_deg_raw(551_000.0, 4_180_000.0);
     assert!((-123.0..=-122.0).contains(&lon) && (37.0..=38.5).contains(&lat));
 
     // 4. cogzilla-tms: embedded morecantile-derived OGC TileMatrixSet 2.0 table

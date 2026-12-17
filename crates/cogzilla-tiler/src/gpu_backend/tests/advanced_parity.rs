@@ -598,7 +598,9 @@ fn commit3_pansharpen_dual_coord_parity() {
         );
 
         // Also verify styled RGBA8 + ColorFormula parity (<= 1 ULP).
-        let cf = ColorFormula::parse("gamma RGB 1.15 saturation 1.25").unwrap();
+        let cf = "gamma RGB 1.15 saturation 1.25"
+            .parse::<ColorFormula>()
+            .unwrap();
         let rmin = [1000.0f32; 3];
         let rmax = [20000.0f32; 3];
         let gpu_rgba = gpu

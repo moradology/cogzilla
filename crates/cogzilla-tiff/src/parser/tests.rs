@@ -10,15 +10,15 @@ fn header_bytes_coalesces_overlapping_and_touching_inserts() {
     fn slice(h: &HeaderBytes, s: u64, e: u64) -> Option<&[u8]> {
         h.buf.get(ch::ByteRange::from_start_end(s, e).unwrap())
     }
-    h.insert(10, &[1, 2, 3]);
-    h.insert(20, &[9, 9]);
+    h.insert(10, &[1, 2, 3]).unwrap();
+    h.insert(20, &[9, 9]).unwrap();
     assert_eq!(h.missing(br(10, 22)), vec![br(13, 20)]);
     // Touching append.
-    h.insert(13, &[4, 5]);
+    h.insert(13, &[4, 5]).unwrap();
     assert_eq!(h.missing(br(10, 22)), vec![br(15, 20)]);
     assert_eq!(slice(&h, 10, 15), Some(&[1, 2, 3, 4, 5][..]));
     // Bridge both chunks; resident bytes win where they overlap.
-    h.insert(12, &[0; 9]);
+    h.insert(12, &[0; 9]).unwrap();
     assert!(h.missing(br(10, 22)).is_empty());
     assert_eq!(
         slice(&h, 10, 22),
@@ -26,7 +26,7 @@ fn header_bytes_coalesces_overlapping_and_touching_inserts() {
     );
     assert_eq!(h.resident_len(), 12);
     // Prepend overlapping the start.
-    h.insert(8, &[7, 7, 7]);
+    h.insert(8, &[7, 7, 7]).unwrap();
     assert_eq!(slice(&h, 8, 11), Some(&[7, 7, 1][..]));
     assert_eq!(h.resident_end_from(9), 22);
     assert_eq!(h.resident_end_from(30), 30);
@@ -34,8 +34,8 @@ fn header_bytes_coalesces_overlapping_and_touching_inserts() {
 
 #[test]
 fn header_bytes_missing_and_contains() {
-    let mut h = HeaderBytes::with_chunk(0, vec![0; 10]);
-    h.insert(20, &[0; 5]);
+    let mut h = HeaderBytes::with_chunk(0, vec![0; 10]).unwrap();
+    h.insert(20, &[0; 5]).unwrap();
     assert!(h.contains(br(2, 10)));
     assert!(!h.contains(br(2, 11)));
     assert!(h.contains(br(40, 40)));
@@ -88,7 +88,7 @@ fn gcp_tiepoints_are_refit_identically_from_contiguous_and_sparse_bytes() {
     assert_eq!(col.floor(), 4.0, "({col}, {row})");
 
     // Sparse path: two disjoint fetches must reach the same index.
-    let mut sparse = HeaderBytes::with_chunk(0, tif[..16].to_vec());
+    let mut sparse = HeaderBytes::with_chunk(0, tif[..16].to_vec()).unwrap();
     loop {
         match sparse.parse().unwrap() {
             HeaderParse::Complete(sparse_index) => {
@@ -101,7 +101,7 @@ fn gcp_tiepoints_are_refit_identically_from_contiguous_and_sparse_bytes() {
                 for r in ranges {
                     let (s, e) = (r.start as usize, (r.end as usize).min(tif.len()));
                     assert!(s < e, "range past EOF: {r}");
-                    sparse.insert(r.start, &tif[s..e]);
+                    sparse.insert(r.start, &tif[s..e]).unwrap();
                 }
             }
         }

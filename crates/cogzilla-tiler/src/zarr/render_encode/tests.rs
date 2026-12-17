@@ -134,7 +134,11 @@ fn zarr_exact_int64_dtype_covers_all_guards() {
             ..ZarrRenderSpec::default()
         },
         ZarrRenderSpec {
-            color_formula: Some(cogzilla_kernel::ColorFormula::parse("gamma RGB 1.5").unwrap()),
+            color_formula: Some(
+                "gamma RGB 1.5"
+                    .parse::<cogzilla_kernel::ColorFormula>()
+                    .unwrap(),
+            ),
             ..ZarrRenderSpec::default()
         },
     ];
@@ -358,7 +362,11 @@ fn zarr_wide_f64_dtype_and_encode_zarr_f64_plane_handle_wide_cf_unscale_and_form
             ..ZarrRenderSpec::default()
         },
         ZarrRenderSpec {
-            color_formula: Some(cogzilla_kernel::ColorFormula::parse("gamma RGB 1.5").unwrap()),
+            color_formula: Some(
+                "gamma RGB 1.5"
+                    .parse::<cogzilla_kernel::ColorFormula>()
+                    .unwrap(),
+            ),
             ..ZarrRenderSpec::default()
         },
     ] {
@@ -917,7 +925,7 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
             cogzilla_kernel::ColormapKeys::Rescaled,
         )
         .unwrap(),
-        color_formula: Some(ColorFormula::parse("Gamma RGB 1.2").unwrap()),
+        color_formula: Some("Gamma RGB 1.2".parse::<ColorFormula>().unwrap()),
         ..ZarrRenderSpec::default()
     };
     let png = encode_zarr_plane_typed(
@@ -1245,7 +1253,11 @@ fn zarr_terrain_nodata_height_not_mutated_by_color_formula() {
     };
     let spec = ZarrRenderSpec {
         alg: Some(ZarrAlg::TerrainRgb(alg)),
-        color_formula: Some(cogzilla_kernel::ColorFormula::parse("Gamma RGB 2.0").unwrap()),
+        color_formula: Some(
+            "Gamma RGB 2.0"
+                .parse::<cogzilla_kernel::ColorFormula>()
+                .unwrap(),
+        ),
         ..Default::default()
     };
     let opts = ZarrRenderOpts::default();

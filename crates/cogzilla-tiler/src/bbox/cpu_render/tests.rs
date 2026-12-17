@@ -469,7 +469,7 @@ fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
     assert_eq!(&exact_raw[4..8], &[0, 0, 0, 0]); // NaN coord
 
     // 3. ColorFormula (MapAfterFormula via cf_single_lut) changes midtone before colormap
-    let cf = ColorFormula::parse("gamma rgb 2").unwrap();
+    let cf = "gamma rgb 2".parse::<ColorFormula>().unwrap();
     let cf_raw = render_cpu_rgba(
         &sampler,
         &style,

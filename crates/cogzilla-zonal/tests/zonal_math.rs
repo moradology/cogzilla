@@ -33,7 +33,7 @@ fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Value {
 #[test]
 fn nonlinear_projection_preserves_source_triangle_edges() {
     let crs = CrsModel::WEB_MERCATOR;
-    let (x, y) = crs.from_lonlat_deg(1., 80.);
+    let (x, y) = crs.from_lonlat_deg_raw(1., 80.);
     let triangle = json!({"type":"Polygon","coordinates":[[[0,0],[1,80],[0,80],[0,0]]]});
     let stats = grid_stats(
         triangle,

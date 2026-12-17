@@ -388,7 +388,7 @@ async fn fgb_projected_crs_zarr_and_max_features_cap() {
     let lat = 0.5 * (wgs_b[1].as_f64().unwrap() + wgs_b[3].as_f64().unwrap());
     let (ux, uy) = cogzilla_proj::CrsModel::from_epsg(32610)
         .unwrap()
-        .from_lonlat_deg(lon, lat);
+        .from_lonlat_deg_raw(lon, lat);
     let utm_bbox = [ux - 500.0, uy - 500.0, ux + 500.0, uy + 500.0];
     let props = BTreeMap::from([("utm_id".into(), ZoneValue::Int(42))]);
     let utm_tmp = tmp.join("utm_zones.fgb");

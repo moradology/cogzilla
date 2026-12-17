@@ -248,7 +248,7 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
         if !mode.is_single_asset()
             && let Some(own_expr) = own.as_deref()
         {
-            let prog = PointProgram::parse(own_expr, nb)
+            let prog = PointProgram::compile(own_expr, nb)
                 .map_err(|e| TilerError::BadRequest(e.to_string()))?;
             let inputs = crate::shims::shared_point_inputs(&prog);
             for (r_i, row) in mat.rows.iter().enumerate() {
@@ -554,7 +554,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
 
     let expr_prog = if let Some(expr) = opts.expr_raw {
         let expanded = super::parse::expand_batch_spectral_presets(expr, raw_nb)?;
-        let prog = cogzilla_kernel::point_expr::NumexprProgram::parse(&expanded, raw_nb)
+        let prog = cogzilla_kernel::point_expr::NumexprProgram::compile(&expanded, raw_nb)
             .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         let out_len = prog.outputs().len();
         band_descriptions = crate::shims::point_describe(&prog, &band_descriptions);

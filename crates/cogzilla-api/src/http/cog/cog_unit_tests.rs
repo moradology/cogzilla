@@ -1357,8 +1357,8 @@ async fn projected_statistics_sample_requested_grid() {
         .chunk("v", &[0, 0], vec![1, 2, 3, 4])
         .write_to_dir(tmp.path());
     let merc = cogzilla_tiler::CrsModel::from_epsg(3857).unwrap();
-    let (x, y) = merc.from_lonlat_deg(-105., 37.);
-    let (u, v) = merc.from_lonlat_deg(-103., 42.9);
+    let (x, y) = merc.from_lonlat_deg_raw(-105., 37.);
+    let (u, v) = merc.from_lonlat_deg_raw(-103., 42.9);
     let body = json!({
         "type":"Feature","properties":{},
         "geometry":{"type":"Polygon","coordinates":[[[x,y],[u,y],[u,v],[x,v],[x,y]]]}
