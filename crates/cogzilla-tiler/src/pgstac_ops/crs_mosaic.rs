@@ -529,84 +529,27 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         }
     }
 
+    enum CrsMosaicStaged {
+        Npy(Bytes),
+        Rgba { canvas: Vec<u8>, grey: bool },
+    }
+
     let raw_reads: Vec<SampleType> = raw_read_rules
         .into_iter()
         .filter_map(DtypeRule::resolve)
         .collect();
-    let finalize_npy = |npy: Bytes| -> Result<(Bytes, &'static str), TilerError> {
-        if p.tiff {
-            crate::output::finalize::finalize_staged(
-                crate::output::finalize::StagedInput::Npy {
-                    bytes: npy,
-                    width: width as u32,
-                    height: height as u32,
-                },
-                crate::output::finalize::FinalDestination::GeoTiff {
-                    grid: crate::output::finalize::FinalGrid {
-                        width: width as u32,
-                        height: height as u32,
-                        bbox: p.bbox,
-                        epsg: p.dst_epsg,
-                        return_mask: p.return_mask,
-                        tiff_options: p.geotiff_opts,
-                    },
-                    nodata: None,
-                },
-            )
-        } else {
-            Ok((npy, "application/x-binary"))
-        }
-    };
     let count_mask = p
         .mask
         .filter(|_| p.selection == Some(Selection::Count))
         .map(|mask| mask.rasterize_all_touched_in_crs(width, height, p.bbox, p.dst_crs));
-    let mut canvas = match acc {
-        MosaicAcc::FoldF64 { fold, count } => {
-            let raw_st = p.raw_sample_type(&raw_reads);
-            let (mut vals, bands, st) = match fold.finish() {
-                Some(selected) => (selected.values, selected.bands, raw_st),
-                None => (
-                    vec![f64::NAN; count.saturating_mul(width).saturating_mul(height)],
-                    count,
-                    if p.tiff_raw_values {
-                        raw_st
-                    } else {
-                        SampleType::Float32
-                    },
-                ),
-            };
-            if let Some(inside) = &count_mask {
-                apply_exclusion_mask(&mut vals, inside, f64::NAN);
-            }
-            let npy = cogzilla_kernel::encode_npy_typed_f64(
-                &vals,
-                bands,
-                height,
-                width,
-                st,
-                None,
-                p.return_mask,
-            );
-            return finalize_npy(npy);
-        }
-        MosaicAcc::FoldF32 {
-            fold,
-            paint_bands,
-            count,
-            ..
-        } => {
-            let mut selected = fold.finish();
-            if let (Some(s), Some(inside)) = (&mut selected, &count_mask) {
-                apply_exclusion_mask(&mut s.values, inside, f32::NAN);
-            }
-            if (p.want_array && !visual_array) || (p.tiff_raw_values && p.tiff && !p.has_algorithm)
-            {
+    let staged: CrsMosaicStaged = (|| {
+        let mut canvas = match acc {
+            MosaicAcc::FoldF64 { fold, count } => {
                 let raw_st = p.raw_sample_type(&raw_reads);
-                let (vals, bands, st) = match selected {
-                    Some(s) => (s.values, s.bands, raw_st),
+                let (mut vals, bands, st) = match fold.finish() {
+                    Some(selected) => (selected.values, selected.bands, raw_st),
                     None => (
-                        vec![f32::NAN; count.saturating_mul(width).saturating_mul(height)],
+                        vec![f64::NAN; count.saturating_mul(width).saturating_mul(height)],
                         count,
                         if p.tiff_raw_values {
                             raw_st
@@ -615,96 +558,169 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                         },
                     ),
                 };
-                let npy = npy_array(&vals, bands, width, height, st, p.return_mask, None);
-                return finalize_npy(npy);
+                if let Some(inside) = &count_mask {
+                    apply_exclusion_mask(&mut vals, inside, f64::NAN);
+                }
+                let npy = cogzilla_kernel::encode_npy_typed_f64(
+                    &vals,
+                    bands,
+                    height,
+                    width,
+                    st,
+                    None,
+                    p.return_mask,
+                );
+                return CrsMosaicStaged::Npy(npy);
             }
-            selected
-                .and_then(|s| {
-                    paint_bands
-                        .as_deref()
-                        .and_then(|pb| Paint::rgba_for(pb, &s, width * height))
-                })
-                .unwrap_or_else(|| vec![0u8; width * height * 4])
-        }
-        MosaicAcc::Rgba(first_acc) => first_acc.into_rgba().0,
-        MosaicAcc::Unstarted => vec![0u8; width * height * 4],
-    };
-    let is_grey = |buf: &[u8]| one_grey && rgba_is_grey(buf);
-    match (&map_after, formula) {
-        (Some(map_after), _) => map_after.colour(&mut canvas),
-        (None, Some(formula)) => {
-            let grey = is_grey(&canvas);
-            formula.apply_rgba(
-                canvas.as_chunks_mut::<4>().0,
-                cogzilla_kernel::color_formula::Transparent::Skip,
-            );
-            if grey {
-                canvas
-                    .chunks_exact_mut(4)
-                    .for_each(|px| (px[1], px[2]) = (px[0], px[0]));
+            MosaicAcc::FoldF32 {
+                fold,
+                paint_bands,
+                count,
+                ..
+            } => {
+                let mut selected = fold.finish();
+                if let (Some(s), Some(inside)) = (&mut selected, &count_mask) {
+                    apply_exclusion_mask(&mut s.values, inside, f32::NAN);
+                }
+                if (p.want_array && !visual_array)
+                    || (p.tiff_raw_values && p.tiff && !p.has_algorithm)
+                {
+                    let raw_st = p.raw_sample_type(&raw_reads);
+                    let (vals, bands, st) = match selected {
+                        Some(s) => (s.values, s.bands, raw_st),
+                        None => (
+                            vec![f32::NAN; count.saturating_mul(width).saturating_mul(height)],
+                            count,
+                            if p.tiff_raw_values {
+                                raw_st
+                            } else {
+                                SampleType::Float32
+                            },
+                        ),
+                    };
+                    let npy = npy_array(&vals, bands, width, height, st, p.return_mask, None);
+                    return CrsMosaicStaged::Npy(npy);
+                }
+                selected
+                    .and_then(|s| {
+                        paint_bands
+                            .as_deref()
+                            .and_then(|pb| Paint::rgba_for(pb, &s, width * height))
+                    })
+                    .unwrap_or_else(|| vec![0u8; width * height * 4])
             }
-        }
-        (None, None) => {}
-    }
-    if let Some(fill) = terrain_fill {
-        crate::encode::fill_clear_pixels(&mut canvas, fill);
-    }
-    let grey = is_grey(&canvas);
-    if p.want_array {
-        return finalize_npy(rgba_to_npy_u8(&canvas, width, height, grey, p.return_mask));
-    }
-    let asked = p
-        .format
-        .map(|(f, ct)| (f, if p.explicit_jpg { "image/jpg" } else { ct }));
-    let made = if p.tiff_raw_values || grey {
-        encode_picture(
-            canvas,
-            width,
-            height,
-            crate::encode::EncodePictureOptions {
-                two_band: false,
-                formula: None,
-                asked,
-                jpeg_quality: p.jpeg_quality,
-                return_mask: p.return_mask,
-                grey,
-            },
-        )?
-    } else {
-        let (fmt, ct) = match asked {
-            Some(pair) => pair,
-            None => {
-                let opaque = rgba_is_all_opaque(&canvas);
-                if opaque {
-                    (
-                        OutputFormat::Jpeg {
-                            quality: p.jpeg_quality,
-                        },
-                        "image/jpeg",
-                    )
-                } else {
-                    (OutputFormat::Png, "image/png")
+            MosaicAcc::Rgba(first_acc) => first_acc.into_rgba().0,
+            MosaicAcc::Unstarted => vec![0u8; width * height * 4],
+        };
+        let is_grey = |buf: &[u8]| one_grey && rgba_is_grey(buf);
+        match (&map_after, formula) {
+            (Some(map_after), _) => map_after.colour(&mut canvas),
+            (None, Some(formula)) => {
+                let grey = is_grey(&canvas);
+                formula.apply_rgba(
+                    canvas.as_chunks_mut::<4>().0,
+                    cogzilla_kernel::color_formula::Transparent::Skip,
+                );
+                if grey {
+                    canvas
+                        .chunks_exact_mut(4)
+                        .for_each(|px| (px[1], px[2]) = (px[0], px[0]));
                 }
             }
-        };
-        (
-            encode_rgba_output_colour(width, height, &canvas, fmt, p.return_mask),
-            ct,
-        )
+            (None, None) => {}
+        }
+        if let Some(fill) = terrain_fill {
+            crate::encode::fill_clear_pixels(&mut canvas, fill);
+        }
+        let grey = is_grey(&canvas);
+        if p.want_array {
+            return CrsMosaicStaged::Npy(rgba_to_npy_u8(
+                &canvas,
+                width,
+                height,
+                grey,
+                p.return_mask,
+            ));
+        }
+        CrsMosaicStaged::Rgba { canvas, grey }
+    })();
+
+    // Single finalization exit point (#3435).
+    let grid = crate::output::finalize::FinalGrid {
+        width: width as u32,
+        height: height as u32,
+        bbox: p.bbox,
+        epsg: p.dst_epsg,
+        return_mask: p.return_mask,
+        tiff_options: p.geotiff_opts,
     };
-    if made.1 == GEOTIFF_CONTENT_TYPE && made.0.len() == width * height * 4 {
-        let body = cogzilla_tiff::geotiff::encode_geotiff_rgba_with_options(
-            width as u32,
-            height as u32,
-            &made.0,
-            p.bbox,
-            p.dst_epsg,
-            p.return_mask,
-            p.geotiff_opts,
-        );
-        return Ok((body, made.1));
+    match staged {
+        CrsMosaicStaged::Npy(npy) => {
+            if p.tiff {
+                crate::output::finalize::finalize_staged(
+                    crate::output::finalize::StagedInput::Npy {
+                        bytes: npy,
+                        width: width as u32,
+                        height: height as u32,
+                    },
+                    crate::output::finalize::FinalDestination::GeoTiff { grid, nodata: None },
+                )
+            } else {
+                Ok((npy, "application/x-binary"))
+            }
+        }
+        CrsMosaicStaged::Rgba { canvas, grey } => {
+            let asked = p
+                .format
+                .map(|(f, ct)| (f, if p.explicit_jpg { "image/jpg" } else { ct }));
+            if matches!(asked, Some((_, GEOTIFF_CONTENT_TYPE))) {
+                return crate::output::finalize::finalize_staged(
+                    crate::output::finalize::StagedInput::Rgba8 {
+                        bytes: Bytes::from(canvas),
+                        width: width as u32,
+                        height: height as u32,
+                    },
+                    crate::output::finalize::FinalDestination::GeoTiff { grid, nodata: None },
+                );
+            }
+            if p.tiff_raw_values || grey {
+                encode_picture(
+                    canvas,
+                    width,
+                    height,
+                    crate::encode::EncodePictureOptions {
+                        two_band: false,
+                        formula: None,
+                        asked,
+                        jpeg_quality: p.jpeg_quality,
+                        return_mask: p.return_mask,
+                        grey,
+                    },
+                )
+            } else {
+                let (fmt, ct) = match asked {
+                    Some(pair) => pair,
+                    None => {
+                        let opaque = rgba_is_all_opaque(&canvas);
+                        if opaque {
+                            (
+                                OutputFormat::Jpeg {
+                                    quality: p.jpeg_quality,
+                                },
+                                "image/jpeg",
+                            )
+                        } else {
+                            (OutputFormat::Png, "image/png")
+                        }
+                    }
+                };
+                Ok((
+                    encode_rgba_output_colour(width, height, &canvas, fmt, p.return_mask),
+                    ct,
+                ))
+            }
+        }
     }
-    Ok(made)
 }
 
 /// Open the COGs of the first scene with `nodata` applied, and report whether any has an alpha
