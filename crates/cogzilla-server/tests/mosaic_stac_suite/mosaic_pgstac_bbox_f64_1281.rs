@@ -108,17 +108,14 @@ fn dtypes() -> [Dt; 3] {
     i32_vals[..4].copy_from_slice(&[16_777_217, 2_147_483_646, -16_777_217, -2_147_483_647]);
     let mut f64_vals: Vec<f64> = (0..n_px).map(|i| 0.6 + (i as f64) * 1e-12).collect();
     f64_vals[..4].copy_from_slice(&[-1e300, 1e300, 0.6, 1.000_000_000_000_000_2]);
-    let dt = |tag, st, sample, descr, size, vals: Vec<u64>| {
-        let k = if tag == "f64" { 3 } else { 5 }.min(if tag == "i32" { 4 } else { 5 });
-        Dt {
-            tag,
-            st,
-            sample,
-            descr,
-            size,
-            head: vals[..k].to_vec(),
-            vals,
-        }
+    let dt = |tag, st, sample, descr, size, k: usize, vals: Vec<u64>| Dt {
+        tag,
+        st,
+        sample,
+        descr,
+        size,
+        head: vals[..k].to_vec(),
+        vals,
     };
     [
         dt(
@@ -127,6 +124,7 @@ fn dtypes() -> [Dt; 3] {
             GeoTiffSample::U32,
             "<u4",
             4,
+            5,
             u32_vals.iter().map(|&v| u64::from(v)).collect(),
         ),
         dt(
@@ -134,6 +132,7 @@ fn dtypes() -> [Dt; 3] {
             SampleType::Int32,
             GeoTiffSample::I32,
             "<i4",
+            4,
             4,
             i32_vals.iter().map(|&v| u64::from(v as u32)).collect(),
         ),
@@ -143,6 +142,7 @@ fn dtypes() -> [Dt; 3] {
             GeoTiffSample::F64,
             "<f8",
             8,
+            3,
             f64_vals.iter().map(|v| v.to_bits()).collect(),
         ),
     ]
