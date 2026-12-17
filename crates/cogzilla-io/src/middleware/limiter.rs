@@ -91,9 +91,10 @@ impl<S> LimitedStore<S> {
         let _upstream_wait = crate::upstream_wait::track_upstream_wait();
         let origin = Self::origin_key(uri);
         let limiter = self.pool.for_origin(&origin);
-        let permit = limiter.acquire_timeout(limiter.permit_timeout()).await?;
-        let deadline = limiter.fetch_deadline();
-        match tokio::time::timeout(deadline, f()).await {
+        let fetch_deadline = limiter.fetch_deadline();
+        let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+        let permit = limiter.acquire_until(overall_deadline).await?;
+        match tokio::time::timeout_at(overall_deadline, f()).await {
             Ok(Ok(val)) => {
                 permit.on_success();
                 Ok(val)
@@ -107,7 +108,7 @@ impl<S> LimitedStore<S> {
                 Err(IoError::UpstreamTimeout(format!(
                     "upstream fetch for {} exceeded total deadline of {:.2}s",
                     crate::error::redact_http_url(uri),
-                    deadline.as_secs_f64()
+                    fetch_deadline.as_secs_f64()
                 )))
             }
         }
@@ -125,11 +126,11 @@ impl<S> LimitedStore<S> {
         let _upstream_wait = crate::upstream_wait::track_upstream_wait();
         let origin = Self::origin_key(uri);
         let limiter = self.pool.for_origin(&origin);
-        let Ok(permit) = limiter.acquire_timeout(limiter.permit_timeout()).await else {
+        let overall_deadline = tokio::time::Instant::now() + limiter.fetch_deadline();
+        let Ok(permit) = limiter.acquire_until(overall_deadline).await else {
             return default_on_timeout;
         };
-        let deadline = limiter.fetch_deadline();
-        match tokio::time::timeout(deadline, f()).await {
+        match tokio::time::timeout_at(overall_deadline, f()).await {
             Ok(val) => {
                 permit.on_success();
                 val
@@ -391,5 +392,118 @@ impl<S: ByteStore> ByteStore for LimitedStore<S> {
 
     fn store_id(&self) -> u64 {
         self.store_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct DelayedStore {
+        delay: Duration,
+        entered: Arc<AtomicUsize>,
+    }
+
+    impl ByteStore for DelayedStore {
+        fn store_id(&self) -> u64 {
+            999
+        }
+
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<RangeResponse, IoError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            Ok(RangeResponse {
+                bytes: Bytes::from_static(b"ok"),
+                total_size: Some(2),
+                etag: None,
+                last_modified: None,
+            })
+        }
+
+        async fn get_suffix(
+            &self,
+            _uri: &str,
+            _suffix_len: u64,
+        ) -> Result<Option<RangeResponse>, IoError> {
+            Ok(None)
+        }
+
+        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+            Ok(Some(2))
+        }
+
+        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            Ok(Bytes::from_static(b"ok"))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn limited_store_shares_single_absolute_deadline_across_queue_and_fetch() {
+        let fetch_deadline = Duration::from_secs(60);
+        let pool = OriginLimiterPool::new(1, 1)
+            .with_permit_timeout(fetch_deadline)
+            .with_fetch_deadline(fetch_deadline);
+        let uri = "https://example.com/scene.tif";
+        let origin = LimitedStore::<DelayedStore>::origin_key(uri);
+        let origin_limiter = pool.for_origin(&origin);
+        let ninety_pct = fetch_deadline.mul_f64(0.9);
+        let twenty_pct = fetch_deadline.mul_f64(0.2);
+
+        // Hold the sole origin permit for 90% of fetch_deadline.
+        let held = origin_limiter
+            .acquire_timeout(Duration::from_secs(1))
+            .await
+            .expect("acquire sole permit");
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let store = LimitedStore::with_shared(
+            DelayedStore {
+                delay: twenty_pct,
+                entered: Arc::clone(&entered),
+            },
+            Arc::new(pool),
+        );
+        let store_clone = store.clone();
+        let req_task = tokio::spawn(async move { store_clone.get_range(uri, 0, 2).await });
+
+        // Let the request enter the permit queue, then hold for 90% of fetch_deadline.
+        tokio::task::yield_now().await;
+        tokio::time::advance(ninety_pct).await;
+        drop(held);
+
+        // Only 10% of fetch_deadline remains; a 20% body stall must time out at 100%, not 190%.
+        let start_after_queue = tokio::time::Instant::now();
+        let err = req_task
+            .await
+            .expect("task join")
+            .expect_err("must time out under unified absolute deadline");
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            1,
+            "request must acquire permit and enter get_range before timing out"
+        );
+        assert!(
+            matches!(err.root(), IoError::UpstreamTimeout(_)),
+            "expected UpstreamTimeout, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("upstream fetch for"),
+            "timeout must come from unified fetch deadline, not permit wait: {err}"
+        );
+        let elapsed_after_queue = start_after_queue.elapsed();
+        assert!(
+            elapsed_after_queue < twenty_pct,
+            "fetch must time out at remaining 10% budget, not start a fresh deadline (elapsed={elapsed_after_queue:?})"
+        );
     }
 }

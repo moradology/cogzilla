@@ -1339,8 +1339,17 @@ impl S3AttemptState {
         add_headers: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<S3AttemptResponse<'a>, IoError> {
         loop {
-            let (resolved_dynamic, fallback_error) =
-                resolve_s3_dynamic_creds(ctx.cfg, ctx.dynamic_creds, ctx.client).await;
+            let (resolved_dynamic, fallback_error) = tokio::time::timeout_at(
+                self.overall_deadline,
+                resolve_s3_dynamic_creds(ctx.cfg, ctx.dynamic_creds, ctx.client),
+            )
+            .await
+            .map_err(|_| {
+                IoError::UpstreamTimeout(format!(
+                    "S3 credential refresh for s3://{bucket}/{key} exceeded total deadline of {:.2}s",
+                    self.fetch_deadline.as_secs_f64()
+                ))
+            })?;
             let permit = match ctx.limiter {
                 Some(l) => Some(l.acquire_until(self.overall_deadline).await?),
                 None => None,

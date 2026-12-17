@@ -200,3 +200,105 @@ fn statistics_accept_quality_prefers_acceptable_formats() {
         assert_eq!(wants_ndjson(Some(h), None), ndjson, "{h}");
     }
 }
+
+#[tokio::test]
+async fn zones_statistics_response_attaches_failed_assets_and_ndjson_no_store() {
+    use bytes::Bytes;
+    use futures_util::stream;
+    use http_body_util::BodyExt;
+    use hyper::header::{CACHE_CONTROL, VARY};
+
+    // 1. Buffered GeoJSON with partial failures must receive X-Failed-Assets, Vary: Accept, and Cache-Control: no-store.
+    let sink = FailedAssetSink::default();
+    sink.extend(vec!["https://example.com/bad_first.tif".into()]);
+    sink.extend(vec!["https://example.com/bad_last.tif".into()]);
+    let mut partial_geo = finalize_zones_statistics_response(
+        core_zones::ZonesStatsOutput::GeoJson {
+            body: Bytes::from_static(br#"{"type":"FeatureCollection","features":[]}"#),
+            x_assets: vec!["https://example.com/good.tif".into()],
+        },
+        Some(&sink),
+    );
+    sink.attach(&mut partial_geo);
+    assert_eq!(
+        partial_geo
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "partial buffered zones_url GeoJSON must be marked no-store"
+    );
+    assert_eq!(
+        partial_geo
+            .headers()
+            .get(VARY)
+            .and_then(|v| v.to_str().ok()),
+        Some("Accept")
+    );
+    assert!(
+        partial_geo.headers().get("x-failed-assets").is_some(),
+        "partial buffered zones_url GeoJSON must expose X-Failed-Assets"
+    );
+
+    // 2. Complete buffered GeoJSON with empty sink must NOT be marked no-store, and still varies on Accept.
+    let empty_sink = FailedAssetSink::default();
+    let mut complete_geo = finalize_zones_statistics_response(
+        core_zones::ZonesStatsOutput::GeoJson {
+            body: Bytes::from_static(br#"{"type":"FeatureCollection","features":[]}"#),
+            x_assets: vec!["https://example.com/good.tif".into()],
+        },
+        Some(&empty_sink),
+    );
+    empty_sink.attach(&mut complete_geo);
+    assert!(complete_geo.headers().get(CACHE_CONTROL).is_none());
+    assert!(complete_geo.headers().get("x-failed-assets").is_none());
+    assert_eq!(
+        complete_geo
+            .headers()
+            .get(VARY)
+            .and_then(|v| v.to_str().ok()),
+        Some("Accept")
+    );
+
+    // 3. Potentially partial NDJSON stream must declare Cache-Control: no-store BEFORE headers are sent,
+    //    mark its StreamBody ignore_rtt, and surface late failures after headers as a terminal stream error.
+    let late_sink = FailedAssetSink::default();
+    let late_sink_in_stream = late_sink.clone();
+    let batches = stream::iter(vec![0u8, 1u8]).map(move |batch_idx| {
+        if batch_idx == 1 {
+            late_sink_in_stream.extend(vec!["https://example.com/late_fail.tif".into()]);
+        }
+        Ok::<_, std::io::Error>(Bytes::from(format!("{{\"batch\":{batch_idx}}}\n")))
+    });
+    use futures_util::StreamExt;
+    let ndjson_partial = finalize_zones_statistics_response(
+        core_zones::ZonesStatsOutput::NdjsonStream {
+            stream: Box::pin(batches),
+            x_assets: vec!["https://example.com/good.tif".into()],
+        },
+        Some(&late_sink),
+    );
+    assert_eq!(
+        ndjson_partial
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "potentially partial NDJSON stream must declare no-store upfront"
+    );
+    match ndjson_partial.body() {
+        RespBody::Stream(sb) => assert!(sb.ignore_rtt, "NDJSON stream must ignore AIMD RTT"),
+        RespBody::Full(_) => panic!("expected streaming NDJSON body"),
+    }
+    let collect_err = ndjson_partial
+        .into_body()
+        .collect()
+        .await
+        .expect_err("late asset failure after headers must terminate NDJSON stream with error");
+    assert!(
+        collect_err
+            .to_string()
+            .contains("failed asset(s) skipped after headers"),
+        "unexpected late-failure error: {collect_err}"
+    );
+}

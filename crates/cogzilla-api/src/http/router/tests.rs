@@ -977,6 +977,82 @@ async fn stream_guard_distinguishes_eof_error_and_drop() {
     assert_eq!(probe.check(), Err(cogzilla_tiler::WorkError::Cancelled));
 }
 
+#[tokio::test]
+async fn aimd_unsettled_permit_cancelled_records_zero_rtt_and_stream_holds_slot() {
+    use crate::aimd::WorkloadClass;
+    use crate::http::StreamBody;
+
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    assert!(
+        engine.aimd.snapshot().enabled,
+        "default TileEngine AIMD is enabled"
+    );
+    let before = engine.aimd.rtt_sample_count(WorkloadClass::Tile);
+
+    // 1. Unsettled permit dropped early (simulating request cancellation mid-handler):
+    // must release its in-flight slot cleanly with ZERO RTT sample delta.
+    {
+        let permit = engine
+            .aimd
+            .try_acquire_class_unsettled(WorkloadClass::Tile)
+            .expect("acquire unsettled tile permit");
+        assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).in_flight, 1);
+        drop(permit);
+    }
+    assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).in_flight, 0);
+    assert_eq!(
+        engine.aimd.rtt_sample_count(WorkloadClass::Tile),
+        before,
+        "cancelled/unsettled permit must not record an AIMD RTT sample"
+    );
+
+    // 2. Settled permit records exactly 1 RTT sample on drop.
+    {
+        let mut permit = engine
+            .aimd
+            .try_acquire_class_unsettled(WorkloadClass::Tile)
+            .expect("acquire unsettled tile permit");
+        permit.record_rtt();
+        drop(permit);
+    }
+    assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).in_flight, 0);
+    assert_eq!(
+        engine.aimd.rtt_sample_count(WorkloadClass::Tile),
+        before + 1,
+        "settled permit must record an AIMD RTT sample"
+    );
+
+    // 3. Consumer-paced stream (`with_ignore_rtt`) holds the slot through EOF/drop without
+    // polluting RTT samples.
+    let permit = engine
+        .aimd
+        .try_acquire_class_unsettled(WorkloadClass::Heavy)
+        .expect("acquire unsettled heavy permit");
+    let heavy_before = engine.aimd.rtt_sample_count(WorkloadClass::Heavy);
+    let mut sb = StreamBody::new(futures_util::stream::iter(vec![
+        Ok::<_, std::io::Error>(Bytes::from_static(b"line1\n")),
+        Ok(Bytes::from_static(b"line2\n")),
+    ]))
+    .with_ignore_rtt();
+    sb.attach_permit(permit.into_owned(Arc::clone(&engine)));
+    assert_eq!(
+        engine.aimd.snapshot_class(WorkloadClass::Heavy).in_flight,
+        1
+    );
+
+    let collected = RespBody::Stream(sb).collect().await.unwrap().to_bytes();
+    assert_eq!(&collected[..], b"line1\nline2\n");
+    assert_eq!(
+        engine.aimd.snapshot_class(WorkloadClass::Heavy).in_flight,
+        0
+    );
+    assert_eq!(
+        engine.aimd.rtt_sample_count(WorkloadClass::Heavy),
+        heavy_before,
+        "consumer-paced ignore_rtt stream must not pollute AIMD RTT samples"
+    );
+}
+
 #[test]
 fn negotiate_encoding_reports_identity_allowed() {
     let id = |v: &'static str| negotiate_encoding_with_identity([v]).1;

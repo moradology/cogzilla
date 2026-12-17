@@ -1373,3 +1373,49 @@ async fn singleflight_expiring_cache_fake_clock_state_machine_2953() {
     assert_eq!(tok, "tok-v3");
     assert_eq!(calls.load(Ordering::SeqCst), 8);
 }
+
+#[tokio::test(start_paused = true)]
+async fn resolve_with_deadline_cancels_refresh_owner_and_next_caller_succeeds() {
+    let clock = FakeClock::new(Instant::now());
+    let cache = SingleflightExpiringCache::<(String, Instant), _>::with_clock(clock.clone());
+    let t0 = clock.now();
+    let is_fresh = |v: &(String, Instant), now: Instant| now < v.1;
+    let hard_exp = |v: &(String, Instant)| Some(v.1);
+
+    // Caller 1 stalls inside credential refresh past overall_deadline.
+    let deadline1 = tokio::time::Instant::now() + Duration::from_secs(2);
+    let err = resolve_with_deadline(
+        deadline1,
+        Duration::from_secs(2),
+        "https://storage.googleapis.com/b/k",
+        cache.get_or_refresh("test", is_fresh, hard_exp, || async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(Some(("never".to_string(), t0 + Duration::from_secs(60))))
+        }),
+    )
+    .await
+    .expect_err("stalled credential refresh must time out at overall_deadline");
+    assert!(
+        matches!(err.root(), IoError::UpstreamTimeout(_)),
+        "expected UpstreamTimeout, got {err:?}"
+    );
+
+    // Caller 2 arrives immediately after caller 1's timeout cancellation: refresh owner must have
+    // reset to Idle so caller 2 refreshes and succeeds cleanly.
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    let (tok, _) = resolve_with_deadline(
+        deadline2,
+        Duration::from_secs(2),
+        "https://storage.googleapis.com/b/k",
+        cache.get_or_refresh("test", is_fresh, hard_exp, || async {
+            Ok(Some((
+                "tok-recovered".to_string(),
+                t0 + Duration::from_secs(60),
+            )))
+        }),
+    )
+    .await
+    .expect("resolve_with_deadline must succeed for caller 2")
+    .expect("cache refresh must return recovered token");
+    assert_eq!(tok, "tok-recovered");
+}
