@@ -508,11 +508,15 @@ pub struct TileEngine {
     pub store: Arc<CogStore>,
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
     catalogs: DashMap<String, CatalogEntry, ahash::RandomState>,
-    custom_colormaps: DashMap<String, cogzilla_tiler::CustomColormapLookup, ahash::RandomState>,
+    custom_colormaps:
+        DashMap<String, (u64, cogzilla_tiler::CustomColormapLookup), ahash::RandomState>,
     custom_algorithms:
-        DashMap<String, Arc<dyn cogzilla_tiler::CustomAlgorithm>, ahash::RandomState>,
+        DashMap<String, (u64, Arc<dyn cogzilla_tiler::CustomAlgorithm>), ahash::RandomState>,
     custom_datasets: DashMap<String, cogzilla_tiler::DynDatasetReader, ahash::RandomState>,
     catalog_generation: AtomicU64,
+    /// Monotonic revision bumped whenever a custom colormap or custom algorithm is registered,
+    /// replaced, or removed so pre-claim snapshots can never collide across a swap (#3401).
+    registry_epoch: AtomicU64,
     json_catalog_cache_epoch: AtomicU64,
     dynamic_catalog_total_bytes: AtomicU64,
     max_registered_mosaic_bytes: u64,
@@ -663,7 +667,8 @@ impl TileEngine {
     ) {
         let key = name.into().trim().to_ascii_lowercase();
         if !key.is_empty() {
-            self.custom_colormaps.insert(key, colormap);
+            let rev = self.registry_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.custom_colormaps.insert(key, (rev, colormap));
             self.tile_cache.clear();
         }
     }
@@ -673,6 +678,7 @@ impl TileEngine {
         let key = name.trim().to_ascii_lowercase();
         let removed = self.custom_colormaps.remove(&key).is_some();
         if removed {
+            self.registry_epoch.fetch_add(1, Ordering::AcqRel);
             self.tile_cache.clear();
         }
         removed
@@ -700,6 +706,15 @@ impl TileEngine {
 
     /// Look up a registered custom colormap by name (case-insensitive).
     pub fn custom_colormap(&self, name: &str) -> Option<cogzilla_tiler::CustomColormapLookup> {
+        self.custom_colormap_with_rev(name).map(|(_, cmap)| cmap)
+    }
+
+    /// Look up a registered custom colormap together with the exact per-entry revision
+    /// assigned when it was registered (#3401).
+    pub(crate) fn custom_colormap_with_rev(
+        &self,
+        name: &str,
+    ) -> Option<(u64, cogzilla_tiler::CustomColormapLookup)> {
         if self.custom_colormaps.is_empty() {
             return None;
         }
@@ -737,7 +752,8 @@ impl TileEngine {
     ) {
         let key = name.into().trim().to_ascii_lowercase();
         if !key.is_empty() {
-            self.custom_algorithms.insert(key, algorithm);
+            let rev = self.registry_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.custom_algorithms.insert(key, (rev, algorithm));
             self.tile_cache.clear();
         }
     }
@@ -747,6 +763,7 @@ impl TileEngine {
         let key = name.trim().to_ascii_lowercase();
         let removed = self.custom_algorithms.remove(&key).is_some();
         if removed {
+            self.registry_epoch.fetch_add(1, Ordering::AcqRel);
             self.tile_cache.clear();
         }
         removed
@@ -764,13 +781,22 @@ impl TileEngine {
 
     /// Look up a registered custom algorithm by name (case-insensitive).
     pub fn custom_algorithm(&self, name: &str) -> Option<Arc<dyn cogzilla_tiler::CustomAlgorithm>> {
+        self.custom_algorithm_with_rev(name).map(|(_, alg)| alg)
+    }
+
+    /// Look up a registered custom algorithm together with the exact per-entry revision
+    /// assigned when it was registered (#3401).
+    pub(crate) fn custom_algorithm_with_rev(
+        &self,
+        name: &str,
+    ) -> Option<(u64, Arc<dyn cogzilla_tiler::CustomAlgorithm>)> {
         if self.custom_algorithms.is_empty() {
             return None;
         }
         let key = name.trim().to_ascii_lowercase();
         self.custom_algorithms
             .get(&key)
-            .map(|r| Arc::clone(r.value()))
+            .map(|r| (r.value().0, Arc::clone(&r.value().1)))
     }
 
     /// Sorted list of registered custom algorithm names.
@@ -889,6 +915,7 @@ impl TileEngine {
             custom_algorithms: DashMap::with_hasher(ahash::RandomState::new()),
             custom_datasets: DashMap::with_hasher(ahash::RandomState::new()),
             catalog_generation: AtomicU64::new(0),
+            registry_epoch: AtomicU64::new(0),
             json_catalog_cache_epoch: AtomicU64::new(0),
             dynamic_catalog_total_bytes: AtomicU64::new(0),
             max_registered_mosaic_bytes: env_u64_positive(

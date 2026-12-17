@@ -904,24 +904,40 @@ pub(crate) async fn ensure_sources_fresh_for_cache(
     use cogzilla_tiler::UriFreshness;
     let distinct_dem = dem_url.filter(|dem| !uris.iter().any(|uri| uri == dem));
     let dem = distinct_dem.map(str::to_owned);
-    let mut eviction = Ok(false);
+    let mut any_changed = false;
+    let mut any_unknown = false;
+    let mut first_err: Option<cogzilla_tiler::IoError> = None;
     for group in [uris, dem.as_slice()] {
         if !group.is_empty() {
-            let freshness = engine.store.ensure_uris_fresh(group).await;
-            eviction = eviction
-                .and_then(|evict| freshness.map(|state| evict || state != UriFreshness::Fresh));
+            match engine.store.ensure_uris_fresh(group).await {
+                Ok(UriFreshness::Fresh) => {}
+                Ok(UriFreshness::Changed) => any_changed = true,
+                Ok(UriFreshness::Unknown) => any_unknown = true,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
         }
     }
     engine.sync_tile_cache_epoch();
-    if !matches!(eviction, Ok(false)) {
+    if any_changed || first_err.is_some() || any_unknown {
         let all: Vec<&str> = uris
             .iter()
             .map(String::as_str)
             .chain(distinct_dem)
             .collect();
-        engine.tile_cache.evict_for_unverified_uris(&all);
+        if any_changed || first_err.is_some() {
+            engine.tile_cache.evict_uris(&all);
+        } else {
+            engine.tile_cache.evict_for_unverified_uris(&all);
+        }
     }
-    eviction.map(|_| ())
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

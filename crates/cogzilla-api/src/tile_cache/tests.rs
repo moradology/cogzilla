@@ -901,3 +901,49 @@ async fn publish_permit_unique_authority_and_epoch_fencing_3358() {
         other => panic!("expected warm Hit, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn evict_for_unverified_uris_preserves_live_non_cog_flights_while_evict_uris_detaches_3401() {
+    let cache = TileCache::new(1024 * 1024);
+    let stac_a: Arc<str> = Arc::from("/stac/tiles/0/0/0.png?url=https://stac.test/item-a.json");
+    let TileClaim::Lead(permit_a) = cache.claim(Arc::clone(&stac_a), true) else {
+        panic!("expected Lead for cold STAC item A");
+    };
+
+    // Cold-URI uncertainty (`evict_for_unverified_uris`) for an unrelated asset must NOT detach
+    // live non-COG flight A: a second request for A must follow A, and A must still retain!
+    cache.evict_for_unverified_uris(&["https://assets.test/item-b-band1.tif"]);
+    let TileClaim::Follow(sub_a) = cache.claim(Arc::clone(&stac_a), true) else {
+        panic!("evict_for_unverified_uris must not detach unrelated live STAC flight");
+    };
+
+    permit_a.publish(
+        CachedTile {
+            bytes: Bytes::from_static(b"stac-A-v1"),
+            content_type: "image/png",
+            etag: Some(hyper::header::HeaderValue::from_static("\"a1\"")),
+            extra_headers: Arc::from([]),
+            has_failed_assets: false,
+        },
+        true,
+        None,
+    );
+    let followed = sub_a.wait().await.expect("broadcast").expect("ok");
+    assert_eq!(followed.bytes, Bytes::from_static(b"stac-A-v1"));
+    match cache.claim(Arc::clone(&stac_a), true) {
+        TileClaim::Hit(hit) => assert_eq!(hit.bytes, Bytes::from_static(b"stac-A-v1")),
+        other => panic!("expected retained Hit after publish, got {other:?}"),
+    }
+
+    // Conversely, an observed invalidation (`evict_uris`) MUST detach a live non-COG flight.
+    let stac_c: Arc<str> = Arc::from("/stac/tiles/0/0/1.png?url=https://stac.test/item-c.json");
+    let TileClaim::Lead(permit_c) = cache.claim(Arc::clone(&stac_c), true) else {
+        panic!("expected Lead for STAC item C");
+    };
+    cache.evict_uris(&["https://assets.test/item-c-band1.tif"]);
+    match cache.claim(Arc::clone(&stac_c), true) {
+        TileClaim::Lead(replacement) => replacement.abort(),
+        other => panic!("evict_uris must detach live flight so fresh caller leads, got {other:?}"),
+    }
+    permit_c.abort();
+}

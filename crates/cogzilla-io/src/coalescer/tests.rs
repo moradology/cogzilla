@@ -158,6 +158,7 @@ fn accessors_and_stash_gap_blocks_behavior() {
     let phys_index = PhysicalBlockIndex::build(&tile_offsets, &tile_byte_counts);
     let gs = GapStashContext {
         raw_cache: &raw_cache,
+        raw_cache_epoch: raw_cache.epoch(),
         dataset_id: 7,
         ifd_idx: 0,
         decoded_block_bytes: 256,

@@ -983,6 +983,9 @@ pub struct RawBlockCache {
     /// Monotonic epoch bumped on `clear()` and `evict_dataset()` so awaited misses that started
     /// before an invalidation cannot repopulate the raw cache (#3358).
     epoch: AtomicU64,
+    /// Serializes conditional `put_if_epoch` commits against `clear()` / `evict_dataset()` so a
+    /// paused miss can never resurrect a stale entry after invalidation (#3401).
+    publish_lock: std::sync::RwLock<()>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
 }
@@ -1006,6 +1009,7 @@ impl RawBlockCache {
             decoded: std::sync::OnceLock::new(),
             budget: ByteBudget::new(max_bytes as u64),
             epoch: AtomicU64::new(0),
+            publish_lock: std::sync::RwLock::new(()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -1064,9 +1068,11 @@ impl RawBlockCache {
         bytes: Bytes,
         decoded_bytes: usize,
     ) {
-        if self.epoch.load(Ordering::Acquire) == expected_epoch {
-            self.put(key, bytes, decoded_bytes);
+        let len = bytes.len();
+        if len.saturating_mul(2) > decoded_bytes {
+            return;
         }
+        self.put_if_fits_checked(Some(expected_epoch), key, len, || bytes);
     }
 
     /// Store raw compressed block bytes if compression ratio is >= 2x and size fits within budget.
@@ -1084,26 +1090,47 @@ impl RawBlockCache {
     }
 
     fn put_if_fits(&self, key: BlockKey, len: usize, bytes: impl FnOnce() -> Bytes) {
+        self.put_if_fits_checked(None, key, len, bytes);
+    }
+
+    fn put_if_fits_checked(
+        &self,
+        expected_epoch: Option<u64>,
+        key: BlockKey,
+        len: usize,
+        bytes: impl FnOnce() -> Bytes,
+    ) {
         let max = self.budget.max_bytes();
         if max == 0 || len == 0 || (len as u64) > (max / 4).max(1) {
             return;
         }
         let bytes = bytes();
         let new_bytes = len as u64;
-        let reservation = self.budget.reserve(new_bytes);
-        let stamp = reservation.stamp();
-        let entry = RawEntry {
-            bytes,
-            last_used: AtomicU64::new(stamp),
-        };
-        let old = self.map.insert(key, entry);
-        if reservation.commit(old.map_or(0, |entry| entry.bytes.len() as u64))
-            > self.budget.max_bytes()
         {
-            self.budget
-                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
+            let _publish_guard = self
+                .publish_lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(exp) = expected_epoch
+                && self.epoch.load(Ordering::Acquire) != exp
+            {
+                return;
+            }
+            let reservation = self.budget.reserve(new_bytes);
+            let stamp = reservation.stamp();
+            let entry = RawEntry {
+                bytes,
+                last_used: AtomicU64::new(stamp),
+            };
+            let old = self.map.insert(key, entry);
+            if reservation.commit(old.map_or(0, |entry| entry.bytes.len() as u64))
+                > self.budget.max_bytes()
+            {
+                self.budget
+                    .evict_after_insert(self, || self.budget.max_bytes(), stamp);
+            }
         }
-        // A raw-only publication (e.g. a prefetched strip) also reduces decoded capacity.
+        // Run peer decoded-cache eviction outside `publish_lock` to avoid lock ordering cycles.
         if let Some(peer) = self.decoded.get().and_then(std::sync::Weak::upgrade)
             && peer.budget.current_bytes_acquire() > peer.effective_limit()
         {
@@ -1113,6 +1140,10 @@ impl RawBlockCache {
     }
 
     pub fn clear(&self) {
+        let _publish_guard = self
+            .publish_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.budget
             .remove_where(&self.map, |_, entry| Some(entry.bytes.len() as u64));
@@ -1120,6 +1151,10 @@ impl RawBlockCache {
 
     /// Evict all cached raw compressed blocks belonging to `dataset_id`.
     pub fn evict_dataset(&self, dataset_id: u64) {
+        let _publish_guard = self
+            .publish_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.budget.remove_where(&self.map, |key, entry| {
             (key.dataset_id == dataset_id).then_some(entry.bytes.len() as u64)

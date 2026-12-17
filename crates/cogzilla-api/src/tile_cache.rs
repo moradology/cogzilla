@@ -264,6 +264,7 @@ pub struct PublishPermit<'a> {
     tx: watch::Sender<Option<InFlightResult>>,
     captured_epoch: u64,
     finished: bool,
+    detached: bool,
 }
 
 impl std::fmt::Debug for PublishPermit<'_> {
@@ -277,6 +278,16 @@ impl std::fmt::Debug for PublishPermit<'_> {
 }
 
 impl<'a> PublishPermit<'a> {
+    #[inline]
+    fn detach_slot(&mut self) {
+        if !self.detached {
+            self.detached = true;
+            self.cache
+                .inflight
+                .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.slot));
+        }
+    }
+
     /// Publish a rendered tile to all enrolled waiters and (when `retain` is `true` and
     /// neither the flight slot nor the cache epoch was invalidated) into the warm `ready` map.
     pub fn publish(mut self, tile: CachedTile, retain: bool, sources: Option<SourceVersions>) {
@@ -298,12 +309,17 @@ impl<'a> PublishPermit<'a> {
             self.cache
                 .insert_ready(Arc::clone(&self.key), tile, sources);
         }
+        // Detach the matching inflight slot BEFORE releasing `_publish_guard` so a validator
+        // acquiring the write guard to evict a rejected `ready` entry can never subsequently
+        // join the completed flight (#3401).
+        self.detach_slot();
     }
 
     /// Broadcast a terminal error to all enrolled waiters and detach the flight slot.
     pub fn fail(mut self, err: Arc<TilerError>) {
         self.finished = true;
         self.tx.send_replace(Some(Err(err)));
+        self.detach_slot();
     }
 
     /// Explicitly abort without broadcasting so a live follower can re-claim leadership.
@@ -315,9 +331,7 @@ impl<'a> PublishPermit<'a> {
 impl Drop for PublishPermit<'_> {
     fn drop(&mut self) {
         // Remove the slot from `inflight` before `self.tx` drops and wakes cancelled waiters.
-        self.cache
-            .inflight
-            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.slot));
+        self.detach_slot();
     }
 }
 
@@ -330,6 +344,12 @@ pub enum TileClaim<'a> {
     Follow(TileSubscription),
     /// This caller owns the unique non-`Clone` [`PublishPermit`] for this flight.
     Lead(PublishPermit<'a>),
+}
+
+enum ElectOutcome<'a> {
+    Follow(TileSubscription),
+    Lead(PublishPermit<'a>),
+    RetryValidation,
 }
 
 /// Request-level tile singleflight deduplicator + optional bounded LRU encoded-tile micro-cache.
@@ -447,18 +467,44 @@ impl TileCache {
         use_ready: bool,
         expected_epoch: Option<u64>,
     ) -> TileClaim<'_> {
-        if use_ready && let Some(tile) = self.try_get_fast(&key) {
-            return TileClaim::Hit(tile);
+        loop {
+            if use_ready && let Some(tile) = self.try_get_fast(&key) {
+                return TileClaim::Hit(tile);
+            }
+            match self.elect_slot(key.clone(), use_ready, false, expected_epoch) {
+                ElectOutcome::Follow(sub) => return TileClaim::Follow(sub),
+                ElectOutcome::Lead(permit) => return TileClaim::Lead(permit),
+                ElectOutcome::RetryValidation => continue,
+            }
         }
+    }
+
+    fn elect_slot(
+        &self,
+        key: Arc<str>,
+        use_ready: bool,
+        has_validator: bool,
+        expected_epoch: Option<u64>,
+    ) -> ElectOutcome<'_> {
         use dashmap::mapref::entry::Entry;
         match self.inflight.entry(key.clone()) {
             Entry::Occupied(occ) => {
                 let rx = occ.get().rx.clone();
                 drop(occ);
                 self.coalesced.fetch_add(1, Ordering::Relaxed);
-                TileClaim::Follow(TileSubscription { rx })
+                ElectOutcome::Follow(TileSubscription { rx })
             }
             Entry::Vacant(vac) => {
+                // Retry ready lookup/validation outside the shard lock if the previous owner
+                // just published into `ready` before we acquired the vacant slot (#3401).
+                if use_ready
+                    && self
+                        .ready
+                        .with_value(&key, |entry| has_validator || entry.sources.is_none())
+                        == Some(true)
+                {
+                    return ElectOutcome::RetryValidation;
+                }
                 let captured_epoch = expected_epoch.unwrap_or_else(|| self.epoch());
                 let (tx, rx) = watch::channel(None);
                 let slot = Arc::new(InFlightSlot {
@@ -467,13 +513,14 @@ impl TileCache {
                 });
                 let _ = vac.insert(Arc::clone(&slot));
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                TileClaim::Lead(PublishPermit {
+                ElectOutcome::Lead(PublishPermit {
                     cache: self,
                     key,
                     slot,
                     tx,
                     captured_epoch,
                     finished: false,
+                    detached: false,
                 })
             }
         }
@@ -523,14 +570,19 @@ impl TileCache {
             .publish_lock
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.inflight.retain(|key, slot| {
-            if tile_key_affected_by_uris(key, uris) {
-                slot.stale.store(true, Ordering::Release);
-                false
-            } else {
-                true
-            }
-        });
+        // Only detach live in-flight renders on observed invalidation (`include_versioned == true`);
+        // unverified cold-URI uncertainty (`evict_for_unverified_uris`) must not detach unrelated
+        // non-COG flights (e.g. concurrent cold STAC bursts) (#3401).
+        if include_versioned {
+            self.inflight.retain(|key, slot| {
+                if tile_key_affected_by_uris(key, uris) {
+                    slot.stale.store(true, Ordering::Release);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         let mut removed = 0u64;
         self.ready.retain(|key, entry| {
             let affected = match &entry.sources {
@@ -541,7 +593,16 @@ impl TileCache {
                             .any(|source| uris.contains(&source.uri.as_str()))
                             || tile_key_url_param_matches(key, uris) == Some(true))
                 }
-                None => tile_key_affected_by_uris(key, uris),
+                None => {
+                    if include_versioned {
+                        tile_key_affected_by_uris(key, uris)
+                    } else {
+                        // On cold-URI uncertainty (`evict_for_unverified_uris`), only evict
+                        // unversioned entries whose `url=` directly matches one of `uris`,
+                        // preserving unrelated warm non-COG/STAC tiles (#3401).
+                        tile_key_url_param_matches(key, uris) == Some(true)
+                    }
+                }
             };
             if affected {
                 removed = removed.saturating_add(entry.byte_len as u64);
@@ -784,48 +845,16 @@ impl TileCache {
                     return Ok(tile);
                 }
 
-                use dashmap::mapref::entry::Entry;
-                match self.inflight.entry(key.clone()) {
-                    Entry::Occupied(occ) => {
-                        let sub = TileSubscription {
-                            rx: occ.get().rx.clone(),
-                        };
-                        drop(occ);
-                        self.coalesced.fetch_add(1, Ordering::Relaxed);
+                match self.elect_slot(key.clone(), use_ready, validate.is_some(), None) {
+                    ElectOutcome::Follow(sub) => {
                         if let Some(res) = sub.wait().await {
                             return res;
                         }
                         // Owner dropped/cancelled without publishing a result: loop to retry and become the new owner.
                         continue;
                     }
-                    Entry::Vacant(vac) => {
-                        // Retry validation outside the shard lock if the previous owner published.
-                        if use_ready
-                            && self.ready.with_value(&key, |entry| {
-                                validate.is_some() || entry.sources.is_none()
-                            }) == Some(true)
-                        {
-                            continue;
-                        }
-                        let captured_epoch = self.epoch();
-                        let (tx, rx) = watch::channel(None);
-                        let slot = Arc::new(InFlightSlot {
-                            rx,
-                            stale: AtomicBool::new(false),
-                        });
-                        let _ = vac.insert(Arc::clone(&slot));
-
-                        // We own this render via unique `PublishPermit`!
-                        self.misses.fetch_add(1, Ordering::Relaxed);
-                        break Some(PublishPermit {
-                            cache: self,
-                            key: key.clone(),
-                            slot,
-                            tx,
-                            captured_epoch,
-                            finished: false,
-                        });
-                    }
+                    ElectOutcome::RetryValidation => continue,
+                    ElectOutcome::Lead(permit) => break Some(permit),
                 }
             }
         } else {

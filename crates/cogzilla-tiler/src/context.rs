@@ -632,6 +632,7 @@ pub struct TilerContext<S: CogBlockStore> {
     /// Monotonic epoch bumped on `clear_cog_cache` / `evict_cog_uri` / `evict_cog_by_uri` so an
     /// awaited cold open that raced an invalidation cannot overwrite a newer handle (#3358).
     cog_cache_epoch: std::sync::atomic::AtomicU64,
+    cog_cache_publish_lock: std::sync::RwLock<()>,
     /// CRS models per dataset id, with the grid generation they were built under.
     crs_cache: BoundedLruMap<u64, (u64, Arc<CrsModel>)>,
     /// Memoized `with_nodata` / `with_rpc` views for stores that do not memoize them themselves
@@ -798,6 +799,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             raw_block_cache,
             cog_cache: BoundedLruMap::new(MAX_COG_CACHE_ENTRIES),
             cog_cache_epoch: std::sync::atomic::AtomicU64::new(0),
+            cog_cache_publish_lock: std::sync::RwLock::new(()),
             crs_cache: BoundedLruMap::new(MAX_CRS_CACHE_ENTRIES),
             view_cache: BoundedLruMap::new(MAX_VIEW_CACHE_ENTRIES),
             shift_grids: Arc::default(),
@@ -991,12 +993,25 @@ impl<S: CogBlockStore> TilerContext<S> {
                 return Ok(hit);
             }
             // Another open may have replaced this handle while its probe was pending.
-            if self
-                .cog_cache
-                .map
-                .remove_if(uri, |_, e| e.value.id == hit.id)
-                .is_some()
-            {
+            let removed_stale = {
+                let _publish_guard = self
+                    .cog_cache_publish_lock
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self
+                    .cog_cache
+                    .map
+                    .remove_if(uri, |_, e| e.value.id == hit.id)
+                    .is_some()
+                {
+                    self.cog_cache_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed_stale {
                 self.evict_cog_data(hit.id);
                 stale = true;
                 break;
@@ -1011,12 +1026,18 @@ impl<S: CogBlockStore> TilerContext<S> {
         } else {
             self.store.open_cog(uri, id).await?
         };
-        if self
-            .cog_cache_epoch
-            .load(std::sync::atomic::Ordering::Acquire)
-            == open_epoch
         {
-            self.cog_cache.insert(uri.to_string(), Arc::clone(&opened));
+            let _publish_guard = self
+                .cog_cache_publish_lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self
+                .cog_cache_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == open_epoch
+            {
+                self.cog_cache.insert(uri.to_string(), Arc::clone(&opened));
+            }
         }
         Ok(opened)
     }
@@ -1024,9 +1045,15 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// Clear the cached [`OpenedCog`] handle map (e.g. after underlying files are replaced
     /// or `POST /admin/clear-cache` bumps the store's invalidation epoch).
     pub fn clear_cog_cache(&self) {
-        self.cog_cache_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.cog_cache.clear();
+        {
+            let _publish_guard = self
+                .cog_cache_publish_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.cog_cache_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.cog_cache.clear();
+        }
         let mut ids = Vec::new();
         self.view_cache.map.for_each(|_, e| ids.push(e.value.id));
         self.view_cache.clear();
@@ -1107,13 +1134,19 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     /// Evict only the cached handle, CRS model, and GPU slabs for a single invalidated URI/dataset (#1224).
     pub fn evict_cog_uri(&self, uri: &str, dataset_id: u64) {
-        self.cog_cache_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let removed_source_id = if let Some(cog) = self.cog_cache.remove(uri) {
-            self.evict_views_of(cog.id);
-            Some(cog.source_id)
-        } else {
-            None
+        let removed_source_id = {
+            let _publish_guard = self
+                .cog_cache_publish_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.cog_cache_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if let Some(cog) = self.cog_cache.remove(uri) {
+                self.evict_views_of(cog.id);
+                Some(cog.source_id)
+            } else {
+                None
+            }
         };
         self.crs_cache.remove(&dataset_id);
         if let Some(gpu) = self.gpu.get() {
@@ -1131,10 +1164,17 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// Evict the cached [`OpenedCog`], its decoded and raw blocks, CRS model, and GPU slabs for `uri`.
     /// Returns `true` when an entry was removed.
     pub fn evict_cog_by_uri(&self, uri: &str) -> bool {
-        self.cog_cache_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let Some(cog) = self.cog_cache.remove(uri) else {
-            return false;
+        let cog = {
+            let _publish_guard = self
+                .cog_cache_publish_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.cog_cache_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let Some(cog) = self.cog_cache.remove(uri) else {
+                return false;
+            };
+            cog
         };
         self.evict_cog_data(cog.id);
         true
