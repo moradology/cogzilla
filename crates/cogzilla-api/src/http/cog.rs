@@ -774,18 +774,33 @@ pub(super) async fn handle_cog_tile(
     let cached = engine
         .tile_cache
         .get_or_render(cache_key, || {
-            Box::pin(cog_tile_in_its_type(
-                engine,
-                cog_array,
-                source,
-                Box::pin(render_cog_raster_tile(
+            Box::pin(async move {
+                // Resolve a late-bound `RegisteredName` ONCE inside the flight so raster
+                // rendering and typed-array retyping always observe one consistent binding (#3358).
+                let resolved_scene;
+                let effective_source = match source {
+                    CogSource::RegisteredName(_) => {
+                        resolved_scene = source
+                            .open(engine, pq.nodata, pq.nodata_i64, pq.nodata_u64)
+                            .await?;
+                        CogSource::Resolved(&resolved_scene)
+                    }
+                    other => other,
+                };
+                cog_tile_in_its_type(
                     engine,
-                    pq.clone(),
-                    req,
-                    cog_has_typed_retype,
-                    source,
-                )),
-            ))
+                    cog_array,
+                    effective_source,
+                    Box::pin(render_cog_raster_tile(
+                        engine,
+                        pq.clone(),
+                        req,
+                        cog_has_typed_retype,
+                        effective_source,
+                    )),
+                )
+                .await
+            })
         })
         .await;
     let mut resp = to_http_response_cached(engine, cached, if_none_match);

@@ -644,12 +644,27 @@ impl std::fmt::Debug for SingleflightBlockCache {
     }
 }
 
+/// Non-`Clone` ownership token minted exclusively by [`SingleflightBlockCache::acquire`] for
+/// a flight leader (#3358). Followers receive `LookupResult::Wait(Arc<InFlightBlock>)` and
+/// cannot construct a [`BlockOwner`] or arm an [`InFlightGuard`].
+#[derive(Debug)]
+pub struct BlockOwner(Arc<InFlightBlock>);
+
+impl BlockOwner {
+    /// Inspect the underlying flight cell (read-only) for wait/outcome tests.
+    #[cfg(test)]
+    pub(crate) fn flight(&self) -> &Arc<InFlightBlock> {
+        &self.0
+    }
+}
+
 #[derive(Debug)]
 pub enum LookupResult {
     Hit(Arc<DecodedTile>),
-    /// Caller owns the miss and MUST wrap the returned flight in [`SingleflightBlockCache::guard`]
-    /// so completion, failure, and cancellation are flight-identity and epoch checked.
-    Owner(Arc<InFlightBlock>),
+    /// Caller owns the miss and MUST wrap the returned [`BlockOwner`] in
+    /// [`SingleflightBlockCache::guard`] so completion, failure, and cancellation are
+    /// flight-identity and epoch checked.
+    Owner(BlockOwner),
     /// Another worker is currently fetching/decoding this block; await this flight and check its outcome.
     Wait(Arc<InFlightBlock>),
 }
@@ -774,7 +789,7 @@ impl SingleflightBlockCache {
             BroadcastClaim::Hit(tile) => LookupResult::Hit(tile),
             BroadcastClaim::Owner(flight) => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                LookupResult::Owner(flight)
+                LookupResult::Owner(BlockOwner(flight))
             }
             BroadcastClaim::Wait(flight) => {
                 self.coalesced_waiters.fetch_add(1, Ordering::Relaxed);
@@ -799,21 +814,21 @@ impl SingleflightBlockCache {
         self.maybe_evict(now_bytes);
     }
 
-    /// Create an RAII guard pinned to `flight` that automatically aborts on `Drop` (e.g. HTTP
+    /// Create an RAII guard pinned to `owner` that automatically aborts on `Drop` (e.g. HTTP
     /// client disconnect or panic) unless `complete(tile)` or `fail(err)` is called.
-    pub fn guard(self: &Arc<Self>, key: BlockKey, flight: Arc<InFlightBlock>) -> InFlightGuard {
-        self.guard_for_source(key, key.dataset_id, flight)
+    pub fn guard(self: &Arc<Self>, key: BlockKey, owner: BlockOwner) -> InFlightGuard {
+        self.guard_for_source(key, key.dataset_id, owner)
     }
 
     pub(crate) fn guard_for_source(
         self: &Arc<Self>,
         key: BlockKey,
         source_id: u64,
-        flight: Arc<InFlightBlock>,
+        owner: BlockOwner,
     ) -> InFlightGuard {
         InFlightGuard {
             cache: Arc::clone(self),
-            inner: self.flights.guard(ViewBlock { key, source_id }, flight),
+            inner: self.flights.guard(ViewBlock { key, source_id }, owner.0),
         }
     }
 
@@ -965,6 +980,9 @@ pub struct RawBlockCache {
     map: SyncMap<BlockKey, RawEntry>,
     decoded: std::sync::OnceLock<std::sync::Weak<SingleflightBlockCache>>,
     budget: ByteBudget,
+    /// Monotonic epoch bumped on `clear()` and `evict_dataset()` so awaited misses that started
+    /// before an invalidation cannot repopulate the raw cache (#3358).
+    epoch: AtomicU64,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
 }
@@ -987,6 +1005,7 @@ impl RawBlockCache {
             map: SyncMap::new(),
             decoded: std::sync::OnceLock::new(),
             budget: ByteBudget::new(max_bytes as u64),
+            epoch: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -1028,6 +1047,26 @@ impl RawBlockCache {
             return false;
         }
         self.map.with_value(key, |_| ()).is_none()
+    }
+
+    /// Current invalidation epoch for conditional [`Self::put_if_epoch`] publication (#3358).
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Store raw compressed block bytes only if the cache has not been cleared or evicted since
+    /// `expected_epoch` was captured (#3358).
+    pub fn put_if_epoch(
+        &self,
+        expected_epoch: u64,
+        key: BlockKey,
+        bytes: Bytes,
+        decoded_bytes: usize,
+    ) {
+        if self.epoch.load(Ordering::Acquire) == expected_epoch {
+            self.put(key, bytes, decoded_bytes);
+        }
     }
 
     /// Store raw compressed block bytes if compression ratio is >= 2x and size fits within budget.
@@ -1074,12 +1113,14 @@ impl RawBlockCache {
     }
 
     pub fn clear(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.budget
             .remove_where(&self.map, |_, entry| Some(entry.bytes.len() as u64));
     }
 
     /// Evict all cached raw compressed blocks belonging to `dataset_id`.
     pub fn evict_dataset(&self, dataset_id: u64) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.budget.remove_where(&self.map, |key, entry| {
             (key.dataset_id == dataset_id).then_some(entry.bytes.len() as u64)
         });

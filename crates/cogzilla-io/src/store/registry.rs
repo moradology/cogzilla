@@ -188,9 +188,11 @@ pub(super) struct CogStoreInner {
     pub(super) gcs_token_cache: Arc<crate::cloud::GcsTokenCache>,
     pub(super) azure_token_cache: Arc<crate::cloud::AzureTokenCache>,
     /// Custom URI scheme stores (lowercased scheme name without `://`) registered via
-    /// [`crate::CogStoreBuilder::register_scheme_store`] or [`CogStore::register_scheme_store`].
+    /// [`crate::CogStoreBuilder::register_scheme_store`] or [`CogStore::register_scheme_store`],
+    /// paired with a monotonic `mount_id` so remounting invalidates cached handles and namespaces
+    /// persistent disk-cache keys (#3358).
     pub(super) scheme_stores:
-        DashMap<String, Arc<dyn crate::erased::ErasedByteStore>, ahash::RandomState>,
+        DashMap<String, (u64, Arc<dyn crate::erased::ErasedByteStore>), ahash::RandomState>,
     /// Optional catch-all fallback [`crate::ByteStore`] for any URI whose scheme is not
     /// explicitly matched in `scheme_stores` (configured via [`crate::CogStoreBuilder::fallback_store`]
     /// or [`CogStore::from_byte_store`]). Still subject to `CogStore::allowlist`.
@@ -218,11 +220,39 @@ impl crate::budget::EvictTarget for CogStore {
     }
 
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
-        self.uri_evict_target().remove_if_cold(key, expected_stamp)
+        let mut evicted_view: Option<Arc<OpenedCog>> = None;
+        self.inner.uri_flights.exclusive(|| {
+            if let Some((uri, evicted)) = self.inner.datasets_by_uri.remove_if(key, |_, e| {
+                e.stamp.load(Ordering::Relaxed) == expected_stamp
+            }) {
+                self.record_invalidation(Some(InvalidatedSource {
+                    uri,
+                    dataset_id: evicted.view.id,
+                    source_id: evicted.view.source_id,
+                }));
+                evicted_view = Some(evicted.view);
+            }
+        });
+        let view = evicted_view?;
+        self.evict_source_blocks(&view);
+        Some(1)
     }
 
     fn remove_now(&self, key: &Self::Key) -> Option<u64> {
-        self.uri_evict_target().remove_now(key)
+        let mut evicted_view: Option<Arc<OpenedCog>> = None;
+        self.inner.uri_flights.exclusive(|| {
+            if let Some((uri, evicted)) = self.inner.datasets_by_uri.remove(key) {
+                self.record_invalidation(Some(InvalidatedSource {
+                    uri,
+                    dataset_id: evicted.view.id,
+                    source_id: evicted.view.source_id,
+                }));
+                evicted_view = Some(evicted.view);
+            }
+        });
+        let view = evicted_view?;
+        self.evict_source_blocks(&view);
+        Some(1)
     }
 }
 
@@ -428,11 +458,20 @@ impl CogStore {
     }
 
     /// Publish a previously opened local COG by name and URI.
+    /// When rebinding an existing name to a different COG, advances `invalidation_epoch` so
+    /// downstream encoded tile caches flush stale warm tiles for that name (#3358).
     pub fn register_opened_local(&self, name: String, cog: &Arc<OpenedCog>) {
         let uri = &cog.uri;
-        self.inner.datasets_by_name.insert(name, cog.clone());
+        let replaced = self
+            .inner
+            .datasets_by_name
+            .insert(name, cog.clone())
+            .is_some_and(|prev| prev.id != cog.id);
         self.inner.uri_flights.replace(uri, false, || {
             self.insert_ready_uri_locked(uri.clone(), cog.clone());
+            if replaced {
+                self.record_invalidation(None);
+            }
         });
     }
 
@@ -555,8 +594,27 @@ impl CogStore {
         // even if the new file fails TIFF header parsing (e.g. truncated in place).
         self.invalidate_registered_cog(&cog);
         let reopened = self.open_local_cog_for_path(path)?;
-        self.register_opened_local(name.to_owned(), &reopened);
-        Ok(Some(reopened))
+        // Compare-and-swap into `datasets_by_name`: if another task rebound `name` to a
+        // different dataset concurrently, preserve the newer binding instead of overwriting it (#3358).
+        let (winner, installed) = {
+            if let Some(mut entry) = self.inner.datasets_by_name.get_mut(name) {
+                if entry.value().id == cog.id {
+                    *entry.value_mut() = Arc::clone(&reopened);
+                    (Some(Arc::clone(&reopened)), true)
+                } else {
+                    (Some(Arc::clone(entry.value())), false)
+                }
+            } else {
+                (None, false)
+            }
+        };
+        if installed {
+            let uri = &reopened.uri;
+            self.inner.uri_flights.replace(uri, false, || {
+                self.insert_ready_uri_locked(uri.clone(), reopened.clone());
+            });
+        }
+        Ok(winner)
     }
 
     fn invalidate_registered_cog(&self, cog: &OpenedCog) {
@@ -729,11 +787,20 @@ impl CogStore {
             },
             SourceFreshness::Remote {
                 store_id: _,
+                mount_id,
                 validator,
                 opened_at,
                 last_checked_ms,
                 revalidate_lock,
             } => {
+                // If this URI came from a custom scheme mount that has since been replaced,
+                // immediately retire the stale handle regardless of TTL (#3358).
+                if let Some(expected_mid) = mount_id
+                    && self.custom_scheme_mount_id(uri) != Some(*expected_mid)
+                {
+                    self.invalidate_uri(uri, Some(cog.id));
+                    return Ok(false);
+                }
                 let ttl_ms = self.remote_cache_ttl.as_millis() as u64;
                 let now_ms = opened_at.elapsed().as_millis() as u64;
                 let prev_ms = last_checked_ms.load(Ordering::Acquire);
@@ -812,10 +879,10 @@ impl CogStore {
         }
     }
 
-    pub(super) fn custom_scheme_store(
+    fn custom_scheme_entry(
         &self,
         uri: &str,
-    ) -> Option<Arc<dyn crate::erased::ErasedByteStore>> {
+    ) -> Option<(Option<u64>, Arc<dyn crate::erased::ErasedByteStore>)> {
         if !self.inner.scheme_stores.is_empty()
             && let Some((raw_scheme, _)) = uri.split_once("://")
             && !raw_scheme.is_empty()
@@ -824,19 +891,33 @@ impl CogStore {
                 self.inner
                     .scheme_stores
                     .get(raw_scheme)
-                    .map(|r| Arc::clone(r.value()))
+                    .map(|r| (Some(r.value().0), Arc::clone(&r.value().1)))
             } else {
                 let lower = raw_scheme.to_ascii_lowercase();
                 self.inner
                     .scheme_stores
                     .get(&lower)
-                    .map(|r| Arc::clone(r.value()))
+                    .map(|r| (Some(r.value().0), Arc::clone(&r.value().1)))
             };
             if found.is_some() {
                 return found;
             }
         }
-        self.inner.fallback_store.as_ref().map(Arc::clone)
+        self.inner
+            .fallback_store
+            .as_ref()
+            .map(|s| (None, Arc::clone(s)))
+    }
+
+    pub(super) fn custom_scheme_store(
+        &self,
+        uri: &str,
+    ) -> Option<Arc<dyn crate::erased::ErasedByteStore>> {
+        self.custom_scheme_entry(uri).map(|(_, s)| s)
+    }
+
+    fn custom_scheme_mount_id(&self, uri: &str) -> Option<u64> {
+        self.custom_scheme_entry(uri).and_then(|(mid, _)| mid)
     }
 
     /// Register a custom [`crate::ByteStore`] for a URI scheme (e.g. `"mem"` or `"mycorp"`).
@@ -853,24 +934,66 @@ impl CogStore {
     }
 
     /// Register an already-erased [`crate::ErasedByteStore`] for a URI scheme.
+    ///
+    /// Remounting an existing scheme assigns a new monotonic `mount_id`, evicts all cached
+    /// `<scheme>://` handles and blocks, and advances `invalidation_epoch` so in-flight opens
+    /// from the prior provider cannot publish into the new mount (#3358).
     pub fn register_erased_scheme_store(
         &self,
         scheme: &str,
         store: Arc<dyn crate::erased::ErasedByteStore>,
     ) -> Result<(), IoError> {
+        static NEXT_SCHEME_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
         let normalized = normalize_custom_scheme(scheme)?;
-        self.inner.scheme_stores.insert(normalized, store);
+        let mount_id = NEXT_SCHEME_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut evicted_views: Vec<Arc<OpenedCog>> = Vec::new();
+        let scheme_prefix = format!("{normalized}://");
+        // Detach any in-flight opens for `<scheme>://` so new callers cannot join a prior
+        // provider's flight, replace the scheme mount atomically, and advance `invalidation_epoch`.
+        self.inner.uri_flights.detach_where(
+            true,
+            |uri| {
+                uri.get(..scheme_prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&scheme_prefix))
+            },
+            || {
+                self.inner
+                    .scheme_stores
+                    .insert(normalized.clone(), (mount_id, store));
+                self.inner.datasets_by_uri.retain(|uri, entry| {
+                    let matches = uri
+                        .get(..scheme_prefix.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&scheme_prefix));
+                    if matches {
+                        evicted_views.push(Arc::clone(&entry.view));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.record_invalidation(None);
+            },
+        );
+        for view in evicted_views {
+            self.evict_source_blocks(&view);
+        }
         Ok(())
     }
 
-    pub(super) fn open_source_unchecked(&self, uri: &str) -> Result<CogSource, IoError> {
-        if let Some(store) = self.custom_scheme_store(uri) {
-            return Ok(CogSource::Custom {
-                uri: uri.to_string(),
-                store,
-            });
+    pub(super) fn open_source_with_mount_id(
+        &self,
+        uri: &str,
+    ) -> Result<(CogSource, Option<u64>), IoError> {
+        if let Some((mount_id, store)) = self.custom_scheme_entry(uri) {
+            return Ok((
+                CogSource::Custom {
+                    uri: uri.to_string(),
+                    store,
+                },
+                mount_id,
+            ));
         }
-        CogSource::open_remote_with_configs(
+        let src = CogSource::open_remote_with_configs(
             uri,
             if is_cloud_scheme(uri) {
                 self.cloud_client.clone()
@@ -886,7 +1009,12 @@ impl CogStore {
                 gcs_token_cache: self.inner.gcs_token_cache.clone(),
                 azure_token_cache: self.inner.azure_token_cache.clone(),
             },
-        )
+        )?;
+        Ok((src, None))
+    }
+
+    pub(super) fn open_source_unchecked(&self, uri: &str) -> Result<CogSource, IoError> {
+        self.open_source_with_mount_id(uri).map(|(src, _)| src)
     }
 
     /// Open a ranged [`CogSource`] for any allowed local, HTTP(S), S3, GCS, or Azure URI using
@@ -927,6 +1055,31 @@ impl CogStore {
                 (result, sources)
             })
             .await
+    }
+
+    /// Merge dependency tokens captured in a spawned child task (e.g., `JoinSet` multi-URL
+    /// opens) back into the current task's [`Self::capture_cog_reads`] scope (#3358).
+    /// Passing `None` marks the current scope incomplete (a child read failed or was uncacheable).
+    pub fn record_captured_cog_reads(&self, sources: Option<&[CogSourceVersion]>) {
+        let store_id = self.store_id();
+        let _ = COG_READ_SCOPE.try_with(|scope| {
+            let mut scope = scope.borrow_mut();
+            if scope.store_id != store_id {
+                return;
+            }
+            let Some(sources) = sources else {
+                scope.complete = false;
+                return;
+            };
+            for src in sources {
+                match scope.sources.get(&src.uri) {
+                    Some(&existing) if existing != src.source_id => scope.complete = false,
+                    _ => {
+                        scope.sources.insert(src.uri.clone(), src.source_id);
+                    }
+                }
+            }
+        });
     }
 
     /// Check that the metadata cache still holds the exact generations used by a render.
@@ -1019,7 +1172,7 @@ impl CogStore {
             let start_epoch = self.invalidation_epoch.load(Ordering::Acquire);
 
             let open_res: Result<_, IoError> = async {
-                let source = self.open_source_unchecked(uri)?;
+                let (source, mount_id) = self.open_source_with_mount_id(uri)?;
 
                 let (index, freshness, prefetched_strip) = match &source {
                     CogSource::LocalFile { .. } => {
@@ -1070,6 +1223,7 @@ impl CogStore {
                         .await?;
                         let fresh = SourceFreshness::Remote {
                             store_id: self.store_id(),
+                            mount_id,
                             validator,
                             opened_at: std::time::Instant::now(),
                             last_checked_ms: AtomicU64::new(0),

@@ -836,3 +836,68 @@ async fn cooperative_owner_cancellation_allows_subscriber_takeover() {
     ));
     assert_eq!(subscriber.await.unwrap().bytes, "replacement");
 }
+
+#[tokio::test]
+async fn publish_permit_unique_authority_and_epoch_fencing_3358() {
+    let cache = TileCache::new(64 * 1024);
+    let key: Arc<str> = Arc::from("/tiles/x/0/0/0.png");
+
+    // 1. First claim acquires the unique PublishPermit; second claim gets a read-only Follow.
+    let permit = match cache.claim(Arc::clone(&key), true) {
+        TileClaim::Lead(p) => p,
+        other => panic!("expected Lead, got {other:?}"),
+    };
+    let sub = match cache.claim(Arc::clone(&key), true) {
+        TileClaim::Follow(s) => s,
+        other => panic!("expected Follow, got {other:?}"),
+    };
+
+    // Dropping the permit auto-aborts and wakes the follower with None so it can re-claim.
+    drop(permit);
+    assert!(sub.wait().await.is_none());
+
+    // 2. A permit captured before `clear()` cannot publish into the post-clear ready cache.
+    let stale_permit = match cache.claim(Arc::clone(&key), true) {
+        TileClaim::Lead(p) => p,
+        other => panic!("expected Lead, got {other:?}"),
+    };
+    let ep_before = cache.epoch();
+    cache.clear();
+    assert_eq!(cache.epoch(), ep_before + 1);
+    stale_permit.publish(
+        CachedTile {
+            bytes: Bytes::from_static(b"stale-A"),
+            content_type: "image/png",
+            etag: None,
+            has_failed_assets: false,
+            extra_headers: Arc::from([]),
+        },
+        true,
+        None,
+    );
+    assert!(
+        cache.try_get_fast(&key).is_none(),
+        "pre-clear PublishPermit must never populate post-clear ready cache"
+    );
+
+    // 3. Fresh permit after clear publishes and serves lock-free warm Hit.
+    let fresh_permit = match cache.claim(Arc::clone(&key), true) {
+        TileClaim::Lead(p) => p,
+        other => panic!("expected Lead, got {other:?}"),
+    };
+    fresh_permit.publish(
+        CachedTile {
+            bytes: Bytes::from_static(b"fresh-B"),
+            content_type: "image/png",
+            etag: None,
+            has_failed_assets: false,
+            extra_headers: Arc::from([]),
+        },
+        true,
+        None,
+    );
+    match cache.claim(Arc::clone(&key), true) {
+        TileClaim::Hit(tile) => assert_eq!(tile.bytes, Bytes::from_static(b"fresh-B")),
+        other => panic!("expected warm Hit, got {other:?}"),
+    }
+}

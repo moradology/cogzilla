@@ -140,6 +140,13 @@ pub trait CogBlockStore: ByteStore {
         SingleflightBlockCache::linked_pair(total)
     }
 
+    /// Authoritative store-owned block caches when the store ignores external cache parameters
+    /// (such as native `CogStore`). `TilerContext::with_caches_and_gpu` resolves these so
+    /// `stats()` / `clear()` and block reads always share one cache pair (#3358).
+    fn native_caches(&self) -> Option<(Arc<SingleflightBlockCache>, Arc<RawBlockCache>)> {
+        None
+    }
+
     /// Returns `true` when this store maintains its own opened-COG cache with freshness /
     /// invalidation tracking (such as `cogzilla_io::CogStore`). When `true`,
     /// `TilerContext::open_cog` delegates directly to `self.open_cog` instead of caching
@@ -222,6 +229,21 @@ pub trait CogBlockStore: ByteStore {
         let uri = cog.uri.clone();
         let validator = cog.validator.clone();
         let cog_id = cog.id;
+        let decoded_block_bytes = cog
+            .index
+            .ifds
+            .get(ifd_idx)
+            .map(|ifd| {
+                let bands = match ifd.planar_config {
+                    PlanarConfig::Chunky => ifd.samples_per_pixel.max(1) as usize,
+                    PlanarConfig::Planar => 1,
+                };
+                (ifd.tile_width as usize)
+                    .saturating_mul(ifd.tile_height as usize)
+                    .saturating_mul(bands)
+                    .saturating_mul(ifd.sample_type.bytes_per_sample().max(1))
+            })
+            .unwrap_or(0);
         async move {
             let key = BlockKey {
                 dataset_id: cog_id,
@@ -231,10 +253,16 @@ pub trait CogBlockStore: ByteStore {
             if let Some(hit) = raw_cache.get(&key) {
                 return Ok(hit);
             }
+            let raw_epoch = raw_cache.epoch();
             let resp = store
                 .get_range_validated(&uri, offset, u64::from(byte_len), validator.as_ref())
                 .await?;
-            raw_cache.put(key, resp.bytes.clone(), resp.bytes.len());
+            raw_cache.put_if_epoch(
+                raw_epoch,
+                key,
+                resp.bytes.clone(),
+                decoded_block_bytes.max(resp.bytes.len()),
+            );
             Ok(resp.bytes)
         }
     }
@@ -335,6 +363,10 @@ pub trait CogBlockStore: ByteStore {
 impl<T: CogBlockStore> CogBlockStore for Arc<T> {
     fn block_caches(&self, total: usize) -> (Arc<SingleflightBlockCache>, Arc<RawBlockCache>) {
         (**self).block_caches(total)
+    }
+
+    fn native_caches(&self) -> Option<(Arc<SingleflightBlockCache>, Arc<RawBlockCache>)> {
+        (**self).native_caches()
     }
 
     fn caches_opened_cogs(&self) -> bool {
@@ -622,6 +654,10 @@ impl CogBlockStore for cogzilla_io::CogSource {}
 impl CogBlockStore for cogzilla_io::CogStore {
     fn block_caches(&self, _total: usize) -> (Arc<SingleflightBlockCache>, Arc<RawBlockCache>) {
         (Arc::clone(&self.cache), Arc::clone(&self.raw_cache))
+    }
+
+    fn native_caches(&self) -> Option<(Arc<SingleflightBlockCache>, Arc<RawBlockCache>)> {
+        Some((Arc::clone(&self.cache), Arc::clone(&self.raw_cache)))
     }
 
     fn caches_opened_cogs(&self) -> bool {

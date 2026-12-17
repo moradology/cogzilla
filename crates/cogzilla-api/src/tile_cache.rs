@@ -225,28 +225,111 @@ struct InFlightSlot {
     stale: AtomicBool,
 }
 
-struct InFlightGuard<'a> {
-    inflight: &'a DashMap<Arc<str>, Arc<InFlightSlot>, ahash::RandomState>,
+/// Read-only singleflight follower handle (#3358).
+///
+/// Followers can only await the leader's result; they cannot publish into [`TileCache`] or
+/// arm a [`PublishPermit`].
+#[derive(Debug)]
+pub struct TileSubscription {
+    rx: watch::Receiver<Option<InFlightResult>>,
+}
+
+impl TileSubscription {
+    /// Wait for the flight leader to publish a result. Returns `None` if the leader was
+    /// dropped/cancelled before publishing so the caller should re-claim.
+    pub async fn wait(mut self) -> Option<Result<CachedTile, TilerError>> {
+        if let Some(res) = self.rx.borrow().clone() {
+            return Some(res.map_err(TilerError::Shared));
+        }
+        let res = {
+            let _wait = cogzilla_tiler::track_upstream_wait();
+            self.rx
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|v| v.clone())
+        };
+        res.map(|r| r.map_err(TilerError::Shared))
+    }
+}
+
+/// Non-`Clone` unique publication authority for a [`TileCache`] flight (#3358).
+///
+/// Bound to `(key, slot, captured_epoch)`, auto-aborts (detaching the flight slot without
+/// broadcasting) on `Drop`, and is the sole way to publish a flight result into `ready`.
+pub struct PublishPermit<'a> {
+    cache: &'a TileCache,
     key: Arc<str>,
     slot: Arc<InFlightSlot>,
     tx: watch::Sender<Option<InFlightResult>>,
+    captured_epoch: u64,
+    finished: bool,
 }
 
-impl<'a> InFlightGuard<'a> {
-    /// Publish the result to all currently enrolled singleflight waiters immediately while
-    /// keeping the slot in `self.inflight` until the guard drops (so waiters never block
-    /// behind ready-cache LRU eviction while `evict_uris` still observes the flight).
-    fn deliver(&self, res: InFlightResult) {
-        self.tx.send_replace(Some(res));
+impl std::fmt::Debug for PublishPermit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishPermit")
+            .field("key", &self.key)
+            .field("captured_epoch", &self.captured_epoch)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
     }
 }
 
-impl Drop for InFlightGuard<'_> {
+impl<'a> PublishPermit<'a> {
+    /// Publish a rendered tile to all enrolled waiters and (when `retain` is `true` and
+    /// neither the flight slot nor the cache epoch was invalidated) into the warm `ready` map.
+    pub fn publish(mut self, tile: CachedTile, retain: bool, sources: Option<SourceVersions>) {
+        self.finished = true;
+        // Wake all singleflight waiters immediately BEFORE any ready-cache LRU eviction scan,
+        // while keeping the slot in `inflight` until ready-cache publication finishes so
+        // concurrent `clear()`/`evict_uris()` cannot miss both.
+        self.tx.send_replace(Some(Ok(tile.clone())));
+        let _publish_guard = retain.then(|| {
+            self.cache
+                .publish_lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if retain
+            && !self.slot.stale.load(Ordering::Acquire)
+            && self.cache.epoch.load(Ordering::Acquire) == self.captured_epoch
+        {
+            self.cache
+                .insert_ready(Arc::clone(&self.key), tile, sources);
+        }
+    }
+
+    /// Broadcast a terminal error to all enrolled waiters and detach the flight slot.
+    pub fn fail(mut self, err: Arc<TilerError>) {
+        self.finished = true;
+        self.tx.send_replace(Some(Err(err)));
+    }
+
+    /// Explicitly abort without broadcasting so a live follower can re-claim leadership.
+    pub fn abort(self) {
+        drop(self);
+    }
+}
+
+impl Drop for PublishPermit<'_> {
     fn drop(&mut self) {
         // Remove the slot from `inflight` before `self.tx` drops and wakes cancelled waiters.
-        self.inflight
+        self.cache
+            .inflight
             .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.slot));
     }
+}
+
+/// Outcome of claiming a [`TileCache`] key (#3358).
+#[derive(Debug)]
+pub enum TileClaim<'a> {
+    /// Lock-free/sharded warm cache hit.
+    Hit(CachedTile),
+    /// Another task owns the in-flight render; await it via [`TileSubscription::wait`].
+    Follow(TileSubscription),
+    /// This caller owns the unique non-`Clone` [`PublishPermit`] for this flight.
+    Lead(PublishPermit<'a>),
 }
 
 /// Request-level tile singleflight deduplicator + optional bounded LRU encoded-tile micro-cache.
@@ -263,6 +346,9 @@ pub struct TileCache {
     /// publication (read lock) so an older render can never pass the staleness check and
     /// then overwrite `ready` after an invalidation completes.
     publish_lock: std::sync::RwLock<()>,
+    /// Monotonic epoch bumped on every `clear()` so pre-clear permits and bindings can never
+    /// publish into a post-clear cache (#3358).
+    epoch: AtomicU64,
     budget: ByteBudget,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
@@ -312,6 +398,7 @@ impl TileCache {
             ready: SyncMap::new(),
             inflight: DashMap::with_hasher(ahash::RandomState::new()),
             publish_lock: std::sync::RwLock::new(()),
+            epoch: AtomicU64::new(0),
             budget: ByteBudget::new(max_bytes as u64),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -327,11 +414,77 @@ impl TileCache {
         self.budget.max_bytes() as usize
     }
 
+    /// Monotonic cache epoch incremented on every [`Self::clear`].
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Lock-free/sharded warm lookup for unversioned ready entries (#3358).
+    pub fn try_get_fast(&self, key: &str) -> Option<CachedTile> {
+        if self.budget.max_bytes() == 0 {
+            return None;
+        }
+        let tile = self.ready.with_value(key, |entry| {
+            entry.sources.is_none().then(|| {
+                self.budget.touch_hit(&entry.last_used);
+                entry.tile.clone()
+            })
+        })??;
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(tile)
+    }
+
+    /// Claim `key` for singleflight execution, returning either a warm `Hit`, a read-only
+    /// `Follow(TileSubscription)`, or a unique non-`Clone` `Lead(PublishPermit)` (#3358).
+    pub fn claim(&self, key: Arc<str>, use_ready: bool) -> TileClaim<'_> {
+        self.claim_with_epoch(key, use_ready, None)
+    }
+
+    fn claim_with_epoch(
+        &self,
+        key: Arc<str>,
+        use_ready: bool,
+        expected_epoch: Option<u64>,
+    ) -> TileClaim<'_> {
+        if use_ready && let Some(tile) = self.try_get_fast(&key) {
+            return TileClaim::Hit(tile);
+        }
+        use dashmap::mapref::entry::Entry;
+        match self.inflight.entry(key.clone()) {
+            Entry::Occupied(occ) => {
+                let rx = occ.get().rx.clone();
+                drop(occ);
+                self.coalesced.fetch_add(1, Ordering::Relaxed);
+                TileClaim::Follow(TileSubscription { rx })
+            }
+            Entry::Vacant(vac) => {
+                let captured_epoch = expected_epoch.unwrap_or_else(|| self.epoch());
+                let (tx, rx) = watch::channel(None);
+                let slot = Arc::new(InFlightSlot {
+                    rx,
+                    stale: AtomicBool::new(false),
+                });
+                let _ = vac.insert(Arc::clone(&slot));
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                TileClaim::Lead(PublishPermit {
+                    cache: self,
+                    key,
+                    slot,
+                    tx,
+                    captured_epoch,
+                    finished: false,
+                })
+            }
+        }
+    }
+
     pub fn clear(&self) {
         let _publish_guard = self
             .publish_lock
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         // Detach and mark all in-flight renders stale so post-clear callers never join a
         // pre-clear render and pre-clear completions never repopulate `ready`.
         self.inflight.retain(|_, slot| {
@@ -622,11 +775,9 @@ impl TileCache {
 
         let key: Arc<str> = Arc::from(key);
 
-        // 2. Acquire singleflight ownership unless the caller explicitly requested
-        // `CachePolicy::Bypass` (e.g. mutable local filesystem Zarr stores where chunks can be
-        // rewritten in place without changing metadata validators). Keeping a single
-        // `render_fn().await` site below avoids duplicating `Fut` in this async state machine.
-        let singleflight = if use_coalesce {
+        // 2. Acquire singleflight ownership (`PublishPermit`) unless the caller explicitly
+        // requested `CachePolicy::Bypass`.
+        let permit = if use_coalesce {
             loop {
                 // Re-check in case a previous singleflight owner just published.
                 if use_ready && let Some(tile) = self.ready_hit(&key, validate).await {
@@ -636,23 +787,13 @@ impl TileCache {
                 use dashmap::mapref::entry::Entry;
                 match self.inflight.entry(key.clone()) {
                     Entry::Occupied(occ) => {
-                        let mut rx = occ.get().rx.clone();
+                        let sub = TileSubscription {
+                            rx: occ.get().rx.clone(),
+                        };
                         drop(occ);
                         self.coalesced.fetch_add(1, Ordering::Relaxed);
-                        if let Some(res) = rx.borrow().clone() {
-                            return res.map_err(TilerError::Shared);
-                        }
-                        // Idle until the render that owns this tile finishes; that render
-                        // reports its own local work to admission control.
-                        let res = {
-                            let _wait = cogzilla_tiler::track_upstream_wait();
-                            rx.wait_for(Option::is_some)
-                                .await
-                                .ok()
-                                .and_then(|v| v.clone())
-                        };
-                        if let Some(res) = res {
-                            return res.map_err(TilerError::Shared);
+                        if let Some(res) = sub.wait().await {
+                            return res;
                         }
                         // Owner dropped/cancelled without publishing a result: loop to retry and become the new owner.
                         continue;
@@ -666,6 +807,7 @@ impl TileCache {
                         {
                             continue;
                         }
+                        let captured_epoch = self.epoch();
                         let (tx, rx) = watch::channel(None);
                         let slot = Arc::new(InFlightSlot {
                             rx,
@@ -673,15 +815,16 @@ impl TileCache {
                         });
                         let _ = vac.insert(Arc::clone(&slot));
 
-                        // We own this render!
+                        // We own this render via unique `PublishPermit`!
                         self.misses.fetch_add(1, Ordering::Relaxed);
-                        let guard = InFlightGuard {
-                            inflight: &self.inflight,
+                        break Some(PublishPermit {
+                            cache: self,
                             key: key.clone(),
                             slot,
                             tx,
-                        };
-                        break Some(guard);
+                            captured_epoch,
+                            finished: false,
+                        });
                     }
                 }
             }
@@ -709,34 +852,19 @@ impl TileCache {
                     has_failed_assets: has_failed,
                     extra_headers: Arc::from(extra_headers.headers),
                 };
-                if let Some(guard) = singleflight {
-                    // Wake all singleflight waiters immediately BEFORE any ready-cache LRU
-                    // eviction scan, while keeping the slot in `inflight` until ready-cache
-                    // publication finishes so concurrent `clear()`/`evict_uris()` cannot miss both.
-                    guard.deliver(Ok(tile.clone()));
-                    // Publish into `ready` under `publish_lock.read()` BEFORE detaching `inflight`
-                    // so a concurrent `clear()` or scoped `evict_uris()` (write lock) cannot slip
-                    // between the staleness check and `ready` insertion (#1626).
+                if let Some(permit) = permit {
                     let retain =
                         use_ready && !has_failed && (validate.is_none() || sources.is_some());
-                    let _publish_guard = retain.then(|| {
-                        self.publish_lock
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    });
-                    if retain && !guard.slot.stale.load(Ordering::Acquire) {
-                        self.insert_ready(key, tile.clone(), sources);
-                    }
-                    drop(guard);
+                    permit.publish(tile.clone(), retain, sources);
                 }
                 Ok(tile)
             }
-            // Dropping the unpublished guard lets a live subscriber become the owner.
+            // Dropping the unpublished permit lets a live subscriber become the owner.
             Err(e) if e.kind() == cogzilla_tiler::ErrorKind::Cancelled => Err(e),
             Err(e) => {
-                if let Some(guard) = singleflight {
+                if let Some(permit) = permit {
                     let shared = Arc::new(e);
-                    guard.deliver(Err(shared.clone()));
+                    permit.fail(shared.clone());
                     Err(TilerError::Shared(shared))
                 } else {
                     Err(e)

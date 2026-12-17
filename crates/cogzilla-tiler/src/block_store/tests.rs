@@ -443,4 +443,57 @@ fn cog_store_trait_metadata_overrides() {
     let (decoded, raw) = store.block_caches(128);
     assert!(Arc::ptr_eq(&decoded, &store.cache));
     assert!(Arc::ptr_eq(&raw, &store.raw_cache));
+
+    // TilerContext::with_caches / new_decoded_only over native CogStore must resolve the store's
+    // authoritative cache pair instead of installing shadow caches (#3358).
+    let shadow_dec = Arc::new(SingleflightBlockCache::new(64 * 1024));
+    let shadow_raw = Arc::new(RawBlockCache::new(64 * 1024));
+    let ctx = crate::TilerContext::with_caches(store.clone(), shadow_dec, shadow_raw);
+    assert!(Arc::ptr_eq(&ctx.block_cache, &store.cache));
+    assert!(Arc::ptr_eq(&ctx.raw_block_cache, &store.raw_cache));
+
+    let ctx_dec = crate::TilerContext::new_decoded_only(store.clone(), 64 * 1024);
+    assert!(Arc::ptr_eq(&ctx_dec.block_cache, &store.cache));
+    assert!(Arc::ptr_eq(&ctx_dec.raw_block_cache, &store.raw_cache));
+}
+
+#[tokio::test]
+async fn generic_get_raw_block_seeds_raw_cache_on_compressible_miss_3358() {
+    let store = MemoryByteStore::new();
+    // Create a tiled 256x256 uint8 TIFF (decoded = 65536 B) with deflate compression (< 1 KiB).
+    let pixels = vec![42u8; 256 * 256];
+    let tiff_bytes = Bytes::from(
+        GeoTiffBuilder::new(256, 256)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .photometric(GeoTiffPhotometric::MinIsBlack)
+            .options(GeoTiffWriteOptions {
+                tile_size: Some(256),
+                compression: cogzilla_tiff::Compression::Deflate,
+                ..GeoTiffWriteOptions::default()
+            })
+            .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                buf.extend_from_slice(&pixels)
+            }),
+    );
+    store.insert("mem://comp.tif", tiff_bytes);
+    let raw_cache = Arc::new(RawBlockCache::new(1024 * 1024));
+    let cog = CogBlockStore::open_cog(&store, "mem://comp.tif", 1)
+        .await
+        .unwrap();
+    let ifd = &cog.index.ifds[0];
+    let offset = ifd.tile_offsets[0];
+    let byte_len = ifd.tile_byte_counts[0];
+    let bytes = CogBlockStore::get_raw_block(&store, &raw_cache, &cog, 0, 0, offset, byte_len)
+        .await
+        .unwrap();
+    assert_eq!(bytes.len(), byte_len as usize);
+    let key = BlockKey {
+        dataset_id: cog.id,
+        ifd_idx: 0,
+        tile_idx: 0,
+    };
+    assert!(
+        raw_cache.get(&key).is_some(),
+        "generic get_raw_block must pass decoded block weight so compressible misses seed RawBlockCache"
+    );
 }

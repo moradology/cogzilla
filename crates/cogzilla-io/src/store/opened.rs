@@ -36,6 +36,9 @@ pub enum SourceFreshness {
     Remote {
         /// Identifier of the owning store.
         store_id: u64,
+        /// Monotonic mount ID when backed by a custom scheme store (`register_scheme_store`),
+        /// so remounting a scheme namespaces disk-cache keys and invalidates old handles (#3358).
+        mount_id: Option<u64>,
         /// Entity tag or modification date supplied by the origin.
         validator: crate::backend::RemoteValidator,
         /// Start of the freshness interval.
@@ -66,12 +69,14 @@ impl SourceFreshness {
             },
             SourceFreshness::Remote {
                 store_id,
+                mount_id,
                 validator,
                 opened_at,
                 last_checked_ms,
                 ..
             } => SourceFreshness::Remote {
                 store_id: *store_id,
+                mount_id: *mount_id,
                 validator: validator.clone(),
                 opened_at: *opened_at,
                 last_checked_ms: AtomicU64::new(last_checked_ms.load(Ordering::Relaxed)),
@@ -446,27 +451,41 @@ impl OpenedCog {
             SourceFreshness::Local { .. } => None,
             SourceFreshness::Remote {
                 store_id,
+                mount_id,
                 validator,
                 ..
             } => {
+                static PROCESS_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                let nonce = || {
+                    *PROCESS_NONCE.get_or_init(|| {
+                        let nanos = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0);
+                        nanos ^ ((std::process::id() as u64).rotate_left(32))
+                    })
+                };
                 match validator.strong_etag() {
-                    Some(tag) => Some(std::borrow::Cow::Owned(format!("{}#v={tag}", self.uri))),
-                    // Without a strong ETag, scope the disk cache key to this
-                    // process instance, `CogStore::store_id`, and `OpenedCog::id` so distinct
-                    // stores sharing a disk cache never collide on identical first-open IDs.
+                    Some(tag) => match mount_id {
+                        Some(mid) => Some(std::borrow::Cow::Owned(format!(
+                            "{}#m={:x}-{mid}-v={tag}",
+                            self.uri,
+                            nonce()
+                        ))),
+                        None => Some(std::borrow::Cow::Owned(format!("{}#v={tag}", self.uri))),
+                    },
                     None => {
-                        static PROCESS_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-                        let nonce = *PROCESS_NONCE.get_or_init(|| {
-                            let nanos = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_nanos() as u64)
-                                .unwrap_or(0);
-                            nanos ^ ((std::process::id() as u64).rotate_left(32))
-                        });
-                        Some(std::borrow::Cow::Owned(format!(
-                            "{}#g={nonce:x}-{store_id}-{}",
-                            self.uri, self.id
-                        )))
+                        let n = nonce();
+                        match mount_id {
+                            Some(mid) => Some(std::borrow::Cow::Owned(format!(
+                                "{}#m={n:x}-{mid}-g={store_id}-{}",
+                                self.uri, self.id
+                            ))),
+                            None => Some(std::borrow::Cow::Owned(format!(
+                                "{}#g={n:x}-{store_id}-{}",
+                                self.uri, self.id
+                            ))),
+                        }
                     }
                 }
             }

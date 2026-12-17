@@ -1224,6 +1224,7 @@ impl GpuBackend {
         Some(SlabCacheKey {
             raw: SlabKey {
                 domain: SlabKey::DOMAIN_COG,
+                owner_id: cog_id,
                 dataset_id: fold_cog_overrides(cog_id, &[src]),
                 ifd_idx: ifd_idx as u16,
                 decode_mask,
@@ -1248,10 +1249,12 @@ impl GpuBackend {
         if src.grid_w() == 0 || src.grid_h() == 0 {
             return None;
         }
+        let id = zarr_dataset_id(zarr, &[src]);
         Some(SlabCacheKey {
             raw: SlabKey {
                 domain: SlabKey::DOMAIN_ZARR,
-                dataset_id: zarr_dataset_id(zarr, &[src]),
+                owner_id: id,
+                dataset_id: id,
                 ifd_idx: 0,
                 decode_mask: DecodeMask::Apply,
                 band: band0,
@@ -1954,6 +1957,7 @@ impl GpuBackend {
         let ifd_idx = u16::try_from(ifd_idx).ok()?;
         build_multiband_key_common(
             SlabKey::DOMAIN_COG,
+            Some(cog_id),
             ifd_idx,
             decode_mask,
             bands_1based,
@@ -1971,6 +1975,7 @@ impl GpuBackend {
     ) -> Option<MultiBandCacheKey> {
         build_multiband_key_common(
             SlabKey::DOMAIN_ZARR,
+            None,
             0,
             DecodeMask::Apply,
             bands_1based,
@@ -2108,6 +2113,7 @@ fn write_f32_strip_mask(
 /// Shared multi-band slab cache-key builder for COG and Zarr datasets.
 fn build_multiband_key_common(
     domain: u8,
+    owner_id: Option<u64>,
     ifd_idx: u16,
     decode_mask: DecodeMask,
     bands_1based: &[u16],
@@ -2137,10 +2143,12 @@ fn build_multiband_key_common(
         *dst = b;
     }
     let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
+    let ds_id = dataset_id(&src_refs);
     Some(MultiBandCacheKey {
         raw: MultiBandSlabKey {
             domain,
-            dataset_id: dataset_id(&src_refs),
+            owner_id: owner_id.unwrap_or(ds_id),
+            dataset_id: ds_id,
             ifd_idx,
             decode_mask,
             num_bands: srcs.len() as u8,

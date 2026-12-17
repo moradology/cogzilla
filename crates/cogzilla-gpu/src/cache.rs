@@ -20,6 +20,9 @@ use crate::resample::GpuSlab;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlabKey {
     pub domain: u8,
+    /// Original un-folded owner ID (e.g. `OpenedCog::id`) so `evict_cog_dataset` evicts all
+    /// override-folded variants without touching other COGs or Zarr entries (#3358).
+    pub owner_id: u64,
     pub dataset_id: u64,
     pub ifd_idx: u16,
     pub decode_mask: DecodeMask,
@@ -222,9 +225,19 @@ impl GpuSlabCache {
         self.inner.clear();
     }
 
-    /// Evict all GPU slabs belonging to `dataset_id`.
+    /// Evict all GPU slabs belonging to `dataset_id` (matching either `owner_id` or `dataset_id`).
     pub fn evict_dataset(&self, dataset_id: u64) {
-        self.inner.retain_keys(|k| k.dataset_id != dataset_id);
+        self.inner
+            .retain_keys(|k| k.owner_id != dataset_id && k.dataset_id != dataset_id);
+    }
+
+    /// Evict all COG GPU slabs owned by `owner_id` (including override-folded variants),
+    /// leaving other COGs and Zarr entries untouched (#3358).
+    pub fn evict_cog_dataset(&self, owner_id: u64) {
+        self.inner.retain_keys(|k| {
+            !(k.domain == SlabKey::DOMAIN_COG
+                && (k.owner_id == owner_id || k.dataset_id == owner_id))
+        });
     }
 }
 
@@ -232,6 +245,8 @@ impl GpuSlabCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MultiBandSlabKey {
     pub domain: u8,
+    /// Original un-folded owner ID (e.g. `OpenedCog::id`) for override-aware eviction (#3358).
+    pub owner_id: u64,
     pub dataset_id: u64,
     pub ifd_idx: u16,
     pub decode_mask: DecodeMask,
@@ -283,9 +298,19 @@ impl GpuMultiBandCache {
         self.inner.clear();
     }
 
-    /// Evict all GPU slabs belonging to `dataset_id`.
+    /// Evict all GPU slabs belonging to `dataset_id` (matching either `owner_id` or `dataset_id`).
     pub fn evict_dataset(&self, dataset_id: u64) {
-        self.inner.retain_keys(|k| k.dataset_id != dataset_id);
+        self.inner
+            .retain_keys(|k| k.owner_id != dataset_id && k.dataset_id != dataset_id);
+    }
+
+    /// Evict all COG GPU slabs owned by `owner_id` (including override-folded variants),
+    /// leaving other COGs and Zarr entries untouched (#3358).
+    pub fn evict_cog_dataset(&self, owner_id: u64) {
+        self.inner.retain_keys(|k| {
+            !(k.domain == SlabKey::DOMAIN_COG
+                && (k.owner_id == owner_id || k.dataset_id == owner_id))
+        });
     }
 }
 
