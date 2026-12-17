@@ -786,7 +786,7 @@ impl AimdLimiter {
         }
     }
 
-    /// Transition an AIMD limiter initially sized by [`Self::from_env(true)`] down to
+    /// Transition an AIMD limiter initially sized by [`Self::from_env`] (`has_gpu = true`) down to
     /// CPU-calibrated defaults once GPU initialization resolves to unavailable (#3356).
     /// Custom limiters constructed via [`Self::new`] are left untouched.
     pub fn transition_to_cpu_defaults(&self) {

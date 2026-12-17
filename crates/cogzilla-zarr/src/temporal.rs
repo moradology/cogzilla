@@ -18,7 +18,7 @@ pub use cogzilla_raster::TemporalOp;
 /// Maximum number of time slices permitted for `TemporalOp::TheilSen` ($O(T^2)$ pairs/pixel).
 pub const MAX_THEIL_SEN_SLICES: usize = 256;
 
-/// Estimated working-memory bytes per grid pixel for [`TileTemporalAccumulator`] under `op`
+/// Estimated working-memory bytes per grid pixel for `TileTemporalAccumulator` under `op`
 /// across `num_slices` time steps (#3356).
 ///
 /// Reflects the actual per-pixel accumulator storage so admission control does not undercount

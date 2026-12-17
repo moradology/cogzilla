@@ -493,7 +493,7 @@ impl GpuTemporalReducer {
     }
 
     /// Preflight whether `total_state_elems` with tile width `tw` fits both GPU buffer capacity
-    /// and [`finalize_dispatch`] workgroup limits before fetching chunks (#3356).
+    /// and `finalize_dispatch` workgroup limits before fetching chunks (#3356).
     pub fn can_finalize_grid(&self, total_state_elems: usize, tw: u32) -> bool {
         if total_state_elems > self.max_grid_state_elems() {
             return false;
