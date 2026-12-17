@@ -430,42 +430,46 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
 
     #[cfg(feature = "writer")]
     {
-        use crate::output::finalize::try_finalize_image_output_with_nodata;
+        use crate::output::finalize::{FinalDestination, FinalGrid, StagedInput, finalize_staged};
+        let grid_masked = FinalGrid {
+            width: 2,
+            height: 2,
+            bbox,
+            epsg: 4326,
+            return_mask: true,
+            tiff_options: opts,
+        };
+        let grid_unmasked = FinalGrid {
+            return_mask: false,
+            ..grid_masked
+        };
         // RawRgba -> GeoTIFF
         let rgba = Bytes::from([255u8, 0, 128, 255].repeat(4));
-        let (tif_rgba, _) = try_finalize_image_output_with_nodata(
-            rgba,
-            GEOTIFF_CONTENT_TYPE,
-            OutputFormat::RawRgba,
-            None,
-            false,
-            2,
-            2,
-            bbox,
-            4326,
-            85,
-            true,
-            None,
-            opts,
+        let (tif_rgba, _) = finalize_staged(
+            StagedInput::Rgba8 {
+                bytes: rgba,
+                width: 2,
+                height: 2,
+            },
+            FinalDestination::GeoTiff {
+                grid: grid_masked,
+                nodata: None,
+            },
         )
         .unwrap();
         assert!(tif_rgba.starts_with(b"II*\0"));
 
         // RawF32 -> GeoTIFF
-        let (tif_f32, _) = try_finalize_image_output_with_nodata(
-            Bytes::from(f32_bytes.clone()),
-            GEOTIFF_CONTENT_TYPE,
-            OutputFormat::RawF32,
-            None,
-            false,
-            2,
-            2,
-            bbox,
-            4326,
-            85,
-            true,
-            None,
-            opts,
+        let (tif_f32, _) = finalize_staged(
+            StagedInput::RawF32 {
+                bytes: Bytes::from(f32_bytes.clone()),
+                width: 2,
+                height: 2,
+            },
+            FinalDestination::GeoTiff {
+                grid: grid_masked,
+                nodata: None,
+            },
         )
         .unwrap();
         assert!(tif_f32.starts_with(b"II*\0"));
@@ -475,20 +479,16 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        let (tif_f64, _) = try_finalize_image_output_with_nodata(
-            Bytes::from(f64_bytes),
-            GEOTIFF_CONTENT_TYPE,
-            OutputFormat::RawF64,
-            None,
-            false,
-            2,
-            2,
-            bbox,
-            4326,
-            85,
-            false,
-            None,
-            opts,
+        let (tif_f64, _) = finalize_staged(
+            StagedInput::RawF64 {
+                bytes: Bytes::from(f64_bytes),
+                width: 2,
+                height: 2,
+            },
+            FinalDestination::GeoTiff {
+                grid: grid_unmasked,
+                nodata: None,
+            },
         )
         .unwrap();
         assert!(tif_f64.starts_with(b"II*\0"));
@@ -498,46 +498,35 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
         let mut npy = Vec::with_capacity(hdr.len() + f32_bytes.len());
         npy.extend_from_slice(&hdr);
         npy.extend_from_slice(&f32_bytes);
-        let (tif_npy, _) = try_finalize_image_output_with_nodata(
-            Bytes::from(npy),
-            GEOTIFF_CONTENT_TYPE,
-            OutputFormat::Npy,
-            None,
-            false,
-            2,
-            2,
-            bbox,
-            4326,
-            85,
-            false,
-            None,
-            opts,
+        let (tif_npy, _) = finalize_staged(
+            StagedInput::Npy {
+                bytes: Bytes::from(npy),
+                width: 2,
+                height: 2,
+            },
+            FinalDestination::GeoTiff {
+                grid: grid_unmasked,
+                nodata: None,
+            },
         )
         .unwrap();
         assert!(tif_npy.starts_with(b"II*\0"));
     }
     let _ = f32_bytes;
 
-    use crate::output::finalize::try_finalize_image_output_with_nodata;
+    use crate::output::finalize::{FinalDestination, StagedInput, finalize_staged};
     // RawF32 + image/png -> 16-bit PNG
     let u16_f32: Vec<u8> = [0.0f32, 1000.0, 32768.0, 65535.0]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let (png16, _) = try_finalize_image_output_with_nodata(
-        Bytes::from(u16_f32),
-        "image/png",
-        OutputFormat::RawF32,
-        None,
-        false,
-        2,
-        2,
-        bbox,
-        4326,
-        85,
-        false,
-        None,
-        opts,
+    let (png16, _) = finalize_staged(
+        StagedInput::RawF32 {
+            bytes: Bytes::from(u16_f32),
+            width: 2,
+            height: 2,
+        },
+        FinalDestination::Png16 { return_mask: false },
     )
     .unwrap();
     assert!(png16.starts_with(b"\x89PNG"));
@@ -553,20 +542,13 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
         Some(&alpha_1px),
         true,
     );
-    let (png16_alpha, _) = try_finalize_image_output_with_nodata(
-        npy_alpha,
-        "image/png",
-        OutputFormat::Npy,
-        None,
-        false,
-        1,
-        1,
-        bbox,
-        4326,
-        85,
-        true,
-        None,
-        opts,
+    let (png16_alpha, _) = finalize_staged(
+        StagedInput::Npy {
+            bytes: npy_alpha,
+            width: 1,
+            height: 1,
+        },
+        FinalDestination::Png16 { return_mask: true },
     )
     .unwrap();
     let expected =
@@ -581,22 +563,15 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
         "partial alpha must not binarize to 65535"
     );
 
-    // Npy + image/png with RawF32 fallback bytes still encodes a valid 16-bit PNG (not blank)
+    // RawF32 + image/png encodes a valid 16-bit PNG
     let raw_fb: Vec<u8> = [1234.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let (png16_fb, _) = try_finalize_image_output_with_nodata(
-        Bytes::from(raw_fb),
-        "image/png",
-        OutputFormat::Npy,
-        None,
-        false,
-        1,
-        1,
-        bbox,
-        4326,
-        85,
-        true,
-        None,
-        opts,
+    let (png16_fb, _) = finalize_staged(
+        StagedInput::RawF32 {
+            bytes: Bytes::from(raw_fb),
+            width: 1,
+            height: 1,
+        },
+        FinalDestination::Png16 { return_mask: true },
     )
     .unwrap();
     assert_eq!(png16_fb, binary);
@@ -609,20 +584,12 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
     // Non-GeoTIFF / non-RawF32 passes through untouched
     let raw_pass = Bytes::from_static(b"passthrough");
     assert_eq!(
-        try_finalize_image_output_with_nodata(
-            raw_pass.clone(),
-            "image/webp",
-            OutputFormat::Webp { quality: None },
-            None,
-            false,
-            2,
-            2,
-            bbox,
-            4326,
-            85,
-            false,
-            None,
-            opts
+        finalize_staged(
+            StagedInput::Final {
+                bytes: raw_pass.clone(),
+                content_type: "image/webp",
+            },
+            FinalDestination::Passthrough("image/webp"),
         )
         .unwrap()
         .0,
@@ -714,7 +681,7 @@ fn array_in_its_type_retypes_npy_and_geotiff_with_nodata_and_rounding() {
 #[test]
 fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_malformed_or_wide() {
     use super::{OutputInputs, ScientificJxlKind, wants_scientific_jxl};
-    use crate::output::finalize::try_finalize_image_output_with_nodata;
+    use crate::output::finalize::{FinalDestination, StagedInput, finalize_staged};
     use cogzilla_codec::{BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor};
     use cogzilla_kernel::ColormapName;
 
@@ -747,20 +714,17 @@ fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_m
         raw_bytes.starts_with(b"\x93NUMPY"),
         "fixture must trigger `\\x93NUMPY` prefix collision"
     );
-    let (jxl_tricky, _) = try_finalize_image_output_with_nodata(
-        Bytes::from(raw_bytes),
-        "image/jxl",
-        OutputFormat::RawF32,
-        Some(ScientificJxlKind::Float32),
-        false,
-        2,
-        2,
-        [0.0, 0.0, 1.0, 1.0],
-        4326,
-        85,
-        true,
-        None,
-        GeoTiffWriteOptions::default(),
+    let (jxl_tricky, _) = finalize_staged(
+        StagedInput::RawF32 {
+            bytes: Bytes::from(raw_bytes),
+            width: 2,
+            height: 2,
+        },
+        FinalDestination::ScientificJxl {
+            kind: ScientificJxlKind::Float32,
+            return_mask: true,
+            nodata: None,
+        },
     )
     .expect("RawF32 with \\x93NUMPY float prefix must succeed");
     let dec_tricky = cogzilla_codec::jxl::decode_jxl_tile(
@@ -778,38 +742,32 @@ fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_m
 
     // 2. Malformed staging buffers return `Err(...)` instead of silently emitting blank/NaN tiles.
     assert!(
-        try_finalize_image_output_with_nodata(
-            Bytes::from_static(&[1, 2, 3]),
-            "image/jxl",
-            OutputFormat::RawF32,
-            Some(ScientificJxlKind::Float32),
-            false,
-            2,
-            2,
-            [0.0; 4],
-            4326,
-            85,
-            true,
-            None,
-            GeoTiffWriteOptions::default(),
+        finalize_staged(
+            StagedInput::RawF32 {
+                bytes: Bytes::from_static(&[1, 2, 3]),
+                width: 2,
+                height: 2,
+            },
+            FinalDestination::ScientificJxl {
+                kind: ScientificJxlKind::Float32,
+                return_mask: true,
+                nodata: None,
+            },
         )
         .is_err()
     );
     assert!(
-        try_finalize_image_output_with_nodata(
-            Bytes::from_static(b"not-an-npy-buffer-sixteen!"),
-            "image/jxl",
-            OutputFormat::Npy,
-            Some(ScientificJxlKind::Uint16),
-            false,
-            2,
-            2,
-            [0.0; 4],
-            4326,
-            85,
-            true,
-            None,
-            GeoTiffWriteOptions::default(),
+        finalize_staged(
+            StagedInput::Npy {
+                bytes: Bytes::from_static(b"not-an-npy-buffer-sixteen!"),
+                width: 2,
+                height: 2,
+            },
+            FinalDestination::ScientificJxl {
+                kind: ScientificJxlKind::Uint16,
+                return_mask: true,
+                nodata: None,
+            },
         )
         .is_err()
     );
@@ -827,20 +785,17 @@ fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_m
     for a in alpha_f32 {
         npy_buf.extend_from_slice(&a.to_le_bytes());
     }
-    let (jxl_alpha, _) = try_finalize_image_output_with_nodata(
-        Bytes::from(npy_buf),
-        "image/jxl",
-        OutputFormat::Npy,
-        Some(ScientificJxlKind::Float32),
-        false,
-        2,
-        2,
-        [0.0, 0.0, 1.0, 1.0],
-        4326,
-        85,
-        true,
-        None,
-        GeoTiffWriteOptions::default(),
+    let (jxl_alpha, _) = finalize_staged(
+        StagedInput::Npy {
+            bytes: Bytes::from(npy_buf),
+            width: 2,
+            height: 2,
+        },
+        FinalDestination::ScientificJxl {
+            kind: ScientificJxlKind::Float32,
+            return_mask: true,
+            nodata: None,
+        },
     )
     .expect("staged Float32 NPY with continuous alpha");
     let dec_alpha = cogzilla_codec::jxl::decode_jxl_tile(
@@ -1018,27 +973,19 @@ fn bitonal_jxl_classification_parity_contract() {
 #[test]
 fn raw_f32_0x474e5089_does_not_masquerade_as_png_3352() {
     use bytes::Bytes;
-    use cogzilla_kernel::OutputFormat;
-    use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
     // 52816.53515625 has little-endian bytes `89 50 4e 47` (`\x89PNG`), which previously
     // fooled the 4-byte PNG passthrough check into returning 4 raw float bytes as a PNG.
     let raw = Bytes::copy_from_slice(&f32::from_bits(0x474e_5089).to_le_bytes());
     assert_eq!(&raw[..4], b"\x89PNG");
-    let (png, _) = crate::output::finalize::try_finalize_image_output_with_nodata(
-        raw,
-        "image/png",
-        OutputFormat::Npy,
-        None,
-        false,
-        1,
-        1,
-        [0.0, 0.0, 1.0, 1.0],
-        4326,
-        85,
-        false,
-        None,
-        GeoTiffWriteOptions::default(),
+    use crate::output::finalize::{FinalDestination, StagedInput, finalize_staged};
+    let (png, _) = finalize_staged(
+        StagedInput::RawF32 {
+            bytes: raw,
+            width: 1,
+            height: 1,
+        },
+        FinalDestination::Png16 { return_mask: false },
     )
     .expect("must encode 1x1 raw f32 as valid 16-bit PNG");
     assert!(
@@ -1053,20 +1000,13 @@ fn raw_f32_0x474e5089_does_not_masquerade_as_png_3352() {
     raw2.extend_from_slice(&f32::from_bits(0x474e_5089).to_le_bytes());
     raw2.extend_from_slice(&f32::from_bits(0x0a1a_0a0d).to_le_bytes());
     assert_eq!(&raw2[..8], b"\x89PNG\r\n\x1a\n");
-    let (png2, _) = crate::output::finalize::try_finalize_image_output_with_nodata(
-        Bytes::from(raw2),
-        "image/png",
-        OutputFormat::Npy,
-        None,
-        false,
-        2,
-        1,
-        [0.0, 0.0, 1.0, 1.0],
-        4326,
-        85,
-        false,
-        None,
-        GeoTiffWriteOptions::default(),
+    let (png2, _) = finalize_staged(
+        StagedInput::RawF32 {
+            bytes: Bytes::from(raw2),
+            width: 2,
+            height: 1,
+        },
+        FinalDestination::Png16 { return_mask: false },
     )
     .expect("must encode 2x1 raw f32 as valid 16-bit PNG");
     assert!(

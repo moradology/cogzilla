@@ -380,7 +380,7 @@ impl PreparedRenderStyle {
         spec: FinalizeOutputSpec,
         geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
     ) -> Result<(Bytes, &'static str), TilerError> {
-        let out = crate::http::array_resolve::try_finalize_image_output_with_nodata(
+        let out = crate::http::array_resolve::finalize_route_output(
             data,
             self.ct,
             self.fmt,

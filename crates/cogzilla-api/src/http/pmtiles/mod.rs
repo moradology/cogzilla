@@ -10,7 +10,7 @@ use cogzilla_tiler::{OutputFormat, wrap_raw_f32_as_npy_with_mask};
 use hyper::StatusCode;
 
 use super::finalize::append_vary_accept;
-use crate::http::array_resolve::{geotiff_stage_options, try_finalize_image_output};
+use crate::http::array_resolve::{finalize_route_output, geotiff_stage_options};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, ScientificJxlKind};
 use crate::http::query::ParsedQuery;
 
@@ -65,7 +65,7 @@ fn finalize_pmtiles_output(
     } else {
         raw_bytes
     };
-    try_finalize_image_output(
+    finalize_route_output(
         raw_bytes,
         content_type,
         eff_fmt,
@@ -77,6 +77,7 @@ fn finalize_pmtiles_output(
         3857,
         pq.jpeg_quality,
         pq.return_mask,
+        None,
         geotiff_stage_options(pq, eff_fmt, content_type, false),
     )
     .map(|(b, _)| b)

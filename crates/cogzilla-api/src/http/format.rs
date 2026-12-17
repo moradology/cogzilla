@@ -239,7 +239,7 @@ impl RenderFormat {
         return_mask: bool,
         nodata: Option<&str>,
     ) -> Result<(bytes::Bytes, &'static str), cogzilla_tiler::TilerError> {
-        use cogzilla_tiler::output::finalize::try_finalize_image_output_with_nodata as finalize;
+        use crate::http::array_resolve::finalize_route_output as finalize;
         match self {
             Self::Auto => finalize(
                 data,

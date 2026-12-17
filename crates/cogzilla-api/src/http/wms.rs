@@ -13,7 +13,7 @@ use cogzilla_tiler::bbox::{BboxRenderRequest, render_bbox_with_request};
 use cogzilla_tiler::encode::encode_rgba_output;
 
 use super::{Resp, parse_coord_crs_with_epsg, query_key};
-use crate::http::array_resolve::{geotiff_stage_options, try_finalize_image_output};
+use crate::http::array_resolve::{finalize_route_output, geotiff_stage_options};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::format::{
     data_band_count, geotiff_render_format, wants_scientific_jxl, widest_sample_type,
@@ -565,7 +565,7 @@ async fn handle_cog_wms_inner(
                     }
                 }
             };
-            let (data, ct) = try_finalize_image_output(
+            let (data, ct) = finalize_route_output(
                 data,
                 ct,
                 fmt,
@@ -577,6 +577,7 @@ async fn handle_cog_wms_inner(
                 dst_epsg,
                 pq.jpeg_quality,
                 return_mask,
+                None,
                 geotiff_stage_options(pq, fmt, ct, false),
             )?;
             *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));

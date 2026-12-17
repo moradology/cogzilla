@@ -118,7 +118,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
             };
             let nodata = resolve_mosaic_nodata(pq, &common);
             let jxl_kind = primary_jxl_kind.get().copied().flatten();
-            cogzilla_tiler::output::finalize::try_finalize_image_output_with_nodata(
+            crate::http::array_resolve::finalize_route_output(
                 data,
                 ct,
                 f,
