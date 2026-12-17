@@ -172,6 +172,7 @@ pub fn array_in_its_type_rounded<'a>(
         Some(round) => astype(kind, round(v)),
         None => v,
     };
+    let nodata_fill = nodata_fill.into();
     let typed = if is_geotiff(&data) {
         #[cfg(feature = "writer")]
         {
@@ -187,6 +188,20 @@ pub fn array_in_its_type_rounded<'a>(
         #[cfg(not(feature = "writer"))]
         {
             None
+        }
+    } else if kind == SampleType::Float32 {
+        match cogzilla_kernel::retype_f32_npy_in_place_with(data, mask, nodata_fill, prepare) {
+            Ok(in_place) => return in_place,
+            Err(shared_or_other) => {
+                let retyped = cogzilla_kernel::retype_f32_npy_with(
+                    &shared_or_other,
+                    kind,
+                    mask,
+                    nodata_fill,
+                    prepare,
+                );
+                return retyped.unwrap_or_else(|| fallback(shared_or_other));
+            }
         }
     } else {
         cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)

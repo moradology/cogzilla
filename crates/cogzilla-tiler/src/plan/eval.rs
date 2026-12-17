@@ -13,6 +13,8 @@ use cogzilla_kernel::{DemAlgorithm, LuptonParams, SpectralExpr};
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PointOp {
     Cast(cogzilla_raster::SampleType),
+    #[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+    WrapCast,
     WrapCeil,
     WrapFloor,
     #[cfg(feature = "zarr")]
@@ -32,6 +34,8 @@ pub(crate) fn eval_point_op_f32(src: &[f32], op: PointOp) -> Vec<f32> {
                 PointOp::Cast(target) => {
                     crate::array_type::astype_exact_f64(target, f64::from(v)) as f32
                 }
+                #[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+                PointOp::WrapCast => crate::algorithm_math::wrap_u8_f32(v),
                 PointOp::WrapCeil => crate::algorithm_math::wrap_u8_f32(v.ceil()),
                 PointOp::WrapFloor => crate::algorithm_math::wrap_u8_f32(v.floor()),
                 PointOp::Bitonal32(threshold) => crate::algorithm_math::bitonal_f32(v, threshold),
@@ -50,6 +54,7 @@ pub(crate) fn eval_point_op_f32(src: &[f32], op: PointOp) -> Vec<f32> {
 pub(crate) fn eval_point_op_f64(src: &[f64], op: PointOp) -> Vec<f64> {
     src.iter()
         .map(|&v| match op {
+            PointOp::Cast(target) => crate::array_type::astype_exact_f64(target, v),
             PointOp::WrapCast => crate::algorithm_math::wrap_u8_f64(v),
             PointOp::WrapCeil => crate::algorithm_math::wrap_u8_f64(v.ceil()),
             PointOp::WrapFloor => crate::algorithm_math::wrap_u8_f64(v.floor()),
