@@ -145,7 +145,7 @@ pub(super) async fn compute_mosaic_empty_polygon_stats(
     mask: &PolygonMask,
     pq: &ParsedQuery,
     stats_opts: &crate::stats::StatsOptions,
-) -> Result<(serde_json::Value, Vec<String>), TilerError> {
+) -> Result<(serde_json::Value, Vec<String>, Vec<String>), TilerError> {
     let (eff_pq, orig_expr_raw) = (prepare_mosaic_pq(pq)?, pq.expr_raw.as_deref());
     let pq = &eff_pq;
     let opts = MosaicStatsOpts {
@@ -163,7 +163,7 @@ pub(super) async fn compute_mosaic_empty_polygon_stats(
         quality_expr: pq.quality_expr.as_deref(),
     };
     let params = crate::http::mosaic_render::filter_params_from_pq(pq);
-    composite_ops::compute_mosaic_empty_polygon_stats(
+    composite_ops::compute_mosaic_empty_polygon_stats_with_failures(
         &engine.tiler,
         mosaic,
         &params,

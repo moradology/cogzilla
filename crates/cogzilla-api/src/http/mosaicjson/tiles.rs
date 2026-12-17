@@ -802,10 +802,11 @@ where
                     query_scenes_wgs84(&mosaic_c, bbox, &pq_c, None).await?
                 };
                 if scenes.is_empty() {
-                    return compute_mosaic_empty_polygon_stats(
-                        &eng, &mosaic_c, &mask, &pq_c, &opts,
-                    )
-                    .await;
+                    let (json, used, failed) =
+                        compute_mosaic_empty_polygon_stats(&eng, &mosaic_c, &mask, &pq_c, &opts)
+                            .await?;
+                    sink.extend(failed);
+                    return Ok((json, used));
                 }
                 let (json, used, failed) = compute_mosaic_scenes_statistics_with_fold(
                     &eng,
