@@ -41,6 +41,16 @@ impl BboxAdmission {
             .map(|r| Arc::clone(r) as Arc<dyn std::any::Any + Send + Sync>)
     }
 
+    /// Derive the GPU scheduling class from whether a `BulkExportPermit` was acquired,
+    /// independent of whether a working-memory lifetime guard exists (#3391).
+    pub(crate) fn work_class(&self) -> crate::gpu_types::GpuWorkClass {
+        if self.0.as_ref().is_some_and(|r| r.0.is_some()) {
+            crate::gpu_types::GpuWorkClass::Bulk
+        } else {
+            crate::gpu_types::GpuWorkClass::Auto
+        }
+    }
+
     pub(super) async fn run<S: CogBlockStore, R: cogzilla_io::MaybeSend + 'static>(
         &self,
         engine: &TilerContext<S>,

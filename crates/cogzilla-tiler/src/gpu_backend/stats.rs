@@ -17,7 +17,10 @@ impl GpuBackend {
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
     ) -> Option<GpuBandStats> {
-        let raw = self.submit_coalesced_sync(inner.with_stats(None, num_bins, hist_range))?;
+        let raw = self.submit_coalesced_sync(
+            inner.with_stats(None, num_bins, hist_range),
+            cogzilla_gpu::WorkClass::Auto,
+        )?;
         Some(cogzilla_gpu::decode_stats_readback(
             &raw,
             total_pixels,

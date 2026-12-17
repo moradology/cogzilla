@@ -664,7 +664,12 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                         && continuous_alpha.is_none())
                     .then_some(return_mask);
                     let completed = gpu
-                        .await_prepared_bbox_job(prepared, direct_npy_mask, admission.guard())
+                        .await_prepared_bbox_job(
+                            prepared,
+                            direct_npy_mask,
+                            admission.work_class(),
+                            admission.guard(),
+                        )
                         .await;
                     // Phase 3: reacquire heavy_lane + cpu_render permits for encoding or CPU fallback.
                     let working_mem_p3 = Arc::clone(&engine.working_mem);

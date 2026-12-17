@@ -1420,21 +1420,24 @@ impl GpuBackend {
     fn submit_coalesced_sync(
         &self,
         job: impl Into<cogzilla_gpu::CoalescedSubmission>,
+        work_class: cogzilla_gpu::WorkClass,
     ) -> Option<Vec<u8>> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
-        self.map_gpu_result(self.coalescer.submit(job))
+        self.map_gpu_result(self.coalescer.submit_with_class(job, work_class))
     }
 
     pub(crate) async fn await_prepared_bbox_job(
         &self,
         prepared: PreparedGpuBboxJob,
         direct_npy_mask: Option<bool>,
+        work_class: crate::gpu_types::GpuWorkClass,
         admission_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Option<CompletedGpuBboxJob> {
         let _ticket = self.admit()?;
+        let gpu_work_class = work_class.into_gpu();
         match prepared.post {
             PreparedGpuBboxPost::Rgba {
                 dst_w,
@@ -1444,7 +1447,10 @@ impl GpuBackend {
             } => {
                 if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
                     let coeffs = self
-                        .submit_coalesced_async(prepared.job.with_jpeg(quality))
+                        .submit_coalesced_async_with_class(
+                            prepared.job.with_jpeg(quality),
+                            gpu_work_class,
+                        )
                         .await?;
                     return Some(CompletedGpuBboxJob {
                         raw: coeffs,
@@ -1455,7 +1461,9 @@ impl GpuBackend {
                         },
                     });
                 }
-                let raw = self.submit_coalesced_async(prepared.job).await?;
+                let raw = self
+                    .submit_coalesced_async_with_class(prepared.job, gpu_work_class)
+                    .await?;
                 Some(CompletedGpuBboxJob {
                     raw,
                     post: CompletedGpuBboxPost::Rgba {
@@ -1471,7 +1479,9 @@ impl GpuBackend {
                 dst_h,
                 rgb_lut,
             } => {
-                let raw = self.submit_coalesced_async(prepared.job).await?;
+                let raw = self
+                    .submit_coalesced_async_with_class(prepared.job, gpu_work_class)
+                    .await?;
                 Some(CompletedGpuBboxJob {
                     raw,
                     post: CompletedGpuBboxPost::StyledIndexed {
@@ -1588,15 +1598,10 @@ impl GpuBackend {
                             },
                         });
                     }
-                    let work_class = if admission_guard.is_some() {
-                        cogzilla_gpu::WorkClass::Bulk
-                    } else {
-                        cogzilla_gpu::WorkClass::Auto
-                    };
                     let raw = self
                         .submit_coalesced_async_with_class(
                             CoalescedJob::MultiBandF32 { slab, plan, mode },
-                            work_class,
+                            gpu_work_class,
                         )
                         .await?;
                     Some(CompletedGpuBboxJob {
@@ -1643,11 +1648,6 @@ impl GpuBackend {
                             post: CompletedGpuBboxPost::RawF32,
                         });
                     }
-                    let work_class = if admission_guard.is_some() {
-                        cogzilla_gpu::WorkClass::Bulk
-                    } else {
-                        cogzilla_gpu::WorkClass::Auto
-                    };
                     let raw = self
                         .submit_coalesced_async_with_class(
                             CoalescedJob::Colormap {
@@ -1659,7 +1659,7 @@ impl GpuBackend {
                                 lut_u32,
                                 output: cogzilla_gpu::CoalescedOutput::RawF32,
                             },
-                            work_class,
+                            gpu_work_class,
                         )
                         .await?;
                     Some(CompletedGpuBboxJob {
@@ -1668,13 +1668,8 @@ impl GpuBackend {
                     })
                 }
                 other => {
-                    let work_class = if admission_guard.is_some() {
-                        cogzilla_gpu::WorkClass::Bulk
-                    } else {
-                        cogzilla_gpu::WorkClass::Auto
-                    };
                     let raw = self
-                        .submit_coalesced_async_with_class(other, work_class)
+                        .submit_coalesced_async_with_class(other, gpu_work_class)
                         .await?;
                     Some(CompletedGpuBboxJob {
                         raw,
@@ -1886,7 +1881,10 @@ impl GpuBackend {
         return_mask: bool,
     ) -> Option<Bytes> {
         if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
-            let coeffs = self.submit_coalesced_sync(job.with_jpeg(quality))?;
+            let coeffs = self.submit_coalesced_sync(
+                job.with_jpeg(quality),
+                cogzilla_gpu::WorkClass::Auto,
+            )?;
             return Some(Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
                 &coeffs,
                 dst_w as u32,
@@ -1894,7 +1892,7 @@ impl GpuBackend {
                 quality,
             )));
         }
-        let raw = self.submit_coalesced_sync(job)?;
+        let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
         Some(if format == OutputFormat::RawRgba {
             Bytes::from(raw)
         } else {
@@ -1943,7 +1941,7 @@ impl GpuBackend {
                 out.return_mask,
             );
         }
-        let raw = self.submit_coalesced_sync(job)?;
+        let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
         Some(self.finish_styled_output(raw, out_kind, dst_dims, out))
     }
 

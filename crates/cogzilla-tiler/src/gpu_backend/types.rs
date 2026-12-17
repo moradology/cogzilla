@@ -15,6 +15,28 @@ use cogzilla_proj::CoordPlan;
 
 pub use cogzilla_raster::DecodeMask;
 
+/// Backend-independent GPU scheduling class hint propagated from request admission (#3391).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GpuWorkClass {
+    #[default]
+    Auto,
+    #[allow(dead_code)]
+    Interactive,
+    Bulk,
+}
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+impl GpuWorkClass {
+    #[inline]
+    pub(crate) const fn into_gpu(self) -> cogzilla_gpu::WorkClass {
+        match self {
+            Self::Auto => cogzilla_gpu::WorkClass::Auto,
+            Self::Interactive => cogzilla_gpu::WorkClass::Interactive,
+            Self::Bulk => cogzilla_gpu::WorkClass::Bulk,
+        }
+    }
+}
+
 /// Opaque VRAM single-band slab cache key.
 ///
 /// Carries a `cogzilla_gpu::SlabKey` on GPU builds and is zero-sized otherwise, so the

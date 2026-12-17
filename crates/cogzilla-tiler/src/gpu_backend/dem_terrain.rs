@@ -227,7 +227,8 @@ impl GpuBackend {
                 output: CoalescedOutput::RawF32,
             },
         )?;
-        self.coalescer.submit(job).ok().map(Bytes::from)
+        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
+            .map(Bytes::from)
     }
 
     pub(super) fn prepare_bbox_terrain_input(
@@ -307,7 +308,8 @@ impl GpuBackend {
                 output: CoalescedOutput::RawF32,
             },
         )?;
-        self.coalescer.submit(job).ok().map(Bytes::from)
+        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
+            .map(Bytes::from)
     }
 
     pub(super) fn prepare_bbox_dem_f32_input(
@@ -356,7 +358,8 @@ impl GpuBackend {
         let ticket = self.admit()?;
         let active = ticket.active();
         let job = self.prepare_bbox_dem_f32_input(input, coords, dem, resample, active)?;
-        self.submit_coalesced_sync(job).map(Bytes::from)
+        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
+            .map(Bytes::from)
     }
 
     #[cfg(test)]
