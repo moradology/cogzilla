@@ -6,9 +6,7 @@ use crate::http::Resp;
 use crate::http::array_resolve::{
     ArrayAsked, array_asked, mosaic_array_in_its_type, try_finalize_image_output_with_nodata,
 };
-use crate::http::format::{
-    ScientificJxlKind, try_wrap_geotiff_fmt, try_wrap_geotiff_fmt_with_nodata, wants_scientific_jxl,
-};
+use crate::http::format::{ScientificJxlKind, wants_scientific_jxl};
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_composite::{
     MosaicCompositeTarget, compute_mosaic_empty_polygon_stats,
@@ -130,20 +128,21 @@ fn handle_empty_mosaic_tile(
             pq.nodata,
             pq.return_mask,
         );
-        return Ok((
-            try_wrap_geotiff_fmt(
-                npy,
-                ct,
-                OutputFormat::NpyF64,
-                out_dim,
-                out_dim,
-                bbox,
-                epsg,
-                pq.return_mask,
-                pq.geotiff_write_options(),
-            )?,
+        return try_finalize_image_output_with_nodata(
+            npy,
             ct,
-        ));
+            OutputFormat::NpyF64,
+            None,
+            false,
+            out_dim,
+            out_dim,
+            bbox,
+            epsg,
+            pq.jpeg_quality,
+            pq.return_mask,
+            None,
+            pq.geotiff_write_options(),
+        );
     }
     if auto_fmt {
         let raw = if let Some(fill) = bands.terrain_nodata_fill() {
@@ -175,22 +174,21 @@ fn handle_empty_mosaic_tile(
         OutputFormat::Npy => ScientificJxlKind::Uint16,
         _ => ScientificJxlKind::Float32,
     });
-    Ok((
-        try_wrap_geotiff_fmt_with_nodata(
-            b,
-            ct,
-            fmt,
-            empty_jxl_kind,
-            out_dim,
-            out_dim,
-            bbox,
-            epsg,
-            pq.return_mask,
-            None,
-            pq.geotiff_write_options(),
-        )?,
+    try_finalize_image_output_with_nodata(
+        b,
         ct,
-    ))
+        fmt,
+        empty_jxl_kind,
+        false,
+        out_dim,
+        out_dim,
+        bbox,
+        epsg,
+        pq.jpeg_quality,
+        pq.return_mask,
+        None,
+        pq.geotiff_write_options(),
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -463,6 +461,8 @@ pub(super) async fn render_mosaic_endpoint_tile(
                             asked,
                             &used,
                             pq.pixel_selection,
+                            fmt,
+                            ct,
                             data,
                             None,
                         )
@@ -748,6 +748,8 @@ pub(super) async fn finalize_mosaic_tile_output<I: Iterator<Item = String>>(
         spec.asked_array,
         &ok_assets,
         pq.pixel_selection,
+        spec.fmt,
+        out_ct,
         data,
         spec.headers,
     )

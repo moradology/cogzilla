@@ -14,9 +14,7 @@ use cogzilla_raster::{NodataFill, SampleType};
 use crate::TilerError;
 use crate::array_type::{ArrayRule, ArrayRuleQuery};
 use crate::output::select::is_geotiff;
-use crate::output::select::{
-    StacAssetLike, array_in_its_type, array_in_its_type_rounded, may_be_f32_array,
-};
+use crate::output::select::{StacAssetLike, array_in_its_type, array_in_its_type_rounded};
 use crate::plan::RenderStyle;
 use crate::style::paint;
 
@@ -519,7 +517,7 @@ where
     F: FnOnce(usize) -> Fut,
     Fut: Future<Output = Vec<A>>,
 {
-    let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
+    let Some(asked) = asked else {
         return Ok(data);
     };
     if let ArrayAsked::Typed(_, _, _, mask, _, _, pq) = &asked

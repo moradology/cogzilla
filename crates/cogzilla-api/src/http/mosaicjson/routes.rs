@@ -472,6 +472,8 @@ async fn composite_and_attach(
             .flatten(),
         &used,
         pq.pixel_selection,
+        fmt,
+        ct,
         data,
         None,
     )
