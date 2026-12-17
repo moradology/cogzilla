@@ -37,7 +37,7 @@ use self::dem::{DemPlaneParams, eval_dem_planes, try_render_all_cog_dem};
 use self::encode::{
     EvaluatedPlanes, VisualEncodeParams, encode_f32_slab, encode_raw_or_npy, encode_visual_rgba,
 };
-use self::pansharpen::{PansharpenStripParams, render_pansharpen_strips};
+use self::pansharpen::{PansharpenStripParams, render_pansharpen_strips_with_receipt};
 
 /// Choose which asset index supplies the target native grid (the panchromatic band for
 /// pansharpening, otherwise asset `0`).
@@ -918,15 +918,29 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
     asset_bands: Option<&[u16]>,
     dst_affine: Option<Affine2D>,
 ) -> Result<Bytes, TilerError> {
+    Ok(
+        render_asset_slots_bbox_with_receipt(ctx, slots, req, asset_bands, dst_affine)
+            .await?
+            .0,
+    )
+}
+
+pub(crate) async fn render_asset_slots_bbox_with_receipt<S: CogBlockStore, A: AssetSlotSource>(
+    ctx: &TilerContext<S>,
+    slots: &[A],
+    req: &BboxRenderRequest<'_>,
+    asset_bands: Option<&[u16]>,
+    dst_affine: Option<Affine2D>,
+) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
     match render_asset_slots_bbox_inner(ctx, slots, req, asset_bands, dst_affine, false).await? {
-        MixedGridOutput::Bytes(b) => Ok(b),
-        MixedGridOutput::F32Slab(_) => unreachable!("want_slab is false"),
+        (MixedGridOutput::Bytes(b), receipt) => Ok((b, receipt)),
+        (MixedGridOutput::F32Slab(_), _) => unreachable!("want_slab is false"),
     }
 }
 
 /// Direct-to-[`cogzilla_codec::AlignedF32Slab`] variant of
-/// [`render_asset_slots_bbox_with_ortho_and_affine`] for `MultiCogReader::read()`.
-pub(crate) async fn render_asset_slots_bbox_to_slab_with_ortho_and_affine<
+/// [`render_asset_slots_bbox_with_receipt`] for `MultiCogReader::read()`.
+pub(crate) async fn render_asset_slots_bbox_to_slab_with_receipt<
     S: CogBlockStore,
     A: AssetSlotSource,
 >(
@@ -935,15 +949,21 @@ pub(crate) async fn render_asset_slots_bbox_to_slab_with_ortho_and_affine<
     req: &BboxRenderRequest<'_>,
     asset_bands: Option<&[u16]>,
     dst_affine: Option<Affine2D>,
-) -> Result<cogzilla_codec::AlignedF32Slab, TilerError> {
+) -> Result<
+    (
+        cogzilla_codec::AlignedF32Slab,
+        crate::dispatch::ExecutionReceipt,
+    ),
+    TilerError,
+> {
     let raw_req = BboxRenderRequest {
         format: OutputFormat::RawF32,
         ..*req
     };
     match render_asset_slots_bbox_inner(ctx, slots, &raw_req, asset_bands, dst_affine, true).await?
     {
-        MixedGridOutput::F32Slab(slab) => Ok(slab),
-        MixedGridOutput::Bytes(_) => unreachable!("want_slab is true"),
+        (MixedGridOutput::F32Slab(slab), receipt) => Ok((slab, receipt)),
+        (MixedGridOutput::Bytes(_), _) => unreachable!("want_slab is true"),
     }
 }
 
@@ -954,7 +974,7 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
     asset_bands: Option<&[u16]>,
     dst_affine: Option<Affine2D>,
     want_slab: bool,
-) -> Result<MixedGridOutput, TilerError> {
+) -> Result<(MixedGridOutput, crate::dispatch::ExecutionReceipt), TilerError> {
     let BboxRenderRequest {
         bbox,
         dst_crs,
@@ -1008,6 +1028,8 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         check_general_affine_render(aff, req, has_wide)?;
     }
 
+    let cpu_receipt =
+        || crate::dispatch::ExecutionReceipt::fused_cpu(crate::dispatch::GpuDecision::NotAttempted);
     if slot_affine.is_none()
         && matches!(bands, RenderStyle::Dem { algorithm, .. }
             if !matches!(algorithm, cogzilla_kernel::DemAlgorithm::Tpi { radius_m: Some(_), .. }))
@@ -1015,11 +1037,16 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         && let Some(bytes) = try_render_all_cog_dem(ctx, &cogs, req, asset_bands).await?
     {
         return if want_slab {
-            Ok(MixedGridOutput::F32Slab(
-                crate::cog_reader::raw_f32_bytes_to_slab(&bytes, bands.output_bands(), w * h)?,
+            Ok((
+                MixedGridOutput::F32Slab(crate::cog_reader::raw_f32_bytes_to_slab(
+                    &bytes,
+                    bands.output_bands(),
+                    w * h,
+                )?),
+                cpu_receipt(),
             ))
         } else {
-            Ok(MixedGridOutput::Bytes(bytes))
+            Ok((MixedGridOutput::Bytes(bytes), cpu_receipt()))
         };
     }
 
@@ -1030,7 +1057,7 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         && let Some(bytes) =
             try_render_exact_f64_multi_cog_bbox(ctx, &cogs, req, asset_bands).await?
     {
-        return Ok(MixedGridOutput::Bytes(bytes));
+        return Ok((MixedGridOutput::Bytes(bytes), cpu_receipt()));
     }
 
     let grid_idx = target_grid_asset_index(slots.len(), bands);
@@ -1070,23 +1097,23 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         };
         let cogs = std::slice::from_ref(cog);
         return if want_slab {
-            let (slab, _) = render_same_grid_bbox_to_slab_with_ortho_and_affine(
+            let (slab, receipt) = render_same_grid_bbox_to_slab_with_ortho_and_affine(
                 ctx,
                 cogs,
                 &single,
                 slot_affine,
             )
             .await?;
-            Ok(MixedGridOutput::F32Slab(slab))
+            Ok((MixedGridOutput::F32Slab(slab), receipt))
         } else {
-            let (bytes, _) = super::core::render_same_grid_bbox_with_ortho_and_affine(
+            let (bytes, receipt) = super::core::render_same_grid_bbox_with_ortho_and_affine(
                 ctx,
                 cogs,
                 &single,
                 slot_affine,
             )
             .await?;
-            Ok(MixedGridOutput::Bytes(bytes))
+            Ok((MixedGridOutput::Bytes(bytes), receipt))
         };
     }
 
@@ -1104,7 +1131,7 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
                 "pansharpen algorithm requires COG assets".into(),
             ));
         };
-        let bytes = render_pansharpen_strips(
+        let (bytes, receipt) = render_pansharpen_strips_with_receipt(
             ctx,
             &cogs,
             &PansharpenStripParams {
@@ -1131,11 +1158,16 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         )
         .await?;
         return if want_slab {
-            Ok(MixedGridOutput::F32Slab(
-                crate::cog_reader::raw_f32_bytes_to_slab(&bytes, bands.output_bands(), w * h)?,
+            Ok((
+                MixedGridOutput::F32Slab(crate::cog_reader::raw_f32_bytes_to_slab(
+                    &bytes,
+                    bands.output_bands(),
+                    w * h,
+                )?),
+                receipt,
             ))
         } else {
-            Ok(MixedGridOutput::Bytes(bytes))
+            Ok((MixedGridOutput::Bytes(bytes), receipt))
         };
     }
 
@@ -1389,7 +1421,7 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         }
     }
 
-    evaluate_mixed_planes_inner(
+    let output = evaluate_mixed_planes_inner(
         ctx,
         &planes,
         bands,
@@ -1411,7 +1443,8 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
             return_mask,
         },
         want_slab,
-    )
+    )?;
+    Ok((output, cpu_receipt()))
 }
 
 #[cfg(test)]

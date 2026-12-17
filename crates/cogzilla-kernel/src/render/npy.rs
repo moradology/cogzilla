@@ -309,6 +309,115 @@ pub fn retype_f32_npy_with<'a>(
     Some(Bytes::from(out))
 }
 
+/// Zero-allocation in-place specialization of [`retype_f32_npy_with`] when the target dtype is
+/// already [`SampleType::Float32`] (#3352).
+///
+/// - If `npy` is uniquely owned (`Bytes::try_into_mut`), rewrites any `NaN` fills, infinity
+///   clamps, `prepare` transforms, and `f32::MIN`/`f32::MAX` mask normalization directly in place
+///   without allocating a second multi-hundred-megabyte buffer.
+/// - If `npy` is shared (`refcount > 1`) and every sample/mask element is already bit-identical
+///   to the post-retype output, returns `Ok(npy)` zero-copy.
+/// - Otherwise returns `Err(npy)` so the caller can fall back to [`retype_f32_npy_with`] (or
+///   fallback when `npy` is not a valid `<f4` `.npy`).
+pub fn retype_f32_npy_in_place_with<'a>(
+    npy: Bytes,
+    mask: bool,
+    nodata_fill: impl Into<NodataFill<'a>>,
+    prepare: impl Fn(f64) -> f64,
+) -> Result<Bytes, Bytes> {
+    let nodata_fill = nodata_fill.into();
+    let Some((shape, start)) = f32_npy_shape(&npy) else {
+        return Err(npy);
+    };
+    let [planes, height, width] = shape[..] else {
+        return Err(npy);
+    };
+    let Some(pixels) = height.checked_mul(width) else {
+        return Err(npy);
+    };
+    let Some(expected_body) = planes.checked_mul(pixels).and_then(|n| n.checked_mul(4)) else {
+        return Err(npy);
+    };
+    if planes == 0 || npy.len() - start != expected_body {
+        return Err(npy);
+    }
+    let bands = planes - usize::from(mask);
+    let data_bytes = bands * pixels * 4;
+
+    match npy.try_into_mut() {
+        Ok(mut buf) => {
+            let (data_slice, mask_slice) = buf[start..].split_at_mut(data_bytes);
+            for (i, chunk) in data_slice.chunks_exact_mut(4).enumerate() {
+                let x = f64::from(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                let val = if x.is_nan() {
+                    let mask_sample = mask.then(|| {
+                        let moff = (i % pixels) * 4;
+                        f64::from(f32::from_le_bytes([
+                            mask_slice[moff],
+                            mask_slice[moff + 1],
+                            mask_slice[moff + 2],
+                            mask_slice[moff + 3],
+                        ]))
+                    });
+                    nodata_fill.missing(i / pixels, mask_sample)
+                } else {
+                    x
+                };
+                let out_f32 = (prepare(val) as f32).clamp(f32::MIN, f32::MAX);
+                chunk.copy_from_slice(&out_f32.to_le_bytes());
+            }
+            if mask {
+                for chunk in mask_slice.chunks_exact_mut(4) {
+                    let there = is_valid_mask_sample(f64::from(f32::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3],
+                    ])));
+                    let out_f32 = if there { f32::MAX } else { f32::MIN };
+                    chunk.copy_from_slice(&out_f32.to_le_bytes());
+                }
+            }
+            Ok(buf.freeze())
+        }
+        Err(shared) => {
+            let body = &shared[start..];
+            let (data_slice, mask_slice) = body.split_at(data_bytes);
+            let data_identical = data_slice.chunks_exact(4).enumerate().all(|(i, chunk)| {
+                let raw = [chunk[0], chunk[1], chunk[2], chunk[3]];
+                let orig = f32::from_le_bytes(raw);
+                let x = f64::from(orig);
+                let val = if x.is_nan() {
+                    let mask_sample = mask.then(|| {
+                        let moff = (i % pixels) * 4;
+                        f64::from(f32::from_le_bytes([
+                            mask_slice[moff],
+                            mask_slice[moff + 1],
+                            mask_slice[moff + 2],
+                            mask_slice[moff + 3],
+                        ]))
+                    });
+                    nodata_fill.missing(i / pixels, mask_sample)
+                } else {
+                    x
+                };
+                let out_f32 = (prepare(val) as f32).clamp(f32::MIN, f32::MAX);
+                out_f32.to_bits() == orig.to_bits()
+            });
+            let mask_identical = !mask
+                || mask_slice.chunks_exact(4).all(|chunk| {
+                    let raw = [chunk[0], chunk[1], chunk[2], chunk[3]];
+                    let orig = f32::from_le_bytes(raw);
+                    let there = is_valid_mask_sample(f64::from(orig));
+                    let out_f32 = if there { f32::MAX } else { f32::MIN };
+                    out_f32.to_bits() == orig.to_bits()
+                });
+            if data_identical && mask_identical {
+                Ok(shared)
+            } else {
+                Err(shared)
+            }
+        }
+    }
+}
+
 fn supports_continuous_alpha(kind: SampleType) -> bool {
     matches!(
         kind,

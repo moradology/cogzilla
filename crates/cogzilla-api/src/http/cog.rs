@@ -5,7 +5,7 @@
 use crate::api::metadata::build_tilejson_with_ortho;
 use crate::engine::{RenderStyle, TileEngine};
 use crate::http::array_resolve::{
-    ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, geotiff_stage_options,
+    ArrayAsked, array_asked, cog_array_in_its_type_opened, geotiff_stage_options,
 };
 use crate::http::band_request::{
     BboxDimsQuery, apply_unscale_cogs, build_render_style, resolve_bbox_query_dims_with_ortho,
@@ -290,7 +290,6 @@ where
     } else {
         array_asked(&pq, sub.last())
     };
-    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     // `vertical_datum` shifts DEM tiles and points only; elsewhere it would be silently ignored.
     if pq.vertical_datum.is_some() && !matches!(sub, ["tiles", ..] | ["point", _]) {
         return error_to_http_response(&TilerError::BadRequest(
@@ -432,9 +431,7 @@ where
             crate::http::ogc::map_viewer(forwarded_prefix, "cog", tms, raw_query)
         }
         (Method::GET, ["stac"]) => handle_cog_stac(&engine, &pq, raw_query).await,
-        (Method::GET, ["map"]) => {
-            handle_cog_map(&engine, &mut pq, cog_has_typed_retype, &mut geo_meta).await
-        }
+        (Method::GET, ["map"]) => handle_cog_map(&engine, &mut pq, cog_array, &mut geo_meta).await,
         (Method::GET, ["wms"]) => {
             return handle_cog_wms(&engine, host, raw_query, &pq, if_none_match).await;
         }
@@ -473,8 +470,22 @@ where
         }
         (Method::GET, ["contours"]) => contours::handle_cog_contours(&engine, &pq).await,
         (Method::GET, [v]) if *v == "viewshed" || v.starts_with("viewshed.") => {
-            viewshed::handle_cog_viewshed(&engine, &pq, raw_query, v.strip_prefix("viewshed."))
-                .await
+            async {
+                let (data, ct) = viewshed::handle_cog_viewshed(
+                    &engine,
+                    &pq,
+                    raw_query,
+                    v.strip_prefix("viewshed."),
+                )
+                .await?;
+                let data = if let Some(asked) = cog_array {
+                    asked.fallback(data, ParsedQuery::geotiff_write_options)?
+                } else {
+                    data
+                };
+                Ok((data, ct))
+            }
+            .await
         }
         (Method::GET, ["point", coord]) => handle_cog_point(&engine, &pq, coord).await,
         (Method::GET, [p]) if *p == "preview" || p.starts_with("preview.") => {
@@ -483,7 +494,7 @@ where
                 &mut pq,
                 p.strip_prefix("preview."),
                 None,
-                cog_has_typed_retype,
+                cog_array,
                 &mut geo_meta,
             )
             .await
@@ -495,7 +506,7 @@ where
                     &mut pq,
                     ext_opt,
                     Some((w, h)),
-                    cog_has_typed_retype,
+                    cog_array,
                     &mut geo_meta,
                 )
                 .await
@@ -510,7 +521,7 @@ where
                     raw_bbox,
                     ext_opt,
                     None,
-                    cog_has_typed_retype,
+                    cog_array,
                     &mut geo_meta,
                 )
                 .await
@@ -528,7 +539,7 @@ where
                         raw_bbox,
                         ext_opt,
                         Some((w, h)),
-                        cog_has_typed_retype,
+                        cog_array,
                         &mut geo_meta,
                     )
                     .await
@@ -544,7 +555,7 @@ where
                 req,
                 f.strip_prefix("feature."),
                 None,
-                cog_has_typed_retype,
+                cog_array,
                 &mut geo_meta,
             )
             .await
@@ -557,7 +568,7 @@ where
                     req,
                     ext_opt,
                     Some((w, h)),
-                    cog_has_typed_retype,
+                    cog_array,
                     &mut geo_meta,
                 )
                 .await
@@ -601,14 +612,6 @@ where
             return method_not_allowed_resp("GET, HEAD");
         }
         _ => Err(TilerError::NotFound(path.to_string())),
-    };
-    let res = match res {
-        Ok((data, ct)) => {
-            cog_array_in_its_type(&engine, cog_array, CogSource::Urls(&pq.urls), data)
-                .await
-                .map(|data| (data, ct))
-        }
-        Err(e) => Err(e),
     };
     let mut resp = to_http_response(&engine, res, if_none_match);
     if let Some((bbox, epsg, is_crs84)) = geo_meta {
@@ -800,21 +803,15 @@ pub(super) async fn handle_cog_tile(
         return to_http_response_cached(engine, cached, if_none_match);
     }
     let geo_opts = TileGeoOpts::from_pq(pq);
-    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let cached = engine
         .tile_cache
         .get_or_render(cache_key, || {
-            Box::pin(cog_tile_in_its_type(
+            Box::pin(render_cog_raster_tile(
                 engine,
+                pq.clone(),
+                req,
                 cog_array,
                 source,
-                Box::pin(render_cog_raster_tile(
-                    engine,
-                    pq.clone(),
-                    req,
-                    cog_has_typed_retype,
-                    source,
-                )),
             ))
         })
         .await;
@@ -829,9 +826,10 @@ async fn render_cog_raster_tile(
     engine: &Arc<TileEngine>,
     mut pq: ParsedQuery,
     req: &CogTileReq<'_>,
-    cog_has_typed_retype: bool,
+    cog_array: Option<ArrayAsked>,
     source: CogSource<'_>,
 ) -> Result<(Bytes, &'static str, Option<String>), TilerError> {
+    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let CogTileReq {
         tms,
         parsed_xyz,
@@ -1104,6 +1102,7 @@ async fn render_cog_raster_tile(
         pq.return_mask,
         geotiff_nodata.as_deref(),
     )?;
+    let out_bytes = cog_array_in_its_type_opened(engine, cog_array, &cogs, out_bytes).await?;
     Ok((out_bytes, out_ct, auto_etag))
 }
 
@@ -1224,9 +1223,10 @@ async fn handle_cog_stac(
 async fn handle_cog_map(
     engine: &Arc<TileEngine>,
     pq: &mut ParsedQuery,
-    cog_has_typed_retype: bool,
+    cog_array: Option<ArrayAsked>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError> {
+    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let r = prepare_cog_render(engine, pq, None, false).await?;
     let rpc_active = cogzilla_tiler::ortho::resolve_cog_rpc(&r.cogs[0], &r.ortho)?.is_some();
     let full = r.cogs[0].index.full_res();
@@ -1323,6 +1323,7 @@ async fn handle_cog_map(
         r.render.geotiff_nodata.as_deref(),
         geotiff_stage_options(pq, r.render.fmt, r.render.ct, cog_has_typed_retype),
     )?;
+    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
     *geo_meta = Some((out_bbox, dst_epsg, false));
     Ok((data, r.render.ct))
 }
@@ -1438,9 +1439,10 @@ async fn handle_cog_preview(
     pq: &mut ParsedQuery,
     ext_opt: Option<&str>,
     explicit_dims: Option<(u32, u32)>,
-    cog_has_typed_retype: bool,
+    cog_array: Option<ArrayAsked>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError> {
+    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let auto_fmt = explicit_dims.is_none() && FormatRequest::is_auto_request(ext_opt, pq);
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
@@ -1604,7 +1606,7 @@ async fn handle_cog_preview(
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         }
     };
-    r.render.finalize_output(
+    let (data, ct) = r.render.finalize_output(
         pq,
         r.paint(pq, data, out_w, out_h)?,
         FinalizeOutputSpec {
@@ -1616,7 +1618,9 @@ async fn handle_cog_preview(
             set_geo_meta: is_georef,
         },
         geo_meta,
-    )
+    )?;
+    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    Ok((data, ct))
 }
 
 async fn handle_cog_bbox(
@@ -1625,9 +1629,10 @@ async fn handle_cog_bbox(
     raw_bbox: [f64; 4],
     ext_opt: Option<&str>,
     explicit_dims: Option<(u32, u32)>,
-    cog_has_typed_retype: bool,
+    cog_array: Option<ArrayAsked>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError> {
+    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
     let auto_fmt = explicit_dims.is_none() && FormatRequest::is_auto_request(ext_opt, pq);
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
@@ -1673,7 +1678,7 @@ async fn handle_cog_bbox(
             rs,
         )
         .await?;
-    r.render.finalize_output(
+    let (data, ct) = r.render.finalize_output(
         pq,
         r.paint(pq, data, out_w, out_h)?,
         FinalizeOutputSpec {
@@ -1685,7 +1690,9 @@ async fn handle_cog_bbox(
             set_geo_meta: true,
         },
         geo_meta,
-    )
+    )?;
+    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    Ok((data, ct))
 }
 
 async fn handle_cog_feature<B>(
@@ -1694,13 +1701,14 @@ async fn handle_cog_feature<B>(
     req: Request<B>,
     ext_opt: Option<&str>,
     explicit_dims: Option<(u32, u32)>,
-    cog_has_typed_retype: bool,
+    cog_array: Option<ArrayAsked>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
+    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let auto_fmt = explicit_dims.is_none() && FormatRequest::is_auto_request(ext_opt, pq);
     let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
@@ -1783,7 +1791,7 @@ where
         )
         .await?
     };
-    r.render.finalize_output(
+    let (data, ct) = r.render.finalize_output(
         pq,
         r.paint(pq, data, out_w, out_h)?,
         FinalizeOutputSpec {
@@ -1795,7 +1803,9 @@ where
             set_geo_meta: true,
         },
         geo_meta,
-    )
+    )?;
+    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    Ok((data, ct))
 }
 
 fn cog_band_count(cogs: &[Arc<cogzilla_tiler::OpenedCog>]) -> u16 {

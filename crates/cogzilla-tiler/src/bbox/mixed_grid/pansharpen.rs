@@ -271,11 +271,20 @@ fn write_pan_rgb_chunk(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     p: &PansharpenStripParams<'_>,
 ) -> Result<Bytes, TilerError> {
+    Ok(render_pansharpen_strips_with_receipt(ctx, cogs, p).await?.0)
+}
+
+pub(crate) async fn render_pansharpen_strips_with_receipt<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    p: &PansharpenStripParams<'_>,
+) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
     let PansharpenStripParams {
         asset_bands,
         eff_bbox,
@@ -368,9 +377,17 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     };
 
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    if let Some(bytes) = try_render_pansharpen_gpu(ctx, cogs, p).await? {
-        return Ok(bytes);
-    }
+    let gpu_decision = if ctx.gpu.is_some() {
+        if let Some(bytes) = try_render_pansharpen_gpu(ctx, cogs, p).await? {
+            return Ok((bytes, crate::dispatch::ExecutionReceipt::gpu()));
+        }
+        crate::dispatch::GpuDecision::Declined
+    } else {
+        crate::dispatch::GpuDecision::NotAttempted
+    };
+    #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+    let gpu_decision = crate::dispatch::GpuDecision::NotAttempted;
+    let receipt = crate::dispatch::ExecutionReceipt::fused_cpu(gpu_decision);
 
     let mut out_planes = if is_float {
         [vec![0.0f32; npix], vec![0.0f32; npix], vec![0.0f32; npix]]
@@ -504,7 +521,10 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                 out.put_slice(&v.to_le_bytes());
             }
         }
-        return wrap_raw_or_npy(out.freeze(), 3, w, h, format, return_mask);
+        return Ok((
+            wrap_raw_or_npy(out.freeze(), 3, w, h, format, return_mask)?,
+            receipt,
+        ));
     }
 
     if let Some(cf) = color_formula {
@@ -513,7 +533,10 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
             cogzilla_kernel::color_formula::Transparent::Skip,
         );
     }
-    Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
+    Ok((
+        encode_rgba_output(w, h, &rgba, format, return_mask),
+        receipt,
+    ))
 }
 
 #[cfg(test)]

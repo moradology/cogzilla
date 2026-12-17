@@ -1,7 +1,7 @@
 use crate::engine::TileEngine;
 use crate::http::format::{StacAssetLike, data_band_count, may_be_f32_array, widest_sample_type};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{CogSource, resolve_custom_lut};
+use crate::http::request_helpers::resolve_custom_lut;
 use crate::http::stac::helpers::{expand_stac_asset_bidx, stac_entry_options};
 use crate::stac::StacSource;
 use bytes::Bytes;
@@ -143,24 +143,24 @@ fn apply_asked<A: StacAssetLike>(
         shown_array,
     )
 }
-pub(super) async fn cog_array_in_its_type(
+/// Apply typed-array retyping directly against the ALREADY-OPENED `cogs` from the same render,
+/// eliminating post-render source reopens and A->B metadata drift (#3352).
+///
+/// For `<f4` `.npy` bodies whose target dtype is already [`cogzilla_raster::SampleType::Float32`],
+/// the underlying retyper operates in place on uniquely owned `Bytes` (or zero-copy when shared
+/// and already bit-identical) rather than allocating a second full-frame buffer.
+pub(super) async fn cog_array_in_its_type_opened(
     engine: &TileEngine,
     asked: Option<ArrayAsked>,
-    source: CogSource<'_>,
+    cogs: &[Arc<cogzilla_tiler::OpenedCog>],
     data: Bytes,
 ) -> Result<Bytes, TilerError> {
-    let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
+    let Some(asked) = asked else {
         return Ok(data);
     };
-    let Ok(cogs) = source
-        .open(engine, asked.shown_nodata(|pq| pq.nodata), None, None)
-        .await
-    else {
-        return asked.fallback(data, ParsedQuery::geotiff_write_options);
-    };
     apply_asked(
-        resolve_shown(engine, asked, &cogs, None).await,
-        &cogs,
+        resolve_shown(engine, asked, cogs, None).await,
+        cogs,
         None,
         data,
     )
@@ -291,19 +291,6 @@ pub(super) async fn mosaic_array_in_its_type(
         ParsedQuery::geotiff_write_options,
         shown_array,
     )
-    .await
-}
-pub(super) async fn cog_tile_in_its_type(
-    engine: &TileEngine,
-    asked: Option<ArrayAsked>,
-    source: CogSource<'_>,
-    rendered: impl std::future::Future<
-        Output = Result<(Bytes, &'static str, Option<String>), TilerError>,
-    >,
-) -> Result<(Bytes, &'static str, Option<String>), TilerError> {
-    tiler_ar::tile_in_its_type(rendered, |data| {
-        cog_array_in_its_type(engine, asked, source, data)
-    })
     .await
 }
 pub(super) async fn stac_source_array_in_its_type(
