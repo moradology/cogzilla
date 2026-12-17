@@ -426,14 +426,12 @@ pub fn union_assets_wgs84_bounds<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
 ) -> Option<[f64; 4]> {
-    let default_ortho = OrthoOptions::default();
-    let mut bounds = crate::stac::server_ops::BoundsUnionAccumulator::new();
-    for asset in assets {
-        if let Ok(b) = asset.wgs84_bounds_with_ortho(tiler, &default_ortho) {
-            bounds.include(b);
-        }
-    }
-    bounds.finish()
+    let ortho = OrthoOptions::default();
+    crate::stac::server_ops::BoundsUnionAccumulator::union_of(
+        assets
+            .iter()
+            .filter_map(|asset| asset.wgs84_bounds_with_ortho(tiler, &ortho).ok()),
+    )
 }
 
 #[cfg(test)]

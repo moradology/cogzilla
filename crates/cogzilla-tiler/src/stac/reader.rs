@@ -802,17 +802,15 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                     } else {
                         SampleType::Float32
                     };
-                    let use_wide_f64 = all_cogs
-                        && raw_style
-                        && !plan.unscale
-                        && matches!(
-                            out_sample_type,
-                            SampleType::Uint32
-                                | SampleType::Int32
-                                | SampleType::Uint64
-                                | SampleType::Int64
-                                | SampleType::Float64
-                        );
+                    // `out_sample_type` is `Float32` unless every slot is a raw-styled COG.
+                    let use_wide_f64 = matches!(
+                        out_sample_type,
+                        SampleType::Uint32
+                            | SampleType::Int32
+                            | SampleType::Uint64
+                            | SampleType::Int64
+                            | SampleType::Float64
+                    );
                     let raw =
                         crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
                             &ctx,
@@ -844,31 +842,22 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                             })
                         })
                     };
-                    return if use_wide_f64 {
-                        crate::reader::encode_geotiff_f64_chw_output(
-                            &target_geobox,
-                            target_grid.envelope(),
-                            epsg,
-                            &raw,
-                            out_sample_type,
-                            nodata,
-                            plan.return_mask,
-                            gt_opts,
-                            RenderPath::FusedCpu,
-                        )
+                    let encode = if use_wide_f64 {
+                        crate::reader::encode_geotiff_f64_chw_output
                     } else {
-                        crate::reader::encode_geotiff_f32_chw_output(
-                            &target_geobox,
-                            target_grid.envelope(),
-                            epsg,
-                            &raw,
-                            out_sample_type,
-                            nodata,
-                            plan.return_mask,
-                            gt_opts,
-                            RenderPath::FusedCpu,
-                        )
+                        crate::reader::encode_geotiff_f32_chw_output
                     };
+                    return encode(
+                        &target_geobox,
+                        target_grid.envelope(),
+                        epsg,
+                        &raw,
+                        out_sample_type,
+                        nodata,
+                        plan.return_mask,
+                        gt_opts,
+                        RenderPath::FusedCpu,
+                    );
                 }
                 ValidatedProduct::AutoVisual => cogzilla_kernel::OutputFormat::Png,
                 ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => f,

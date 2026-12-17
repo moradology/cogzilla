@@ -16,6 +16,7 @@ use crate::mosaic::fold::{add_f32_le_bytes_to_fold, add_f64_le_bytes_to_fold, rg
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
 use crate::output::select::{
     JxlStyling, ScientificJxlKind, has_source_palette, is_unstyled, parse_ext_format_with_quality,
+    scientific_jxl_kind,
 };
 use crate::plan::RenderStyle;
 use crate::plan::dims::{has_embedded_palette, reads_whole_numbers};
@@ -23,12 +24,11 @@ use crate::plan::tile::{TileInputs, build_tile_request_for_tms};
 use crate::style::Paint;
 use crate::style::resolve::{RescaleSpec, numeric_rescale_at, numeric_rescales};
 
-use super::encoding::{
-    MapAfterFormula, MosaicColormap, encode_picture, npy_array, one_grey_band,
-    rescale_byte,
-};
+use super::encoding::{MapAfterFormula, MosaicColormap, one_grey_band};
 use super::planes::{Look, PlanesTile, Window, encode_planes_scientific_jxl};
 use super::warp_math::{AssetSpec, FoldMemory, create_fold, engine_gathers_too_little, f32s};
+use crate::encode::{encode_picture, npy_array};
+use crate::style::paint::rescale_byte;
 
 /// Parameters for [`render_web_mercator_mosaic_tile`].
 #[derive(Debug)]
@@ -456,69 +456,31 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 })
                 .await?;
             let selected = fold.try_gpu_composite(tiler, dim as u32, dim as u32).or_else(|| fold.finish());
-            if sci_jxl_fold {
+            if sci_jxl_fold || array {
                 let inferred_kind = opened_rule.resolve().unwrap_or(full.sample_type);
-                let kind = p
-                    .output_dtype
-                    .or_else(|| selection_sample_type(method))
-                    .unwrap_or(if p.unscale {
-                        SampleType::Float32
-                    } else {
-                        inferred_kind
-                    });
-                let whole = !matches!(
-                    kind,
-                    SampleType::Float16 | SampleType::Float32 | SampleType::Float64
-                );
+                let kind = p.output_dtype.or_else(|| selection_sample_type(method)).unwrap_or(if p.unscale { SampleType::Float32 } else { inferred_kind });
+                let whole = !matches!(kind, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
                 let values: Vec<f32> = match selected.as_ref() {
-                    Some(selected) => selected
-                        .values
-                        .iter()
-                        .map(|v| if whole { v.round() } else { *v })
-                        .collect(),
-                    None => {
-                        vec![f32::NAN; if method == Selection::Count { 1 } else { bands } * dim * dim]
-                    }
+                    Some(selected) => selected.values.iter().map(|v| if whole { v.round() } else { *v }).collect(),
+                    None => vec![f32::NAN; if method == Selection::Count { 1 } else { bands } * dim * dim],
                 };
                 let shown = values.len() / (dim * dim);
-                if let Some(jxl) = encode_planes_scientific_jxl(
-                    &values,
-                    shown,
-                    dim,
-                    dim,
-                    kind,
-                    p.return_mask,
-                    p.nodata,
-                )? {
+                if sci_jxl_fold
+                    && let Some(jxl) = encode_planes_scientific_jxl(&values, shown, dim, dim, kind, p.return_mask, p.nodata)?
+                {
                     return Ok(TileStaged::Final {
                         bytes: jxl,
                         content_type,
                     });
                 }
-            }
-            if array {
-                let inferred_kind = opened_rule.resolve().unwrap_or(full.sample_type);
-                let kind = p.output_dtype.or_else(|| selection_sample_type(method)).unwrap_or(if p.unscale { SampleType::Float32 } else { inferred_kind });
-                let whole = !matches!(kind, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
-                let values: Vec<f32> = match selected {
-                    Some(selected) => selected.values.iter().map(|v| if whole { v.round() } else { *v }).collect(),
-                    None => vec![f32::NAN; if method == Selection::Count { 1 } else { bands } * dim * dim],
-                };
-                let shown = values.len() / (dim * dim);
-                let npy = encode_tile_npy(
-                    values,
-                    shown,
-                    dim,
-                    kind,
-                    p.return_mask,
-                    p.rescale,
-                    &treq.bands,
-                )?;
-                return Ok(TileStaged::Npy {
-                    bytes: npy,
-                    dim: dim as u32,
-                    content_type,
-                });
+                if array {
+                    let npy = encode_tile_npy(values, shown, dim, kind, p.return_mask, p.rescale, &treq.bands)?;
+                    return Ok(TileStaged::Npy {
+                        bytes: npy,
+                        dim: dim as u32,
+                        content_type,
+                    });
+                }
             }
             if p.output_dtype.is_some() {
                 return Err(TilerError::BadRequest("output_dtype requires a numeric mosaic render".into()));
@@ -532,14 +494,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 let made = tiler.render_mosaic_scenes_serial(p.scenes, &treq, p.reproject).await?;
                 let jxl_kind = (content_type == "image/jxl" && raw_array).then_some(
                     if !p.unscale
-                        && matches!(
-                            full.sample_type,
-                            SampleType::Bool
-                                | SampleType::Uint1
-                                | SampleType::Uint4
-                                | SampleType::Uint12
-                                | SampleType::Uint16
-                        )
+                        && scientific_jxl_kind(full.sample_type) == Ok(Some(ScientificJxlKind::Uint16))
                         && matches!(
                             treq.bands,
                             RenderStyle::SingleBand { .. }

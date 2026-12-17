@@ -9,9 +9,7 @@ use crate::error::TilerError;
 use crate::plan::RenderStyle;
 use crate::style::paint::Paint;
 
-pub use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_picture};
-pub use crate::encode::{grey_png, npy_array, png_of_16_bits, rgba_to_npy_u8};
-pub use crate::style::paint::{formula_levels, rescale_byte};
+use crate::style::paint::{formula_levels, rescale_byte};
 
 /// The most intervals a colour map may have: each pixel is tried against them all.
 pub const MAX_COLORMAP_INTERVALS: usize = 256;
@@ -158,37 +156,18 @@ impl MapAfterFormula {
     }
 }
 
-/// Whether the bands are one band's values shown in grey.
+/// Whether the bands are one band's values shown in grey: [`RenderStyle::draws_one_grey_band`]
+/// narrowed to scalar DEM algorithms and plain or dB speckle, which the pgSTAC exact-formula and
+/// grey-encoding paths can read back as one band of values.
 pub fn one_grey_band(bands: &RenderStyle) -> bool {
-    matches!(
-        bands,
-        RenderStyle::SingleBand {
-            colormap: ColormapName::Grayscale,
-            ..
-        } | RenderStyle::Complex {
-            colormap: ColormapName::Grayscale,
-            ..
-        } | RenderStyle::ComplexCoherence {
-            colormap: ColormapName::Grayscale,
-            ..
-        } | RenderStyle::Spectral {
-            colormap: ColormapName::Grayscale,
-            ..
-        } | RenderStyle::ExprVm {
-            colormap: ColormapName::Grayscale,
-            ..
-        } | RenderStyle::Speckle {
-            post: Some(cogzilla_kernel::SpectralExpr::Db),
-            colormap: ColormapName::Grayscale,
-            ..
+    bands.draws_one_grey_band()
+        && match bands {
+            RenderStyle::Dem { algorithm, .. } => !algorithm.is_colorized_rgba(),
+            RenderStyle::Speckle { post, .. } => {
+                matches!(post, None | Some(cogzilla_kernel::SpectralExpr::Db))
+            }
+            _ => true,
         }
-    ) || matches!(
-        bands,
-        RenderStyle::Speckle { post: None, bands_1based, colormap: ColormapName::Grayscale, .. } if bands_1based.len() == 1
-    ) || matches!(
-        bands,
-        RenderStyle::Dem { algorithm, colormap: ColormapName::Grayscale, .. } if !algorithm.is_colorized_rgba()
-    )
 }
 
 /// Colours for the bands a mosaic of planes leaves, as TiTiler encodes them.
@@ -260,8 +239,6 @@ pub fn paint_bands(
         other => Err(other),
     }
 }
-
-pub use cogzilla_rt::text::python_float;
 
 #[cfg(test)]
 mod tests;

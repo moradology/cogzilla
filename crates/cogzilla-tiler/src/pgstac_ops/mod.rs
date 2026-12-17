@@ -32,10 +32,8 @@ pub use self::bitemporal_ops::{
 pub use self::crs_mosaic::{
     CrsMosaicParams, compute_part_planes_dims, open_first_scene_cogs, render_crs_bbox_mosaic,
 };
-pub use self::encoding::{GEOTIFF_CONTENT_TYPE, encode_picture};
 pub use self::encoding::{
-    MAX_COLORMAP_INTERVALS, MapAfterFormula, MosaicColormap, formula_levels, grey_png, npy_array,
-    one_grey_band, paint_bands, png_of_16_bits, python_float, rescale_byte, rgba_to_npy_u8,
+    MAX_COLORMAP_INTERVALS, MapAfterFormula, MosaicColormap, one_grey_band, paint_bands,
 };
 #[cfg(feature = "native-io")]
 pub use self::planes::{
@@ -70,3 +68,6 @@ pub use self::warp_math::{
     resize_nearest, row_source_positions, source_cell, warped_grid, warped_resolution,
     warped_resolution_crs,
 };
+pub use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_picture, npy_array, rgba_to_npy_u8};
+pub use crate::style::paint::{formula_levels, rescale_byte};
+pub use cogzilla_rt::text::python_float;

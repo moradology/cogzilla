@@ -17,6 +17,7 @@ use super::core::BboxRenderRequest;
 use super::cpu_render::{f32_slab_to_le_bytes, render_cpu_f32_slab, render_cpu_rgba};
 use super::geom::BboxGridGeom;
 use super::gpu_dispatch::GpuBboxDispatcher;
+use super::mixed_grid::{dedup_source_bands, encode_f32_float_sink};
 use super::resolved_grid::decode_mask_for_ifd;
 use super::sampler::{BboxSampler, BboxSamplerParams};
 
@@ -70,58 +71,19 @@ fn visual_style<'a>(
     std::borrow::Cow::Borrowed(bands)
 }
 
-fn encode_f32_float_sink(
-    raw: Bytes,
-    bands: usize,
-    height: usize,
-    width: usize,
-    format: OutputFormat,
-    continuous_alpha: Option<&[f32]>,
-    return_mask: bool,
-) -> Result<Bytes, TilerError> {
-    let shape = crate::buffer::ChwShape::new(bands, height, width);
-    let raw_chw = crate::buffer::RawChw::from_f32_bytes(shape, raw)?;
-    match format {
-        OutputFormat::RawF32 => Ok(raw_chw.into_bytes()),
-        OutputFormat::Npy => Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
-            raw_chw.into_bytes(),
-            bands,
-            height as u32,
-            width as u32,
-            continuous_alpha,
-            return_mask,
-        )),
-        OutputFormat::RawF64 => Ok(raw_chw.widen_f32_to_f64()?.into_bytes()),
-        OutputFormat::NpyF64 => {
-            raw_chw.encode_npy_f64_with_alpha_mask(continuous_alpha, return_mask)
-        }
-        other => Err(TilerError::BadRequest(format!(
-            "unexpected non-float format {other:?} in float sink"
-        ))),
-    }
-}
-
 fn validate_and_collect_planar_bands(
     bands: &RenderStyle,
     max_bands: u16,
     is_single_planar: bool,
 ) -> Result<Vec<u16>, TilerError> {
-    if let RenderStyle::Pansharpen { band_count, .. } = bands
-        && !matches!(band_count, 4 | 5)
-    {
-        return Err(TilerError::BadRequest(format!(
-            "pansharpen requires 4 or 5 bands, got {band_count}"
-        )));
-    }
-    let mut planar_bands = Vec::new();
-    bands.try_visit_source_bands(|b_1based| {
-        let b0 = crate::plan::stack::Band0::from_1based(b_1based, max_bands)?.as_u16();
-        if is_single_planar && !planar_bands.contains(&b0) {
-            planar_bands.push(b0);
-        }
-        Ok::<(), TilerError>(())
+    let planar_bands = dedup_source_bands(bands, |b_1based| {
+        Ok(crate::plan::stack::Band0::from_1based(b_1based, max_bands)?.as_u16())
     })?;
-    Ok(planar_bands)
+    Ok(if is_single_planar {
+        planar_bands
+    } else {
+        Vec::new()
+    })
 }
 
 pub(super) struct BboxResolvedRender {

@@ -34,13 +34,11 @@ use crate::plan::dims::{apply_unscale_cogs, has_embedded_palette, reads_whole_nu
 use crate::style::Paint;
 use crate::style::resolve::{StyleInputs, build_render_style};
 
-use super::encoding::{
-    GEOTIFF_CONTENT_TYPE, MapAfterFormula, encode_picture, npy_array, one_grey_band,
-    rgba_to_npy_u8,
-};
+use super::encoding::{MapAfterFormula, one_grey_band};
 use super::warp_math::{
     FoldMemory, MAX_PART_SIDE, PartSize, create_fold, part_dims, warped_resolution_crs,
 };
+use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_picture, npy_array, rgba_to_npy_u8};
 
 /// Parameters for [`render_crs_bbox_mosaic`].
 #[derive(Debug)]
@@ -698,22 +696,16 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                     },
                 )
             } else {
-                let (fmt, ct) = match asked {
-                    Some(pair) => pair,
-                    None => {
-                        let opaque = rgba_is_all_opaque(&canvas);
-                        if opaque {
-                            (
-                                OutputFormat::Jpeg {
-                                    quality: p.jpeg_quality,
-                                },
-                                "image/jpeg",
-                            )
-                        } else {
-                            (OutputFormat::Png, "image/png")
-                        }
+                // Not `encode_auto_image`: auto JPEG here requires every pixel opaque even when
+                // `return_mask` is false, and the picture is always written in colour.
+                let (fmt, ct) = asked.unwrap_or_else(|| {
+                    if rgba_is_all_opaque(&canvas) {
+                        let quality = p.jpeg_quality;
+                        (OutputFormat::Jpeg { quality }, "image/jpeg")
+                    } else {
+                        (OutputFormat::Png, "image/png")
                     }
-                };
+                });
                 Ok((
                     encode_rgba_output_colour(width, height, &canvas, fmt, p.return_mask),
                     ct,
