@@ -2,6 +2,7 @@
 //! to abort the last waiter share one lock. No lock is held over network I/O.
 use super::{PendingItem, RangeSliceMode, source_display_uri};
 use crate::backend::{CogSource, IoError, RangeResponse, RemoteValidator, TileByteReq};
+use crate::range_classify::{SpanExtent, SpanProtocol};
 use crate::retry::PartialBody;
 use bytes::{Bytes, BytesMut};
 use futures_util::task::AtomicWaker;
@@ -17,24 +18,20 @@ pub(super) struct SpanFlight {
     state: Mutex<FlightState>,
 }
 
-#[derive(Default)]
 struct FlightState {
     waiters: Vec<PendingItem>,
     bytes: BytesMut,
-    body_len: u64,
-    published: bool,
     slices: ahash::AHashMap<(u64, u32), Bytes>,
-    closed: bool,
+    protocol: SpanProtocol,
 }
 
 impl FlightState {
     fn ready_slice(&mut self, start: u64, offset: u64, len: u32) -> Option<Bytes> {
-        let from = usize::try_from(offset.checked_sub(start)?).ok()?;
-        let to = from.checked_add(len as usize)?;
-        // Commit the last byte only after checking the final HTTP body framing.
-        if to as u64 >= self.body_len {
+        if !self.protocol.can_publish_slice(offset, u64::from(len)) {
             return None;
         }
+        let from = usize::try_from(offset.checked_sub(start)?).ok()?;
+        let to = from.checked_add(len as usize)?;
         let data = self.bytes.get(from..to)?;
         Some(
             self.slices
@@ -52,6 +49,7 @@ impl SpanFlight {
         validator: Option<RemoteValidator>,
         waiters: Vec<PendingItem>,
     ) -> Self {
+        let protocol = SpanProtocol::new(start, validator.as_ref());
         Self {
             start,
             end,
@@ -59,7 +57,9 @@ impl SpanFlight {
             cancellation: Default::default(),
             state: Mutex::new(FlightState {
                 waiters,
-                ..Default::default()
+                bytes: BytesMut::new(),
+                slices: ahash::AHashMap::new(),
+                protocol,
             }),
         }
     }
@@ -79,11 +79,13 @@ impl SpanFlight {
 
     pub(super) fn attach(&self, item: PendingItem) -> Result<(), PendingItem> {
         let mut state = self.state.lock();
-        if state.closed {
+        if state.protocol.is_closed() {
             return Err(item);
         }
         if let Some(slice) = state.ready_slice(self.start, item.offset, item.len) {
-            state.published |= item.tx.send(Ok(slice)).is_ok();
+            if item.tx.send(Ok(slice)).is_ok() {
+                state.protocol.mark_prefix_delivered();
+            }
         } else {
             state.waiters.push(item);
             self.cancellation.wake();
@@ -98,7 +100,7 @@ impl SpanFlight {
             .waiters
             .retain_mut(|item| item.tx.poll_closed(cx).is_pending());
         if state.waiters.is_empty() {
-            state.closed = true;
+            state.protocol.close();
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -108,7 +110,7 @@ impl SpanFlight {
     pub(super) fn finish(&self, source: &CogSource, result: Result<RangeResponse, IoError>) {
         let (waiters, mut slices) = {
             let mut state = self.state.lock();
-            state.closed = true;
+            state.protocol.close();
             (
                 std::mem::take(&mut state.waiters),
                 std::mem::take(&mut state.slices),
@@ -157,17 +159,24 @@ impl SpanFlight {
 impl PartialBody for SpanFlight {
     fn append(&self, chunk: &Bytes, expected: u64) {
         let mut state = self.state.lock();
-        if state.body_len == 0 {
+        if state.protocol.extent().is_none() {
             state.bytes.reserve(expected.min(1024 * 1024) as usize);
+            state.protocol.on_headers(SpanExtent::Partial {
+                start: self.start,
+                end_exclusive: self.start.saturating_add(expected),
+                total: None,
+            });
         }
         state.bytes.extend_from_slice(chunk);
-        state.body_len = expected;
+        let _ = state.protocol.on_chunk(chunk.len() as u64, "");
         let mut i = 0;
         while i < state.waiters.len() {
             let PendingItem { offset, len, .. } = state.waiters[i];
             if let Some(slice) = state.ready_slice(self.start, offset, len) {
                 let item = state.waiters.swap_remove(i);
-                state.published |= item.tx.send(Ok(slice)).is_ok();
+                if item.tx.send(Ok(slice)).is_ok() {
+                    state.protocol.mark_prefix_delivered();
+                }
             } else {
                 i += 1;
             }
@@ -183,23 +192,11 @@ impl PartialBody for SpanFlight {
 
     fn reset_for_retry(&self) -> bool {
         let mut state = self.state.lock();
-        // Only a single strong entity-tag pins a replay to the published revision.
-        let pinned = self
-            .validator
-            .as_ref()
-            .and_then(RemoteValidator::strong_etag)
-            .and_then(|tag| tag.trim().strip_prefix('"')?.strip_suffix('"'))
-            .is_some_and(|opaque| {
-                opaque
-                    .bytes()
-                    .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
-            });
-        if state.published && !pinned {
+        if !state.protocol.begin_retry() {
             return false;
         }
         state.bytes.clear();
         state.slices.clear();
-        state.body_len = 0;
         true
     }
 }

@@ -1653,10 +1653,34 @@ impl FetchByteStore {
             pin: crate::range_classify::PinPolicy::VerifyEcho(p.validator),
             max_full_response_len: Some(p.cap as u64),
         };
-        match crate::range_classify::classify_read(&spec, &hdrs.as_head()) {
-            Ok(crate::range_classify::ReadDecision::Partial { total }) => {
+        let head = hdrs.as_head();
+        match crate::range_classify::classify_read(&spec, &head) {
+            Ok(decision @ crate::range_classify::ReadDecision::Partial { total }) => {
+                let expected_len = match spec.shape {
+                    crate::range_classify::ReadShape::From(start) => {
+                        crate::range_classify::resolve_span_extent(
+                            decision,
+                            &head,
+                            start,
+                            u64::MAX,
+                            p.cap as u64,
+                            p.redacted_url,
+                        )?
+                        .expected_body_len()
+                    }
+                    _ => head.content_length,
+                };
                 let bytes = Self::read_response_bytes(&resp).await?;
                 self.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+                if let Some(expected) = expected_len
+                    && bytes.len() as u64 != expected
+                {
+                    return Err(IoError::Transport(format!(
+                        "206 body length mismatch for {}: expected {expected} bytes, received {}",
+                        p.redacted_url,
+                        bytes.len()
+                    )));
+                }
                 Ok(BrowserRangeOutcome::Partial { bytes, hdrs, total })
             }
             Ok(crate::range_classify::ReadDecision::Full) => {

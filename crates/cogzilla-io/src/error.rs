@@ -170,13 +170,21 @@ impl RemoteValidator {
         v.is_present().then_some(v)
     }
 
-    /// Return the pinned `ETag` if it is a strong entity-tag suitable for HTTP `If-Match`
-    /// (RFC 9110 §13.1.1 forbids weak `W/` tags in `If-Match`).
+    /// Return the pinned `ETag` if it is a single strong entity-tag suitable for HTTP `If-Match`
+    /// (RFC 9110 §8.8.3 & §13.1.1: `DQUOTE *etagc DQUOTE` where `etagc` is `%x21 / %x23-7E / obs-text`;
+    /// forbids weak `W/` tags, wildcards `*`, unquoted tokens, comma-separated tag lists, and
+    /// control/whitespace bytes, while allowing commas inside a single quoted opaque-tag like `"a,b"`, #3357).
     #[inline]
     pub fn strong_etag(&self) -> Option<&str> {
-        self.etag
-            .as_deref()
-            .filter(|e| !e.trim_start().starts_with("W/"))
+        let s = self.etag.as_deref()?.trim();
+        let opaque = s.strip_prefix('"')?.strip_suffix('"')?;
+        if !opaque
+            .bytes()
+            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
+        {
+            return None;
+        }
+        Some(s)
     }
 
     /// Validate response `ETag` / `Last-Modified` headers against this pinned validator.
