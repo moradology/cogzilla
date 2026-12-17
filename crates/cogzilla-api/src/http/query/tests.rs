@@ -752,6 +752,22 @@ fn tile_buffer_conformance_by_route_and_format() {
             );
         }
     }
+    // Registered dataset tile aliases must honor vector-tile buffer=0 (#3355).
+    for path in [
+        "/tiles/dem/0/0/0.pbf",
+        "/tiles/dem/0/0/0.mvt",
+        "/datasets/dem/tiles/0/0/0.pbf",
+        "/datasets/dem/tiles/WebMercatorQuad/0/0/0.pbf",
+    ] {
+        let segs: Vec<_> = path[1..].split('/').collect();
+        let q = parse_family_request(path, &segs, "algorithm=contours&buffer=0").common;
+        assert!(
+            q.errors.is_empty(),
+            "{path} with buffer=0 must be accepted: {:?}",
+            q.errors
+        );
+        assert_eq!(q.tile_buffer, TileBuffer::Explicit(HalfPixels::default()));
+    }
 }
 
 #[test]

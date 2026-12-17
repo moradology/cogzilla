@@ -62,7 +62,9 @@ pub enum ZarrAlg {
     TerrainRgb(DemAlgorithm),
     Ceil,
     Floor,
-    Cast,
+    Cast {
+        target: SampleType,
+    },
     Identity {
         out_dtype: Option<cogzilla_raster::SampleType>,
     },
@@ -77,7 +79,8 @@ impl ZarrAlg {
     /// Authoritative output dtype declared by this Zarr algorithm, shared by `.npy` and `.tif` (#3316).
     pub fn output_dtype(&self) -> Option<SampleType> {
         match self {
-            Self::Ceil | Self::Floor | Self::Cast | Self::Bitonal { .. } => Some(SampleType::Uint8),
+            Self::Ceil | Self::Floor | Self::Bitonal { .. } => Some(SampleType::Uint8),
+            Self::Cast { target } => Some(*target),
             Self::DemStencil { alg, .. } if alg.is_uint8_scalar_output() => Some(SampleType::Uint8),
             Self::Identity { out_dtype } => *out_dtype,
             _ => None,
@@ -118,11 +121,13 @@ impl ZarrAlg {
             speckle_window,
             speckle_looks,
             speckle_to_db,
+            None,
         )
     }
 
     /// Resolve a Zarr single-band algorithm from [`AlgorithmId`] using the single
     /// authoritative [`resolve_dem_spec`] table.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_algorithm_id(
         id: AlgorithmId,
         raw_name: &str,
@@ -131,6 +136,7 @@ impl ZarrAlg {
         speckle_window: u8,
         speckle_looks: f32,
         speckle_to_db: bool,
+        cast_dtype: Option<&str>,
     ) -> Result<Self, ZarrError> {
         if let Some((alg, defs)) = resolve_dem_spec(id, dem_params) {
             if defs.is_direct_terrain {
@@ -151,7 +157,17 @@ impl ZarrAlg {
         match id {
             AlgorithmId::Ceil => Ok(Self::Ceil),
             AlgorithmId::Floor => Ok(Self::Floor),
-            AlgorithmId::Cast => Ok(Self::Cast),
+            AlgorithmId::Cast => {
+                let target = crate::array_type::cast_type(cast_dtype).ok_or_else(|| {
+                    ZarrError::InvalidSelection {
+                        detail: format!(
+                            "unsupported cast output_dtype '{}'",
+                            cast_dtype.unwrap_or("uint8")
+                        ),
+                    }
+                })?;
+                Ok(Self::Cast { target })
+            }
             AlgorithmId::Min | AlgorithmId::Max | AlgorithmId::Sum => {
                 Ok(Self::Identity { out_dtype: None })
             }

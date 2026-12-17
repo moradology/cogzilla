@@ -257,19 +257,19 @@ pub fn resolve_scaled_tile_size(
     Ok(tile_size)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_tile_request_for_tms<S: CogBlockStore>(
-    tiler: Option<&TilerContext<S>>,
+/// Source-independent tile-grid, scale, and buffered-dimension validation for a TMS tile (#3355).
+///
+/// Returns `(target_epsg, resolved_tile_size)` so callers can reject impossible XYZ coordinates,
+/// out-of-range scales, or oversized buffered dimensions before opening datasets or computing
+/// automatic stretches.
+pub fn validate_tile_grid_for_tms(
+    tms_id: &str,
     tile: TileCoord,
     scale_opt: Option<u32>,
-    ext_opt: Option<&str>,
-    q: &TileInputs<'_>,
-    default_bands: u16,
-    sample_type: SampleType,
-    tms_id: &str,
-    source_cog: Option<&cogzilla_io::OpenedCog>,
-    typed_arrays: bool,
-) -> Result<(ResolvedTileRequest, &'static str), TilerError> {
+    has_explicit_tile_size: bool,
+    explicit_tile_size: u32,
+    buffer: f32,
+) -> Result<(u16, u32), TilerError> {
     let (cols, rows, target_epsg, base_tile_size) =
         if let Some(tms_def) = cogzilla_tms::lookup_tms(tms_id) {
             let Some(m) = tms_def.matrix(tile.z) else {
@@ -301,6 +301,59 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
             tile.x, tile.y, tile.z
         )));
     }
+    let tile_size = match scale_opt {
+        Some(sc) if (1..=4).contains(&sc) => {
+            let sz = sc.saturating_mul(base_tile_size);
+            if sz > 4096 {
+                return Err(TilerError::BadRequest(format!(
+                    "scaled tile size {sz} exceeds maximum (4096) for {tms_id}"
+                )));
+            }
+            sz
+        }
+        Some(other) => {
+            return Err(TilerError::BadRequest(format!(
+                "invalid tile scale @{other}x (expected 1..=4)"
+            )));
+        }
+        None => {
+            if has_explicit_tile_size {
+                explicit_tile_size
+            } else {
+                base_tile_size
+            }
+        }
+    };
+    let buffered_dim = (tile_size as f32 + 2.0 * buffer).round() as u32;
+    if buffered_dim > 4096 {
+        return Err(TilerError::BadRequest(format!(
+            "buffered tile size {buffered_dim} (tile_size={tile_size}, buffer={buffer}) exceeds maximum (4096) for {tms_id}"
+        )));
+    }
+    Ok((target_epsg, tile_size))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_tile_request_for_tms<S: CogBlockStore>(
+    tiler: Option<&TilerContext<S>>,
+    tile: TileCoord,
+    scale_opt: Option<u32>,
+    ext_opt: Option<&str>,
+    q: &TileInputs<'_>,
+    default_bands: u16,
+    sample_type: SampleType,
+    tms_id: &str,
+    source_cog: Option<&cogzilla_io::OpenedCog>,
+    typed_arrays: bool,
+) -> Result<(ResolvedTileRequest, &'static str), TilerError> {
+    let (target_epsg, tile_size) = validate_tile_grid_for_tms(
+        tms_id,
+        tile,
+        scale_opt,
+        q.has_explicit_tile_size,
+        q.tile_size,
+        q.buffer,
+    )?;
     let eff_ext = ext_opt.or(q.format_param).unwrap_or("png");
     let (mut format, content_type) = parse_ext_format_with_quality(
         eff_ext,
@@ -429,36 +482,6 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
             }
             _ => {}
         }
-    }
-    let tile_size = match scale_opt {
-        Some(sc) if (1..=4).contains(&sc) => {
-            let sz = sc.saturating_mul(base_tile_size);
-            if sz > 4096 {
-                return Err(TilerError::BadRequest(format!(
-                    "scaled tile size {sz} exceeds maximum (4096) for {tms_id}"
-                )));
-            }
-            sz
-        }
-        Some(other) => {
-            return Err(TilerError::BadRequest(format!(
-                "invalid tile scale @{other}x (expected 1..=4)"
-            )));
-        }
-        None => {
-            if q.has_explicit_tile_size {
-                q.tile_size
-            } else {
-                base_tile_size
-            }
-        }
-    };
-    let buffered_dim = (tile_size as f32 + 2.0 * q.buffer).round() as u32;
-    if buffered_dim > 4096 {
-        return Err(TilerError::BadRequest(format!(
-            "buffered tile size {buffered_dim} (tile_size={tile_size}, buffer={}) exceeds maximum (4096) for {tms_id}",
-            q.buffer
-        )));
     }
     Ok((
         ResolvedTileRequest {

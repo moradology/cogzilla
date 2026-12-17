@@ -12,7 +12,7 @@ use cogzilla_kernel::{DemAlgorithm, LuptonParams, SpectralExpr};
 ))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PointOp {
-    WrapCast,
+    Cast(cogzilla_raster::SampleType),
     WrapCeil,
     WrapFloor,
     #[cfg(feature = "zarr")]
@@ -29,7 +29,9 @@ pub(crate) fn eval_point_op_f32(src: &[f32], op: PointOp) -> Vec<f32> {
     for (dst, &v) in out.iter_mut().zip(src) {
         if v.is_finite() {
             *dst = match op {
-                PointOp::WrapCast => crate::algorithm_math::wrap_u8_f32(v),
+                PointOp::Cast(target) => {
+                    crate::array_type::astype_exact_f64(target, f64::from(v)) as f32
+                }
                 PointOp::WrapCeil => crate::algorithm_math::wrap_u8_f32(v.ceil()),
                 PointOp::WrapFloor => crate::algorithm_math::wrap_u8_f32(v.floor()),
                 PointOp::Bitonal32(threshold) => crate::algorithm_math::bitonal_f32(v, threshold),

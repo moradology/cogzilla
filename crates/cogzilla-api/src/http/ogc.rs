@@ -218,6 +218,36 @@ pub(super) struct TileRequestParams<'a> {
     pub(super) sample_type: cogzilla_tiler::SampleType,
 }
 
+/// Source-independent tile-grid, scale, tilesize, and format validation (#3355).
+///
+/// Run before opening datasets or resolving `rescale=auto` stretches so impossible XYZ coordinates,
+/// out-of-range scales, and unsupported formats fail with zero source I/O.
+pub(super) fn prevalidate_tile_grid_for_tms(
+    pq: &ParsedQuery,
+    tile: TileCoord,
+    scale_opt: Option<u32>,
+    ext_opt: Option<&str>,
+    tms_id: &str,
+) -> Result<(), TilerError> {
+    let eff_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+    let (_format, _content_type) = parse_pq_ext_format(eff_ext, pq)?;
+    let (_, tile_size) = core_tile::validate_tile_grid_for_tms(
+        tms_id,
+        tile,
+        scale_opt,
+        pq.has_explicit_tile_size(),
+        pq.tile_size,
+        pq.buffer,
+    )?;
+    let max_ts = crate::config::Config::global().max_tilesize;
+    if tile_size > max_ts {
+        return Err(TilerError::BadRequest(format!(
+            "tile size {tile_size} exceeds maximum {max_ts}"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) async fn build_resolved_tile_request_for_tms(
     engine: &TileEngine,
     pq: &mut ParsedQuery,
@@ -227,11 +257,7 @@ pub(super) async fn build_resolved_tile_request_for_tms(
     tms_id: &str,
     typed_arrays: bool,
 ) -> Result<(ResolvedTileRequest, &'static str, Option<String>), TilerError> {
-    let eff_ext = params
-        .ext_opt
-        .or(pq.format_param.as_deref())
-        .unwrap_or("png");
-    let (_format, _content_type) = parse_pq_ext_format(eff_ext, pq)?;
+    prevalidate_tile_grid_for_tms(pq, params.tile, params.scale_opt, params.ext_opt, tms_id)?;
     let source_cog = cogs.first().map(Arc::as_ref);
     let eff_default_bands = match source_cog {
         Some(c) if params.default_bands == c.index.full_res().samples_per_pixel => {
