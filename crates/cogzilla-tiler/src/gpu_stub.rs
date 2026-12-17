@@ -457,6 +457,16 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    pub(crate) async fn try_eval_lupton_rgb_planes_async(
+        &self,
+        _req: &crate::gpu_types::LuptonPlanesRequest<'_>,
+        _work_class: crate::gpu_types::GpuWorkClass,
+        _working_mem: &Arc<cogzilla_rt::WorkingMemoryBudget>,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
     pub(crate) fn prepare_bbox_job(
         &self,
         _coords: BboxCoordSource<'_>,

@@ -1709,7 +1709,15 @@ impl GpuBackend {
                 if format == OutputFormat::RawRgba {
                     Bytes::from(completed.raw)
                 } else {
-                    self.encode_rgba_output(dst_w, dst_h, &completed.raw, format, return_mask)
+                    // Fused JPEG was already decided in `await_prepared_bbox_job`; encode
+                    // directly on CPU here without re-entering `DispatchPolicy(GpuOp::Jpeg)` (#3403).
+                    crate::encode::encode_rgba_output(
+                        dst_w,
+                        dst_h,
+                        &completed.raw,
+                        format,
+                        return_mask,
+                    )
                 }
             }
             CompletedGpuBboxPost::StyledIndexed {
@@ -1881,10 +1889,8 @@ impl GpuBackend {
         return_mask: bool,
     ) -> Option<Bytes> {
         if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
-            let coeffs = self.submit_coalesced_sync(
-                job.with_jpeg(quality),
-                cogzilla_gpu::WorkClass::Auto,
-            )?;
+            let coeffs =
+                self.submit_coalesced_sync(job.with_jpeg(quality), cogzilla_gpu::WorkClass::Auto)?;
             return Some(Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
                 &coeffs,
                 dst_w as u32,

@@ -379,18 +379,17 @@ impl GpuBackend {
         ))
     }
 
-    pub(super) fn try_render_bbox_lupton_rgb_f32(
+    pub(super) fn prepare_bbox_lupton_rgb_f32(
         &self,
         cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>; 3],
         params: &LuptonParams,
         resample: ResampleMode,
-    ) -> Option<Bytes> {
+        active: usize,
+    ) -> Option<CoalescedJob> {
         let gpu_mode =
             self.resolve_eligible(GpuEligibility::resample_widened(resample, &coords))?;
-        let ticket = self.admit()?;
-        let active = ticket.active();
         let (slab, plan, _, _) = self.resolve_multiband_plan(
             cache_key,
             coords,
@@ -400,34 +399,48 @@ impl GpuBackend {
             12,
             active,
         )?;
-        self.submit_coalesced_sync(
-            CoalescedJob::Rgb {
-                slab,
-                plan,
-                mode: gpu_mode,
-                rescale_min: params.minimum,
-                rescale_max: [0.0; 3],
-                nodata_fill: [
-                    srcs[0].nodata_fill(),
-                    srcs[1].nodata_fill(),
-                    srcs[2].nodata_fill(),
-                ],
-                formula: NO_FORMULA,
-                lupton: Some([params.q, params.stretch]),
-                output: CoalescedOutput::RawF32,
-            },
-            cogzilla_gpu::WorkClass::Auto,
-        )
-        .map(Bytes::from)
+        Some(CoalescedJob::Rgb {
+            slab,
+            plan,
+            mode: gpu_mode,
+            rescale_min: params.minimum,
+            rescale_max: [0.0; 3],
+            nodata_fill: [
+                srcs[0].nodata_fill(),
+                srcs[1].nodata_fill(),
+                srcs[2].nodata_fill(),
+            ],
+            formula: NO_FORMULA,
+            lupton: Some([params.q, params.stretch]),
+            output: CoalescedOutput::RawF32,
+        })
     }
 
-    /// Dual-`CoordPlan` GPU pansharpening across `(ms_coords, ms_srcs)` (`3..=4` bands) and
-    /// independent `(pan_coords, pan_src)` (`1` PAN band), supporting visual (`Rgba8`/`Jpeg`) and
-    /// 3-plane planar `RawF32` / `.npy` outputs in a single `CommandEncoder`.
-    pub(crate) fn try_render_pansharpen_dual(
+    pub(super) fn try_render_bbox_lupton_rgb_f32(
+        &self,
+        cache_key: Option<MultiBandCacheKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>; 3],
+        params: &LuptonParams,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let ticket = self.admit()?;
+        let active = ticket.active();
+        let job =
+            self.prepare_bbox_lupton_rgb_f32(cache_key, coords, srcs, params, resample, active)?;
+        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
+            .map(Bytes::from)
+    }
+
+    pub(super) fn prepare_pansharpen_dual(
         &self,
         req: &PansharpenDualRequest<'_>,
-    ) -> Option<Bytes> {
+        active: usize,
+    ) -> Option<super::PreparedGpuBboxJob> {
+        if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
+            return None;
+        }
         self.require(GpuEligibility::pansharpen(req.params))?;
         self.require(GpuEligibility::sources(req.ms_srcs, GpuOp::Pansharpen))?;
         self.require(GpuEligibility::sources(
@@ -461,8 +474,6 @@ impl GpuBackend {
             self.resolve_eligible(GpuEligibility::color_formula(req.color_formula))?
         };
 
-        let ticket = self.admit()?;
-        let active = ticket.active();
         let warm_ms = req
             .ms_cache_key
             .and_then(|k| self.multi_slab_cache.get(&k.raw));
@@ -534,17 +545,66 @@ impl GpuBackend {
                 CoalescedOutput::Rgba8
             },
         };
-        if is_float {
-            let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
-            Some(Bytes::from(raw))
+        let post = if is_float {
+            super::PreparedGpuBboxPost::RawF32
         } else {
-            self.submit_rgba(job, dst_w, dst_h, req.format, req.return_mask)
+            super::PreparedGpuBboxPost::Rgba {
+                dst_w,
+                dst_h,
+                format: req.format,
+                return_mask: req.return_mask,
+            }
+        };
+        Some(super::PreparedGpuBboxJob { job, post })
+    }
+
+    /// Async, class-aware dual-`CoordPlan` GPU pansharpening (#3403).
+    pub(crate) async fn try_render_pansharpen_dual_async(
+        &self,
+        req: &PansharpenDualRequest<'_>,
+        work_class: crate::gpu_types::GpuWorkClass,
+        working_mem: &Arc<cogzilla_rt::WorkingMemoryBudget>,
+    ) -> Option<Bytes> {
+        let prepared = self.prepare_pansharpen_dual(req, self.in_flight().saturating_add(1))?;
+        let completed = self
+            .await_prepared_bbox_job(prepared, None, work_class, None)
+            .await?;
+        Some(self.finish_prepared_bbox_job(completed, working_mem))
+    }
+
+    /// Dual-`CoordPlan` GPU pansharpening across `(ms_coords, ms_srcs)` (`3..=4` bands) and
+    /// independent `(pan_coords, pan_src)` (`1` PAN band), supporting visual (`Rgba8`/`Jpeg`) and
+    /// 3-plane planar `RawF32` / `.npy` outputs in a single `CommandEncoder`.
+    pub(crate) fn try_render_pansharpen_dual(
+        &self,
+        req: &PansharpenDualRequest<'_>,
+    ) -> Option<Bytes> {
+        let ticket = self.admit()?;
+        let active = ticket.active();
+        let prepared = self.prepare_pansharpen_dual(req, active)?;
+        match prepared.post {
+            super::PreparedGpuBboxPost::RawF32 => self
+                .submit_coalesced_sync(prepared.job, cogzilla_gpu::WorkClass::Auto)
+                .map(Bytes::from),
+            super::PreparedGpuBboxPost::Rgba {
+                dst_w,
+                dst_h,
+                format,
+                return_mask,
+            } => self.submit_rgba(prepared.job, dst_w, dst_h, format, return_mask),
+            super::PreparedGpuBboxPost::StyledIndexed { .. } => None,
         }
     }
 
-    /// Evaluate Lupton `asinh` RGB stretch on already-sampled 3-band `f32` planes (used by
-    /// `multi_asset` mixed-grid composites for both visual and `.npy`/`.f32` outputs).
-    pub fn try_eval_lupton_rgb_planes(&self, req: &LuptonPlanesRequest<'_>) -> Option<Bytes> {
+    pub(super) fn prepare_lupton_rgb_planes(
+        &self,
+        req: &LuptonPlanesRequest<'_>,
+        active: usize,
+    ) -> Option<super::PreparedGpuBboxJob> {
+        if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
+            return None;
+        }
         let is_float = matches!(req.format, OutputFormat::RawF32 | OutputFormat::Npy);
         if req.w == 0 || req.h == 0 || (!is_float && !is_rgba_format(req.format)) {
             return None;
@@ -558,8 +618,6 @@ impl GpuBackend {
         } else {
             self.resolve_eligible(GpuEligibility::color_formula(req.color_formula))?
         };
-        let ticket = self.admit()?;
-        let active = ticket.active();
         self.require(GpuEligibility::lupton(&req.planes))?;
         let readback_bytes = if is_float { npix * 12 } else { npix * 4 };
         if !self.decide_at_load(
@@ -602,11 +660,50 @@ impl GpuBackend {
                 CoalescedOutput::Rgba8
             },
         };
-        if is_float {
-            let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
-            Some(Bytes::from(raw))
+        let post = if is_float {
+            super::PreparedGpuBboxPost::RawF32
         } else {
-            self.submit_rgba(job, req.w, req.h, req.format, req.return_mask)
+            super::PreparedGpuBboxPost::Rgba {
+                dst_w: req.w,
+                dst_h: req.h,
+                format: req.format,
+                return_mask: req.return_mask,
+            }
+        };
+        Some(super::PreparedGpuBboxJob { job, post })
+    }
+
+    /// Async, class-aware Lupton `asinh` RGB stretch on already-sampled 3-band `f32` planes (#3403).
+    pub(crate) async fn try_eval_lupton_rgb_planes_async(
+        &self,
+        req: &LuptonPlanesRequest<'_>,
+        work_class: crate::gpu_types::GpuWorkClass,
+        working_mem: &Arc<cogzilla_rt::WorkingMemoryBudget>,
+    ) -> Option<Bytes> {
+        let prepared = self.prepare_lupton_rgb_planes(req, self.in_flight().saturating_add(1))?;
+        let completed = self
+            .await_prepared_bbox_job(prepared, None, work_class, None)
+            .await?;
+        Some(self.finish_prepared_bbox_job(completed, working_mem))
+    }
+
+    /// Evaluate Lupton `asinh` RGB stretch on already-sampled 3-band `f32` planes (used by
+    /// `multi_asset` mixed-grid composites for both visual and `.npy`/`.f32` outputs).
+    pub fn try_eval_lupton_rgb_planes(&self, req: &LuptonPlanesRequest<'_>) -> Option<Bytes> {
+        let ticket = self.admit()?;
+        let active = ticket.active();
+        let prepared = self.prepare_lupton_rgb_planes(req, active)?;
+        match prepared.post {
+            super::PreparedGpuBboxPost::RawF32 => self
+                .submit_coalesced_sync(prepared.job, cogzilla_gpu::WorkClass::Auto)
+                .map(Bytes::from),
+            super::PreparedGpuBboxPost::Rgba {
+                dst_w,
+                dst_h,
+                format,
+                return_mask,
+            } => self.submit_rgba(prepared.job, dst_w, dst_h, format, return_mask),
+            super::PreparedGpuBboxPost::StyledIndexed { .. } => None,
         }
     }
 
@@ -714,13 +811,13 @@ impl GpuBackend {
     /// Attempt GPU-accelerated 3-expression `CustomExprRgb` rendering (with optional fused
     /// `ColorFormula` and `GpuMultiBandCache`) for `/cog/preview`, `/cog/bbox`, `/cog/crop`,
     /// and `/cog/feature`.
-    pub(super) fn try_render_bbox_expr_rgb(
+    pub(super) fn prepare_bbox_expr_rgb(
         &self,
         coords: BboxCoordSource<'_>,
         bands: ExprRgbBands<'_>,
         opts: RgbRenderOpts<'_>,
-        return_mask: bool,
-    ) -> Option<Bytes> {
+        active: usize,
+    ) -> Option<(CoalescedJob, usize, usize)> {
         if bands.srcs.len() != bands.unique_bands.len() || !is_rgba_format(opts.style.format) {
             return None;
         }
@@ -736,8 +833,6 @@ impl GpuBackend {
             bands.unique_bands,
         ))?;
         self.require(GpuEligibility::expression(&instrs, bands.srcs))?;
-        let ticket = self.admit()?;
-        let active = ticket.active();
         let (slab, plan, dst_w, dst_h) = self.resolve_multiband_plan(
             bands.cache_key,
             coords,
@@ -757,6 +852,19 @@ impl GpuBackend {
             rescale_max: opts.style.rescale_max,
             formula: gpu_formula,
         };
+        Some((job, dst_w, dst_h))
+    }
+
+    pub(super) fn try_render_bbox_expr_rgb(
+        &self,
+        coords: BboxCoordSource<'_>,
+        bands: ExprRgbBands<'_>,
+        opts: RgbRenderOpts<'_>,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let ticket = self.admit()?;
+        let active = ticket.active();
+        let (job, dst_w, dst_h) = self.prepare_bbox_expr_rgb(coords, bands, opts, active)?;
         self.submit_rgba(job, dst_w, dst_h, opts.style.format, return_mask)
     }
 
@@ -803,14 +911,13 @@ impl GpuBackend {
             .map(Bytes::from)
     }
 
-    /// Attempt GPU-accelerated planar `(3, dst_h, dst_w)` Float32 evaluation for 3-expression
-    /// `CustomExprRgb` `.npy` / Float32 `.tif` / `.f32` exports.
-    pub(super) fn try_render_bbox_expr_rgb_f32(
+    pub(super) fn prepare_bbox_expr_rgb_f32(
         &self,
         coords: BboxCoordSource<'_>,
         bands: ExprRgbBands<'_>,
         resample: ResampleMode,
-    ) -> Option<Bytes> {
+        active: usize,
+    ) -> Option<CoalescedJob> {
         if bands.srcs.len() != bands.unique_bands.len() {
             return None;
         }
@@ -823,8 +930,6 @@ impl GpuBackend {
             bands.unique_bands,
         ))?;
         self.require(GpuEligibility::expression(&instrs, bands.srcs))?;
-        let ticket = self.admit()?;
-        let active = ticket.active();
         let (slab, plan, _, _) = self.resolve_multiband_plan(
             bands.cache_key,
             coords,
@@ -834,16 +939,27 @@ impl GpuBackend {
             12,
             active,
         )?;
-        self.submit_coalesced_sync(
-            CoalescedJob::ExprRgbF32 {
-                slab,
-                plan,
-                mode: gpu_mode,
-                instrs,
-                lens,
-            },
-            cogzilla_gpu::WorkClass::Auto,
-        )
-        .map(Bytes::from)
+        Some(CoalescedJob::ExprRgbF32 {
+            slab,
+            plan,
+            mode: gpu_mode,
+            instrs,
+            lens,
+        })
+    }
+
+    /// Attempt GPU-accelerated planar `(3, dst_h, dst_w)` Float32 evaluation for 3-expression
+    /// `CustomExprRgb` `.npy` / Float32 `.tif` / `.f32` exports.
+    pub(super) fn try_render_bbox_expr_rgb_f32(
+        &self,
+        coords: BboxCoordSource<'_>,
+        bands: ExprRgbBands<'_>,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let ticket = self.admit()?;
+        let active = ticket.active();
+        let job = self.prepare_bbox_expr_rgb_f32(coords, bands, resample, active)?;
+        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
+            .map(Bytes::from)
     }
 }

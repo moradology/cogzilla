@@ -193,22 +193,21 @@ impl GpuBackend {
         self.submit_styled(job, out_kind, (dst_w, dst_h), out.styled)
     }
 
-    pub(super) fn try_render_bbox_dem_shaded_relief_f32_input(
+    pub(super) fn prepare_bbox_dem_shaded_relief_f32_input(
         &self,
         input: DemInput<'_>,
         coords: BboxCoordSource<'_>,
         dem: DemTileParams,
         style: &SingleBandStyle,
         rgb_lut: &[[u8; 3]; 256],
-    ) -> Option<Bytes> {
+        active: usize,
+    ) -> Option<CoalescedJob> {
         if !matches!(dem.algorithm, DemAlgorithm::ShadedRelief { .. }) {
             return None;
         }
         let gpu_mode =
             self.resolve_eligible(GpuEligibility::resample_fixed(style.resample, &coords))?;
         let op = GpuOp::dem(dem.algorithm, gpu_mode);
-        let ticket = self.admit()?;
-        let active = ticket.active();
         let (job, _, _) = self.build_terrain_job(
             input,
             coords,
@@ -227,6 +226,21 @@ impl GpuBackend {
                 output: CoalescedOutput::RawF32,
             },
         )?;
+        Some(job)
+    }
+
+    pub(super) fn try_render_bbox_dem_shaded_relief_f32_input(
+        &self,
+        input: DemInput<'_>,
+        coords: BboxCoordSource<'_>,
+        dem: DemTileParams,
+        style: &SingleBandStyle,
+        rgb_lut: &[[u8; 3]; 256],
+    ) -> Option<Bytes> {
+        let ticket = self.admit()?;
+        let active = ticket.active();
+        let job = self
+            .prepare_bbox_dem_shaded_relief_f32_input(input, coords, dem, style, rgb_lut, active)?;
         self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
             .map(Bytes::from)
     }
@@ -277,19 +291,18 @@ impl GpuBackend {
         self.submit_rgba(job, dst_w, dst_h, terrain.format, return_mask)
     }
 
-    pub(super) fn try_render_bbox_terrain_f32_input(
+    pub(super) fn prepare_bbox_terrain_f32_input(
         &self,
         input: DemInput<'_>,
         coords: BboxCoordSource<'_>,
         algorithm: DemAlgorithm,
         resample: ResampleMode,
-    ) -> Option<Bytes> {
+        active: usize,
+    ) -> Option<CoalescedJob> {
         let gpu_mode = self.resolve_eligible(GpuEligibility::resample_fixed(resample, &coords))?;
         if !algorithm.is_pointwise_terrain() {
             return None;
         }
-        let ticket = self.admit()?;
-        let active = ticket.active();
         let (job, _, _) = self.build_terrain_job(
             input,
             coords,
@@ -308,6 +321,20 @@ impl GpuBackend {
                 output: CoalescedOutput::RawF32,
             },
         )?;
+        Some(job)
+    }
+
+    pub(super) fn try_render_bbox_terrain_f32_input(
+        &self,
+        input: DemInput<'_>,
+        coords: BboxCoordSource<'_>,
+        algorithm: DemAlgorithm,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let ticket = self.admit()?;
+        let active = ticket.active();
+        let job =
+            self.prepare_bbox_terrain_f32_input(input, coords, algorithm, resample, active)?;
         self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
             .map(Bytes::from)
     }

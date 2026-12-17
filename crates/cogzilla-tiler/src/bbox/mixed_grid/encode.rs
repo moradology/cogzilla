@@ -2,8 +2,6 @@
 //! multi-asset rendering, preserving TiTiler's `MapAfterFormula` (`color_formula` before colormap),
 //! `255.0 / (hi - lo)` `CustomColormapLookup::lookup`, and `wrap_raw_f32_as_npy_with_mask`.
 
-use std::sync::atomic::Ordering;
-
 use crate::shims::ExprProgram;
 use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
@@ -82,7 +80,7 @@ fn write_expr_plane(
 /// Evaluate `bands` from pre-sampled mixed-grid planes directly into a contiguous `(C, H, W)`
 /// [`AlignedF32Slab`], returning `(slab, output_bands)`.
 pub(super) fn encode_f32_slab<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
+    _ctx: &TilerContext<S>,
     bands: &RenderStyle,
     ev: &EvaluatedPlanes<'_>,
     w: usize,
@@ -197,21 +195,6 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
                 ev.get_plane(bands_1based[1]),
                 ev.get_plane(bands_1based[2]),
             );
-            if let Some(gpu) = ctx.gpu.as_deref()
-                && let Some(raw) =
-                    gpu.try_eval_lupton_rgb_planes(&crate::gpu_types::LuptonPlanesRequest {
-                        planes: [p0, p1, p2],
-                        w,
-                        h,
-                        params,
-                        format: OutputFormat::RawF32,
-                        color_formula: None,
-                        return_mask,
-                    })
-            {
-                ctx.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                return Ok((crate::cog_reader::raw_f32_bytes_to_slab(&raw, 3, npix)?, 3));
-            }
             Ok(crate::plan::eval::eval_post_op_to_slab(
                 crate::plan::eval::PostOp::Lupton(params),
                 &[p0, p1, p2],
@@ -316,7 +299,7 @@ pub(super) struct VisualEncodeParams<'a> {
 /// Encode visual RGBA formats (`Png`, `Webp`, `Jpeg`, `RawRgba`), applying `MapAfterFormula`
 /// (`color_formula` before colormap) for single-band requests and `255.0 / (hi - lo)` scaling.
 pub(super) fn encode_visual_rgba<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
+    _ctx: &TilerContext<S>,
     bands: &RenderStyle,
     ev: &EvaluatedPlanes<'_>,
     params: &VisualEncodeParams<'_>,
@@ -507,22 +490,6 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 ev.get_plane(bands_1based[1]),
                 ev.get_plane(bands_1based[2]),
             );
-            if custom_lut.is_none()
-                && let Some(gpu) = ctx.gpu.as_deref()
-                && let Some(bytes) =
-                    gpu.try_eval_lupton_rgb_planes(&crate::gpu_types::LuptonPlanesRequest {
-                        planes: [p0, p1, p2],
-                        w,
-                        h,
-                        params,
-                        format,
-                        color_formula,
-                        return_mask,
-                    })
-            {
-                ctx.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                return Ok(bytes);
-            }
             paint_picture(
                 &mut rgba,
                 &[p0, p1, p2],

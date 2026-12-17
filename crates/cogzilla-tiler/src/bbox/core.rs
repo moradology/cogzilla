@@ -42,13 +42,11 @@ impl BboxAdmission {
     }
 
     /// Derive the GPU scheduling class from whether a `BulkExportPermit` was acquired,
-    /// independent of whether a working-memory lifetime guard exists (#3391).
-    pub(crate) fn work_class(&self) -> crate::gpu_types::GpuWorkClass {
-        if self.0.as_ref().is_some_and(|r| r.0.is_some()) {
-            crate::gpu_types::GpuWorkClass::Bulk
-        } else {
-            crate::gpu_types::GpuWorkClass::Auto
-        }
+    /// the ambient bulk-export scope, or the pixel threshold — independent of whether a
+    /// working-memory lifetime guard exists (#3391, #3403).
+    pub(crate) fn work_class(&self, pixels: usize) -> crate::gpu_types::GpuWorkClass {
+        let has_bulk_permit = self.0.as_ref().is_some_and(|r| r.0.is_some());
+        crate::gpu_types::GpuWorkClass::for_render(pixels, has_bulk_permit)
     }
 
     pub(super) async fn run<S: CogBlockStore, R: cogzilla_io::MaybeSend + 'static>(

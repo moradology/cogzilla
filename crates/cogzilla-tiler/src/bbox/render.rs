@@ -338,18 +338,14 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 asset_ids,
             )
         });
-    let bulk_gpu_async_inputs = (w * h > 512 * 512 && fused_stats.is_none())
-        .then(|| {
-            gpu_ctx.as_ref().map(|g| {
-                (
-                    g.clone(),
-                    planar_bands.clone(),
-                    band_scale_offsets.clone(),
-                    asset_decode_masks.clone(),
-                )
-            })
-        })
-        .flatten();
+    let gpu_async_inputs = gpu_ctx.as_ref().map(|g| {
+        (
+            g.clone(),
+            planar_bands.clone(),
+            band_scale_offsets.clone(),
+            asset_decode_masks.clone(),
+        )
+    });
 
     macro_rules! build_sampler {
         ($probe:expr, $planar:expr, $scale:expr, $unscale:expr, $coord:expr, $ring:expr, $tiles:expr $(,)?) => {{
@@ -411,6 +407,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         | OutputFormat::RawRgba => DispatchMode::Rgba,
     };
     let ring_cpu = halo_ring.clone();
+    // Pure CPU-only renderer: never enters synchronous GPU dispatch (#3403).
     let render_cpu = move |probe: &cogzilla_rt::work::CancelProbe,
                            coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
@@ -419,6 +416,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                            color_formula: Option<&ColorFormula>,
                            prior_gpu_declined: bool|
           -> Result<BboxRenderOutput, TilerError> {
+        probe.check()?;
         let apply_source_unscale =
             should_apply_source_unscale(unscale, bands, format, custom_lut, &band_scale_offsets);
         let sampler = build_sampler!(
@@ -431,105 +429,19 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             &cog_tiles,
         );
         let continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
-        let mut gpu_decision = if prior_gpu_declined {
+        let gpu_decision = if prior_gpu_declined {
             GpuDecision::Declined
         } else {
             GpuDecision::NotAttempted
         };
-
-        let make_dispatcher = |gpu, primary_id, asset_ids, gpu_format| GpuBboxDispatcher {
-            gpu,
-            sampler: &sampler,
-            coords: coord_map.as_gpu_source(w, h),
-            primary_id,
-            asset_ids,
-            asset_decode_masks: &asset_decode_masks,
-            ifd_idx,
-            decode_mask,
-            format: gpu_format,
-            return_mask,
-            custom_lut,
-            color_formula,
-            attempted: std::cell::Cell::new(false),
-        };
-
-        if let DispatchMode::Float(gpu_format) = dispatch_mode {
-            if !(mosaic_rgb && continuous_alpha.is_some())
-                && !prior_gpu_declined
-                && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx
-            {
-                let dispatcher = make_dispatcher(gpu, primary_id, asset_ids, gpu_format);
-                if let Some(raw) = dispatcher.try_f32(bands) {
-                    stats
-                        .gpu_dispatches
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return match output_target {
-                        BboxOutputTarget::F32Slab => Ok(BboxRenderOutput::F32Slab(
-                            crate::cog_reader::raw_f32_bytes_to_slab(
-                                &raw,
-                                bands.output_bands(),
-                                w * h,
-                            )?,
-                            ExecutionReceipt::gpu(),
-                        )),
-                        BboxOutputTarget::Encoded | BboxOutputTarget::MosaicRgb => {
-                            Ok(BboxRenderOutput::Bytes(
-                                encode_f32_float_sink(
-                                    raw,
-                                    bands.output_bands(),
-                                    h,
-                                    w,
-                                    format,
-                                    continuous_alpha.as_deref(),
-                                    return_mask,
-                                )?,
-                                ExecutionReceipt::gpu(),
-                            ))
-                        }
-                    };
-                }
-                gpu_decision = dispatcher.fallback_decision();
-            }
-            return render_cpu_fallback(
-                &sampler,
-                true,
-                output_target,
-                bands,
-                bands,
-                w,
-                h,
-                format,
-                return_mask,
-                custom_lut,
-                color_formula,
-                continuous_alpha.as_deref(),
-                gpu_decision,
-            );
-        }
-
+        let is_float = matches!(dispatch_mode, DispatchMode::Float(_));
         let visual_bands = adjusted_style.as_ref().unwrap_or(bands);
-
-        if !prior_gpu_declined
-            && continuous_alpha.is_none()
-            && matches!(dispatch_mode, DispatchMode::Rgba)
-            && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx
-        {
-            let dispatcher = make_dispatcher(gpu, primary_id, asset_ids, format);
-            if let Some(bytes) = dispatcher.try_rgba(visual_bands) {
-                stats
-                    .gpu_dispatches
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(BboxRenderOutput::Bytes(bytes, ExecutionReceipt::gpu()));
-            }
-            gpu_decision = dispatcher.fallback_decision();
-        }
-
         render_cpu_fallback(
             &sampler,
-            false,
+            is_float,
             output_target,
             bands,
-            visual_bands,
+            if is_float { bands } else { visual_bands },
             w,
             h,
             format,
@@ -541,214 +453,229 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         )
     };
 
-    if w * h > 512 * 512 {
-        let bands_owned = bands.clone();
-        let lut_owned = custom_lut.cloned();
-        let cf_owned = color_formula.cloned();
-        if let Some((
-            (gpu, stats, primary_id, asset_ids),
-            planar_bands_async,
-            band_scale_offsets_async,
-            asset_decode_masks_p1,
-        )) = bulk_gpu_async_inputs
-        {
-            let visual_bands_owned =
-                visual_style(&bands_owned, cogs, format, lut_owned.is_some()).into_owned();
-            let planar_bands_p1 = planar_bands_async.clone();
-            let band_scale_offsets_p1 = band_scale_offsets_async.clone();
-            let gpu_p1 = Arc::clone(&gpu);
-            let bands_p1 = bands_owned.clone();
-            let visual_p1 = visual_bands_owned.clone();
-            let lut_p1 = lut_owned.clone();
-            let cf_p1 = cf_owned.clone();
-            let ring_p1 = halo_ring.clone();
+    let use_admission = w * h > 512 * 512;
+    let bands_owned = bands.clone();
+    let lut_owned = custom_lut.cloned();
+    let cf_owned = color_formula.cloned();
+    if let Some((
+        (gpu, stats, primary_id, asset_ids),
+        planar_bands_async,
+        band_scale_offsets_async,
+        asset_decode_masks_p1,
+    )) = gpu_async_inputs
+    {
+        let visual_bands_owned =
+            visual_style(&bands_owned, cogs, format, lut_owned.is_some()).into_owned();
+        let planar_bands_p1 = planar_bands_async.clone();
+        let band_scale_offsets_p1 = band_scale_offsets_async.clone();
+        let gpu_p1 = Arc::clone(&gpu);
+        let bands_p1 = bands_owned.clone();
+        let visual_p1 = visual_bands_owned.clone();
+        let lut_p1 = lut_owned.clone();
+        let cf_p1 = cf_owned.clone();
+        let ring_p1 = halo_ring.clone();
 
-            struct BulkGpuAwaitState {
-                prepared: crate::gpu::PreparedGpuBboxJob,
-                coord_map: BboxCoordMap,
-                cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
-                continuous_alpha: Option<Vec<f32>>,
-            }
-            enum BulkGpuPhase1 {
-                AwaitGpu(Box<BulkGpuAwaitState>),
-                Done(Result<BboxRenderOutput, TilerError>),
-            }
+        struct GpuAwaitState {
+            prepared: crate::gpu::PreparedGpuBboxJob,
+            coord_map: BboxCoordMap,
+            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
+            continuous_alpha: Option<Vec<f32>>,
+        }
+        enum GpuPhase1 {
+            AwaitGpu(Box<GpuAwaitState>),
+            Done(Result<BboxRenderOutput, TilerError>),
+        }
 
-            let phase1 = admission
-                .run(engine, move |probe| {
-                    let apply_source_unscale = should_apply_source_unscale(
-                        unscale,
-                        &bands_p1,
-                        format,
-                        lut_p1.as_ref(),
+        let run_phase1 =
+            move |probe: &cogzilla_rt::work::CancelProbe| -> Result<GpuPhase1, TilerError> {
+                probe.check()?;
+                let apply_source_unscale = should_apply_source_unscale(
+                    unscale,
+                    &bands_p1,
+                    format,
+                    lut_p1.as_ref(),
+                    &band_scale_offsets_p1,
+                );
+                let continuous_alpha;
+                let (prepared_opt, prepare_declined) = {
+                    let sampler = build_sampler!(
+                        probe.clone(),
+                        &planar_bands_p1,
                         &band_scale_offsets_p1,
+                        apply_source_unscale,
+                        &coord_map,
+                        ring_p1.as_deref(),
+                        &cog_tiles,
                     );
-                    let continuous_alpha;
-                    let (prepared_opt, prepare_declined) = {
-                        let sampler = build_sampler!(
-                            probe.clone(),
-                            &planar_bands_p1,
-                            &band_scale_offsets_p1,
-                            apply_source_unscale,
-                            &coord_map,
-                            ring_p1.as_deref(),
-                            &cog_tiles,
-                        );
-                        continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
-                        let dispatcher = |gpu_format| GpuBboxDispatcher {
-                            gpu: &gpu_p1,
-                            sampler: &sampler,
-                            coords: coord_map.as_gpu_source(w, h),
-                            primary_id,
-                            asset_ids: &asset_ids,
-                            asset_decode_masks: &asset_decode_masks_p1,
-                            ifd_idx,
-                            decode_mask,
-                            format: gpu_format,
-                            return_mask,
-                            custom_lut: lut_p1.as_ref(),
-                            color_formula: cf_p1.as_ref(),
-                            attempted: std::cell::Cell::new(false),
-                        };
-                        match dispatch_mode {
-                            DispatchMode::Float(_) if mosaic_rgb && continuous_alpha.is_some() => {
-                                (None, false)
-                            }
-                            DispatchMode::Float(gpu_format) => {
-                                let dispatcher = dispatcher(gpu_format);
-                                let prepared = dispatcher.try_prepare_f32(&bands_p1);
-                                let declined = prepared.is_none() && dispatcher.attempted.get();
-                                (prepared, declined)
-                            }
-                            DispatchMode::Rgba if continuous_alpha.is_none() => {
-                                let dispatcher = dispatcher(format);
-                                let prepared = dispatcher.try_prepare_rgba(&visual_p1);
-                                let declined = prepared.is_none() && dispatcher.attempted.get();
-                                (prepared, declined)
-                            }
-                            DispatchMode::Rgba => (None, false),
-                        }
+                    continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
+                    let dispatcher = |gpu_format| GpuBboxDispatcher {
+                        gpu: &gpu_p1,
+                        sampler: &sampler,
+                        coords: coord_map.as_gpu_source(w, h),
+                        primary_id,
+                        asset_ids: &asset_ids,
+                        asset_decode_masks: &asset_decode_masks_p1,
+                        ifd_idx,
+                        decode_mask,
+                        format: gpu_format,
+                        return_mask,
+                        custom_lut: lut_p1.as_ref(),
+                        color_formula: cf_p1.as_ref(),
+                        attempted: std::cell::Cell::new(false),
                     };
-                    if let Some(prepared) = prepared_opt {
-                        Ok(BulkGpuPhase1::AwaitGpu(Box::new(BulkGpuAwaitState {
-                            prepared,
-                            coord_map,
-                            cog_tiles,
-                            continuous_alpha,
-                        })))
-                    } else {
-                        Ok(BulkGpuPhase1::Done(render_cpu(
-                            probe,
-                            coord_map,
-                            cog_tiles,
-                            &bands_p1,
-                            lut_p1.as_ref(),
-                            cf_p1.as_ref(),
-                            prepare_declined,
-                        )))
+                    match dispatch_mode {
+                        DispatchMode::Float(_) if mosaic_rgb && continuous_alpha.is_some() => {
+                            (None, false)
+                        }
+                        DispatchMode::Float(gpu_format) => {
+                            let dispatcher = dispatcher(gpu_format);
+                            let prepared = dispatcher.try_prepare_f32(&bands_p1);
+                            let declined = prepared.is_none() && dispatcher.attempted.get();
+                            (prepared, declined)
+                        }
+                        DispatchMode::Rgba if continuous_alpha.is_none() => {
+                            let dispatcher = dispatcher(format);
+                            let prepared = dispatcher.try_prepare_rgba(&visual_p1);
+                            let declined = prepared.is_none() && dispatcher.attempted.get();
+                            (prepared, declined)
+                        }
+                        DispatchMode::Rgba => (None, false),
                     }
-                })
-                .await?;
-
-            match phase1 {
-                BulkGpuPhase1::Done(res) => return res,
-                BulkGpuPhase1::AwaitGpu(state) => {
-                    let BulkGpuAwaitState {
+                };
+                if let Some(prepared) = prepared_opt {
+                    Ok(GpuPhase1::AwaitGpu(Box::new(GpuAwaitState {
                         prepared,
                         coord_map,
                         cog_tiles,
                         continuous_alpha,
-                    } = *state;
-                    // Phase 2: await GPU completion with ZERO heavy_lane / cpu_render permits held.
-                    let direct_npy_mask = (format == OutputFormat::Npy
-                        && continuous_alpha.is_none())
-                    .then_some(return_mask);
-                    let completed = gpu
-                        .await_prepared_bbox_job(
-                            prepared,
-                            direct_npy_mask,
-                            admission.work_class(),
-                            admission.guard(),
-                        )
-                        .await;
-                    // Phase 3: reacquire heavy_lane + cpu_render permits for encoding or CPU fallback.
-                    let working_mem_p3 = Arc::clone(&engine.working_mem);
-                    let ring_p3 = halo_ring.clone();
-                    return admission
-                        .run(engine, move |probe| {
-                            if let Some(completed) = completed {
-                                stats
-                                    .gpu_dispatches
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let pre_encoded_npy = completed.is_pre_encoded_npy();
-                                let raw = gpu.finish_prepared_bbox_job(completed, &working_mem_p3);
-                                if output_target == BboxOutputTarget::F32Slab
-                                    && matches!(dispatch_mode, DispatchMode::Float(_))
-                                    && !pre_encoded_npy
-                                {
-                                    return Ok(BboxRenderOutput::F32Slab(
-                                        crate::cog_reader::raw_f32_bytes_to_slab(
-                                            &raw,
-                                            bands_owned.output_bands(),
-                                            w * h,
-                                        )?,
-                                        ExecutionReceipt::gpu(),
-                                    ));
-                                }
-                                let bytes = if matches!(dispatch_mode, DispatchMode::Float(_))
-                                    && !pre_encoded_npy
-                                {
-                                    encode_f32_float_sink(
-                                        raw,
-                                        bands_owned.output_bands(),
-                                        h,
-                                        w,
-                                        format,
-                                        continuous_alpha.as_deref(),
-                                        return_mask,
-                                    )?
-                                } else {
-                                    raw
-                                };
-                                return Ok(BboxRenderOutput::Bytes(bytes, ExecutionReceipt::gpu()));
-                            }
-                            let apply_source_unscale = should_apply_source_unscale(
-                                unscale,
-                                &bands_owned,
-                                format,
-                                lut_owned.as_ref(),
-                                &band_scale_offsets_async,
-                            );
-                            let sampler = build_sampler!(
-                                probe.clone(),
-                                &planar_bands_async,
-                                &band_scale_offsets_async,
-                                apply_source_unscale,
-                                &coord_map,
-                                ring_p3.as_deref(),
-                                &cog_tiles,
-                            );
-                            render_cpu_fallback(
-                                &sampler,
-                                matches!(dispatch_mode, DispatchMode::Float(_)),
-                                output_target,
-                                &bands_owned,
-                                &visual_bands_owned,
-                                w,
-                                h,
-                                format,
-                                return_mask,
-                                lut_owned.as_ref(),
-                                cf_owned.as_ref(),
-                                continuous_alpha.as_deref(),
-                                GpuDecision::Declined,
-                            )
-                        })
-                        .await;
+                    })))
+                } else {
+                    Ok(GpuPhase1::Done(render_cpu(
+                        probe,
+                        coord_map,
+                        cog_tiles,
+                        &bands_p1,
+                        lut_p1.as_ref(),
+                        cf_p1.as_ref(),
+                        prepare_declined,
+                    )))
                 }
+            };
+
+        let phase1 = if use_admission {
+            admission.run(engine, run_phase1).await?
+        } else {
+            run_phase1(&crate::work::current_cancel_probe())?
+        };
+
+        match phase1 {
+            GpuPhase1::Done(res) => return res,
+            GpuPhase1::AwaitGpu(state) => {
+                let GpuAwaitState {
+                    prepared,
+                    coord_map,
+                    cog_tiles,
+                    continuous_alpha,
+                } = *state;
+                // Phase 2: await GPU completion with ZERO heavy_lane / cpu_render permits held
+                // and without blocking any Tokio worker thread (#3403).
+                crate::work::current_cancel_probe().check()?;
+                let direct_npy_mask = (format == OutputFormat::Npy && continuous_alpha.is_none())
+                    .then_some(return_mask);
+                let completed = gpu
+                    .await_prepared_bbox_job(
+                        prepared,
+                        direct_npy_mask,
+                        admission.work_class(w.saturating_mul(h)),
+                        admission.guard(),
+                    )
+                    .await;
+                crate::work::current_cancel_probe().check()?;
+                // Phase 3: finish GPU output or run pure CPU-only fallback (after cancel check).
+                let working_mem_p3 = Arc::clone(&engine.working_mem);
+                let ring_p3 = halo_ring.clone();
+                let run_phase3 =
+                    move |probe: &cogzilla_rt::work::CancelProbe| -> Result<BboxRenderOutput, TilerError> {
+                        probe.check()?;
+                        if let Some(completed) = completed {
+                            stats
+                                .gpu_dispatches
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let pre_encoded_npy = completed.is_pre_encoded_npy();
+                            let raw = gpu.finish_prepared_bbox_job(completed, &working_mem_p3);
+                            if output_target == BboxOutputTarget::F32Slab
+                                && matches!(dispatch_mode, DispatchMode::Float(_))
+                                && !pre_encoded_npy
+                            {
+                                return Ok(BboxRenderOutput::F32Slab(
+                                    crate::cog_reader::raw_f32_bytes_to_slab(
+                                        &raw,
+                                        bands_owned.output_bands(),
+                                        w * h,
+                                    )?,
+                                    ExecutionReceipt::gpu(),
+                                ));
+                            }
+                            let bytes = if matches!(dispatch_mode, DispatchMode::Float(_))
+                                && !pre_encoded_npy
+                            {
+                                encode_f32_float_sink(
+                                    raw,
+                                    bands_owned.output_bands(),
+                                    h,
+                                    w,
+                                    format,
+                                    continuous_alpha.as_deref(),
+                                    return_mask,
+                                )?
+                            } else {
+                                raw
+                            };
+                            return Ok(BboxRenderOutput::Bytes(bytes, ExecutionReceipt::gpu()));
+                        }
+                        probe.check()?;
+                        let apply_source_unscale = should_apply_source_unscale(
+                            unscale,
+                            &bands_owned,
+                            format,
+                            lut_owned.as_ref(),
+                            &band_scale_offsets_async,
+                        );
+                        let sampler = build_sampler!(
+                            probe.clone(),
+                            &planar_bands_async,
+                            &band_scale_offsets_async,
+                            apply_source_unscale,
+                            &coord_map,
+                            ring_p3.as_deref(),
+                            &cog_tiles,
+                        );
+                        render_cpu_fallback(
+                            &sampler,
+                            matches!(dispatch_mode, DispatchMode::Float(_)),
+                            output_target,
+                            &bands_owned,
+                            &visual_bands_owned,
+                            w,
+                            h,
+                            format,
+                            return_mask,
+                            lut_owned.as_ref(),
+                            cf_owned.as_ref(),
+                            continuous_alpha.as_deref(),
+                            GpuDecision::Declined,
+                        )
+                    };
+                return if use_admission {
+                    admission.run(engine, run_phase3).await
+                } else {
+                    run_phase3(&crate::work::current_cancel_probe())
+                };
             }
         }
+    }
 
+    if use_admission {
         admission
             .run(engine, move |probe| {
                 render_cpu(

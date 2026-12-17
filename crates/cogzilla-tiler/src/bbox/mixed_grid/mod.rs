@@ -1421,6 +1421,79 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         }
     }
 
+    let mut lupton_gpu_declined = false;
+    if let RenderStyle::LuptonRgb {
+        bands_1based,
+        params,
+    } = bands
+    {
+        let is_float = want_slab
+            || matches!(
+                format,
+                OutputFormat::RawF32
+                    | OutputFormat::RawF64
+                    | OutputFormat::Npy
+                    | OutputFormat::NpyF64
+            );
+        if (is_float || custom_lut.is_none())
+            && let Some(gpu) = ctx.gpu.get()
+        {
+            let get_p = |b1: u16| -> &[f32] {
+                planes
+                    .iter()
+                    .find(|(k, _)| *k == b1)
+                    .map(|(_, v)| v.as_slice())
+                    .unwrap_or(&[])
+            };
+            let (p0, p1, p2) = (
+                get_p(bands_1based[0]),
+                get_p(bands_1based[1]),
+                get_p(bands_1based[2]),
+            );
+            let work_class = crate::gpu_types::GpuWorkClass::for_render(w.saturating_mul(h), false);
+            let gpu_fmt = if is_float {
+                OutputFormat::RawF32
+            } else {
+                format
+            };
+            crate::work::current_cancel_probe().check()?;
+            let gpu_out = gpu
+                .try_eval_lupton_rgb_planes_async(
+                    &crate::gpu_types::LuptonPlanesRequest {
+                        planes: [p0, p1, p2],
+                        w,
+                        h,
+                        params,
+                        format: gpu_fmt,
+                        color_formula: (!is_float).then_some(color_formula).flatten(),
+                        return_mask,
+                    },
+                    work_class,
+                    &ctx.working_mem,
+                )
+                .await;
+            crate::work::current_cancel_probe().check()?;
+            if let Some(raw) = gpu_out {
+                ctx.stats
+                    .gpu_dispatches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let out = if want_slab {
+                    MixedGridOutput::F32Slab(crate::cog_reader::raw_f32_bytes_to_slab(
+                        &raw,
+                        3,
+                        w * h,
+                    )?)
+                } else if is_float {
+                    MixedGridOutput::Bytes(wrap_raw_or_npy(raw, 3, w, h, format, return_mask)?)
+                } else {
+                    MixedGridOutput::Bytes(raw)
+                };
+                return Ok((out, crate::dispatch::ExecutionReceipt::gpu()));
+            }
+            lupton_gpu_declined = true;
+        }
+    }
+
     let output = evaluate_mixed_planes_inner(
         ctx,
         &planes,
@@ -1444,7 +1517,12 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         },
         want_slab,
     )?;
-    Ok((output, cpu_receipt()))
+    let receipt = if lupton_gpu_declined {
+        crate::dispatch::ExecutionReceipt::fused_cpu(crate::dispatch::GpuDecision::Declined)
+    } else {
+        cpu_receipt()
+    };
+    Ok((output, receipt))
 }
 
 #[cfg(test)]
