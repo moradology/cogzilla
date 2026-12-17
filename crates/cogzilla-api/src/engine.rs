@@ -438,11 +438,40 @@ impl OptionalDenialReason {
     }
 }
 
-/// Lock-free HTTP handler, probe, and optional-compression telemetry owned by [`TileEngine`].
+/// Terminal delivery outcome of a streaming HTTP response body (`RespBody::Stream`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum StreamCompletionOutcome {
+    Eof = 0,
+    Error = 1,
+    Dropped = 2,
+}
+
+impl StreamCompletionOutcome {
+    pub(crate) const ALL: [Self; 3] = [Self::Eof, Self::Error, Self::Dropped];
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eof => "eof",
+            Self::Error => "error",
+            Self::Dropped => "dropped",
+        }
+    }
+}
+
+/// Lock-free HTTP handler, probe, stream-completion, and optional-compression telemetry owned by
+/// [`TileEngine`].
 pub(crate) struct HttpTelemetry {
     handler: [[cogzilla_tiler::telemetry::AtomicHistogram<20>; 5]; 3],
     probe: cogzilla_tiler::telemetry::AtomicHistogram<20>,
     compression_denials: [AtomicU64; 2],
+    stream_completions: [AtomicU64; 3],
 }
 
 impl HttpTelemetry {
@@ -453,6 +482,7 @@ impl HttpTelemetry {
             }),
             probe: cogzilla_tiler::telemetry::AtomicHistogram::new(),
             compression_denials: std::array::from_fn(|_| AtomicU64::new(0)),
+            stream_completions: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
@@ -482,6 +512,11 @@ impl HttpTelemetry {
         self.compression_denials[reason.index()].fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub(crate) fn record_stream_completion(&self, outcome: StreamCompletionOutcome) {
+        self.stream_completions[outcome.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> HttpTelemetrySnapshot {
         HttpTelemetrySnapshot {
             handler: std::array::from_fn(|c| {
@@ -490,6 +525,9 @@ impl HttpTelemetry {
             probe: self.probe.snapshot(),
             compression_denials: std::array::from_fn(|i| {
                 self.compression_denials[i].load(Ordering::Relaxed)
+            }),
+            stream_completions: std::array::from_fn(|i| {
+                self.stream_completions[i].load(Ordering::Relaxed)
             }),
         }
     }
@@ -500,6 +538,7 @@ pub(crate) struct HttpTelemetrySnapshot {
     pub(crate) handler: [[cogzilla_tiler::telemetry::HistogramSnapshot<20>; 5]; 3],
     pub(crate) probe: cogzilla_tiler::telemetry::HistogramSnapshot<20>,
     pub(crate) compression_denials: [u64; 2],
+    pub(crate) stream_completions: [u64; 3],
 }
 
 /// Server engine wrapping [`TilerContext<CogStore>`] + HTTP `TileCache`.
@@ -545,6 +584,7 @@ pub struct TileEngine {
     public_url: Option<String>,
     disable_html_ui: bool,
     accept_negotiation: bool,
+    diagnostics_headers: bool,
 }
 
 impl std::fmt::Debug for TileEngine {
@@ -957,6 +997,7 @@ impl TileEngine {
             public_url: None,
             disable_html_ui: false,
             accept_negotiation: false,
+            diagnostics_headers: cogzilla_tiler::env_truthy("COGZILLA_DIAGNOSTICS_HEADERS"),
         }
     }
 
@@ -1118,6 +1159,17 @@ impl TileEngine {
     #[inline]
     pub fn accept_negotiation(&self) -> bool {
         self.accept_negotiation
+    }
+
+    /// Enable opt-in per-request HTTP diagnostics headers (`Server-Timing: ..., flight;dur=...`,
+    /// `X-Cogzilla-Cache`, and leader-only `X-Cogzilla-Render` / `X-Cogzilla-GPU`).
+    pub fn with_diagnostics_headers(mut self, enabled: bool) -> Self {
+        self.diagnostics_headers = enabled;
+        self
+    }
+
+    pub fn diagnostics_headers(&self) -> bool {
+        self.diagnostics_headers
     }
 
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,

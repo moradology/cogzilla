@@ -128,17 +128,33 @@ pub(in crate::http) async fn render_cogs_with_plan(
     geobox: &GeoBox,
     plan: &RenderPlan,
 ) -> Result<Bytes, TilerError> {
-    let out = if cogs.len() == 1 {
-        cog_reader(engine, &cogs[0]).render(geobox, plan).await?
+    Ok(
+        render_cogs_with_plan_and_receipt(engine, cogs, geobox, plan)
+            .await?
+            .0,
+    )
+}
+
+pub(in crate::http) async fn render_cogs_with_plan_and_receipt(
+    engine: &TileEngine,
+    cogs: &[Arc<cogzilla_tiler::OpenedCog>],
+    geobox: &GeoBox,
+    plan: &RenderPlan,
+) -> Result<(Bytes, cogzilla_tiler::ExecutionReceipt), TilerError> {
+    let (out, receipt) = if cogs.len() == 1 {
+        cog_reader(engine, &cogs[0])
+            .render_with_receipt(geobox, plan)
+            .await?
     } else {
         MultiCogReader::new(Arc::clone(&engine.tiler), cogs.to_vec())
-            .render(geobox, plan)
+            .render_with_receipt(geobox, plan)
             .await?
     };
+    engine.stats.record_receipt(receipt);
     if plan.custom_algorithm.is_none() {
         debug_assert_ne!(out.path, RenderPath::Generic);
     }
-    Ok(out.bytes)
+    Ok((out.bytes, receipt))
 }
 
 struct PreparedCogRender {
@@ -803,19 +819,36 @@ pub(super) async fn handle_cog_tile(
         return to_http_response_cached(engine, cached, if_none_match);
     }
     let geo_opts = TileGeoOpts::from_pq(pq);
+    let leader_receipt_slot = Arc::new(std::sync::Mutex::new(None));
+    let leader_receipt_capture = Arc::clone(&leader_receipt_slot);
     let cached = engine
         .tile_cache
-        .get_or_render(cache_key, || {
+        .get_or_render_with_disposition(cache_key, || {
             Box::pin(render_cog_raster_tile(
                 engine,
                 pq.clone(),
                 req,
                 cog_array,
                 source,
+                leader_receipt_capture,
             ))
         })
         .await;
-    let mut resp = to_http_response_cached(engine, cached, if_none_match);
+    let (cached_tile, disp) = match cached {
+        Ok((tile, disp)) => (Ok(tile), Some(disp)),
+        Err(e) => (Err(e), None),
+    };
+    let mut resp = to_http_response_cached(engine, cached_tile, if_none_match);
+    if let Some(disp) = disp {
+        let leader_receipt = *leader_receipt_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        resp.extensions_mut()
+            .insert(super::finalize::RequestDiagnostics {
+                cache: Some(disp),
+                leader_receipt,
+            });
+    }
     if let Some((z, x, y, sc, _)) = parsed_xyz {
         attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, geo_opts);
     }
@@ -828,6 +861,7 @@ async fn render_cog_raster_tile(
     req: &CogTileReq<'_>,
     cog_array: Option<ArrayAsked>,
     source: CogSource<'_>,
+    leader_receipt: Arc<std::sync::Mutex<Option<cogzilla_tiler::ExecutionReceipt>>>,
 ) -> Result<(Bytes, &'static str, Option<String>), TilerError> {
     let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let CogTileReq {
@@ -986,6 +1020,11 @@ async fn render_cog_raster_tile(
             .try_auto_jpeg_passthrough(&geobox, &plan)
             .await?
     {
+        let receipt = cogzilla_tiler::ExecutionReceipt::passthrough();
+        engine.stats.record_receipt(receipt);
+        *leader_receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
         return Ok((out.bytes, out.content_type, auto_etag));
     }
     if rf.is_auto() {
@@ -1042,13 +1081,22 @@ async fn render_cog_raster_tile(
                     .is_ok_and(|overview| overview == ifd_idx)
             }
         };
+        let engine_for_row = Arc::clone(engine);
+        let receipt_for_row = Arc::clone(&leader_receipt);
         let rgba = scheduler
             .render_metatile_rows_if(key, (x, y), can_merge, move |row| {
                 let reader = reader.clone();
                 let plan = plan.clone();
+                let engine = Arc::clone(&engine_for_row);
+                let receipt_slot = Arc::clone(&receipt_for_row);
                 async move {
                     let grid = row_grid(row)?;
-                    Ok(reader.render(&grid, &plan).await?.bytes)
+                    let (out, receipt) = reader.render_with_receipt(&grid, &plan).await?;
+                    engine.stats.record_receipt(receipt);
+                    *receipt_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
+                    Ok(out.bytes)
                 }
             })
             .await?;
@@ -1066,7 +1114,10 @@ async fn render_cog_raster_tile(
         );
         return Ok((data, ct, auto_etag));
     }
-    let data = render_cogs_with_plan(engine, &cogs, &geobox, &plan).await?;
+    let (data, receipt) = render_cogs_with_plan_and_receipt(engine, &cogs, &geobox, &plan).await?;
+    *leader_receipt
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
     let geotiff_nodata = resolve_geotiff_nodata(&pq, cogs.first().map(Arc::as_ref));
     let data = match vertical {
         Some((datum, kind, elevation)) => {
@@ -1102,15 +1153,9 @@ async fn render_cog_raster_tile(
         pq.return_mask,
         geotiff_nodata.as_deref(),
     )?;
-    let out_bytes = cog_array_in_its_type_opened(
-        engine,
-        cog_array,
-        &cogs,
-        rf.render_fmt(),
-        out_ct,
-        out_bytes,
-    )
-    .await?;
+    let out_bytes =
+        cog_array_in_its_type_opened(engine, cog_array, &cogs, rf.render_fmt(), out_ct, out_bytes)
+            .await?;
     Ok((out_bytes, out_ct, auto_etag))
 }
 
@@ -1333,15 +1378,8 @@ async fn handle_cog_map(
         r.render.geotiff_nodata.as_deref(),
         geotiff_stage_options(pq, r.render.fmt, r.render.ct, cog_has_typed_retype),
     )?;
-    let data = cog_array_in_its_type_opened(
-        engine,
-        cog_array,
-        &r.cogs,
-        r.render.fmt,
-        ct,
-        data,
-    )
-    .await?;
+    let data =
+        cog_array_in_its_type_opened(engine, cog_array, &r.cogs, r.render.fmt, ct, data).await?;
     *geo_meta = Some((out_bbox, dst_epsg, false));
     Ok((data, ct))
 }
@@ -1637,15 +1675,8 @@ async fn handle_cog_preview(
         },
         geo_meta,
     )?;
-    let data = cog_array_in_its_type_opened(
-        engine,
-        cog_array,
-        &r.cogs,
-        r.render.fmt,
-        ct,
-        data,
-    )
-    .await?;
+    let data =
+        cog_array_in_its_type_opened(engine, cog_array, &r.cogs, r.render.fmt, ct, data).await?;
     Ok((data, ct))
 }
 
@@ -1717,15 +1748,8 @@ async fn handle_cog_bbox(
         },
         geo_meta,
     )?;
-    let data = cog_array_in_its_type_opened(
-        engine,
-        cog_array,
-        &r.cogs,
-        r.render.fmt,
-        ct,
-        data,
-    )
-    .await?;
+    let data =
+        cog_array_in_its_type_opened(engine, cog_array, &r.cogs, r.render.fmt, ct, data).await?;
     Ok((data, ct))
 }
 
@@ -1838,15 +1862,8 @@ where
         },
         geo_meta,
     )?;
-    let data = cog_array_in_its_type_opened(
-        engine,
-        cog_array,
-        &r.cogs,
-        r.render.fmt,
-        ct,
-        data,
-    )
-    .await?;
+    let data =
+        cog_array_in_its_type_opened(engine, cog_array, &r.cogs, r.render.fmt, ct, data).await?;
     Ok((data, ct))
 }
 

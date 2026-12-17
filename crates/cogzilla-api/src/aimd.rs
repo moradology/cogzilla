@@ -611,6 +611,10 @@ pub(crate) struct OwnedAimdPermit {
 }
 
 impl OwnedAimdPermit {
+    pub(crate) fn engine(&self) -> &crate::engine::TileEngine {
+        &self.engine
+    }
+
     pub(crate) fn finish_stream(mut self) {
         if let Some(core) = &mut self.core
             && let Feedback::RttIfEof(reached_eof) = &mut core.feedback

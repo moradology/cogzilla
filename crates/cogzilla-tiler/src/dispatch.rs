@@ -27,6 +27,38 @@ pub enum PathChoice {
     Generic,
 }
 
+impl PathChoice {
+    pub const ALL: [Self; 5] = [
+        Self::ZeroDecodePassthrough,
+        Self::SynthesizedEmpty,
+        Self::FusedCpu,
+        Self::Gpu,
+        Self::Generic,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::ZeroDecodePassthrough => 0,
+            Self::SynthesizedEmpty => 1,
+            Self::FusedCpu => 2,
+            Self::Gpu => 3,
+            Self::Generic => 4,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ZeroDecodePassthrough => "passthrough",
+            Self::SynthesizedEmpty => "synthesized_empty",
+            Self::FusedCpu => "fused_cpu",
+            Self::Gpu => "gpu",
+            Self::Generic => "generic",
+        }
+    }
+}
+
 /// Outcome of GPU dispatch eligibility / execution for a single request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GpuDecision {
@@ -36,6 +68,28 @@ pub enum GpuDecision {
     Succeeded,
     /// GPU backend was attempted, declined this job, and execution fell back to CPU.
     Declined,
+}
+
+impl GpuDecision {
+    pub const ALL: [Self; 3] = [Self::NotAttempted, Self::Succeeded, Self::Declined];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::NotAttempted => 0,
+            Self::Succeeded => 1,
+            Self::Declined => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAttempted => "not_attempted",
+            Self::Succeeded => "succeeded",
+            Self::Declined => "declined",
+        }
+    }
 }
 
 /// Zero-allocation receipt recording what actually ran to produce an output.

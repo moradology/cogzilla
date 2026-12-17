@@ -302,13 +302,27 @@ impl<'a> PublishPermit<'a> {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        if retain
-            && !self.slot.stale.load(Ordering::Acquire)
-            && self.cache.epoch.load(Ordering::Acquire) == self.captured_epoch
-        {
-            self.cache
-                .insert_ready(Arc::clone(&self.key), tile, sources);
-        }
+        let outcome = if !retain {
+            PublicationResult::BroadcastOnly
+        } else if self.cache.epoch.load(Ordering::Acquire) != self.captured_epoch {
+            PublicationResult::EpochMismatch
+        } else if self.slot.stale.load(Ordering::Acquire) {
+            PublicationResult::StaleSlot
+        } else {
+            let has_failed = tile.has_failed_assets();
+            let max_bytes = self.cache.budget.max_bytes();
+            if self
+                .cache
+                .insert_ready(Arc::clone(&self.key), tile, sources)
+            {
+                PublicationResult::Inserted
+            } else if max_bytes > 0 && !has_failed {
+                PublicationResult::Oversize
+            } else {
+                PublicationResult::BroadcastOnly
+            }
+        };
+        self.cache.record_publication(outcome);
         // Detach the matching inflight slot BEFORE releasing `_publish_guard` so a validator
         // acquiring the write guard to evict a rejected `ready` entry can never subsequently
         // join the completed flight (#3401).
@@ -318,6 +332,7 @@ impl<'a> PublishPermit<'a> {
     /// Broadcast a terminal error to all enrolled waiters and detach the flight slot.
     pub fn fail(mut self, err: Arc<TilerError>) {
         self.finished = true;
+        self.cache.record_publication(PublicationResult::Failed);
         self.tx.send_replace(Some(Err(err)));
         self.detach_slot();
     }
@@ -330,6 +345,9 @@ impl<'a> PublishPermit<'a> {
 
 impl Drop for PublishPermit<'_> {
     fn drop(&mut self) {
+        if !self.finished {
+            self.cache.record_publication(PublicationResult::Abandoned);
+        }
         // Remove the slot from `inflight` before `self.tx` drops and wakes cancelled waiters.
         self.detach_slot();
     }
@@ -350,6 +368,92 @@ enum ElectOutcome<'a> {
     Follow(TileSubscription),
     Lead(PublishPermit<'a>),
     RetryValidation,
+}
+
+/// Bounded per-claim outcome recorded by [`TileCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum CacheClaim {
+    Hit = 0,
+    Follow = 1,
+    Lead = 2,
+    Bypass = 3,
+}
+
+impl CacheClaim {
+    pub const ALL: [Self; 4] = [Self::Hit, Self::Follow, Self::Lead, Self::Bypass];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Follow => "follow",
+            Self::Lead => "lead",
+            Self::Bypass => "bypass",
+        }
+    }
+}
+
+/// Bounded terminal outcome of a [`PublishPermit`] recorded by [`TileCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum PublicationResult {
+    Inserted = 0,
+    BroadcastOnly = 1,
+    Oversize = 2,
+    StaleSlot = 3,
+    EpochMismatch = 4,
+    Failed = 5,
+    Abandoned = 6,
+}
+
+impl PublicationResult {
+    pub const ALL: [Self; 7] = [
+        Self::Inserted,
+        Self::BroadcastOnly,
+        Self::Oversize,
+        Self::StaleSlot,
+        Self::EpochMismatch,
+        Self::Failed,
+        Self::Abandoned,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inserted => "inserted",
+            Self::BroadcastOnly => "broadcast_only",
+            Self::Oversize => "oversize",
+            Self::StaleSlot => "stale_slot",
+            Self::EpochMismatch => "epoch_mismatch",
+            Self::Failed => "failed",
+            Self::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// Request-local disposition returned alongside a [`CachedTile`] (never stored inside `CachedTile`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileCacheDisposition {
+    pub claim: CacheClaim,
+    pub flight_wait: std::time::Duration,
+}
+
+/// Snapshot of bounded [`TileCache`] owner-emitted claim and publication counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileCacheTelemetrySnapshot {
+    pub claims: [u64; 4],
+    pub publications: [u64; 7],
 }
 
 /// Request-level tile singleflight deduplicator + optional bounded LRU encoded-tile micro-cache.
@@ -373,6 +477,8 @@ pub struct TileCache {
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub coalesced: AtomicU64,
+    claims: [AtomicU64; 4],
+    publications: [AtomicU64; 7],
 }
 
 impl std::fmt::Debug for TileCache {
@@ -423,6 +529,26 @@ impl TileCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             coalesced: AtomicU64::new(0),
+            claims: std::array::from_fn(|_| AtomicU64::new(0)),
+            publications: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    fn record_claim(&self, claim: CacheClaim) {
+        self.claims[claim.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_publication(&self, result: PublicationResult) {
+        self.publications[result.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot bounded owner-emitted claim and publication counters.
+    pub fn telemetry_snapshot(&self) -> TileCacheTelemetrySnapshot {
+        TileCacheTelemetrySnapshot {
+            claims: std::array::from_fn(|i| self.claims[i].load(Ordering::Relaxed)),
+            publications: std::array::from_fn(|i| self.publications[i].load(Ordering::Relaxed)),
         }
     }
 
@@ -469,11 +595,18 @@ impl TileCache {
     ) -> TileClaim<'_> {
         loop {
             if use_ready && let Some(tile) = self.try_get_fast(&key) {
+                self.record_claim(CacheClaim::Hit);
                 return TileClaim::Hit(tile);
             }
             match self.elect_slot(key.clone(), use_ready, false, expected_epoch) {
-                ElectOutcome::Follow(sub) => return TileClaim::Follow(sub),
-                ElectOutcome::Lead(permit) => return TileClaim::Lead(permit),
+                ElectOutcome::Follow(sub) => {
+                    self.record_claim(CacheClaim::Follow);
+                    return TileClaim::Follow(sub);
+                }
+                ElectOutcome::Lead(permit) => {
+                    self.record_claim(CacheClaim::Lead);
+                    return TileClaim::Lead(permit);
+                }
                 ElectOutcome::RetryValidation => continue,
             }
         }
@@ -616,9 +749,14 @@ impl TileCache {
         }
     }
 
-    fn insert_ready(&self, key: Arc<str>, tile: CachedTile, sources: Option<SourceVersions>) {
+    fn insert_ready(
+        &self,
+        key: Arc<str>,
+        tile: CachedTile,
+        sources: Option<SourceVersions>,
+    ) -> bool {
         if self.budget.max_bytes() == 0 || tile.has_failed_assets() {
-            return;
+            return false;
         }
         let headers_bytes: usize = tile
             .extra_headers
@@ -633,7 +771,7 @@ impl TileCache {
         });
         let byte_len = tile.bytes.len() + key.len() + headers_bytes + source_bytes + 64;
         if (byte_len as u64) > self.budget.max_bytes() {
-            return;
+            return false;
         }
         // Reserve `byte_len` before inserting so concurrent eviction/clear cannot subtract first.
         let reservation = self.budget.reserve(byte_len as u64);
@@ -657,6 +795,7 @@ impl TileCache {
             self.budget
                 .evict_after_insert(self, || self.budget.max_bytes(), stamp);
         }
+        true
     }
 
     /// Look up an encoded tile directly in the ready micro-cache (test-only; production
@@ -705,6 +844,24 @@ impl TileCache {
         Fut: Future<Output = Result<Product, TilerError>>,
         Product: Into<RenderedTile>,
     {
+        Ok(self
+            .get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, None, render_fn)
+            .await?
+            .0)
+    }
+
+    /// Like [`Self::get_or_render`], returning the per-call [`TileCacheDisposition`] alongside
+    /// the [`CachedTile`] without storing request-specific state inside the cache entry.
+    pub(crate) async fn get_or_render_with_disposition<F, Fut, Product>(
+        &self,
+        key: String,
+        render_fn: F,
+    ) -> Result<(CachedTile, TileCacheDisposition), TilerError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Product, TilerError>>,
+        Product: Into<RenderedTile>,
+    {
         self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, None, render_fn)
             .await
     }
@@ -722,8 +879,10 @@ impl TileCache {
         Fut: Future<Output = Result<Product, TilerError>>,
         Product: Into<RenderedTile>,
     {
-        self.get_or_render_full(key, false, policy, None, render_fn)
-            .await
+        Ok(self
+            .get_or_render_full(key, false, policy, None, render_fn)
+            .await?
+            .0)
     }
 
     /// Like [`Self::get_or_render`], but always generates a deterministic weak `ETag` even for
@@ -738,8 +897,10 @@ impl TileCache {
         Fut: Future<Output = Result<Product, TilerError>>,
         Product: Into<RenderedTile>,
     {
-        self.get_or_render_full(key, true, CachePolicy::CacheAndCoalesce, None, render_fn)
-            .await
+        Ok(self
+            .get_or_render_full(key, true, CachePolicy::CacheAndCoalesce, None, render_fn)
+            .await?
+            .0)
     }
 
     /// Validate an exact ready entry's source generations before serving it.
@@ -750,6 +911,23 @@ impl TileCache {
         validate: &SourceValidator<'_>,
         render_fn: F,
     ) -> Result<CachedTile, TilerError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(RenderedTile, Option<Vec<CogSourceVersion>>), TilerError>>,
+    {
+        Ok(self
+            .get_or_render_with_sources_and_disposition(key, validate, render_fn)
+            .await?
+            .0)
+    }
+
+    /// Like [`Self::get_or_render_with_sources`], returning the per-call [`TileCacheDisposition`].
+    pub(crate) async fn get_or_render_with_sources_and_disposition<F, Fut>(
+        &self,
+        key: String,
+        validate: &SourceValidator<'_>,
+        render_fn: F,
+    ) -> Result<(CachedTile, TileCacheDisposition), TilerError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(RenderedTile, Option<Vec<CogSourceVersion>>), TilerError>>,
@@ -825,7 +1003,7 @@ impl TileCache {
         policy: CachePolicy,
         validate: Option<&SourceValidator<'_>>,
         render_fn: F,
-    ) -> Result<CachedTile, TilerError>
+    ) -> Result<(CachedTile, TileCacheDisposition), TilerError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Product, TilerError>>,
@@ -835,31 +1013,55 @@ impl TileCache {
         let use_coalesce = !matches!(policy, CachePolicy::Bypass);
 
         let key: Arc<str> = Arc::from(key);
+        let mut total_flight_wait = std::time::Duration::ZERO;
 
         // 2. Acquire singleflight ownership (`PublishPermit`) unless the caller explicitly
         // requested `CachePolicy::Bypass`.
-        let permit = if use_coalesce {
+        let (permit, claim) = if use_coalesce {
             loop {
                 // Re-check in case a previous singleflight owner just published.
                 if use_ready && let Some(tile) = self.ready_hit(&key, validate).await {
-                    return Ok(tile);
+                    self.record_claim(CacheClaim::Hit);
+                    return Ok((
+                        tile,
+                        TileCacheDisposition {
+                            claim: CacheClaim::Hit,
+                            flight_wait: total_flight_wait,
+                        },
+                    ));
                 }
 
                 match self.elect_slot(key.clone(), use_ready, validate.is_some(), None) {
                     ElectOutcome::Follow(sub) => {
-                        if let Some(res) = sub.wait().await {
-                            return res;
+                        let wait_start = std::time::Instant::now();
+                        let res = sub.wait().await;
+                        total_flight_wait = total_flight_wait.saturating_add(wait_start.elapsed());
+                        if let Some(res) = res {
+                            self.record_claim(CacheClaim::Follow);
+                            return res.map(|tile| {
+                                (
+                                    tile,
+                                    TileCacheDisposition {
+                                        claim: CacheClaim::Follow,
+                                        flight_wait: total_flight_wait,
+                                    },
+                                )
+                            });
                         }
                         // Owner dropped/cancelled without publishing a result: loop to retry and become the new owner.
                         continue;
                     }
                     ElectOutcome::RetryValidation => continue,
-                    ElectOutcome::Lead(permit) => break Some(permit),
+                    ElectOutcome::Lead(permit) => {
+                        self.record_claim(CacheClaim::Lead);
+                        break (Some(permit), CacheClaim::Lead);
+                    }
                 }
             }
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
-            None
+            self.record_claim(CacheClaim::Bypass);
+            (None, CacheClaim::Bypass)
         };
 
         match Box::pin(render_fn()).await {
@@ -886,7 +1088,13 @@ impl TileCache {
                         use_ready && !has_failed && (validate.is_none() || sources.is_some());
                     permit.publish(tile.clone(), retain, sources);
                 }
-                Ok(tile)
+                Ok((
+                    tile,
+                    TileCacheDisposition {
+                        claim,
+                        flight_wait: total_flight_wait,
+                    },
+                ))
             }
             // Dropping the unpublished permit lets a live subscriber become the owner.
             Err(e) if e.kind() == cogzilla_tiler::ErrorKind::Cancelled => Err(e),

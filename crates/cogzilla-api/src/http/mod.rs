@@ -72,6 +72,7 @@ pub struct StreamBody {
     stream: Option<futures_util::stream::BoxStream<'static, Result<Bytes, std::io::Error>>>,
     permit: Option<crate::aimd::OwnedAimdPermit>,
     ignore_rtt: bool,
+    settled: bool,
 }
 
 impl std::fmt::Debug for StreamBody {
@@ -93,6 +94,19 @@ impl StreamBody {
             stream: Some(Box::pin(stream)),
             permit: None,
             ignore_rtt: false,
+            settled: false,
+        }
+    }
+
+    fn record_completion(&mut self, outcome: crate::engine::StreamCompletionOutcome) {
+        if !self.settled {
+            self.settled = true;
+            if let Some(permit) = self.permit.as_ref() {
+                permit
+                    .engine()
+                    .http_telemetry
+                    .record_stream_completion(outcome);
+            }
         }
     }
 
@@ -103,6 +117,12 @@ impl StreamBody {
 
     pub(super) fn attach_permit(&mut self, permit: crate::aimd::OwnedAimdPermit) {
         self.permit = Some(permit);
+    }
+}
+
+impl Drop for StreamBody {
+    fn drop(&mut self) {
+        self.record_completion(crate::engine::StreamCompletionOutcome::Dropped);
     }
 }
 
@@ -168,12 +188,14 @@ impl hyper::body::Body for RespBody {
                         Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
                     }
                     Poll::Ready(Some(Err(err))) => {
+                        sb.record_completion(crate::engine::StreamCompletionOutcome::Error);
                         drop(sb.cancel.take());
                         sb.stream = None;
                         drop(sb.permit.take());
                         Poll::Ready(Some(Err(err)))
                     }
                     Poll::Ready(None) => {
+                        sb.record_completion(crate::engine::StreamCompletionOutcome::Eof);
                         if let Some(guard) = sb.cancel.take() {
                             guard.disarm();
                         }

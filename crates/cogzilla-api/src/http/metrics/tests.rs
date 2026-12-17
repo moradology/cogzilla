@@ -601,3 +601,256 @@ fn working_memory_busy_burst_and_site_denials_render_on_metrics_and_stats() {
             >= 0.005
     );
 }
+
+#[tokio::test]
+async fn owner_observability_33_request_accounting_and_opt_in_diagnostics() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use hyper::header::{ACCESS_CONTROL_EXPOSE_HEADERS, ETAG, HeaderValue};
+    use hyper::{HeaderMap, Response, StatusCode};
+    use tokio::sync::Notify;
+
+    let engine = Arc::new(
+        TileEngine::with_store_and_tile_cache(
+            Arc::new(cogzilla_tiler::CogStore::new(4 * 1024 * 1024)),
+            4 * 1024 * 1024,
+        )
+        .with_diagnostics_headers(true),
+    );
+
+    let key = "cog:tile:accounting-33".to_string();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let renders = Arc::new(AtomicUsize::new(0));
+
+    // 1. Cold leader held long enough to enroll 31 followers.
+    let leader_eng = Arc::clone(&engine);
+    let leader_key = key.clone();
+    let entered_c = Arc::clone(&entered);
+    let release_c = Arc::clone(&release);
+    let renders_c = Arc::clone(&renders);
+    let leader_task = tokio::spawn(async move {
+        let leader_stats = Arc::clone(&leader_eng.stats);
+        leader_eng
+            .tile_cache
+            .get_or_render_with_disposition(leader_key, || async move {
+                renders_c.fetch_add(1, Ordering::SeqCst);
+                entered_c.notify_one();
+                release_c.notified().await;
+                let receipt = cogzilla_tiler::ExecutionReceipt::fused_cpu(
+                    cogzilla_tiler::GpuDecision::NotAttempted,
+                );
+                leader_stats.record_receipt(receipt);
+                Ok((Bytes::from_static(b"png-bytes"), "image/png"))
+            })
+            .await
+            .unwrap()
+    });
+
+    entered.notified().await;
+
+    // 2. Enroll 31 concurrent followers on the exact same key.
+    let mut follower_tasks = Vec::with_capacity(31);
+    for _ in 0..31 {
+        let eng = Arc::clone(&engine);
+        let k = key.clone();
+        let r = Arc::clone(&renders);
+        follower_tasks.push(tokio::spawn(async move {
+            eng.tile_cache
+                .get_or_render_with_disposition(k, || async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    Ok((Bytes::from_static(b"unexpected"), "image/png"))
+                })
+                .await
+                .unwrap()
+        }));
+    }
+    while engine.tile_cache.coalesced.load(Ordering::Relaxed) < 31 {
+        tokio::task::yield_now().await;
+    }
+
+    // Release the leader; 1 leader + 31 followers complete.
+    release.notify_one();
+    let (leader_tile, leader_disp) = leader_task.await.unwrap();
+    assert_eq!(leader_disp.claim, crate::tile_cache::CacheClaim::Lead);
+    let mut follow_disps = Vec::with_capacity(31);
+    for t in follower_tasks {
+        let (tile, disp) = t.await.unwrap();
+        assert_eq!(tile.bytes, leader_tile.bytes);
+        assert_eq!(disp.claim, crate::tile_cache::CacheClaim::Follow);
+        follow_disps.push(disp);
+    }
+    assert_eq!(renders.load(Ordering::SeqCst), 1, "only 1 actual render");
+
+    // 3. Issue 1 warm conditional request (If-None-Match matches leader's ETag -> 304).
+    let (hit_tile, hit_disp) = engine
+        .tile_cache
+        .get_or_render_with_disposition(key.clone(), || async {
+            renders.fetch_add(1, Ordering::SeqCst);
+            Ok((Bytes::from_static(b"unexpected"), "image/png"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(hit_disp.claim, crate::tile_cache::CacheClaim::Hit);
+    let etag = hit_tile.etag.as_ref().expect("binary tile has ETag");
+    assert_eq!(Some(etag), leader_tile.etag.as_ref());
+    engine
+        .stats
+        .http_304_not_modified
+        .fetch_add(1, Ordering::Relaxed);
+
+    // 4. Exercise stream completion outcomes (Eof, Error, Dropped).
+    let make_stream = |items: Vec<Result<Bytes, std::io::Error>>| {
+        let permit = engine
+            .aimd
+            .try_acquire_class(crate::aimd::WorkloadClass::Heavy)
+            .unwrap();
+        let mut sb = crate::http::StreamBody::new(futures_util::stream::iter(items));
+        sb.attach_permit(permit.into_owned(Arc::clone(&engine)));
+        crate::http::RespBody::Stream(sb)
+    };
+    let _ = make_stream(vec![Ok(Bytes::from_static(b"ok"))])
+        .collect()
+        .await
+        .unwrap();
+    let _ = make_stream(vec![Err(std::io::Error::other("boom"))])
+        .collect()
+        .await
+        .unwrap_err();
+    drop(make_stream(vec![Ok(Bytes::from_static(b"unpolled"))]));
+
+    // 5. Reconcile across JSON /stats AND Prometheus /metrics.
+    let stats: serde_json::Value = serde_json::from_str(&render_stats_json(&engine)).unwrap();
+    assert_eq!(stats["http_304_not_modified"], 1);
+    assert_eq!(stats["owner_telemetry"]["tile_cache_claims"]["lead"], 1);
+    assert_eq!(stats["owner_telemetry"]["tile_cache_claims"]["follow"], 31);
+    assert_eq!(stats["owner_telemetry"]["tile_cache_claims"]["hit"], 1);
+    assert_eq!(stats["owner_telemetry"]["tile_cache_claims"]["bypass"], 0);
+    assert_eq!(stats["owner_telemetry"]["tile_publications"]["inserted"], 1);
+    assert_eq!(
+        stats["owner_telemetry"]["render_outputs"]["fused_cpu"]["not_attempted"],
+        1
+    );
+    assert_eq!(stats["owner_telemetry"]["stream_completions"]["eof"], 1);
+    assert_eq!(stats["owner_telemetry"]["stream_completions"]["error"], 1);
+    assert_eq!(stats["owner_telemetry"]["stream_completions"]["dropped"], 1);
+
+    let prom_text = render_prometheus_metrics(&engine);
+    let prom = parse_and_validate_prometheus(&prom_text);
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_tile_cache_claims_total{claim=\"lead\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_tile_cache_claims_total{claim=\"follow\"}"),
+        Some(&31.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_tile_cache_claims_total{claim=\"hit\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_tile_publications_total{result=\"inserted\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_render_outputs_total{path=\"fused_cpu\",gpu=\"not_attempted\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_stream_completions_total{outcome=\"eof\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_stream_completions_total{outcome=\"error\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_stream_completions_total{outcome=\"dropped\"}"),
+        Some(&1.0)
+    );
+
+    // 6. Verify opt-in HTTP diagnostics & case-insensitive CORS exposure merging.
+    let mut leader_resp = Response::new(crate::http::RespBody::empty());
+    leader_resp.headers_mut().insert(ETAG, etag.clone());
+    leader_resp.headers_mut().insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("x-request-id, ETag"),
+    );
+    crate::http::finalize::headers_with_diagnostics(
+        &mut leader_resp,
+        12.5,
+        false,
+        true,
+        Some(crate::http::finalize::RequestDiagnostics {
+            cache: Some(leader_disp),
+            leader_receipt: Some(cogzilla_tiler::ExecutionReceipt::fused_cpu(
+                cogzilla_tiler::GpuDecision::NotAttempted,
+            )),
+        }),
+    );
+    assert_eq!(
+        leader_resp.headers().get("x-cogzilla-cache").unwrap(),
+        "lead"
+    );
+    assert_eq!(
+        leader_resp.headers().get("x-cogzilla-render").unwrap(),
+        "fused_cpu"
+    );
+    assert_eq!(
+        leader_resp.headers().get("x-cogzilla-gpu").unwrap(),
+        "not_attempted"
+    );
+    let exposed = leader_resp
+        .headers()
+        .get(ACCESS_CONTROL_EXPOSE_HEADERS)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(exposed.contains("ETag") && exposed.contains("X-Cogzilla-Cache"));
+    assert!(exposed.contains("X-Cogzilla-Render") && exposed.contains("X-Cogzilla-GPU"));
+
+    // Follower gets X-Cogzilla-Cache: follow + flight;dur=... and NO fabricated render/GPU headers.
+    let mut follow_resp = Response::new(crate::http::RespBody::empty());
+    crate::http::finalize::headers_with_diagnostics(
+        &mut follow_resp,
+        21.4,
+        false,
+        true,
+        Some(crate::http::finalize::RequestDiagnostics {
+            cache: Some(crate::tile_cache::TileCacheDisposition {
+                claim: crate::tile_cache::CacheClaim::Follow,
+                flight_wait: Duration::from_millis(18),
+            }),
+            leader_receipt: Some(cogzilla_tiler::ExecutionReceipt::gpu()),
+        }),
+    );
+    assert_eq!(
+        follow_resp.headers().get("x-cogzilla-cache").unwrap(),
+        "follow"
+    );
+    assert!(follow_resp.headers().get("x-cogzilla-render").is_none());
+    assert!(follow_resp.headers().get("x-cogzilla-gpu").is_none());
+    let st = follow_resp
+        .headers()
+        .get("server-timing")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(st.contains("total;dur=21.40") && st.contains("flight;dur=18.00"));
+
+    // Sanity check unused imports.
+    let _ = (StatusCode::OK, HeaderMap::new());
+}

@@ -372,7 +372,13 @@ where
                         "X-Request-Id, X-Cogzilla-Aimd-Limit, X-Cogzilla-Aimd-Class, Retry-After",
                     ),
                 );
-                finalize::headers(&mut resp, t0.elapsed().as_secs_f64() * 1000.0, is_post);
+                finalize::headers_with_diagnostics(
+                    &mut resp,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    is_post,
+                    engine.diagnostics_headers(),
+                    None,
+                );
                 engine.http_telemetry.observe_handler(
                     workload_class,
                     crate::engine::HttpOutcome::AimdRejected,
@@ -473,6 +479,9 @@ where
         }
         r
     };
+    let req_diag = resp
+        .extensions_mut()
+        .remove::<finalize::RequestDiagnostics>();
     if let Some((path, query)) = as_page
         && resp.body().is_full()
         && resp.status() == StatusCode::OK
@@ -706,7 +715,13 @@ where
     let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
     log_request(&req_id, &req_method, req_uri.path(), resp.status(), dur_ms);
     resp.headers_mut().insert(X_REQUEST_ID, req_id);
-    finalize::headers(&mut resp, dur_ms, is_post);
+    finalize::headers_with_diagnostics(
+        &mut resp,
+        dur_ms,
+        is_post,
+        engine.diagnostics_headers(),
+        req_diag,
+    );
     if is_head {
         let (mut parts, body) = resp.into_parts();
         if !matches!(

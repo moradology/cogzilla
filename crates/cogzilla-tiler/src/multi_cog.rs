@@ -311,6 +311,40 @@ impl<S: CogBlockStore> MultiCogReader<S> {
     }
 }
 
+impl<S: CogBlockStore> MultiCogReader<S> {
+    /// Render `plan` over `geobox` and return both the [`crate::plan::EncodedOutput`] and the
+    /// authoritative [`crate::dispatch::ExecutionReceipt`].
+    pub async fn render_with_receipt(
+        &self,
+        geobox: &cogzilla_tms::GeoBox,
+        plan: &crate::plan::RenderPlan,
+    ) -> Result<
+        (
+            crate::plan::EncodedOutput,
+            crate::dispatch::ExecutionReceipt,
+        ),
+        TilerError,
+    > {
+        if plan.custom_algorithm.is_some() {
+            let out = crate::reader::render_via_read(self, geobox, plan).await?;
+            return Ok((
+                out,
+                crate::dispatch::ExecutionReceipt::generic(
+                    crate::dispatch::GpuDecision::NotAttempted,
+                ),
+            ));
+        }
+        crate::cog_reader::render_cog_slice_with_receipt(
+            &self.ctx,
+            &self.cogs,
+            geobox,
+            plan,
+            crate::cog_reader::CogRenderMode::Multi,
+        )
+        .await
+    }
+}
+
 impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
     fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         Some(&self.ctx.working_mem)
