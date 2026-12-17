@@ -576,7 +576,18 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             FirstCanvas::rgba(n_px)
         };
         let mut tracker = SceneErrorTracker::default();
-        let mut first_nodata: Option<f64> = None;
+        // Never forward packed source nodata into unscaled or derived (spectral/expression/DEM)
+        // Float32 GeoTIFFs where a valid physical/derived value (e.g. 0) can collide with it (#3353),
+        // and require concordance across all successful scenes so slot 0 cannot poison valid rear
+        // pixels that carry a different nodata sentinel (#3394).
+        let forward_source_nodata = !plan.unscale
+            && matches!(
+                plan.style,
+                RenderStyle::SingleBand { .. }
+                    | RenderStyle::Rgb { .. }
+                    | RenderStyle::MultiBand { .. }
+            );
+        let common_nodata = crate::mosaic::render_ops::CommonNodata::default();
         let scene_style = plan.style.for_mosaic_scene();
 
         loop {
@@ -613,23 +624,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             continue;
                         }
                     };
-                    // Never forward packed source nodata into unscaled or derived (spectral/expression/DEM)
-                    // Float32 GeoTIFFs where a valid physical/derived value (e.g. 0) can collide with it (#3353).
-                    let forward_source_nodata = !plan.unscale
-                        && matches!(
-                            plan.style,
-                            RenderStyle::SingleBand { .. }
-                                | RenderStyle::Rgb { .. }
-                                | RenderStyle::MultiBand { .. }
-                        );
-                    if first_nodata.is_none() && forward_source_nodata {
-                        first_nodata = cogs[0]
-                            .index
-                            .nodata_f64
-                            .or_else(|| cogs[0].index.nodata.map(f64::from));
-                    }
                     let mut scene_rule = None;
                     let mut scene_round = None;
+                    if forward_source_nodata {
+                        common_nodata.observe(&cogs);
+                    }
                     if is_f64_out {
                         let rule: DtypeRule = cogs
                             .iter()
@@ -725,6 +724,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         continue;
                     };
 
+                    if forward_source_nodata {
+                        common_nodata.observe(&cogs);
+                    }
                     if is_f64_out {
                         let expected_nb = scene_style.output_bands().max(1);
                         if acc.push_f64_bytes_exact(&scene_bytes, expected_nb, h, w, scene_round)?
@@ -798,7 +800,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         &raw,
                         SampleType::Float32,
                         None,
-                        first_nodata,
+                        common_nodata.shared_fill(),
                         |v| v,
                         cogzilla_tiff::geotiff::GeoTiffGridSpec {
                             width: target_geobox.width,

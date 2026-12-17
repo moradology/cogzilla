@@ -2586,3 +2586,135 @@ async fn mosaic_geotiff_omits_packed_nodata_on_unscale_and_derived_and_masks_spe
         "unscaled mosaic GeoTIFF must not inherit packed source nodata"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn mosaic_reader_first_mixed_nodata_omits_poisoning_tag_3394() {
+    use cogzilla_kernel::ResampleMode;
+    use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+
+    let bounds = [-10.0, 40.0, -9.0, 41.0];
+    // Front scene: [0, 7] with nodata=0 (pixel 0 is nodata, pixel 1 is valid 7).
+    let front_tif = GeoTiffBuilder::new(2, 1)
+        .bounds(bounds)
+        .nodata(Some(0.0))
+        .build_raw(1, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+            for v in [0.0_f32, 7.0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        });
+    // Rear scene: [0, 9] with nodata=-1 (pixel 0 is VALID 0!).
+    let rear_tif = GeoTiffBuilder::new(2, 1)
+        .bounds(bounds)
+        .nodata(Some(-1.0))
+        .build_raw(1, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+            for v in [0.0_f32, 9.0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        });
+    let store = MemoryByteStore::new();
+    store.insert("mem://front_nd0.tif", front_tif);
+    store.insert("mem://rear_ndm1.tif", rear_tif);
+    let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+    let cat = Arc::new(InMemoryCatalog::new(vec![
+        SceneEntry {
+            uri: "mem://front_nd0.tif".into(),
+            bbox_3857: wgs84_bbox_to_3857(bounds),
+            priority: 2,
+        },
+        SceneEntry {
+            uri: "mem://rear_ndm1.tif".into(),
+            bbox_3857: wgs84_bbox_to_3857(bounds),
+            priority: 1,
+        },
+    ]));
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2, 1).unwrap();
+    let reader = MosaicReader::new(ctx, cat, MosaicQuery::default());
+    let mut plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 10.0),
+            colormap: ColormapName::Grayscale,
+        },
+        TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+    );
+    plan.resample = ResampleMode::Nearest;
+    plan.return_mask = false;
+    let out = reader.render(&geobox, &plan).await.unwrap();
+    let parsed = cogzilla_tiff::parse_cog(&out.bytes).expect("valid geotiff");
+    assert_eq!(
+        parsed.nodata_f64, None,
+        "mixed First nodata sentinels (0 vs -1) must omit inherited GDAL_NODATA tag"
+    );
+}
+
+#[tokio::test]
+async fn mosaic_reader_rejects_post_selection_arity_mismatch_3395() {
+    use cogzilla_kernel::SpectralExpr;
+
+    let bounds = [-10.0, 40.0, -9.0, 41.0];
+    let tif = GeoTiffBuilder::new(2, 1)
+        .bounds(bounds)
+        .build_raw(2, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+            for v in [1.0_f32, 2.0, 3.0, 4.0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        });
+    let store = MemoryByteStore::new();
+    store.insert("mem://two_band.tif", tif);
+    let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+    let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+        uri: "mem://two_band.tif".into(),
+        bbox_3857: wgs84_bbox_to_3857(bounds),
+        priority: 1,
+    }]));
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2, 1).unwrap();
+
+    // Count collapses to 1 band; 2-band Spectral must fail early with BadRequest, not all-NaN.
+    for method in [Selection::Count, Selection::LastBandHigh, Selection::LastBandLow] {
+        let reader = MosaicReader::new(
+            Arc::clone(&ctx),
+            Arc::clone(&cat),
+            MosaicQuery {
+                pixel_selection: method,
+                ..Default::default()
+            },
+        );
+        let plan = RenderPlan::new(
+            RenderStyle::Spectral {
+                expr: SpectralExpr::NormalizedDiff,
+                bands_1based: [1, 2, 1, 1],
+                rescale: (-1.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            },
+            TilerOutputFormat::Raster(OutputFormat::Npy),
+        );
+        let err = reader
+            .render(&geobox, &plan)
+            .await
+            .expect_err("incompatible post-selection spectral arity must error");
+        assert!(
+            matches!(err, TilerError::BadRequest(_)),
+            "method {method:?}: expected BadRequest, got {err:?}"
+        );
+    }
+
+    // Count + SingleBand remains valid (1 band available, 1 required).
+    let count_reader = MosaicReader::new(
+        ctx,
+        cat,
+        MosaicQuery {
+            pixel_selection: Selection::Count,
+            ..Default::default()
+        },
+    );
+    let scalar_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 5.0),
+            colormap: ColormapName::Grayscale,
+        },
+        TilerOutputFormat::Raster(OutputFormat::Npy),
+    );
+    assert!(count_reader.render(&geobox, &scalar_plan).await.is_ok());
+}
