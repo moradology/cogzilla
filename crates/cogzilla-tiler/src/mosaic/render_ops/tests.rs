@@ -191,7 +191,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .unwrap_err();
@@ -267,7 +267,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .unwrap();
@@ -1268,7 +1268,7 @@ async fn visual_rgb_folds_preserve_straight_alpha_3216() {
                                 |_, _| Ok(None),
                                 |_| ResampleMode::Average,
                                 |s, n, b, l| look.paint(method, s, n, b, l),
-                                |b, _, _| b,
+                                |b, _, _| Ok(b),
                             )
                             .await
                             .unwrap();
