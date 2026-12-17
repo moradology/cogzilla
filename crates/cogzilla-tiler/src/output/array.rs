@@ -369,7 +369,7 @@ pub fn apply_array_asked<Q: ArrayRuleQuery, A: StacAssetLike>(
         &[u8],
     ) -> Result<Option<Bytes>, TilerError>,
 ) -> Result<Bytes, TilerError> {
-    let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
+    let Some(asked) = asked else {
         return Ok(data);
     };
     // Here each logical slot is one asset. Mosaic inputs instead represent

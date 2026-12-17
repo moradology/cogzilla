@@ -13,7 +13,7 @@ use crate::http::band_request::{
 };
 use crate::http::format::{
     FormatRequest, FormatSource, GEOTIFF_CONTENT_TYPE, data_band_count, target_grid_cog,
-    try_wrap_geotiff_fmt_with_nodata, widest_sample_type,
+    widest_sample_type,
 };
 use crate::http::geo::{
     bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat,
@@ -1102,7 +1102,15 @@ async fn render_cog_raster_tile(
         pq.return_mask,
         geotiff_nodata.as_deref(),
     )?;
-    let out_bytes = cog_array_in_its_type_opened(engine, cog_array, &cogs, out_bytes).await?;
+    let out_bytes = cog_array_in_its_type_opened(
+        engine,
+        cog_array,
+        &cogs,
+        rf.render_fmt(),
+        out_ct,
+        out_bytes,
+    )
+    .await?;
     Ok((out_bytes, out_ct, auto_etag))
 }
 
@@ -1310,22 +1318,32 @@ async fn handle_cog_map(
             resample,
         )
         .await?;
-    let data = try_wrap_geotiff_fmt_with_nodata(
+    let (data, ct) = cogzilla_tiler::output::finalize::try_finalize_image_output_with_nodata(
         r.paint(pq, data, out_w, out_h)?,
         r.render.ct,
         r.render.fmt,
         r.render.jxl_kind,
+        false,
         out_w,
         out_h,
         out_bbox,
         dst_epsg.unwrap_or(4326),
+        pq.jpeg_quality,
         pq.return_mask,
         r.render.geotiff_nodata.as_deref(),
         geotiff_stage_options(pq, r.render.fmt, r.render.ct, cog_has_typed_retype),
     )?;
-    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    let data = cog_array_in_its_type_opened(
+        engine,
+        cog_array,
+        &r.cogs,
+        r.render.fmt,
+        ct,
+        data,
+    )
+    .await?;
     *geo_meta = Some((out_bbox, dst_epsg, false));
-    Ok((data, r.render.ct))
+    Ok((data, ct))
 }
 
 async fn handle_cog_wmts(
@@ -1619,7 +1637,15 @@ async fn handle_cog_preview(
         },
         geo_meta,
     )?;
-    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    let data = cog_array_in_its_type_opened(
+        engine,
+        cog_array,
+        &r.cogs,
+        r.render.fmt,
+        ct,
+        data,
+    )
+    .await?;
     Ok((data, ct))
 }
 
@@ -1691,7 +1717,15 @@ async fn handle_cog_bbox(
         },
         geo_meta,
     )?;
-    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    let data = cog_array_in_its_type_opened(
+        engine,
+        cog_array,
+        &r.cogs,
+        r.render.fmt,
+        ct,
+        data,
+    )
+    .await?;
     Ok((data, ct))
 }
 
@@ -1804,7 +1838,15 @@ where
         },
         geo_meta,
     )?;
-    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    let data = cog_array_in_its_type_opened(
+        engine,
+        cog_array,
+        &r.cogs,
+        r.render.fmt,
+        ct,
+        data,
+    )
+    .await?;
     Ok((data, ct))
 }
 

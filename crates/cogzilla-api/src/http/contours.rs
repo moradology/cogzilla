@@ -237,7 +237,8 @@ async fn resolve_stac_contour_cogs(
         super::stac::StacRouteMode::Stac,
         true,
     )
-    .await?;
+    .await?
+    .expanded;
     let cogs: Vec<Arc<OpenedCog>> = expanded
         .assets
         .into_iter()
