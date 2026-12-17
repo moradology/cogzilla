@@ -147,6 +147,8 @@ pub(super) fn headers_with_diagnostics(
             HeaderValue::from_static(cache.claim.as_str()),
         );
         extra_expose.push("X-Cogzilla-Cache");
+        // Request-local diagnostics must not be stored and replayed by downstream shared caches.
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         // Leader-only execution diagnostics: never fabricate render/GPU headers on followers or hits.
         if matches!(
             cache.claim,

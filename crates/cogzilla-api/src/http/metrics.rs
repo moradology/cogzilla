@@ -137,6 +137,9 @@ struct MetricsSnapshot {
     tile_cache_telemetry: crate::tile_cache::TileCacheTelemetrySnapshot,
     render_outputs: [[u64; 3]; 5],
     stream_completions: [u64; 3],
+    store_invalidations: [u64; 3],
+    engine_invalidation_apps: [u64; 2],
+    invalidation_cursor_lag: u64,
     disk_cache: Option<DiskCacheSnapshot>,
     gpu: Option<GpuSnapshot>,
     #[cfg(feature = "pgstac")]
@@ -530,13 +533,36 @@ impl MetricsSnapshot {
         #[cfg(feature = "pgstac")]
         let pgstac = engine.pgstac().map(|pg| pg.stats());
 
+        let http_snap = engine.http_telemetry.snapshot();
         Self {
             core,
             aimd: aimd_entries,
             working_memory,
             tile_cache_telemetry: engine.tile_cache.telemetry_snapshot(),
             render_outputs: engine.stats.render_outputs_snapshot(),
-            stream_completions: engine.http_telemetry.snapshot().stream_completions,
+            stream_completions: http_snap.stream_completions,
+            store_invalidations: [
+                engine
+                    .store
+                    .metrics
+                    .invalidations_scoped
+                    .load(Ordering::Relaxed),
+                engine
+                    .store
+                    .metrics
+                    .invalidations_full_clear
+                    .load(Ordering::Relaxed),
+                engine
+                    .store
+                    .metrics
+                    .invalidations_log_overflow
+                    .load(Ordering::Relaxed),
+            ],
+            engine_invalidation_apps: [
+                http_snap.invalidation_applications_scoped,
+                http_snap.invalidation_applications_full,
+            ],
+            invalidation_cursor_lag: engine.invalidation_cursor_lag(),
             disk_cache,
             gpu,
             #[cfg(feature = "pgstac")]
@@ -1265,6 +1291,14 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
                 "tile_publications": pubs,
                 "render_outputs": renders,
                 "stream_completions": streams,
+                "invalidations": {
+                    "store_scoped": snap.store_invalidations[0],
+                    "store_full_clear": snap.store_invalidations[1],
+                    "store_log_overflow": snap.store_invalidations[2],
+                    "engine_applied_scoped": snap.engine_invalidation_apps[0],
+                    "engine_applied_full": snap.engine_invalidation_apps[1],
+                    "cursor_lag": snap.invalidation_cursor_lag,
+                },
             }),
         );
     }
@@ -1376,6 +1410,39 @@ fn append_owner_transition_metrics(snap: &MetricsSnapshot, out: &mut String) {
             snap.stream_completions[outcome.index()]
         );
     }
+    out.push_str(
+        "# HELP cogzilla_store_invalidations_total Store-level invalidation events recorded by reason (overflow counts bounded log evictions).\n",
+    );
+    out.push_str("# TYPE cogzilla_store_invalidations_total counter\n");
+    for (reason, val) in [
+        ("scoped", snap.store_invalidations[0]),
+        ("full_clear", snap.store_invalidations[1]),
+        ("overflow", snap.store_invalidations[2]),
+    ] {
+        let _ = writeln!(
+            out,
+            "cogzilla_store_invalidations_total{{reason=\"{reason}\"}} {val}"
+        );
+    }
+    out.push_str("# HELP cogzilla_engine_invalidation_applications_total Invalidation deltas applied by this engine.\n");
+    out.push_str("# TYPE cogzilla_engine_invalidation_applications_total counter\n");
+    let _ = writeln!(
+        out,
+        "cogzilla_engine_invalidation_applications_total{{scope=\"scoped\"}} {}",
+        snap.engine_invalidation_apps[0]
+    );
+    let _ = writeln!(
+        out,
+        "cogzilla_engine_invalidation_applications_total{{scope=\"full\"}} {}",
+        snap.engine_invalidation_apps[1]
+    );
+    out.push_str("# HELP cogzilla_engine_invalidation_cursor_lag Approximate lazy epoch lag between store invalidations and this engine's last request-path tile cache sync.\n");
+    out.push_str("# TYPE cogzilla_engine_invalidation_cursor_lag gauge\n");
+    let _ = writeln!(
+        out,
+        "cogzilla_engine_invalidation_cursor_lag {}",
+        snap.invalidation_cursor_lag
+    );
 }
 
 #[cfg(test)]

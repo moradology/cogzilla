@@ -127,6 +127,9 @@ impl IoError {
 pub struct IoMetrics {
     pub remote_range_requests: AtomicU64,
     pub remote_bytes_fetched: AtomicU64,
+    pub invalidations_scoped: AtomicU64,
+    pub invalidations_full_clear: AtomicU64,
+    pub invalidations_log_overflow: AtomicU64,
 }
 
 /// Freshness outcome returned by `CogStore::ensure_uris_fresh` (and `CogBlockStore::ensure_uris_fresh`).

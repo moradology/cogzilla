@@ -905,6 +905,7 @@ impl TileCache {
 
     /// Validate an exact ready entry's source generations before serving it.
     /// An incomplete source trace can be shared by waiters but is never retained.
+    #[cfg(test)]
     pub(crate) async fn get_or_render_with_sources<F, Fut>(
         &self,
         key: String,
@@ -921,7 +922,8 @@ impl TileCache {
             .0)
     }
 
-    /// Like [`Self::get_or_render_with_sources`], returning the per-call [`TileCacheDisposition`].
+    /// Validate an exact ready entry's source generations before serving it, returning both the
+    /// [`CachedTile`] and the per-call [`TileCacheDisposition`].
     pub(crate) async fn get_or_render_with_sources_and_disposition<F, Fut>(
         &self,
         key: String,

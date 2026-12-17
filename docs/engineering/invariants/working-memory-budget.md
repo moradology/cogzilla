@@ -26,6 +26,7 @@ Heavy decode, resample, pansharpen, temporal compositing, and zonal pipelines sh
 2. **Evict idle optional leases via reclaimers before returning `Busy`:** `try_acquire_at` must invoke registered reclaimers to free idle optional leases before failing with `Busy` (yielding `rejected_busy == 0` when reclamation succeeds). Duplicate `register_reclaimer` calls for the same callback must be no-ops.
 3. **Zero-leak accounting and per-site denial parity:** Concurrent acquire, grow, shrink, split, and drop operations must never exceed `limit_bytes` or leak `live_bytes()` on drop. The sum of per-site `WorkingMemoryDenialSnapshot` counters (`busy`, `too_large`) must always equal aggregate `rejected_busy` and `rejected_too_large`.
 4. **Overflow-safe sizing:** Always compute reservation sizes with `checked_working_bytes(&dims)` and record overflow via `reject_too_large_at` rather than wrapping or saturating arithmetic.
+5. **Single authoritative budget across `CogStore`, `TilerContext`, Zarr, PMTiles, and Python:** `TilerContext::with_caches_and_gpu` resolves `CogBlockStore::native_execution_resources()` (delegated by `PyByteStore::Native` and `Arc<T>`) and propagates the store's `working_mem` and `heavy_cpu_sem` (`heavy_lane_sem`) into `TilerContext`, `ZarrCaches`, and `PmTilesState` (including `new_decoded_only`), ensuring Python contexts and `TileEngine::with_store*` share the exact same budget and heavy-CPU lane rather than allocating idle shadow budgets.
 
 ## Verify
 

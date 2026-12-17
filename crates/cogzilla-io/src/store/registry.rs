@@ -645,8 +645,20 @@ impl CogStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ep = self.invalidation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if source.is_some() {
+            self.metrics
+                .invalidations_scoped
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.metrics
+                .invalidations_full_clear
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if log.len() >= INVALIDATION_LOG_CAP {
             log.pop_front();
+            self.metrics
+                .invalidations_log_overflow
+                .fetch_add(1, Ordering::Relaxed);
         }
         log.push_back((ep, source));
     }

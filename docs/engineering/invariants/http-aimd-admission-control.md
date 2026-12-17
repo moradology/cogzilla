@@ -25,6 +25,7 @@ Cogzilla's AIMD overload protection sheds excess load with HTTP `429` when local
 2. **Origin-waiting requests yield active slots up to a bounded room:** Tile and Metadata requests waiting solely on remote I/O may exceed the active class limit up to `EXTRA_WAITING_PER_IDLE_SLOT` per idle slot, shrinking as active local work fills the window. Keep this bounded—never turn it into an unbounded queue.
 3. **Three isolated `WorkloadClass` windows (`Metadata`, `Tile`, `Heavy`):** Every new route must be classified explicitly in `classify_path`. Misclassifying a heavy analytics route into `Tile` lets analytics bursts collapse tile concurrency.
 4. **Core-count defaults and test serialization:** Concurrency defaults scale with CPU cores (and GPU presence); changing them requires re-checking the cold 16-tile viewport tests. Keep `VIEWPORT_TEST_LOCK` in [aimd_origin_latency_1212.rs](../../../crates/cogzilla-server/tests/aimd_origin_latency_1212.rs) so concurrent tests do not create real CPU saturation on 2-vCPU CI runners.
+5. **Unsettled router permits prevent cancellation & HEAD RTT pollution:** The HTTP router acquires permits via `try_acquire_class_unsettled` (`Feedback::None` by default) and calls `permit.record_rtt()` only upon settling a non-error, non-304/204, non-`ignore_rtt` response. Aborted/cancelled requests, consumer-paced streams (NDJSON, Zarr timeseries), and `HEAD` requests on consumer-paced streams release their concurrency slot cleanly with zero RTT sample delta.
 
 ## Verify
 

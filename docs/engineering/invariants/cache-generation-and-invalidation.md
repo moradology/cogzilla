@@ -12,6 +12,8 @@ crates:
   - cogzilla-wasm
 paths:
   - docs/cache-tiers.md
+  - crates/cogzilla-api/src/engine.rs
+  - crates/cogzilla-api/src/http/finalize.rs
   - crates/cogzilla-api/src/tile_cache.rs
   - crates/cogzilla-io/src/budget/epoch_gate.rs
   - crates/cogzilla-io/src/disk_cache.rs
@@ -96,6 +98,11 @@ Only non-time-ordered searches use the unbounded run.
 
 1. **Same-layout & shrinking overwrites must drop stale directory offsets:** Overwriting a remote PMTiles archive (including shrinking a leaf-directory archive to a smaller root-only archive) must revalidate via `Range: bytes=0-0` on TTL expiry and drop stale leaf offsets so unseen tiles return `200`/`404` (never `416`/`502`).
 2. **Mid-TTL `412` reopens the archive and refreshes validators:** An `If-Match` `412` on an unseen tile before TTL expiry must trigger `SourceChanged` reopen so `/pmtiles/info` and previously cached tiles serve the new pixels and updated `ETag`.
+
+## Opt-in HTTP Diagnostics & CDN Safety
+
+1. **Per-request diagnostics are opt-in and never stored in `CachedTile`:** `COGZILLA_DIAGNOSTICS_HEADERS=1` (or `TileEngine::with_diagnostics_headers(true)`) emits request-local `X-Cogzilla-Cache` (`hit`/`follow`/`lead`/`bypass`), `Server-Timing: flight;dur=...` (when singleflight wait is nonzero, alongside the always-emitted `total;dur=...`), and leader-only `X-Cogzilla-Render` / `X-Cogzilla-GPU` on routes that supply a leader `ExecutionReceipt` (MosaicJSON and pgSTAC leaders currently emit `X-Cogzilla-Cache: lead` without render/GPU headers until per-scene mosaic receipts are wired). Followers and warm hits never fabricate render/GPU headers.
+2. **No downstream CDN replay:** Whenever per-request diagnostics headers are emitted, `finalize::headers_with_diagnostics` forces `Cache-Control: no-store` (including on `304 Not Modified` responses) so shared proxies cannot replay one client's `X-Cogzilla-Cache: lead` / `X-Cogzilla-Render` headers to subsequent clients.
 
 ## Verify
 

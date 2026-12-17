@@ -400,7 +400,7 @@ pub use crate::custom::{
     CustomAlgorithm, CustomAlgorithmInvocation, DynDatasetReader, ErasedDatasetReader,
     TilerBoxFuture,
 };
-pub use crate::dispatch::{ExecutionReceipt, GpuDecision, PathChoice};
+pub use crate::dispatch::{ExecutionReceipt, GpuDecision, MosaicReceiptSummary, PathChoice};
 pub use crate::encode::{
     encode_f32_plane_png, encode_f32_plane_rgba, encode_npy_f32_planes, encode_rgba_output,
     raster_content_type,
