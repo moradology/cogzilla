@@ -12,37 +12,9 @@ use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::GeoTiffSample;
-use common::{TempDir, get, parse_npy, post_json, test_engine};
+use common::{TempDir, get, parse_npy, post_json, test_engine, two_scene_mosaicjson_doc};
 use hyper::StatusCode;
-use serde_json::{Value, json};
-
-fn quadkey(tile: TileCoord) -> String {
-    let mut s = String::with_capacity(tile.z as usize);
-    for i in (0..tile.z).rev() {
-        let mut digit = 0u8;
-        let mask = 1u32 << i;
-        if (tile.x & mask) != 0 {
-            digit += 1;
-        }
-        if (tile.y & mask) != 0 {
-            digit += 2;
-        }
-        s.push((b'0' + digit) as char);
-    }
-    s
-}
-
-fn two_scene_mosaicjson_doc(tile: TileCoord, s1: &Path, s2: &Path) -> Value {
-    let qk = quadkey(tile);
-    json!({
-        "mosaicjson": "0.0.3",
-        "minzoom": tile.z,
-        "maxzoom": tile.z,
-        "quadkey_zoom": tile.z,
-        "bounds": [-180.0, -85.0511287798066, 180.0, 85.0511287798066],
-        "tiles": { qk: [s1.to_string_lossy(), s2.to_string_lossy()] }
-    })
-}
+use serde_json::json;
 
 fn write_single_band_cog(
     path: &Path,

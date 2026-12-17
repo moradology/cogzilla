@@ -15,39 +15,11 @@ use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::GeoTiffSample;
 use common::{
-    TempDir, get, npy_elem_bytes as sample_elem_bytes, parse_npy, post_json,
-    read_npy_elem_as_f64 as read_elem_as_f64, test_engine,
+    TempDir, get, npy_elem_bytes as sample_elem_bytes, parse_npy, post_json, quadkey,
+    read_npy_elem_as_f64 as read_elem_as_f64, single_scene_mosaicjson_doc, test_engine,
 };
 use hyper::StatusCode;
-use serde_json::{Value, json};
-
-fn quadkey(tile: TileCoord) -> String {
-    let mut s = String::with_capacity(tile.z as usize);
-    for i in (0..tile.z).rev() {
-        let mut digit = 0u8;
-        let mask = 1u32 << i;
-        if (tile.x & mask) != 0 {
-            digit += 1;
-        }
-        if (tile.y & mask) != 0 {
-            digit += 2;
-        }
-        s.push((b'0' + digit) as char);
-    }
-    s
-}
-
-fn single_scene_mosaicjson_doc(tile: TileCoord, cog_path: &Path) -> Value {
-    let qk = quadkey(tile);
-    json!({
-        "mosaicjson": "0.0.3",
-        "minzoom": tile.z,
-        "maxzoom": tile.z,
-        "quadkey_zoom": tile.z,
-        "bounds": [-180.0, -85.0511287798066, 180.0, 85.0511287798066],
-        "tiles": { qk: [cog_path.to_string_lossy()] }
-    })
-}
+use serde_json::json;
 
 fn mask_sample_state(descr: &str, chunk: &[u8]) -> Option<bool> {
     match descr {

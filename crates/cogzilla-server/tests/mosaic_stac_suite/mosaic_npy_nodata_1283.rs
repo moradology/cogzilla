@@ -10,37 +10,11 @@ use std::path::Path;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
-use common::{TempDir, decode_png_rgba, get, parse_npy, post_json, test_engine};
+use common::{
+    TempDir, decode_png_rgba, get, parse_npy, post_json, single_scene_mosaicjson_doc, test_engine,
+};
 use hyper::StatusCode;
-use serde_json::{Value, json};
-
-fn quadkey(tile: TileCoord) -> String {
-    let mut s = String::with_capacity(tile.z as usize);
-    for i in (0..tile.z).rev() {
-        let mut digit = 0u8;
-        let mask = 1u32 << i;
-        if (tile.x & mask) != 0 {
-            digit += 1;
-        }
-        if (tile.y & mask) != 0 {
-            digit += 2;
-        }
-        s.push((b'0' + digit) as char);
-    }
-    s
-}
-
-fn single_scene_mosaicjson_doc(tile: TileCoord, cog_path: &Path) -> Value {
-    let qk = quadkey(tile);
-    json!({
-        "mosaicjson": "0.0.3",
-        "minzoom": tile.z,
-        "maxzoom": tile.z,
-        "quadkey_zoom": tile.z,
-        "bounds": [-180.0, -85.0511287798066, 180.0, 85.0511287798066],
-        "tiles": { qk: [cog_path.to_string_lossy()] }
-    })
-}
+use serde_json::json;
 
 /// Parse an `.npy` v1.0 array and count valid pixels (mask > 0) in the last plane (mask band).
 /// Supports `|u1`, `<i2`, and `<f4` dtypes.
@@ -87,92 +61,108 @@ fn count_npy_mask_valid_pixels(npy: &[u8], expected_dim: usize) -> usize {
     }
 }
 
-fn write_3band_u8_nodata7(path: &Path, tile: TileCoord, dim: u32) {
+/// Write a 3-band COG over `tile` whose pixel `idx` (row-major) has per-band values `px(idx)`
+/// (little-endian bytes, `N` per sample).
+fn write_3band_cog<const N: usize>(
+    path: &Path,
+    tile: TileCoord,
+    dim: u32,
+    nodata: f64,
+    sample: GeoTiffSample,
+    layout: GeoTiffLayout,
+    px: impl Fn(u32) -> [[u8; N]; 3],
+) {
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bytes = GeoTiffBuilder::new(dim, dim)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
-        .nodata(Some(7.0))
-        .build_raw(3, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
-            for y in 0..dim {
-                for x in 0..dim {
-                    let idx = y * dim + x;
-                    let px: [u8; 3] = if idx < 10 {
-                        // All 3 bands == nodata -> masked
-                        [7, 7, 7]
-                    } else if idx < 28 {
-                        // Only band 1 == nodata -> valid
-                        [7, 50, 100]
-                    } else if idx < 46 {
-                        // Only band 2 == nodata -> valid
-                        [50, 7, 100]
-                    } else if idx < 63 {
-                        // Only band 3 == nodata -> valid
-                        [50, 100, 7]
-                    } else {
-                        [20, 40, 60]
-                    };
-                    buf.extend_from_slice(&px);
+        .nodata(Some(nodata))
+        .build_raw(3, sample, layout, |buf| match layout {
+            GeoTiffLayout::Planar => {
+                for b in 0..3 {
+                    for idx in 0..dim * dim {
+                        buf.extend_from_slice(&px(idx)[b]);
+                    }
+                }
+            }
+            _ => {
+                for idx in 0..dim * dim {
+                    px(idx).iter().for_each(|s| buf.extend_from_slice(s));
                 }
             }
         });
-    fs::write(path, bytes).expect("write u8 nodata7 cog");
+    fs::write(path, bytes).expect("write 3-band nodata cog");
+}
+
+fn write_3band_u8_nodata7(path: &Path, tile: TileCoord, dim: u32) {
+    write_3band_cog(
+        path,
+        tile,
+        dim,
+        7.0,
+        GeoTiffSample::U8,
+        GeoTiffLayout::Chunky,
+        |idx| {
+            let px: [u8; 3] = if idx < 10 {
+                [7, 7, 7] // All 3 bands == nodata -> masked
+            } else if idx < 28 {
+                [7, 50, 100] // Only band 1 == nodata -> valid
+            } else if idx < 46 {
+                [50, 7, 100] // Only band 2 == nodata -> valid
+            } else if idx < 63 {
+                [50, 100, 7] // Only band 3 == nodata -> valid
+            } else {
+                [20, 40, 60]
+            };
+            px.map(|v| v.to_le_bytes())
+        },
+    );
 }
 
 fn write_3band_i16_nodata7(path: &Path, tile: TileCoord, dim: u32) {
-    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
-    let bytes = GeoTiffBuilder::new(dim, dim)
-        .bounds([min_x, min_y, max_x, max_y])
-        .epsg(3857)
-        .nodata(Some(7.0))
-        .build_raw(3, GeoTiffSample::I16, GeoTiffLayout::Planar, |buf| {
-            for b in 0..3 {
-                for y in 0..dim {
-                    for x in 0..dim {
-                        let idx = y * dim + x;
-                        let px: [i16; 3] = if idx < 10 {
-                            [7, 7, 7]
-                        } else if idx < 28 {
-                            [7, -50, 100]
-                        } else if idx < 46 {
-                            [-50, 7, 100]
-                        } else if idx < 63 {
-                            [-50, 100, 7]
-                        } else {
-                            [20, -40, 60]
-                        };
-                        buf.extend_from_slice(&px[b].to_le_bytes());
-                    }
-                }
-            }
-        });
-    fs::write(path, bytes).expect("write i16 nodata7 cog");
+    write_3band_cog(
+        path,
+        tile,
+        dim,
+        7.0,
+        GeoTiffSample::I16,
+        GeoTiffLayout::Planar,
+        |idx| {
+            let px: [i16; 3] = if idx < 10 {
+                [7, 7, 7]
+            } else if idx < 28 {
+                [7, -50, 100]
+            } else if idx < 46 {
+                [-50, 7, 100]
+            } else if idx < 63 {
+                [-50, 100, 7]
+            } else {
+                [20, -40, 60]
+            };
+            px.map(|v| v.to_le_bytes())
+        },
+    );
 }
 
 fn write_3band_f32_nodata_nan(path: &Path, tile: TileCoord, dim: u32) {
-    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
-    let bytes = GeoTiffBuilder::new(dim, dim)
-        .bounds([min_x, min_y, max_x, max_y])
-        .epsg(3857)
-        .nodata(Some(f64::NAN))
-        .build_raw(3, GeoTiffSample::F32, GeoTiffLayout::Planar, |buf| {
-            for b in 0..3 {
-                for y in 0..dim {
-                    for x in 0..dim {
-                        let idx = y * dim + x;
-                        let px: [f32; 3] = if idx < 10 {
-                            [f32::NAN, f32::NAN, f32::NAN]
-                        } else if idx < 63 {
-                            [f32::NAN, 12.5, 25.0]
-                        } else {
-                            [1.0, 2.0, 3.0]
-                        };
-                        buf.extend_from_slice(&px[b].to_le_bytes());
-                    }
-                }
-            }
-        });
-    fs::write(path, bytes).expect("write f32 nodata nan cog");
+    write_3band_cog(
+        path,
+        tile,
+        dim,
+        f64::NAN,
+        GeoTiffSample::F32,
+        GeoTiffLayout::Planar,
+        |idx| {
+            let px: [f32; 3] = if idx < 10 {
+                [f32::NAN, f32::NAN, f32::NAN]
+            } else if idx < 63 {
+                [f32::NAN, 12.5, 25.0]
+            } else {
+                [1.0, 2.0, 3.0]
+            };
+            px.map(|v| v.to_le_bytes())
+        },
+    );
 }
 
 #[tokio::test]

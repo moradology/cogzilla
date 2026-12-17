@@ -8,16 +8,12 @@ use crate::common;
 use std::sync::Arc;
 
 use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
-use common::{MockHttpRangeServer, get, get_ok_json, post_json, post_json_raw};
+use common::{
+    MockHttpRangeServer, get, get_ok_json, mk_single_band_tif, post_json, post_json_raw,
+    run_on_large_stack,
+};
 use hyper::StatusCode;
 use serde_json::json;
-
-fn mk_constant_f32_tif(bbox: [f64; 4], w: u32, h: u32, val: f32) -> Vec<u8> {
-    common::GeoTiffBuilder::new(w, h)
-        .geo_4326_bbox(bbox)
-        .pixels_f32(&vec![val; (w as usize) * (h as usize)])
-        .build()
-}
 
 fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
     assert_eq!(
@@ -42,23 +38,6 @@ fn assert_all_finite_approx(vals: &[f32], expected: f32, tol: f32, label: &str) 
     }
 }
 
-fn run_on_large_stack<F>(f: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(f);
-        })
-        .unwrap();
-    handle.join().unwrap();
-}
-
 #[test]
 fn geoparquet_pixel_selection_matches_feature_collection_1188() {
     run_on_large_stack(geoparquet_pixel_selection_matches_feature_collection_1188_impl());
@@ -75,11 +54,7 @@ async fn geoparquet_pixel_selection_matches_feature_collection_1188_impl() {
     for (i, &val) in scene_vals.iter().enumerate() {
         let path = format!("/scene{i}.tif");
         let url = srv
-            .put(
-                &path,
-                mk_constant_f32_tif(scene_bbox, 64, 64, val),
-                "\"v1\"",
-            )
+            .put(&path, mk_single_band_tif(scene_bbox, 64, 64, val), "\"v1\"")
             .await;
         urls.push(url);
     }

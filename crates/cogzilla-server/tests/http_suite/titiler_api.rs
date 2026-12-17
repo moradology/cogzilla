@@ -5,52 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cogzilla_server::{TileEngine, serve_listener};
 use common::{
-    GeoTiffBuilder, ProjectedGrid,
+    GeoTiffBuilder, ProjectedGrid, TempDir,
     write_f32_projected_geotiff as write_synthetic_f32_projected_geotiff,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("cogzilla_{prefix}_{}_{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
-    fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
-        let p = self.0.join(name);
-        std::fs::write(&p, contents).unwrap();
-        p
-    }
-
-    fn write_json(&self, name: &str, val: &Value) -> PathBuf {
-        self.write(name, serde_json::to_vec(val).unwrap())
-    }
-}
-
-impl std::ops::Deref for TempDir {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 struct TestServer {
     base: String,
@@ -137,8 +96,8 @@ impl TestServer {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    async fn get_npy(&self, path: &str) -> NpyArray {
-        NpyArray::parse(&self.get_bytes(path).await)
+    async fn get_npy(&self, path: &str) -> common::ParsedNpy<'static> {
+        common::parse_npy(&self.get_bytes(path).await).into_owned()
     }
 
     async fn post_json(&self, path: &str, body: &Value) -> reqwest::Response {
@@ -180,49 +139,14 @@ impl TestServer {
             .to_vec()
     }
 
-    async fn post_json_npy(&self, path: &str, body: &Value) -> NpyArray {
-        NpyArray::parse(&self.post_json_bytes(path, body).await)
+    async fn post_json_npy(&self, path: &str, body: &Value) -> common::ParsedNpy<'static> {
+        common::parse_npy(&self.post_json_bytes(path, body).await).into_owned()
     }
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
         self.task.abort();
-    }
-}
-
-struct NpyArray {
-    header: String,
-    descr: String,
-    shape: Vec<usize>,
-    data: Vec<u8>,
-}
-
-impl NpyArray {
-    fn parse(bytes: &[u8]) -> Self {
-        let p = crate::common::parse_npy(bytes);
-        Self {
-            header: p.header.to_string(),
-            descr: p.descr,
-            shape: p.shape,
-            data: p.body.to_vec(),
-        }
-    }
-
-    fn as_f64(&self) -> Vec<f64> {
-        let step = crate::common::npy_elem_bytes(&self.descr);
-        self.data
-            .chunks_exact(step)
-            .map(|c| crate::common::read_npy_elem_as_f64(&self.descr, c))
-            .collect()
-    }
-
-    fn as_f32(&self) -> Vec<f32> {
-        self.as_f64().into_iter().map(|v| v as f32).collect()
-    }
-
-    fn as_u8(&self) -> &[u8] {
-        &self.data
     }
 }
 
@@ -291,7 +215,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
     let tmp = TempDir::new("full_api");
 
     // Synthesize 2048x2048 3-band Float32 UTM 10N (30m) satellite COG using a repeated 256x256 tile (~768 KiB).
-    let sat_path = tmp.path("synth_sat_utm10n_rgb.tif");
+    let sat_path = tmp.join("synth_sat_utm10n_rgb.tif");
     {
         let mut tile = Vec::with_capacity(256 * 256 * 3 * 4);
         for y in 0..256u32 {
@@ -320,9 +244,9 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
     // Synthesize 3 single-band uint16 Landsat-like bands covering SF Bay (with odd B2+B3 sums for pixel_selection tests).
     let lsat_bbox = [-123.0, 37.5, -122.2, 38.0];
     let (lsat_b4_path, lsat_b3_path, lsat_b2_path) = (
-        tmp.path("synth_lsat_b4.tif"),
-        tmp.path("synth_lsat_b3.tif"),
-        tmp.path("synth_lsat_b2.tif"),
+        tmp.join("synth_lsat_b4.tif"),
+        tmp.join("synth_lsat_b3.tif"),
+        tmp.join("synth_lsat_b2.tif"),
     );
     let write_lsat = |p: &Path, f: fn(u32, u32) -> u16| {
         let px: Vec<u16> = (0..128u32)
@@ -359,7 +283,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
 
     // Synthesize EPSG:3857 DEM (merc_path), partial-nodata coastal overlay (coastal_path), and EPSG:4326 DEM (geo4326_path).
     let merc_bounds = [-13_680_000.0, 4_520_000.0, -13_580_000.0, 4_620_000.0];
-    let merc_path = tmp.path("synth_merc_dem.tif");
+    let merc_path = tmp.join("synth_merc_dem.tif");
     {
         let mut tiles = Vec::with_capacity(16);
         for ty in 0..4u32 {
@@ -388,7 +312,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
     }
     let merc_url = merc_path.to_string_lossy().to_string();
 
-    let coastal_path = tmp.path("synth_coastal_nodata.tif");
+    let coastal_path = tmp.join("synth_coastal_nodata.tif");
     {
         let px: Vec<f32> = (0..128u32)
             .flat_map(|_y| (0..128u32).map(|x| if x < 64 { f32::NAN } else { 500.0 }))
@@ -401,7 +325,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
     }
     let coastal_url = coastal_path.to_string_lossy().to_string();
 
-    let geo4326_path = tmp.path("synth_geo4326_dem.tif");
+    let geo4326_path = tmp.join("synth_geo4326_dem.tif");
     {
         let px: Vec<f32> = (0..256u32)
             .flat_map(|y| {
@@ -1496,14 +1420,14 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
                         "/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&{qs}"
                     ))
                     .await
-                    .as_f32();
+                    .to_f32_lossy();
                 let r = srv
                     .get_npy(&format!(
                         "/cog/tiles/WebMercatorQuad/12/656/1583.npy?url={merc_url}&{qs}"
                     ))
                     .await
-                    .as_f32();
-                let s = srv.get_npy(&format!("/cog/bbox/{},{},{},{}/256x256.npy?url={merc_url}&coord_crs=epsg:3857&dst_crs=epsg:3857&{qs}", mid_x - half_w, ly0, mid_x + half_w, ly1)).await.as_f32();
+                    .to_f32_lossy();
+                let s = srv.get_npy(&format!("/cog/bbox/{},{},{},{}/256x256.npy?url={merc_url}&coord_crs=epsg:3857&dst_crs=epsg:3857&{qs}", mid_x - half_w, ly0, mid_x + half_w, ly1)).await.to_f32_lossy();
                 let max_err = (16..240).fold(0.0f32, |acc, py| {
                     acc.max((l[py * 256 + 255] - s[py * 256 + 127]).abs())
                         .max((r[py * 256] - s[py * 256 + 128]).abs())
@@ -2134,7 +2058,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
 }
 
 fn decode_npy_f32(bytes: &[u8]) -> Vec<f32> {
-    NpyArray::parse(bytes).as_f32()
+    common::parse_npy(bytes).to_f32_lossy()
 }
 
 #[tokio::test]
@@ -2146,7 +2070,7 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
             (0..w).map(move |x| ((y * 7 + x * 3) % 97) as f32 / 100.0 + (x as f32) * 0.01)
         })
         .collect();
-    let grad_path = tmp.path("grad_64_utm10n.tif");
+    let grad_path = tmp.join("grad_64_utm10n.tif");
     write_synthetic_f32_projected_geotiff(
         &grad_path,
         &ProjectedGrid {
@@ -2178,7 +2102,7 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
             }
         }
     }
-    let cat_path = tmp.path("cat_64_utm10n.tif");
+    let cat_path = tmp.join("cat_64_utm10n.tif");
     write_synthetic_f32_projected_geotiff(
         &cat_path,
         &ProjectedGrid {
@@ -2192,7 +2116,7 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
         &cat,
     );
 
-    let unsup_path = tmp.path("robinson_54030.tif");
+    let unsup_path = tmp.join("robinson_54030.tif");
     write_synthetic_f32_projected_geotiff(
         &unsup_path,
         &ProjectedGrid {
@@ -2205,7 +2129,7 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
         },
         &vec![42.0; 256],
     );
-    let ease6933_path = tmp.path("ease_6933.tif");
+    let ease6933_path = tmp.join("ease_6933.tif");
     write_synthetic_f32_projected_geotiff(
         &ease6933_path,
         &ProjectedGrid {
@@ -2220,7 +2144,7 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
             .map(|i| (i % 50) as f32 + 10.0)
             .collect::<Vec<_>>(),
     );
-    let ease3410_path = tmp.path("ease_3410.tif");
+    let ease3410_path = tmp.join("ease_3410.tif");
     write_synthetic_f32_projected_geotiff(
         &ease3410_path,
         &ProjectedGrid {
@@ -2233,7 +2157,7 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
         },
         &vec![7.0; 1024],
     );
-    let ee8857_path = tmp.path("equal_earth_8857.tif");
+    let ee8857_path = tmp.join("equal_earth_8857.tif");
     write_synthetic_f32_projected_geotiff(
         &ee8857_path,
         &ProjectedGrid {
@@ -2262,7 +2186,7 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
     // L1: resampling=average at 1x, 2x, 4x, 8x equals exact full-res block mean
     for factor in [1u32, 2, 4, 8] {
         let out_dim = w / factor;
-        let vals = srv.get_npy(&format!("/cog/preview.npy?url={grad_url}&max_size={out_dim}&resampling=average&return_mask=false")).await.as_f32();
+        let vals = srv.get_npy(&format!("/cog/preview.npy?url={grad_url}&max_size={out_dim}&resampling=average&return_mask=false")).await.to_f32_lossy();
         assert_eq!(vals.len(), (out_dim * out_dim) as usize);
         let mut max_err = 0.0f64;
         let grad_ref = &grad;
@@ -2290,7 +2214,7 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
             "/cog/preview.npy?url={cat_url}&max_size=16&resampling=mode&return_mask=false"
         ))
         .await
-        .as_f32();
+        .to_f32_lossy();
     assert_eq!(mode_vals.len(), 256);
     for i in 0..256u32 {
         assert_eq!(
@@ -2398,7 +2322,7 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
 #[tokio::test]
 async fn uniform_semantic_http_statuses_across_all_tms() {
     let tmp = TempDir::new("statuses");
-    let utm_path = tmp.path("small_utm10n.tif");
+    let utm_path = tmp.join("small_utm10n.tif");
     write_synthetic_f32_projected_geotiff(
         &utm_path,
         &ProjectedGrid {
@@ -2411,7 +2335,7 @@ async fn uniform_semantic_http_statuses_across_all_tms() {
         },
         &vec![123.0; 1024],
     );
-    let nodata_path = tmp.path("all_nodata_utm10n.tif");
+    let nodata_path = tmp.join("all_nodata_utm10n.tif");
     write_synthetic_f32_projected_geotiff(
         &nodata_path,
         &ProjectedGrid {
@@ -2496,7 +2420,7 @@ async fn s1_cylindrical_equal_area_exact_in_worldcrs84_and_worldmercator() {
     let tmp = TempDir::new("s1");
     let (w, h) = (512u32, 256u32);
     let ramp: Vec<f32> = (0..(w * h)).map(|i| i as f32).collect();
-    let g6933 = tmp.path("g6933_ramp.tif");
+    let g6933 = tmp.join("g6933_ramp.tif");
     write_synthetic_f32_projected_geotiff(
         &g6933,
         &ProjectedGrid {
@@ -2509,7 +2433,7 @@ async fn s1_cylindrical_equal_area_exact_in_worldcrs84_and_worldmercator() {
         },
         &ramp,
     );
-    let g3410 = tmp.path("g3410_ramp.tif");
+    let g3410 = tmp.join("g3410_ramp.tif");
     write_synthetic_f32_projected_geotiff(
         &g3410,
         &ProjectedGrid {
@@ -2554,7 +2478,7 @@ async fn s1_cylindrical_equal_area_exact_in_worldcrs84_and_worldmercator() {
                 [0.0, 0.0, 10_018_754.171_394_622, 10_018_754.171_394_622],
             ),
         ] {
-            let vals = srv.get_npy(&format!("/cog/tiles/{tms}/2/2/1.npy?url={u}&bidx=1&resampling=nearest&reproject=nearest&return_mask=false")).await.as_f32();
+            let vals = srv.get_npy(&format!("/cog/tiles/{tms}/2/2/1.npy?url={u}&bidx=1&resampling=nearest&reproject=nearest&return_mask=false")).await.to_f32_lossy();
             assert_eq!(vals.len(), 256 * 256);
             let (dlx, dly) = ((tb[2] - tb[0]) / 256.0, (tb[3] - tb[1]) / 256.0);
             let mut mismatches = 0usize;
@@ -2602,7 +2526,7 @@ async fn sweep15_t1_t2_t3_t4_self_contained() {
             data[(r * w + c) as usize] = 0.17 + ((r - 10) * 3 + (c - 10)) as f32 * 0.01;
         }
     }
-    let utm_path = tmp.path("t1_t2_t3_utm.tif");
+    let utm_path = tmp.join("t1_t2_t3_utm.tif");
     write_synthetic_f32_projected_geotiff(
         &utm_path,
         &ProjectedGrid {
@@ -2618,7 +2542,7 @@ async fn sweep15_t1_t2_t3_t4_self_contained() {
 
     let mut merc_cat = vec![1.0f32; 256];
     merc_cat[128..].fill(2.0);
-    let merc_path = tmp.path("t4_merc_cat.tif");
+    let merc_path = tmp.join("t4_merc_cat.tif");
     write_synthetic_f32_projected_geotiff(
         &merc_path,
         &ProjectedGrid {
@@ -2668,8 +2592,8 @@ async fn sweep15_t1_t2_t3_t4_self_contained() {
     // T3: POST /cog/feature/32x32.npy matches GET /cog/bbox/.../32x32.npy
     let full_rect = rect_feat(ox, oy - 64.0 * px, ox + 64.0 * px, oy);
     let bbox_str = format!("{},{},{},{}", ox, oy - 64.0 * px, ox + 64.0 * px, oy);
-    let v_feat = srv.post_json_npy(&format!("/cog/feature/32x32.npy?url={utm_url}&bidx=1&coord_crs=EPSG:32610&dst_crs=EPSG:32610&resampling=average&return_mask=false"), &full_rect).await.as_f32();
-    let v_bbox = srv.get_npy(&format!("/cog/bbox/{bbox_str}/32x32.npy?url={utm_url}&bidx=1&coord_crs=EPSG:32610&dst_crs=EPSG:32610&resampling=average&return_mask=false")).await.as_f32();
+    let v_feat = srv.post_json_npy(&format!("/cog/feature/32x32.npy?url={utm_url}&bidx=1&coord_crs=EPSG:32610&dst_crs=EPSG:32610&resampling=average&return_mask=false"), &full_rect).await.to_f32_lossy();
+    let v_bbox = srv.get_npy(&format!("/cog/bbox/{bbox_str}/32x32.npy?url={utm_url}&bidx=1&coord_crs=EPSG:32610&dst_crs=EPSG:32610&resampling=average&return_mask=false")).await.to_f32_lossy();
     assert_eq!(v_feat.len(), v_bbox.len());
     assert!(
         v_feat
@@ -2713,7 +2637,7 @@ async fn sweep15_t1_t2_t3_t4_self_contained() {
 async fn sweep16_u1_stac_post_expr_and_u2a_gcp_message() {
     let tmp = TempDir::new("sweep16");
     let (w, h, ox, oy, px) = (64u32, 64u32, 500_000.0_f64, 4_200_000.0_f64, 30.0_f64);
-    let (red_path, green_path) = (tmp.path("red.tif"), tmp.path("green.tif"));
+    let (red_path, green_path) = (tmp.join("red.tif"), tmp.join("green.tif"));
     let rg_grid = ProjectedGrid {
         width: w,
         height: h,
@@ -2726,7 +2650,7 @@ async fn sweep16_u1_stac_post_expr_and_u2a_gcp_message() {
     write_synthetic_f32_projected_geotiff(&green_path, &rg_grid, &vec![10.0; 4096]);
 
     let stac_path = tmp.write_json("item.json", &json!({"type":"Feature","stac_version":"1.0.0","id":"u1-test","bbox":[-123.0,37.9,-122.9,38.0],"geometry":null,"properties":{},"assets":{"red":stac_asset(&red_path),"green":stac_asset(&green_path)}}));
-    let gcp_path = tmp.path("gcp_only.tif");
+    let gcp_path = tmp.join("gcp_only.tif");
     GeoTiffBuilder::new(8, 8)
         .gcps_4326(&[
             [0.0, 0.0, 0.0, -122.5, 37.9, 0.0],
@@ -2979,13 +2903,13 @@ async fn sweep17_v4_non_cog_ifd_seeking_and_v5_tight_block_fetch() {
 #[tokio::test]
 async fn sweep16_u3_ungeoreferenced_and_u2b_nonlinear_gcp_self_contained() {
     let tmp = TempDir::new("u3_u2b");
-    let nogeo_path = tmp.path("nogeo.tif");
+    let nogeo_path = tmp.join("nogeo.tif");
     let nogeo_px: Vec<f32> = (0..(32 * 32)).map(|i| (i % 32) as f32 * 10.0).collect();
     GeoTiffBuilder::new(32, 32)
         .pixels_f32(&nogeo_px)
         .write(&nogeo_path);
 
-    let gcp_nl_path = tmp.path("gcp_nonlinear.tif");
+    let gcp_nl_path = tmp.join("gcp_nonlinear.tif");
     let mut nl_gcps = Vec::new();
     for &row in &[0.0f64, 32.0, 64.0] {
         for &col in &[0.0f64, 32.0, 64.0] {
@@ -3176,7 +3100,7 @@ async fn sweep18_w1_source_freshness_and_w2_referenced_asset_errors() {
     );
 
     // W2: Referenced STAC & MosaicJSON asset failures -> 502; partial mosaic -> X-Failed-Assets
-    let gone_path = tmp.path("gone_asset.tif");
+    let gone_path = tmp.join("gone_asset.tif");
     let valid_path = tmp.write("valid_asset.tif", build_geo_tiff(64, 64, 42.0));
     let stac_path = tmp.write_json("w2_item.json", &json!({"type":"Feature","stac_version":"1.0.0","id":"w2-stac","bbox":[-122.5,37.644,-122.244,37.9],"geometry":null,"properties":{},"assets":{"red":stac_asset(&gone_path)}}));
     assert!(
@@ -3239,7 +3163,7 @@ async fn sweep18_w1_source_freshness_and_w2_referenced_asset_errors() {
 #[tokio::test]
 async fn sweep23_cc1_null_geometry_and_indexed_fc_errors() {
     let tmp = TempDir::new("sweep23_cc1");
-    let cog_path = tmp.path("scene.tif");
+    let cog_path = tmp.join("scene.tif");
     write_synthetic_f32_projected_geotiff(
         &cog_path,
         &ProjectedGrid {
@@ -3361,7 +3285,7 @@ async fn sweep23_cc1_null_geometry_and_indexed_fc_errors() {
 async fn audit53_color_formula_with_custom_colormap_and_where_nan_zonal() {
     let tmp = TempDir::new("audit53");
     let b1: Vec<f32> = (0..64 * 64).map(|i| 10.0 + (i % 64) as f32).collect();
-    let (a_path, b_path) = (tmp.path("a.tif"), tmp.path("b.tif"));
+    let (a_path, b_path) = (tmp.join("a.tif"), tmp.join("b.tif"));
     let ab_grid = ProjectedGrid {
         width: 64,
         height: 64,
@@ -3408,7 +3332,7 @@ async fn audit55_admin_clear_cache_and_mosaic_tile_cache_freshness() {
     let tmp = TempDir::new("audit55");
     let (w, h, tile_span) = (64u32, 64u32, 20_037_508.342789244 / 2.0);
     let px = tile_span / w as f64;
-    let tif_path = tmp.path("fresh_mosaic.tif");
+    let tif_path = tmp.join("fresh_mosaic.tif");
     write_synthetic_f32_projected_geotiff(
         &tif_path,
         &ProjectedGrid {
@@ -3434,7 +3358,7 @@ async fn audit55_admin_clear_cache_and_mosaic_tile_cache_freshness() {
             "/mosaic/tiles/2/1/1.png?url={tif_url}&rescale=0,100"
         ))
         .await;
-    let tmp_swap = tmp.path("fresh_mosaic_v2.tif");
+    let tmp_swap = tmp.join("fresh_mosaic_v2.tif");
     write_synthetic_f32_projected_geotiff(
         &tmp_swap,
         &ProjectedGrid {
@@ -3477,7 +3401,7 @@ async fn sweep26_dd1_antimeridian_bbox_and_dd2_partial_polygon_valid_percent() {
     let am_px: Vec<f32> = (0..512u32)
         .flat_map(|_| (1..=1024u32).map(|c| c as f32))
         .collect();
-    let am_path = tmp.path("am32701.tif");
+    let am_path = tmp.join("am32701.tif");
     write_synthetic_f32_projected_geotiff(
         &am_path,
         &ProjectedGrid {
@@ -3490,7 +3414,7 @@ async fn sweep26_dd1_antimeridian_bbox_and_dd2_partial_polygon_valid_percent() {
         },
         &am_px,
     );
-    let z_path = tmp.path("dd2_utm10n.tif");
+    let z_path = tmp.join("dd2_utm10n.tif");
     write_synthetic_f32_projected_geotiff(
         &z_path,
         &ProjectedGrid {
@@ -3622,7 +3546,7 @@ async fn sweep30_ff1_mosaic_bbox_statistics_pixel_selection_and_400_refusal() {
         -122.34375,
         37.996162679728116,
     ];
-    let (a_path, b_path, c_path) = (tmp.path("a.tif"), tmp.path("b.tif"), tmp.path("c.tif"));
+    let (a_path, b_path, c_path) = (tmp.join("a.tif"), tmp.join("b.tif"), tmp.join("c.tif"));
     write_synthetic_u16_2band_4326_geotiff(&a_path, 64, 64, bounds, 10, 300, Some("left"));
     write_synthetic_u16_2band_4326_geotiff(&b_path, 64, 64, bounds, 20, 100, None);
     write_synthetic_u16_2band_4326_geotiff(&c_path, 64, 64, bounds, 30, 200, Some("top"));
@@ -3852,7 +3776,7 @@ async fn sweep30_ff1_mosaic_bbox_statistics_pixel_selection_and_400_refusal() {
             &tri,
         )
         .await
-        .as_f32();
+        .to_f32_lossy();
     assert_eq!(
         (feat_vals[32 * 32 + 31], feat_vals[32 * 32 + 31 * 32]),
         (0.0, 255.0)
@@ -3899,7 +3823,7 @@ async fn sweep30_ff1_mosaic_bbox_statistics_pixel_selection_and_400_refusal() {
 #[tokio::test]
 async fn sweep31_gg1_mosaic_and_stac_exact_zonal_statistics() {
     let tmp = TempDir::new("sweep31_gg1");
-    let utm_path = tmp.path("utm10n.tif");
+    let utm_path = tmp.join("utm10n.tif");
     let utm_px: Vec<f32> = (0..64)
         .flat_map(|r| (0..64).map(move |c| ((r * 3 + c * 5) % 17 + 1) as f32))
         .collect();
@@ -3923,7 +3847,7 @@ async fn sweep31_gg1_mosaic_and_stac_exact_zonal_statistics() {
         -122.34375,
         37.996162679728116,
     ];
-    let (g64_path, g32_path) = (tmp.path("g64.tif"), tmp.path("g32.tif"));
+    let (g64_path, g32_path) = (tmp.join("g64.tif"), tmp.join("g32.tif"));
     write_synthetic_u16_2band_4326_geotiff(&g64_path, 64, 64, g_bounds, 10, 100, None);
     write_synthetic_u16_2band_4326_geotiff(&g32_path, 32, 32, g_bounds, 20, 200, None);
     let het_mj = tmp.write_json("het.json", &json!({"mosaicjson":"0.0.3","minzoom":0,"maxzoom":14,"quadkey_zoom":0,"bounds":g_bounds,"center":[(g_bounds[0]+g_bounds[2])/2.0,(g_bounds[1]+g_bounds[3])/2.0,10],"tiles":{"":[g64_path.to_str().unwrap(),g32_path.to_str().unwrap()]}}));
@@ -4032,11 +3956,11 @@ async fn audit75_power_expr_npy_and_unscale_heterogeneous_geotiff_dtypes() {
     let tmp = TempDir::new("audit75");
     let make_1b = || GeoTiffBuilder::new(16, 16).geo_4326_xy(-122.5, 37.9, 0.2 / 16.0, 0.2 / 16.0);
     let (u8_path, u8_scaled_path, u16_path, u16_two_path, f32_path) = (
-        tmp.path("a_u8.tif"),
-        tmp.path("scaled_u8.tif"),
-        tmp.path("b_u16.tif"),
-        tmp.path("two_u16.tif"),
-        tmp.path("c_f32.tif"),
+        tmp.join("a_u8.tif"),
+        tmp.join("scaled_u8.tif"),
+        tmp.join("b_u16.tif"),
+        tmp.join("two_u16.tif"),
+        tmp.join("c_f32.tif"),
     );
     make_1b()
         .sample_format(1)
@@ -4067,7 +3991,7 @@ async fn audit75_power_expr_npy_and_unscale_heterogeneous_geotiff_dtypes() {
             ))
             .await;
         assert_eq!(npy.descr, "<f8", "expected <f8 for {expr}");
-        assert!((npy.as_f64()[0] - 0.5).abs() < 1e-6);
+        assert!((npy.to_f64_lossy()[0] - 0.5).abs() < 1e-6);
     }
     // B. unscale=true on Uint8 COG emits Float32 GeoTIFF
     let idx_u = cogzilla_tiff::parse_cog(
@@ -4103,7 +4027,7 @@ async fn audit75_power_expr_npy_and_unscale_heterogeneous_geotiff_dtypes() {
 #[tokio::test]
 async fn audit77_shown_npy_multiband_palette_and_invalid_formula() {
     let tmp = TempDir::new("audit77");
-    let two_band = tmp.path("two_band.tif");
+    let two_band = tmp.join("two_band.tif");
     write_synthetic_u16_2band_4326_geotiff(
         &two_band,
         16,
@@ -4127,7 +4051,7 @@ async fn audit77_shown_npy_multiband_palette_and_invalid_formula() {
 
     let mut cmap = vec![0u16; 256 * 3];
     (cmap[1], cmap[257], cmap[513]) = (10u16 << 8, 20u16 << 8, 30u16 << 8);
-    let pal_path = tmp.path("paletted.tif");
+    let pal_path = tmp.join("paletted.tif");
     GeoTiffBuilder::new(8, 8)
         .geo_4326_xy(-122.5, 37.9, 0.2 / 8.0, 0.2 / 8.0)
         .colormap(cmap)
@@ -4145,7 +4069,7 @@ async fn audit77_shown_npy_multiband_palette_and_invalid_formula() {
         (n2.descr.as_str(), n2.shape.as_slice()),
         ("|u1", &[3, 16, 16][..])
     );
-    assert_eq!((n2.data[0], n2.data[256], n2.data[512]), (127, 127, 255));
+    assert_eq!((n2.body[0], n2.body[256], n2.body[512]), (127, 127, 255));
 
     let np = srv
         .get_npy(&format!(
@@ -4158,7 +4082,7 @@ async fn audit77_shown_npy_multiband_palette_and_invalid_formula() {
         ("|u1", &[4, 8, 8][..])
     );
     assert_eq!(
-        (np.data[0], np.data[64], np.data[128], np.data[192]),
+        (np.body[0], np.body[64], np.body[128], np.body[192]),
         (10, 20, 30, 255)
     );
 
@@ -4222,7 +4146,7 @@ async fn sweeps_34_to_37_kk1_ii1_jj1_hh1_self_contained() {
     let am_mj = tmp.write_json("am_mosaic.json", &json!({"mosaicjson":"0.0.3","minzoom":0,"maxzoom":12,"bounds":[-180.0,-18.0,180.0,-16.0],"quadkey_zoom":0,"tiles":{"":[am_path.to_string_lossy()]}}));
 
     // 3. Space in filename for HH1
-    let space_path = tmp.path("my scene.tif");
+    let space_path = tmp.join("my scene.tif");
     write_synthetic_u16_2band_4326_geotiff(
         &space_path,
         16,
@@ -4256,7 +4180,7 @@ async fn sweeps_34_to_37_kk1_ii1_jj1_hh1_self_contained() {
     ] {
         let npy = srv.get_npy(&path).await;
         assert_eq!(npy.descr, "<f4", "KK1 {path}");
-        let vals = npy.as_f32();
+        let vals = npy.to_f32_lossy();
         assert_eq!(vals[vals.len() / 2], f32::MAX, "KK1 mask {path}");
     }
     for path in [
@@ -4366,7 +4290,7 @@ async fn sweeps_34_to_37_kk1_ii1_jj1_hh1_self_contained() {
 #[tokio::test]
 async fn sweep40_mm1_validate_ungeoreferenced_and_rpc_tiffs() {
     let tmp = TempDir::new("sweep40_mm1");
-    let (plain_path, rpc_path) = (tmp.path("ungeoref.tif"), tmp.path("rpc_only.tif"));
+    let (plain_path, rpc_path) = (tmp.join("ungeoref.tif"), tmp.join("rpc_only.tif"));
     GeoTiffBuilder::new(16, 16)
         .pixels_u8(&[42u8; 256])
         .write(&plain_path);
@@ -4424,7 +4348,7 @@ async fn sweep40_mm1_validate_ungeoreferenced_and_rpc_tiffs() {
 async fn parity_nn1_r2_raster_layers_and_f2_sample_types() {
     let tmp = TempDir::new("parity_all4");
     let write_16x16 = |name: &str, bps: u16, sf: u16, payload: Vec<u8>, tail: bool| -> PathBuf {
-        let p = tmp.path(name);
+        let p = tmp.join(name);
         let mut b = GeoTiffBuilder::new(16, 16)
             .bps(bps)
             .sample_format(sf)
@@ -4522,7 +4446,7 @@ async fn parity_nn1_r2_raster_layers_and_f2_sample_types() {
 
     // 4. R2: unsized /cog/bbox + dst_crs matches GDAL/TiTiler WarpedVRT dimensions exactly
     // Synthesize a 2048x2048 30 m UTM 10N (EPSG:32610) raster matching the SF Bay footprint.
-    let sat_fixture = tmp.path("synth_utm10n_30m.tif");
+    let sat_fixture = tmp.join("synth_utm10n_30m.tif");
     GeoTiffBuilder::new(2048, 2048)
         .geo_projected(32610, 500_000.0, 4_211_440.0, 30.0)
         .pixels_u8(&vec![128u8; 2048 * 2048])
@@ -4549,7 +4473,7 @@ async fn parity_nn1_r2_raster_layers_and_f2_sample_types() {
 async fn sweep43_oo1_exact_wide_dtype_roundtrip() {
     let tmp = TempDir::new("sweep43_oo1");
     let write_8x8 = |name: &str, bps: u16, sf: u16, payload: Vec<u8>| -> PathBuf {
-        let p = tmp.path(name);
+        let p = tmp.join(name);
         GeoTiffBuilder::new(8, 8)
             .bps(bps)
             .sample_format(sf)
@@ -4618,15 +4542,15 @@ async fn sweep43_oo1_exact_wide_dtype_roundtrip() {
         ))
         .await;
     assert_eq!(
-        u32::from_le_bytes(n_u32.data[0..4].try_into().unwrap()),
+        u32::from_le_bytes(n_u32.body[0..4].try_into().unwrap()),
         16_777_217
     );
     assert_eq!(
-        u32::from_le_bytes(n_u32.data[4..8].try_into().unwrap()),
+        u32::from_le_bytes(n_u32.body[4..8].try_into().unwrap()),
         2_147_483_647
     );
     assert_eq!(
-        u32::from_le_bytes(n_u32.data[8..12].try_into().unwrap()),
+        u32::from_le_bytes(n_u32.body[8..12].try_into().unwrap()),
         u32::MAX
     );
 
@@ -4665,9 +4589,9 @@ async fn sweep43_oo1_exact_wide_dtype_roundtrip() {
         .await;
     assert_eq!(
         (
-            i32::from_le_bytes(n_i32.data[0..4].try_into().unwrap()),
-            i32::from_le_bytes(n_i32.data[4..8].try_into().unwrap()),
-            i32::from_le_bytes(n_i32.data[8..12].try_into().unwrap())
+            i32::from_le_bytes(n_i32.body[0..4].try_into().unwrap()),
+            i32::from_le_bytes(n_i32.body[4..8].try_into().unwrap()),
+            i32::from_le_bytes(n_i32.body[8..12].try_into().unwrap())
         ),
         (16_777_217, 16_777_219, i32::MIN)
     );
@@ -4680,8 +4604,8 @@ async fn sweep43_oo1_exact_wide_dtype_roundtrip() {
         .await;
     assert_eq!(
         (
-            i64::from_le_bytes(n_i64.data[0..8].try_into().unwrap()),
-            i64::from_le_bytes(n_i64.data[8..16].try_into().unwrap())
+            i64::from_le_bytes(n_i64.body[0..8].try_into().unwrap()),
+            i64::from_le_bytes(n_i64.body[8..16].try_into().unwrap())
         ),
         (1_000_000_000_001, (1i64 << 53) - 1)
     );
@@ -4700,8 +4624,8 @@ async fn sweep43_oo1_exact_wide_dtype_roundtrip() {
         .await;
     assert_eq!(
         (
-            f64::from_le_bytes(n_f64.data[0..8].try_into().unwrap()),
-            f64::from_le_bytes(n_f64.data[8..16].try_into().unwrap())
+            f64::from_le_bytes(n_f64.body[0..8].try_into().unwrap()),
+            f64::from_le_bytes(n_f64.body[8..16].try_into().unwrap())
         ),
         (12_345_678_901.234_568, f64::MIN)
     );
@@ -4788,7 +4712,7 @@ async fn sweep43_oo1_exact_wide_dtype_roundtrip() {
 #[tokio::test]
 async fn statistics_follow_the_resampling_of_the_preview() {
     let tmp = TempDir::new("stats_resampling");
-    let tif = tmp.path("synth_u16_512.tif");
+    let tif = tmp.join("synth_u16_512.tif");
     let mut px = Vec::with_capacity(512 * 512);
     for y in 0..512u32 {
         for x in 0..512u32 {
@@ -4807,7 +4731,10 @@ async fn statistics_follow_the_resampling_of_the_preview() {
     for resampling in ["nearest", "bilinear", "average"] {
         let q = format!("url={url}&max_size=300&resampling={resampling}");
         let stats = srv.get_json(&format!("/cog/statistics?{q}")).await;
-        let values = srv.get_npy(&format!("/cog/preview.npy?{q}")).await.as_f32();
+        let values = srv
+            .get_npy(&format!("/cog/preview.npy?{q}"))
+            .await
+            .to_f32_lossy();
         let (data, mask) = values.split_at(values.len() / 2);
         let valid: Vec<f64> = data
             .iter()
@@ -4840,7 +4767,7 @@ async fn statistics_follow_the_resampling_of_the_preview() {
 #[tokio::test]
 async fn nodata_query_replaces_the_rasters_own() {
     let tmp = TempDir::new("nodata_override");
-    let path = tmp.path("u16_nodata0.tif");
+    let path = tmp.join("u16_nodata0.tif");
     write_synthetic_u16_2band_4326_geotiff(
         &path,
         64,
@@ -4878,7 +4805,7 @@ async fn nodata_query_replaces_the_rasters_own() {
         let values = srv
             .get_npy(&format!("/cog/preview.npy?url={url}&bidx=1{q}"))
             .await
-            .as_f32();
+            .to_f32_lossy();
         let (data, mask) = values.split_at(values.len() / 2);
         assert_eq!(
             mask.iter().filter(|m| **m > 0.0).count() as f64,
@@ -4910,7 +4837,7 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
             });
         }
     }
-    let u32_path = tmp.path("uint32_nodata.tif");
+    let u32_path = tmp.join("uint32_nodata.tif");
     std::fs::write(
         &u32_path,
         cogzilla_tiff::geotiff::write_geotiff_typed_f64(
@@ -4933,7 +4860,7 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
             });
         }
     }
-    let i32_path = tmp.path("int32_nodata.tif");
+    let i32_path = tmp.join("int32_nodata.tif");
     std::fs::write(
         &i32_path,
         cogzilla_tiff::geotiff::write_geotiff_typed_f64(
@@ -4993,7 +4920,7 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
             .get_npy(&format!("/cog/preview.npy?url={url}&nodata={nd_str}"))
             .await;
         assert_eq!(npy.descr, expected_descr, "{label} npy dtype");
-        let vals = npy.as_f64();
+        let vals = npy.to_f64_lossy();
         let (data, mask) = vals.split_at(vals.len() / 2);
         assert_eq!(
             mask.iter().filter(|m| **m > 0.0).count(),
@@ -5078,9 +5005,9 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
             None,
             cogzilla_tiff::geotiff::GeoTiffWriteOptions::default(),
         );
-        let parsed = NpyArray::parse(&retyped);
+        let parsed = common::parse_npy(&retyped);
         assert_eq!(
-            &parsed.data[..4],
+            &parsed.body[..4],
             &expected_le,
             "exact nodata fill for {kind:?}"
         );
@@ -5093,7 +5020,7 @@ async fn encoded_query_keys_and_grey_mosaic_tiles() {
     let [tx0, ty0, tx1, ty1] =
         cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord::new(12, 653, 1583)).to_array();
     let bbox = [tx0 - 500.0, ty0 - 500.0, tx1 + 500.0, ty1 + 500.0];
-    let (b4_path, b3_path) = (tmp.path("synth_b4.tif"), tmp.path("synth_b3.tif"));
+    let (b4_path, b3_path) = (tmp.join("synth_b4.tif"), tmp.join("synth_b3.tif"));
     let px4: Vec<u16> = (0..128 * 128)
         .map(|i| 8000 + ((i % 128) * 100) as u16)
         .collect();
@@ -5142,43 +5069,8 @@ async fn encoded_query_keys_and_grey_mosaic_tiles() {
     assert_eq!(jpg[sof + 9], 1, "a grey JPEG");
 }
 
-#[tokio::test]
-async fn ogc_wms_getcapabilities_and_getmap_end_to_end() {
-    let tmp = TempDir::new("ogc_wms");
-    let sat_path = tmp.path("synth_rgb.tif");
-    let mut rgb = Vec::with_capacity(128 * 128 * 3);
-    for y in 0..128u32 {
-        for x in 0..128u32 {
-            rgb.extend_from_slice(&[(x * 2) as u8, (y * 2) as u8, ((x + y) % 256) as u8]);
-        }
-    }
-    GeoTiffBuilder::new(128, 128)
-        .bands(3)
-        .photometric(2)
-        .geo_4326_bbox([-122.9, 37.5, -122.4, 37.9])
-        .pixels_u8(&rgb)
-        .write(&sat_path);
-    let sat_url = sat_path.to_string_lossy().to_string();
-    let srv = TestServer::start().await;
-    let cap_xml = srv
-        .get_text(&format!(
-            "/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0"
-        ))
-        .await;
-    assert!(
-        cap_xml.contains("<WMS_Capabilities version=\"1.3.0\"")
-            && !cap_xml.contains("REQUEST=GetCapabilities")
-    );
-
-    let b_4326 = srv.get_png(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=EPSG:4326&BBOX=37.6,-122.8,37.8,-122.5&WIDTH=64&HEIGHT=64&FORMAT=image/png")).await;
-    let b_crs84 = srv.get_png(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=-122.8,37.6,-122.5,37.8&WIDTH=64&HEIGHT=64&FORMAT=image/png")).await;
-    assert_eq!(b_4326, b_crs84);
-    assert_eq!(srv.get_png(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX=-122.8,37.6,-122.5,37.8&WIDTH=64&HEIGHT=64&FORMAT=image/png")).await, b_crs84);
-    srv.get_status(&format!("/cog/wms?url={sat_url}&REQUEST=GetMap&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=-122.8,37.6,-122.5,37.8&WIDTH=64&HEIGHT=64&TRANSPARENT=maybe"), 400).await;
-}
-
-fn npy_middle_bands(npy: &NpyArray) -> Vec<f64> {
-    let vals = npy.as_f64();
+fn npy_middle_bands(npy: &common::ParsedNpy<'_>) -> Vec<f64> {
+    let vals = npy.to_f64_lossy();
     let plane = npy.shape[1] * npy.shape[2];
     (0..npy.shape[0] - 1)
         .map(|k| vals[k * plane + plane / 2])
@@ -5189,7 +5081,7 @@ fn npy_middle_bands(npy: &NpyArray) -> Vec<f64> {
 async fn stac_stacks_every_band_of_several_assets() {
     let tmp = TempDir::new("stac_stack");
     let bounds = [10.0, 40.0, 10.64, 40.64];
-    let (a, b, coarse) = (tmp.path("a.tif"), tmp.path("b.tif"), tmp.path("coarse.tif"));
+    let (a, b, coarse) = (tmp.join("a.tif"), tmp.join("b.tif"), tmp.join("coarse.tif"));
     write_synthetic_u16_2band_4326_geotiff(&a, 64, 64, bounds, 3, 5, None);
     write_synthetic_u16_2band_4326_geotiff(&b, 64, 64, bounds, 11, 13, None);
     write_synthetic_u16_2band_4326_geotiff(&coarse, 32, 32, bounds, 7, 9, None);
@@ -5517,7 +5409,7 @@ async fn stac_stacks_every_band_of_several_assets() {
 #[tokio::test]
 async fn an_algorithm_works_over_band_math_results() {
     let tmp = TempDir::new("alg_over_math");
-    let cog = tmp.path("ab.tif");
+    let cog = tmp.join("ab.tif");
     write_synthetic_u16_2band_4326_geotiff(&cog, 64, 64, [10.0, 40.0, 10.64, 40.64], 3, 5, None);
     let srv = TestServer::start().await;
     let url = cog.to_string_lossy();
@@ -5550,7 +5442,7 @@ async fn an_algorithm_works_over_band_math_results() {
 #[tokio::test]
 async fn unsupported_tiff_compression_returns_501_across_cog_stac_and_mosaicjson() {
     let tmp = TempDir::new("unsupported_comp_556");
-    let cog = tmp.path("jp2_unsupported.tif");
+    let cog = tmp.join("jp2_unsupported.tif");
     GeoTiffBuilder::new(64, 64)
         .bands(2)
         .compression(34712)
@@ -5584,7 +5476,7 @@ async fn unsupported_tiff_compression_returns_501_across_cog_stac_and_mosaicjson
 #[tokio::test]
 async fn multi_url_cog_point_stacks_bands_and_evaluates_expression() {
     let tmp = TempDir::new("multiurl_pt");
-    let (cog1, cog2, cog_far) = (tmp.path("b1.tif"), tmp.path("b2.tif"), tmp.path("far.tif"));
+    let (cog1, cog2, cog_far) = (tmp.join("b1.tif"), tmp.join("b2.tif"), tmp.join("far.tif"));
     write_synthetic_u16_2band_4326_geotiff(&cog1, 32, 32, [10.0, 40.0, 11.0, 41.0], 100, 999, None);
     write_synthetic_u16_2band_4326_geotiff(&cog2, 32, 32, [10.0, 40.0, 11.0, 41.0], 300, 888, None);
     write_synthetic_u16_2band_4326_geotiff(
@@ -5658,7 +5550,7 @@ async fn rgba_and_gray_alpha_preserve_continuous_alpha_across_png_and_npy() {
             })
         })
         .collect();
-    let rgba_path = tmp.path("translucent_rgba.tif");
+    let rgba_path = tmp.join("translucent_rgba.tif");
     GeoTiffBuilder::new(16, 16)
         .bands(4)
         .photometric(2)
@@ -5668,7 +5560,7 @@ async fn rgba_and_gray_alpha_preserve_continuous_alpha_across_png_and_npy() {
         .write(&rgba_path);
 
     let ga_px: Vec<u8> = [180u8, 64].repeat(16 * 16);
-    let ga_path = tmp.path("translucent_ga.tif");
+    let ga_path = tmp.join("translucent_ga.tif");
     GeoTiffBuilder::new(16, 16)
         .bands(2)
         .extra_samples(2)
@@ -5693,8 +5585,8 @@ async fn rgba_and_gray_alpha_preserve_continuous_alpha_across_png_and_npy() {
             rgba_path.display()
         ))
         .await;
-    assert_eq!((npy.descr.as_str(), npy.data.len()), ("|u1", 4 * 256 * 256));
-    let mask_plane = &npy.data[3 * 256 * 256..];
+    assert_eq!((npy.descr.as_str(), npy.body.len()), ("|u1", 4 * 256 * 256));
+    let mask_plane = &npy.body[3 * 256 * 256..];
     assert!(mask_plane.contains(&128) && mask_plane.contains(&0) && mask_plane.contains(&255));
 
     let (_, _, prev_alphas) = decode_png_alpha(
@@ -5741,7 +5633,7 @@ async fn rgb_scalar_nodata_masks_only_when_all_bands_match_gdal_dataset_mask() {
         })
         .collect();
     let write_rgb = |name: &str, nd: Option<&str>| -> PathBuf {
-        let p = tmp.path(name);
+        let p = tmp.join(name);
         let mut b = GeoTiffBuilder::new(16, 16)
             .bands(3)
             .photometric(2)
@@ -5805,7 +5697,7 @@ async fn multiband_npy_preserves_file_nodata_on_partially_valid_pixels() {
             (0..16).flat_map(move |_| [-9999.0f32, -9999.0, if y < 8 { 154.2 } else { -9999.0 }])
         })
         .collect();
-    let path = tmp.path("asym_f32_nd9999.tif");
+    let path = tmp.join("asym_f32_nd9999.tif");
     GeoTiffBuilder::new(16, 16)
         .bands(3)
         .geo_4326_xy(5.0, 42.0, 7.0 / 16.0, 6.0 / 16.0)
@@ -5824,7 +5716,7 @@ async fn multiband_npy_preserves_file_nodata_on_partially_valid_pixels() {
         (npy.descr.as_str(), npy.shape.as_slice()),
         ("<f4", &[4, 16, 16][..])
     );
-    let vals = npy.as_f32();
+    let vals = npy.to_f32_lossy();
     let npix = 16 * 16;
     assert_eq!(
         (
@@ -5843,7 +5735,7 @@ async fn multi_cog_and_mosaic_preserve_exact_float64_precision() {
     let tmp = TempDir::new("f64_multi");
     let (v_a, v_b) = (1_000_000_000.125f64, 1_000_000_000.375f64);
     let write_f64 = |name: &str, l: f64, r: f64| -> PathBuf {
-        let p = tmp.path(name);
+        let p = tmp.join(name);
         let px: Vec<f64> = (0..16)
             .flat_map(|_| (0..16).map(move |x| if x < 8 { l } else { r }))
             .collect();
@@ -5895,7 +5787,7 @@ async fn multi_cog_and_mosaic_preserve_exact_float64_precision() {
     ] {
         let npy = srv.get_npy(&path).await;
         assert_eq!(npy.descr, "<f8");
-        let vals = npy.as_f64();
+        let vals = npy.to_f64_lossy();
         assert_eq!(vals.len(), 3 * pix);
         assert!(
             vals[..pix].contains(&v_a) && vals[pix..2 * pix].contains(&v_b),
@@ -5909,7 +5801,7 @@ async fn multi_cog_and_mosaic_preserve_exact_float64_precision() {
         ))
         .await;
     assert_eq!(mos.descr, "<f8");
-    let mos_vals = mos.as_f64();
+    let mos_vals = mos.to_f64_lossy();
     assert!(
         mos_vals.len() == 2 * npix
             && mos_vals[..npix].contains(&v_a)
@@ -5931,7 +5823,7 @@ async fn return_mask_false_preserves_raw_rgb_behind_alpha_zero() {
             })
         })
         .collect();
-    let path = tmp.path("rgba_collar.tif");
+    let path = tmp.join("rgba_collar.tif");
     GeoTiffBuilder::new(16, 16)
         .bands(4)
         .photometric(2)
@@ -5983,7 +5875,7 @@ async fn issue_728_mosaic_percentiles_and_iqr_end_to_end() {
         .iter()
         .enumerate()
         .map(|(i, &v)| {
-            let p = tmp.path(&format!("s{i}.tif"));
+            let p = tmp.join(format!("s{i}.tif"));
             write_synthetic_u16_2band_4326_geotiff(
                 &p,
                 32,
@@ -6020,7 +5912,7 @@ async fn issue_728_mosaic_percentiles_and_iqr_end_to_end() {
         ("median", 1525.0),
         ("p90", 9620.0),
     ] {
-        let v = srv.get_npy(&format!("/mosaicjson/bbox/{bbox_str}/32x32.npy?url={mp}&pixel_selection={ps}&return_mask=false")).await.as_f64()[0];
+        let v = srv.get_npy(&format!("/mosaicjson/bbox/{bbox_str}/32x32.npy?url={mp}&pixel_selection={ps}&return_mask=false")).await.to_f64_lossy()[0];
         assert_eq!(v, expected, "10-scene {ps}");
     }
     let iqr = srv
@@ -6029,7 +5921,7 @@ async fn issue_728_mosaic_percentiles_and_iqr_end_to_end() {
         ))
         .await;
     assert_eq!(iqr.descr, "<f4");
-    assert!((iqr.as_f64()[0] - 7937.5).abs() < 1e-3);
+    assert!((iqr.to_f64_lossy()[0] - 7937.5).abs() < 1e-3);
 
     let tb = srv.get_bytes(&format!("/mosaicjson/tiles/WebMercatorQuad/10/163/395.f32?url={mp}&pixel_selection=percentile_25")).await;
     assert_eq!(f32::from_le_bytes(tb[..4].try_into().unwrap()), 1412.0);
@@ -6075,7 +5967,7 @@ async fn qa_bitmask_bitwise_shifts_and_in_end_to_end() {
         (bounds[2] - bounds[0]) / w as f64,
         (bounds[3] - bounds[1]) / h as f64,
     );
-    let path = tmp.path("qa_mix.tif");
+    let path = tmp.join("qa_mix.tif");
     GeoTiffBuilder::new(w, h)
         .bands(2)
         .geo_4326_xy(bounds[0], bounds[3], sx, sy)
@@ -6160,7 +6052,7 @@ async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
         .iter()
         .enumerate()
         .map(|(i, &rgb)| {
-            let p = tmp.path(&format!("rgb_{i}.tif"));
+            let p = tmp.join(format!("rgb_{i}.tif"));
             GeoTiffBuilder::new(32, 32)
                 .bands(3)
                 .geo_4326_xy(
@@ -6181,7 +6073,7 @@ async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
         .iter()
         .enumerate()
         .map(|(i, &(r, nir))| {
-            let p = tmp.path(&format!("rn_{i}.tif"));
+            let p = tmp.join(format!("rn_{i}.tif"));
             write_synthetic_u16_2band_4326_geotiff(&p, 32, 32, bounds, r, nir, None);
             p.to_string_lossy().into_owned()
         })
@@ -6192,9 +6084,9 @@ async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
     let (rgb_mp, ndvi_mp) = (rgb_mj.to_string_lossy(), ndvi_mj.to_string_lossy());
     let bbox_str = format!("{},{},{},{}", bounds[0], bounds[1], bounds[2], bounds[3]);
 
-    let v_med = srv.get_npy(&format!("/mosaicjson/bbox/{bbox_str}/32x32.npy?url={rgb_mp}&pixel_selection=median&return_mask=false")).await.as_f64();
+    let v_med = srv.get_npy(&format!("/mosaicjson/bbox/{bbox_str}/32x32.npy?url={rgb_mp}&pixel_selection=median&return_mask=false")).await.to_f64_lossy();
     let med_tuple = [v_med[0] as u16, v_med[1024] as u16, v_med[2048] as u16];
-    let v_medoid = srv.get_npy(&format!("/mosaicjson/bbox/{bbox_str}/32x32.npy?url={rgb_mp}&pixel_selection=medoid&return_mask=false")).await.as_f64();
+    let v_medoid = srv.get_npy(&format!("/mosaicjson/bbox/{bbox_str}/32x32.npy?url={rgb_mp}&pixel_selection=medoid&return_mask=false")).await.to_f64_lossy();
     let medoid_tuple = [
         v_medoid[0] as u16,
         v_medoid[1024] as u16,
@@ -6227,7 +6119,7 @@ async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
                 "/mosaicjson/bbox/{bbox_str}/32x32.npy?url={ndvi_mp}&{q}&return_mask=false"
             ))
             .await
-            .as_f64();
+            .to_f64_lossy();
         assert_eq!([v[0] as u16, v[1024] as u16], [100, 500], "{q}");
     }
     for bad in [
@@ -6244,7 +6136,7 @@ async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
 #[tokio::test]
 async fn sar_speckle_lee_and_gamma_map_opera_rtc_and_stac_sar_rgb() {
     let tmp = TempDir::new("sar_speckle");
-    let (vv_path, vh_path) = (tmp.path("synth_vv.tif"), tmp.path("synth_vh.tif"));
+    let (vv_path, vh_path) = (tmp.join("synth_vv.tif"), tmp.join("synth_vh.tif"));
     let mut vv_px = Vec::with_capacity(128 * 128);
     let mut vh_px = Vec::with_capacity(128 * 128);
     for y in 0..128u32 {
@@ -6338,7 +6230,7 @@ async fn lupton_rgb_highlight_preservation_and_spectral_presets() {
     let write_u16_tif = |name: &str, w: u32, h: u32, nb: u16, photometric: u16, data: &[u16]| {
         let sx = (bounds[2] - bounds[0]) / f64::from(w);
         let sy = (bounds[3] - bounds[1]) / f64::from(h);
-        let p = tmp.path(name);
+        let p = tmp.join(name);
         GeoTiffBuilder::new(w, h)
             .bands(nb)
             .bps(16)
@@ -6428,7 +6320,7 @@ async fn lupton_rgb_highlight_preservation_and_spectral_presets() {
         lup.header
     );
 
-    let (lin_u8, lup_u8) = (lin.as_u8(), lup.as_u8());
+    let (lin_u8, lup_u8) = (lin.body.as_ref(), lup.body.as_ref());
     let (bright_idx, dark_idx) = (32 * (w as usize) + 80, 32 * (w as usize) + 10);
     let lin_bright = [
         lin_u8[bright_idx],
@@ -6564,8 +6456,8 @@ async fn lupton_rgb_highlight_preservation_and_spectral_presets() {
             "unexpected descr {}",
             e_npy.descr
         );
-        let pv = p_npy.as_f32();
-        let ev = e_npy.as_f32();
+        let pv = p_npy.to_f32_lossy();
+        let ev = e_npy.to_f32_lossy();
         let max_diff = pv[..npix]
             .iter()
             .zip(&ev[..npix])
@@ -6722,7 +6614,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
     };
 
     let write_u16_utm = |name: &str, w: usize, h: usize, px: f64, data: &[u16]| {
-        let p = tmp.path(name);
+        let p = tmp.join(name);
         GeoTiffBuilder::new(w as u32, h as u32)
             .bps(16)
             .sample_format(1)
@@ -6862,7 +6754,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
         ))
         .await;
     assert_eq!(ms.shape, vec![4, 128, 128]);
-    let psnr_coarse = psnr_vs_truth(&ms.as_f64());
+    let psnr_coarse = psnr_vs_truth(&ms.to_f64_lossy());
 
     let brovey = srv
         .get_npy(&format!(
@@ -6875,7 +6767,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
         brovey.header
     );
     assert_eq!(brovey.shape, vec![4, 128, 128]);
-    let vals_brovey = brovey.as_f64();
+    let vals_brovey = brovey.to_f64_lossy();
     let psnr_brovey = psnr_vs_truth(&vals_brovey);
 
     let vals_ihs = srv
@@ -6883,7 +6775,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
             "/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22ihs%22%7D"
         ))
         .await
-        .as_f64();
+        .to_f64_lossy();
     let psnr_ihs = psnr_vs_truth(&vals_ihs);
 
     let vals_weighted = srv
@@ -6891,7 +6783,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
             "/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22weighted%22,%22weights%22:[0.34,0.33,0.33]%7D"
         ))
         .await
-        .as_f64();
+        .to_f64_lossy();
     let psnr_weighted = psnr_vs_truth(&vals_weighted);
 
     let vals_vey = srv
@@ -6899,7 +6791,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
             "/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22vey%22,%22weights%22:[0.34,0.33,0.33]%7D"
         ))
         .await
-        .as_f64();
+        .to_f64_lossy();
     assert_eq!(
         vals_weighted, vals_vey,
         "vey alias must match weighted bit-for-bit"
@@ -6910,7 +6802,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
             "/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&resampling=bilinear"
         ))
         .await
-        .as_f64();
+        .to_f64_lossy();
     assert_eq!(vals_brovey, vals_explicit_bilinear);
 
     let gain_db = psnr_brovey - psnr_coarse;
@@ -6935,7 +6827,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
         ))
         .await;
     assert_eq!(npy_5b.shape, vec![4, 128, 128]);
-    assert!(npy_5b.as_f64().iter().any(|&v| v > 5_000.0));
+    assert!(npy_5b.to_f64_lossy().iter().any(|&v| v > 5_000.0));
 
     // 5. Statistics, GeoTIFF, WebMercatorQuad tile, and 600x600 strip-chunked bbox render (> 512x512).
     let stats_json = srv
@@ -6995,7 +6887,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
         .await;
     assert_eq!(npy_600.shape, vec![4, 600, 600]);
     assert!(
-        npy_600.as_f64()[3 * 600 * 600..]
+        npy_600.to_f64_lossy()[3 * 600 * 600..]
             .iter()
             .all(|&m| m == 65_535.0)
     );
@@ -7008,7 +6900,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
         .await;
     assert_eq!(npy_hpm.shape, vec![4, 128, 128]);
     assert!(
-        npy_hpm.as_f64()[3 * 128 * 128..]
+        npy_hpm.to_f64_lossy()[3 * 128 * 128..]
             .iter()
             .all(|&m| m == 65_535.0)
     );
@@ -7019,7 +6911,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
         ))
         .await;
     assert_eq!(npy_hpm_600.shape, vec![4, 600, 600]);
-    let vals_hpm_600 = npy_hpm_600.as_f64();
+    let vals_hpm_600 = npy_hpm_600.to_f64_lossy();
 
     let dly = 1800.0 / 600.0;
     let seam_bbox = format!(
@@ -7035,7 +6927,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
         ))
         .await;
     assert_eq!(npy_seam.shape, vec![4, 64, 600]);
-    let vals_seam = npy_seam.as_f64();
+    let vals_seam = npy_seam.to_f64_lossy();
     for c in 0..3 {
         let p600 = &vals_hpm_600[c * 600 * 600 + 224 * 600..c * 600 * 600 + 288 * 600];
         let pseam = &vals_seam[c * 600 * 64..(c + 1) * 600 * 64];
@@ -7096,7 +6988,7 @@ async fn cog_tiles_bbox_point_support_omerc_and_krovak_5514() {
     let make_proj = |epsg: u16, name: &str, lon: f64, lat: f64| {
         let crs = cogzilla_proj::CrsModel::from_epsg(u32::from(epsg)).unwrap();
         let (cx, cy) = crs.from_lonlat_deg(lon, lat);
-        let p = tmp.path(name);
+        let p = tmp.join(name);
         write_synthetic_f32_projected_geotiff(
             &p,
             &ProjectedGrid {
@@ -7159,7 +7051,7 @@ async fn cog_tiles_bbox_point_support_omerc_and_krovak_5514() {
                 "/cog/bbox/{bbox_str}/32x32.npy?url={u}&return_mask=false"
             ))
             .await
-            .as_f32();
+            .to_f32_lossy();
         assert_eq!(bbox_vals.len(), 32 * 32);
         assert!(bbox_vals.iter().all(|v| v.is_finite() && *v > 0.0));
 
@@ -7174,7 +7066,7 @@ async fn cog_tiles_bbox_point_support_omerc_and_krovak_5514() {
                 "/cog/tiles/WebMercatorQuad/{z}/{tx}/{ty}.npy?url={u}&return_mask=false"
             ))
             .await
-            .as_f32();
+            .to_f32_lossy();
         assert_eq!(tile_vals.len(), 256 * 256);
         assert!(tile_vals.iter().any(|v| v.is_finite() && *v > 0.0));
     }
@@ -7185,7 +7077,7 @@ async fn complex_sar_cog_cint16_cfloat32_phase_coherence_refined_lee_and_void_50
     let tmp = TempDir::new("complex_sar");
     let (w, h) = (64u32, 64u32);
     let write_tiled = |name: &str, bands: u16, bps: u16, sf: u16, bytes: &[u8]| {
-        let p = tmp.path(name);
+        let p = tmp.join(name);
         GeoTiffBuilder::new(w, h)
             .bands(bands)
             .bps(bps)
@@ -7235,7 +7127,7 @@ async fn complex_sar_cog_cint16_cfloat32_phase_coherence_refined_lee_and_void_50
                 cint16_path.display()
             ))
             .await
-            .as_f64();
+            .to_f64_lossy();
         let center = vals[32 * 64 + 32];
         assert!(
             (center - expected).abs() < 1e-3,
@@ -7249,7 +7141,7 @@ async fn complex_sar_cog_cint16_cfloat32_phase_coherence_refined_lee_and_void_50
             cint16_path.display()
         ))
         .await
-        .as_f64();
+        .to_f64_lossy();
     assert!((rvals[32 * 64 + 32] - 25.0).abs() < 1e-2);
 
     let ph = srv
@@ -7259,7 +7151,7 @@ async fn complex_sar_cog_cint16_cfloat32_phase_coherence_refined_lee_and_void_50
         ))
         .await;
     assert_eq!(ph.shape, vec![2, 2, 3]);
-    let mid_phase = ph.as_f64()[1];
+    let mid_phase = ph.to_f64_lossy()[1];
     assert!(
         mid_phase.abs() > 3.1,
         "phase branch-cut bilinear midpoint must stay near ±π, got {mid_phase}"
@@ -7279,7 +7171,7 @@ async fn complex_sar_cog_cint16_cfloat32_phase_coherence_refined_lee_and_void_50
             cf32_path.display()
         ))
         .await
-        .as_f64();
+        .to_f64_lossy();
     assert!(
         cvals[32 * 64 + 16] > 0.99,
         "correlated 2-band CFloat32 coherence expected ~1.0, got {}",
@@ -7313,8 +7205,8 @@ async fn geographic_dem_slope_bbox_and_tms_1823() {
             north_px[i] = (0.5 * (lat - 60.0) * 111_320.0) as f32;
         }
     }
-    let east_path = tmp.path("east_60n.tif");
-    let north_path = tmp.path("north_60n.tif");
+    let east_path = tmp.join("east_60n.tif");
+    let north_path = tmp.join("north_60n.tif");
     GeoTiffBuilder::new(w, h)
         .geo_4326_bbox(src_bbox)
         .pixels_f32(&east_px)
@@ -7352,7 +7244,7 @@ async fn geographic_dem_slope_bbox_and_tms_1823() {
                 256usize,
             ),
         ] {
-            let vals = srv.get_npy(&url).await.as_f32();
+            let vals = srv.get_npy(&url).await.to_f32_lossy();
             assert_eq!(vals.len(), dim * dim, "{label}/{route_name} length");
             let mid = vals[(dim / 2) * dim + (dim / 2)];
             assert!(
@@ -7369,7 +7261,7 @@ async fn geographic_dem_slope_bbox_and_tms_1823() {
             east_path.display()
         ))
         .await
-        .as_f32();
+        .to_f32_lossy();
     let mid_hs = hs_vals[32 * 64 + 32];
     assert!(
         mid_hs > 20.0 && mid_hs < 240.0,

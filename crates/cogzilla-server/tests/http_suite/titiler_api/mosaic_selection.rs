@@ -12,7 +12,7 @@ const BBOX: &str =
     "/mosaicjson/bbox/-122.6953125,37.71859032558816,-122.34375,37.996162679728116/64x64";
 
 fn scene(tmp: &TempDir, name: &str, bands: &[u64], bits: u16, nodata: u64) -> PathBuf {
-    let path = tmp.path(name);
+    let path = tmp.join(name);
     let pixel: Vec<u8> = bands
         .iter()
         .flat_map(|v| v.to_le_bytes().into_iter().take(usize::from(bits / 8)))
@@ -81,7 +81,7 @@ async fn mosaic_selection_preserves_exact_scores_across_output_formats() {
                     for style in ["", "&rescale=0,255"] {
                         let array = srv.get_npy(&format!("{route}.npy?{query}{style}")).await;
                         assert_eq!(array.shape[0], 1);
-                        let values = array.as_f64();
+                        let values = array.to_f64_lossy();
                         assert_eq!(
                             values[values.len() / 2],
                             f64::from(expected),
@@ -119,7 +119,7 @@ async fn mosaic_selection_uses_the_score_scenes_nodata() {
                     path.display()
                 ))
                 .await;
-            let values = array.as_f64();
+            let values = array.to_f64_lossy();
             assert_eq!(
                 values[values.len() / 2],
                 200.0,
@@ -159,7 +159,7 @@ async fn mosaic_selection_handles_mixed_band_counts_explicitly() {
                 .get_npy(&format!("{route}.npy?{query}&pixel_selection=count"))
                 .await;
             assert_eq!(count.shape[0], 1);
-            let values = count.as_f64();
+            let values = count.to_f64_lossy();
             assert_eq!(values[values.len() / 2], 2.0);
 
             let selection = srv
@@ -167,7 +167,7 @@ async fn mosaic_selection_handles_mixed_band_counts_explicitly() {
                     "{route}.npy?{query}&pixel_selection=lastbandhigh&bidx=1&bidx=2"
                 ))
                 .await;
-            let values = selection.as_f64();
+            let values = selection.to_f64_lossy();
             assert_eq!(selection.shape[0], 1);
             assert_eq!(values[values.len() / 2], 100.0);
         }
@@ -238,7 +238,7 @@ async fn mosaic_selection_uses_geographic_scene_metadata_for_explicit_bands() {
             "{GEOGRAPHIC_TILE}.npy?url={m}&pixel_selection=count&return_mask=false&bidx=4"
         ))
         .await;
-    let values = count.as_f64();
+    let values = count.to_f64_lossy();
     assert_eq!(values[values.len() / 2], 1.0);
     srv.get_status(
         &format!("{GEOGRAPHIC_TILE}.npy?url={m}&pixel_selection=count&bidx=5"),
@@ -308,7 +308,7 @@ async fn geographic_mosaic_selection_finds_supplied_metadata_after_failed_scenes
     let tmp = TempDir::new("mosaic_geographic_readable_scene");
     let srv = TestServer::start().await;
     let mut scenes = (0..16)
-        .map(|index| tmp.path(&format!("missing_{index}.tif")))
+        .map(|index| tmp.join(format!("missing_{index}.tif")))
         .collect::<Vec<_>>();
     scenes.push(scene(&tmp, "readable.tif", &[40, 100, 160, 2], 16, 0));
     let path = mosaic(&tmp, "mosaic.json", &scenes);
@@ -318,6 +318,6 @@ async fn geographic_mosaic_selection_finds_supplied_metadata_after_failed_scenes
             path.display()
         ))
         .await;
-    let values = count.as_f64();
+    let values = count.to_f64_lossy();
     assert_eq!(values[values.len() / 2], 1.0);
 }

@@ -35,7 +35,8 @@ use cogzilla_tiff::geotiff::{
 };
 use cogzilla_tiff::{MaskIfdMeta, PlanarConfig, parse_cog};
 use common::{
-    GeoTiffBuilder, TempDir, decode_png_rgba, get, post_json, test_engine, write_stac_item_json,
+    GeoTiffBuilder, TempDir, decode_png_rgba, get, post_json, quadkey, run_with_stack, test_engine,
+    write_stac_item_json,
 };
 use hyper::StatusCode;
 use serde_json::json;
@@ -198,29 +199,8 @@ fn decode_typed_npy(
         "{ctx}: response is not a valid NPY payload (len={})",
         bytes.len()
     );
-    let hdr_len = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-    let hdr_str = std::str::from_utf8(&bytes[10..10 + hdr_len]).expect("utf8 npy header");
-
-    let descr_key = "'descr': '";
-    let d_start = hdr_str.find(descr_key).expect("descr in npy header") + descr_key.len();
-    let d_end = d_start
-        + hdr_str[d_start..]
-            .find('\'')
-            .expect("closing quote for descr");
-    let descr = hdr_str[d_start..d_end].to_string();
-
-    let shape_key = "'shape': (";
-    let s_start = hdr_str.find(shape_key).expect("shape in npy header") + shape_key.len();
-    let s_end = s_start
-        + hdr_str[s_start..]
-            .find(')')
-            .expect("closing paren for shape");
-    let shape: Vec<usize> = hdr_str[s_start..s_end]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<usize>().expect("shape dim"))
-        .collect();
+    let npy = common::parse_npy(bytes);
+    let (descr, shape) = (npy.descr, npy.shape);
 
     let expected_planes = expected_bands + usize::from(has_mask_plane);
     assert_eq!(
@@ -229,7 +209,7 @@ fn decode_typed_npy(
         "{ctx}: unexpected NPY CHW shape (descr={descr})"
     );
 
-    let body = &bytes[10 + hdr_len..];
+    let body = &npy.body[..];
     let esize = elem_size_for_descr(&descr);
     let plane_bytes = w * h * esize;
     assert_eq!(
@@ -610,21 +590,6 @@ fn png_ihdr(bytes: &[u8]) -> (u32, u32, u8, u8) {
     )
 }
 
-fn quadkey(t: TileCoord) -> String {
-    let mut s = String::with_capacity(t.z as usize);
-    for i in (0..t.z).rev() {
-        let mut digit = 0u8;
-        if (t.x >> i) & 1 != 0 {
-            digit += 1;
-        }
-        if (t.y >> i) & 1 != 0 {
-            digit += 2;
-        }
-        s.push((b'0' + digit) as char);
-    }
-    s
-}
-
 fn encode_url_param(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -636,25 +601,6 @@ fn encode_url_param(s: &str) -> String {
         }
     }
     out
-}
-
-fn run_with_stack<F, Fut>(f: F)
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()>,
-{
-    std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio rt")
-                .block_on(f());
-        })
-        .expect("spawn test thread")
-        .join()
-        .unwrap();
 }
 
 async fn get_ok(engine: &Arc<cogzilla_server::engine::TileEngine>, uri: &str) -> bytes::Bytes {

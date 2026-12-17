@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 
 fn parse_npy(bytes: &[u8]) -> (String, Vec<usize>, &[u8]) {
     let npy = parse_npy_common(bytes);
-    (npy.descr, npy.shape, npy.body)
+    let std::borrow::Cow::Borrowed(body) = npy.body else {
+        unreachable!("parse_npy borrows its input")
+    };
+    (npy.descr, npy.shape, body)
 }
 
 /// Write a Zarr v2 store with:

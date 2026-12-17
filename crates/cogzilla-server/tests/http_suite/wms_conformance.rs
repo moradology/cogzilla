@@ -239,6 +239,11 @@ async fn capabilities_1_3_0_root_binds_its_namespace_to_the_schema() {
         )
         .await,
     );
+    assert!(
+        document.contains("<WMS_Capabilities version=\"1.3.0\"")
+            && !document.contains("REQUEST=GetCapabilities"),
+        "{document}"
+    );
     let root = |name: &str| attribute(&document, "WMS_Capabilities", name);
     assert_eq!(root("version").as_deref(), Some("1.3.0"));
     assert_eq!(root("xmlns").as_deref(), Some("http://www.opengis.net/wms"));
@@ -252,6 +257,33 @@ async fn capabilities_1_3_0_root_binds_its_namespace_to_the_schema() {
             "http://www.opengis.net/wms http://schemas.opengis.net/wms/1.3.0/capabilities_1_3_0.xsd"
         )
     );
+}
+
+// The same box is the same map however it is spelled: EPSG:4326 in 1.3.0 reads its BBOX
+// latitude first, CRS:84 (1.3.0) and EPSG:4326 as SRS (1.1.1) read it longitude first.
+#[tokio::test]
+async fn the_same_box_in_every_axis_order_and_spelling_is_the_same_map() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    let map = |query: String| {
+        let (engine, url) = (engine.clone(), url.clone());
+        async move {
+            wms(
+                &engine,
+                &url,
+                &format!("SERVICE=WMS&REQUEST=GetMap&LAYERS=cog&STYLES=&WIDTH=64&HEIGHT=64&FORMAT=image/png&{query}"),
+            )
+            .await
+        }
+    };
+    let lat_lon = map(format!("VERSION=1.3.0&CRS=EPSG:4326&BBOX={LAT_LON}")).await;
+    let crs84 = map(format!("VERSION=1.3.0&CRS=CRS:84&BBOX={LON_LAT}")).await;
+    let v111 = map(format!("VERSION=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}")).await;
+    for response in [&lat_lon, &crs84, &v111] {
+        assert!(is_png(response), "{}", text(response));
+    }
+    assert_eq!(lat_lon.body, crs84.body);
+    assert_eq!(v111.body, crs84.body);
 }
 
 // WMS 1.1.1 §7.1.4: the response "shall be valid according to the XML Document Type

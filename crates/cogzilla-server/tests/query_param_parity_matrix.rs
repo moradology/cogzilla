@@ -21,30 +21,11 @@ use cogzilla_kernel::png_fast::encode_filtered_png;
 use cogzilla_pmtiles::{PmTilesBuilder, TileType};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use common::{
-    GeoTiffBuilder, Grid4326, TempDir, decode_png_rgba, get, post_json, test_engine,
-    write_stac_item_json, write_zarr_v3_f32_4326,
+    GeoTiffBuilder, Grid4326, TempDir, decode_png_rgba, get, post_json, quadkey, run_with_stack,
+    test_engine, write_stac_item_json, write_zarr_v3_f32_4326,
 };
 use hyper::StatusCode;
 use serde_json::json;
-
-fn run_with_stack<F, Fut>(f: F)
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()>,
-{
-    std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio rt")
-                .block_on(f());
-        })
-        .expect("spawn test thread")
-        .join()
-        .unwrap();
-}
 
 fn enc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -57,21 +38,6 @@ fn enc(s: &str) -> String {
         }
     }
     out
-}
-
-fn quadkey(t: TileCoord) -> String {
-    let mut s = String::with_capacity(t.z as usize);
-    for i in (0..t.z).rev() {
-        let mut d = 0u8;
-        if (t.x >> i) & 1 != 0 {
-            d += 1;
-        }
-        if (t.y >> i) & 1 != 0 {
-            d += 2;
-        }
-        s.push((b'0' + d) as char);
-    }
-    s
 }
 
 fn png_dims(bytes: &[u8]) -> (u32, u32) {
