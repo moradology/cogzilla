@@ -497,3 +497,154 @@ async fn generic_get_raw_block_seeds_raw_cache_on_compressible_miss_3358() {
         "generic get_raw_block must pass decoded block weight so compressible misses seed RawBlockCache"
     );
 }
+
+#[test]
+fn byte_store_block_adapter_delegates_handles_custom_uri() {
+    #[derive(Clone)]
+    struct CustomUriStore(MemoryByteStore);
+
+    impl ByteStore for CustomUriStore {
+        fn store_id(&self) -> u64 {
+            self.0.store_id()
+        }
+
+        fn handles_custom_uri(&self, uri: &str) -> bool {
+            uri.starts_with("custom-scheme://")
+        }
+
+        fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            length: u64,
+        ) -> impl std::future::Future<Output = Result<cogzilla_io::RangeResponse, IoError>>
+        + cogzilla_io::MaybeSend {
+            self.0.get_range(uri, offset, length)
+        }
+
+        fn get_suffix(
+            &self,
+            uri: &str,
+            length: u64,
+        ) -> impl std::future::Future<
+            Output = Result<Option<cogzilla_io::RangeResponse>, IoError>,
+        > + cogzilla_io::MaybeSend {
+            self.0.get_suffix(uri, length)
+        }
+
+        fn get_size(
+            &self,
+            uri: &str,
+        ) -> impl std::future::Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
+        {
+            self.0.get_size(uri)
+        }
+
+        fn get_bytes_capped(
+            &self,
+            uri: &str,
+            max_bytes: usize,
+        ) -> impl std::future::Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend
+        {
+            self.0.get_bytes_capped(uri, max_bytes)
+        }
+    }
+
+    let adapter = ByteStoreBlockAdapter(CustomUriStore(MemoryByteStore::new()));
+    assert!(adapter.handles_custom_uri("custom-scheme://bucket/key.tif"));
+    assert!(!adapter.handles_custom_uri("https://example.com/key.tif"));
+}
+
+#[tokio::test]
+async fn byte_store_block_adapter_and_arc_delegate_typed_byte_ranges() {
+    #[derive(Clone)]
+    struct SentinelRangeStore(MemoryByteStore);
+
+    impl ByteStore for SentinelRangeStore {
+        fn store_id(&self) -> u64 {
+            self.0.store_id()
+        }
+
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _length: u64,
+        ) -> Result<cogzilla_io::RangeResponse, IoError> {
+            panic!("get_range must not be called when get_byte_range is overridden")
+        }
+
+        async fn get_byte_range(
+            &self,
+            _uri: &str,
+            _range: cogzilla_io::ByteRange,
+        ) -> Result<cogzilla_io::RangeResponse, IoError> {
+            Ok(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"sentinel-range"),
+                total_size: Some(14),
+                etag: None,
+                last_modified: None,
+            })
+        }
+
+        async fn get_byte_range_validated(
+            &self,
+            _uri: &str,
+            _range: cogzilla_io::ByteRange,
+            _validator: Option<&cogzilla_io::RemoteValidator>,
+        ) -> Result<cogzilla_io::RangeResponse, IoError> {
+            Ok(cogzilla_io::RangeResponse {
+                bytes: Bytes::from_static(b"sentinel-validated"),
+                total_size: Some(18),
+                etag: None,
+                last_modified: None,
+            })
+        }
+
+        fn get_suffix(
+            &self,
+            uri: &str,
+            length: u64,
+        ) -> impl std::future::Future<
+            Output = Result<Option<cogzilla_io::RangeResponse>, IoError>,
+        > + cogzilla_io::MaybeSend {
+            self.0.get_suffix(uri, length)
+        }
+
+        fn get_size(
+            &self,
+            uri: &str,
+        ) -> impl std::future::Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
+        {
+            self.0.get_size(uri)
+        }
+
+        fn get_bytes_capped(
+            &self,
+            uri: &str,
+            max_bytes: usize,
+        ) -> impl std::future::Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend
+        {
+            self.0.get_bytes_capped(uri, max_bytes)
+        }
+    }
+
+    let range = cogzilla_io::ByteRange::from_start_end(0, 4).unwrap();
+    let adapter = ByteStoreBlockAdapter(SentinelRangeStore(MemoryByteStore::new()));
+    let r1 = adapter.get_byte_range("mem://a", range).await.unwrap();
+    assert_eq!(&r1.bytes[..], b"sentinel-range");
+    let r2 = adapter
+        .get_byte_range_validated("mem://a", range, None)
+        .await
+        .unwrap();
+    assert_eq!(&r2.bytes[..], b"sentinel-validated");
+
+    let arc_store = Arc::new(SentinelRangeStore(MemoryByteStore::new()));
+    let r3 = arc_store.get_byte_range("mem://a", range).await.unwrap();
+    assert_eq!(&r3.bytes[..], b"sentinel-range");
+    let r4 = arc_store
+        .get_byte_range_validated("mem://a", range, None)
+        .await
+        .unwrap();
+    assert_eq!(&r4.bytes[..], b"sentinel-validated");
+}

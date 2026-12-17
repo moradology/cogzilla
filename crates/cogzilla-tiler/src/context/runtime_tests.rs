@@ -151,12 +151,47 @@ async fn two_lane_compute_scheduling_keeps_full_tile_permits_and_caps_heavy_lane
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let store = cogzilla_io::CogStore::builder().cache_mb(4).build();
-    let ctx = TilerContext::from_cog_store(store);
+    let store = cogzilla_io::CogStore::builder()
+        .cache_mb(4)
+        .working_mem(Arc::new(cogzilla_rt::WorkingMemoryBudget::new(
+            4 * 1024 * 1024,
+        )))
+        .build();
+    let ctx = TilerContext::new(store, 0);
     assert!(
         Arc::ptr_eq(&ctx.heavy_lane_sem, &ctx.store.heavy_cpu_sem),
         "TilerContext and CogStore must share one authoritative heavy-lane semaphore (#1625)"
     );
+    let (_, store_wm, store_wm_configured) = ctx
+        .store
+        .native_execution_resources()
+        .expect("CogStore exposes native execution resources");
+    assert!(store_wm_configured);
+    assert!(ctx.working_mem_configured);
+    assert!(
+        Arc::ptr_eq(&ctx.working_mem, &store_wm),
+        "TilerContext::new(CogStore, 0) must inherit store's working_mem"
+    );
+    #[cfg(feature = "zarr")]
+    assert!(
+        Arc::ptr_eq(&ctx.zarr_caches.working_mem, &store_wm),
+        "TilerContext::new(CogStore, 0) must propagate working_mem to zarr_caches"
+    );
+    #[cfg(feature = "pmtiles")]
+    assert!(
+        Arc::ptr_eq(&ctx.pmtiles.working_mem.read().unwrap(), &store_wm),
+        "TilerContext::new(CogStore, 0) must propagate working_mem to pmtiles"
+    );
+    // Explicitly unlimited (0 MiB) keeps working_mem_configured = true, while default keeps false.
+    let explicit_unlimited = TilerContext::new(
+        cogzilla_io::CogStore::builder()
+            .working_mem(Arc::new(cogzilla_rt::WorkingMemoryBudget::unlimited()))
+            .build(),
+        0,
+    );
+    assert!(explicit_unlimited.working_mem_configured);
+    let implicit_unlimited = TilerContext::new(cogzilla_io::CogStore::builder().build(), 0);
+    assert!(!implicit_unlimited.working_mem_configured);
     assert_eq!(ctx.cpu_render_semaphore().available_permits(), cores);
     assert_eq!(
         ctx.heavy_lane_sem.available_permits(),

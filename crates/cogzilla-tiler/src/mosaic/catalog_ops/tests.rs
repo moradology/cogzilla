@@ -186,8 +186,8 @@ async fn geoparquet_cache_and_validators_are_isolated_per_tiler_context_and_clea
 
     let store_a = Arc::new(cogzilla_io::CogStore::new(1024 * 1024));
     let store_b = Arc::new(cogzilla_io::CogStore::new(1024 * 1024));
-    let ctx_a = TilerContext::from_cog_store((*store_a).clone());
-    let ctx_b = TilerContext::from_cog_store((*store_b).clone());
+    let ctx_a = TilerContext::new((*store_a).clone(), 0);
+    let ctx_b = TilerContext::new((*store_b).clone(), 0);
 
     let cat_a = resolve_geoparquet_catalog_cached(
         &ctx_a.catalog_caches.geoparquet_cache,

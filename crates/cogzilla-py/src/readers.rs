@@ -1099,7 +1099,13 @@ impl PyCatalog {
         state
             .cell()
             .get_or_try_init(|| async {
-                let store = self.ctx.cog_store().map_err(ReopenError::Context)?;
+                let store = Arc::new(
+                    self.ctx
+                        .tiler()
+                        .map_err(ReopenError::Context)?
+                        .store
+                        .clone(),
+                );
                 let cat: Arc<dyn SceneCatalog> =
                     GeoparquetCatalog::open(store, self.uri.clone(), GeoparquetOptions::default())
                         .await
@@ -1468,20 +1474,21 @@ pub fn open_catalog(
     ctx: Option<&PyContext>,
 ) -> PyResult<PyCatalog> {
     let context = resolve_context(ctx)?;
-    let (cog_store, tiler) = context.current_tiler().map_err(CogzillaError::new_err)?;
+    let tiler = context.tiler().map_err(CogzillaError::new_err)?;
+    let store = tiler.store.clone();
     let uri_clone = url.clone();
 
     let backend = if is_geoparquet_catalog_uri(&url) {
         let catalog: Arc<dyn SceneCatalog> = context.run_gil_free(
             py,
             async move {
-                GeoparquetCatalog::open(cog_store, uri_clone, GeoparquetOptions::default()).await
+                GeoparquetCatalog::open(Arc::new(store), uri_clone, GeoparquetOptions::default())
+                    .await
             },
             catalog_err,
         )?;
         CatalogBackend::Geoparquet(Arc::new(AsyncHandle::initialized(catalog)))
     } else {
-        let store = tiler.store.clone();
         let bytes = context.run_gil_free(
             py,
             async move { store.get_bytes_capped(&uri_clone, 64 * 1024 * 1024).await },

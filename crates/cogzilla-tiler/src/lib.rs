@@ -107,7 +107,7 @@
 //! };
 //!
 //! let store = CogStore::new(64 * 1024 * 1024);
-//! let ctx = Arc::new(TilerContext::from_cog_store(store));
+//! let ctx = Arc::new(TilerContext::new(store, 0));
 //! let reader = CogReader::open(ctx, "https://example.com/scene.tif").await?;
 //! let info = reader.try_info()?;
 //! let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 256, 256).unwrap();
@@ -286,14 +286,16 @@ pub use cogzilla_io::internal::{
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::store::{RANGE_GAP_KB_ENV, range_gap_threshold_bytes_from_lookup};
 pub use cogzilla_io::{
-    ByteBudget, ByteStore, CoalescedSpan, CoarseBlockSample, ConditionalBytes, EofOutcome,
-    INITIAL_HEADER_FETCH_BYTES, IoError, MaybeSend, MemoryByteStore, OpenedCog, PinPolicy,
-    PublishHistory, RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec,
+    ByteBudget, ByteRange, ByteStore, CoalescedSpan, CoarseBlockSample, ConditionalBytes,
+    EofOutcome, INITIAL_HEADER_FETCH_BYTES, IoError, MaybeSend, MemoryByteStore, OpenedCog,
+    PinPolicy, PublishHistory, RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec,
     RemoteValidator, SingleflightBlockCache, SourceEpochGate, SourceFetchHandle, SpanExtent,
     SpanPhase, SpanProtocol, TileByteReq, check_bytes_capped, classify_read, open_cog_from_header,
     open_cog_with_store, redact_http_url, redact_urls_in_text, resolve_span_extent,
     slice_bytes_range, slice_bytes_suffix,
 };
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::{CogSource, CogStore, DiskBlockCache};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{
     CogSourceVersion, EvictTarget, InvalidationDelta, SampledCandidates, SyncMap,
@@ -302,8 +304,6 @@ pub use cogzilla_io::{
     current_upstream_wait_tracker, is_remote_uri, maybe_scope_upstream_wait, scope_upstream_wait,
     strip_file_uri_prefix, track_upstream_wait,
 };
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use cogzilla_io::{CogStore, DiskBlockCache};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{
     DEFAULT_SERVER_COALESCE_MAX_MS, DEFAULT_SERVER_COALESCE_MS, MAX_COALESCE_MAX_MS,

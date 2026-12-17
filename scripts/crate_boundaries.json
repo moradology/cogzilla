@@ -123,18 +123,13 @@
     ]
   },
   "ratchets": {
-    "cogstore_in_non_io_signatures": 7,
+    "cogstore_in_non_io_signatures": 2,
     "url_vocab_in_lib_signatures": 0,
     "frontend_direct_lower_crate_deps": 0
   },
   "frozen_cogstore_signatures": [
     "crates/cogzilla-api/src/engine.rs::with_store",
-    "crates/cogzilla-api/src/engine.rs::with_store_and_tile_cache",
-    "crates/cogzilla-py/src/context.rs::cog_store",
-    "crates/cogzilla-py/src/context.rs::current_tiler",
-    "crates/cogzilla-py/src/store.rs::as_native",
-    "crates/cogzilla-py/src/store.rs::native",
-    "crates/cogzilla-tiler/src/context.rs::from_cog_store"
+    "crates/cogzilla-api/src/engine.rs::with_store_and_tile_cache"
   ],
   "legacy_caller_allowlists": {
     "ExecutionReceipt::from_render_path": [],

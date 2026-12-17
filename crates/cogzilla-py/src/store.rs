@@ -28,21 +28,10 @@ pub enum PyByteStore {
 }
 
 impl PyByteStore {
-    pub fn native(store: Arc<CogStore>) -> Self {
-        Self::Native(store)
-    }
-
     pub fn from_memory_bytes(uri: &str, data: Bytes) -> Self {
         let mem = MemoryByteStore::new();
         mem.insert(uri, data);
         Self::Memory(mem)
-    }
-
-    pub fn as_native(&self) -> Option<&Arc<CogStore>> {
-        match self {
-            Self::Native(s) => Some(s),
-            Self::Memory(_) => None,
-        }
     }
 }
 
@@ -68,6 +57,10 @@ macro_rules! dispatch_store {
 }
 
 impl ByteStore for PyByteStore {
+    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_tiler::WorkingMemoryBudget>> {
+        dispatch_store!(self, s => s.decode_working_memory())
+    }
+
     fn get_range(
         &self,
         uri: &str,
@@ -76,6 +69,15 @@ impl ByteStore for PyByteStore {
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
         let (this, uri) = (self.clone(), uri.to_string());
         async move { dispatch_store!(this, s => s.get_range(&uri, offset, len).await) }
+    }
+
+    fn get_byte_range(
+        &self,
+        uri: &str,
+        range: cogzilla_tiler::ByteRange,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(this, s => s.get_byte_range(&uri, range).await) }
     }
 
     fn get_range_validated(
@@ -88,6 +90,18 @@ impl ByteStore for PyByteStore {
         let (this, uri, val) = (self.clone(), uri.to_string(), validator.cloned());
         async move {
             dispatch_store!(this, s => s.get_range_validated(&uri, offset, len, val.as_ref()).await)
+        }
+    }
+
+    fn get_byte_range_validated(
+        &self,
+        uri: &str,
+        range: cogzilla_tiler::ByteRange,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        let (this, uri, val) = (self.clone(), uri.to_string(), validator.cloned());
+        async move {
+            dispatch_store!(this, s => s.get_byte_range_validated(&uri, range, val.as_ref()).await)
         }
     }
 
@@ -195,6 +209,10 @@ impl ByteStore for PyByteStore {
         dispatch_store!(self, s => s.is_local_fs())
     }
 
+    fn handles_custom_uri(&self, uri: &str) -> bool {
+        dispatch_store!(self, s => s.handles_custom_uri(uri))
+    }
+
     fn store_id(&self) -> u64 {
         dispatch_store!(self, s => s.store_id())
     }
@@ -216,8 +234,43 @@ impl ByteStore for PyByteStore {
 /// [`PyByteStore::Native`] hits `CogStore`'s tuned native mmap / coalescer / disk-cache /
 /// singleflight-LRU / handle-preserving view paths.
 impl CogBlockStore for PyByteStore {
+    fn block_caches(&self, total: usize) -> (Arc<SingleflightBlockCache>, Arc<RawBlockCache>) {
+        dispatch_store!(cog_block self, s => block_caches(total))
+    }
+
+    fn native_caches(&self) -> Option<(Arc<SingleflightBlockCache>, Arc<RawBlockCache>)> {
+        dispatch_store!(cog_block self, s => native_caches())
+    }
+
+    fn native_execution_resources(
+        &self,
+    ) -> Option<(
+        Arc<tokio::sync::Semaphore>,
+        Arc<cogzilla_tiler::WorkingMemoryBudget>,
+        bool,
+    )> {
+        dispatch_store!(cog_block self, s => native_execution_resources())
+    }
+
     fn caches_opened_cogs(&self) -> bool {
-        matches!(self, Self::Native(_))
+        dispatch_store!(cog_block self, s => caches_opened_cogs())
+    }
+
+    fn cached_cog_is_current(
+        &self,
+        cog: &OpenedCog,
+    ) -> impl Future<Output = Result<bool, IoError>> + MaybeSend {
+        let this = self.clone();
+        async move { dispatch_store!(cog_block_async this, s => cached_cog_is_current(cog)) }
+    }
+
+    fn reopen_stale_cog(
+        &self,
+        uri: &str,
+        id: u64,
+    ) -> impl Future<Output = Result<Arc<OpenedCog>, IoError>> + MaybeSend {
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(cog_block_async this, s => reopen_stale_cog(&uri, id)) }
     }
 
     fn open_cog(
@@ -285,12 +338,49 @@ impl CogBlockStore for PyByteStore {
         dispatch_store!(cog_block_async self, s => sample_coarse_blocks(cache, raw_cache, cog, bands_1based, max_tiles, apply_mask))
     }
 
+    fn try_open_native_source(
+        &self,
+        uri: &str,
+    ) -> Result<Option<cogzilla_tiler::CogSource>, IoError> {
+        dispatch_store!(cog_block self, s => try_open_native_source(uri))
+    }
+
     fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
         dispatch_store!(cog_block self, s => with_nodata(cog, nodata))
     }
 
     fn with_rpc(&self, cog: &Arc<OpenedCog>, rpc: cogzilla_tiler::RpcCoeffs) -> Arc<OpenedCog> {
         dispatch_store!(cog_block self, s => with_rpc(cog, rpc))
+    }
+
+    fn ensure_uris_fresh(
+        &self,
+        uris: &[String],
+    ) -> impl Future<Output = Result<cogzilla_tiler::UriFreshness, IoError>> + MaybeSend {
+        let this = self.clone();
+        let owned = uris.to_vec();
+        async move { dispatch_store!(cog_block_async this, s => ensure_uris_fresh(&owned)) }
+    }
+
+    fn post_json_capped(
+        &self,
+        url: &str,
+        body: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        let (this, url, body) = (self.clone(), url.to_string(), body.to_string());
+        async move {
+            dispatch_store!(cog_block_async this, s => post_json_capped(&url, &body, max_bytes))
+        }
+    }
+
+    fn run_heavy_cpu<F, R>(&self, f: F) -> impl Future<Output = Result<R, IoError>> + MaybeSend
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let this = self.clone();
+        async move { dispatch_store!(cog_block_async this, s => run_heavy_cpu(f)) }
     }
 }
 

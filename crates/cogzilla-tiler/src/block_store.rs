@@ -148,6 +148,20 @@ pub trait CogBlockStore: ByteStore {
         None
     }
 
+    /// Authoritative store-owned native execution resources `(heavy_lane_sem, working_mem,
+    /// working_mem_configured)` so generic [`crate::TilerContext`] construction inherits native
+    /// `CogStore` concurrency and memory budgets without a `CogStore`-typed constructor (#3404).
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    fn native_execution_resources(
+        &self,
+    ) -> Option<(
+        Arc<tokio::sync::Semaphore>,
+        Arc<cogzilla_rt::WorkingMemoryBudget>,
+        bool,
+    )> {
+        None
+    }
+
     /// Returns `true` when this store maintains its own opened-COG cache with freshness /
     /// invalidation tracking (such as `cogzilla_io::CogStore`). When `true`,
     /// `TilerContext::open_cog` delegates directly to `self.open_cog` instead of caching
@@ -360,6 +374,17 @@ impl<T: CogBlockStore> CogBlockStore for Arc<T> {
         (**self).native_caches()
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    fn native_execution_resources(
+        &self,
+    ) -> Option<(
+        Arc<tokio::sync::Semaphore>,
+        Arc<cogzilla_rt::WorkingMemoryBudget>,
+        bool,
+    )> {
+        (**self).native_execution_resources()
+    }
+
     fn caches_opened_cogs(&self) -> bool {
         (**self).caches_opened_cogs()
     }
@@ -522,6 +547,14 @@ impl<S: ByteStore> ByteStore for ByteStoreBlockAdapter<S> {
         self.0.get_range(uri, offset, len)
     }
 
+    fn get_byte_range(
+        &self,
+        uri: &str,
+        range: cogzilla_io::ByteRange,
+    ) -> impl Future<Output = Result<cogzilla_io::RangeResponse, IoError>> + MaybeSend {
+        self.0.get_byte_range(uri, range)
+    }
+
     fn get_range_validated(
         &self,
         uri: &str,
@@ -530,6 +563,15 @@ impl<S: ByteStore> ByteStore for ByteStoreBlockAdapter<S> {
         validator: Option<&cogzilla_io::RemoteValidator>,
     ) -> impl Future<Output = Result<cogzilla_io::RangeResponse, IoError>> + MaybeSend {
         self.0.get_range_validated(uri, offset, len, validator)
+    }
+
+    fn get_byte_range_validated(
+        &self,
+        uri: &str,
+        range: cogzilla_io::ByteRange,
+        validator: Option<&cogzilla_io::RemoteValidator>,
+    ) -> impl Future<Output = Result<cogzilla_io::RangeResponse, IoError>> + MaybeSend {
+        self.0.get_byte_range_validated(uri, range, validator)
     }
 
     fn get_suffix(
@@ -627,6 +669,10 @@ impl<S: ByteStore> ByteStore for ByteStoreBlockAdapter<S> {
         self.0.is_local_fs()
     }
 
+    fn handles_custom_uri(&self, uri: &str) -> bool {
+        self.0.handles_custom_uri(uri)
+    }
+
     fn store_id(&self) -> u64 {
         self.0.store_id()
     }
@@ -660,6 +706,21 @@ impl CogBlockStore for cogzilla_io::CogStore {
 
     fn native_caches(&self) -> Option<(Arc<SingleflightBlockCache>, Arc<RawBlockCache>)> {
         Some((Arc::clone(&self.cache), Arc::clone(&self.raw_cache)))
+    }
+
+    fn native_execution_resources(
+        &self,
+    ) -> Option<(
+        Arc<tokio::sync::Semaphore>,
+        Arc<cogzilla_rt::WorkingMemoryBudget>,
+        bool,
+    )> {
+        let configured = cogzilla_io::ByteStore::decode_working_memory(self).is_some();
+        Some((
+            Arc::clone(&self.heavy_cpu_sem),
+            Arc::clone(&self.working_mem),
+            configured,
+        ))
     }
 
     fn caches_opened_cogs(&self) -> bool {
