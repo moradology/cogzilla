@@ -34,6 +34,8 @@ pub struct ZarrRenderSpecParams<'a> {
     pub has_rescale: bool,
     pub is_percentile_rescale: bool,
     pub colormap_type_linear: bool,
+    pub colormap_space: cogzilla_kernel::ColormapSpace,
+    pub cast_dtype: Option<&'a str>,
     pub dem: DemParams,
     pub threshold: f32,
     pub speckle_window: u8,
@@ -78,6 +80,7 @@ pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderS
                 p.speckle_window,
                 p.speckle_looks,
                 p.speckle_to_db,
+                p.cast_dtype,
             )?)
         }
         None => None,
@@ -97,10 +100,7 @@ pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderS
         Some(j) => crate::plan::dims::parse_custom_colormap(
             j,
             p.has_rescale,
-            crate::plan::dims::colormap_json_kind(
-                p.colormap_type_linear,
-                cogzilla_kernel::ColormapSpace::Srgb,
-            ),
+            crate::plan::dims::colormap_json_kind(p.colormap_type_linear, p.colormap_space),
         )
         .map_err(|e| ZarrError::InvalidSelection {
             detail: format!("invalid colormap JSON: {e}"),

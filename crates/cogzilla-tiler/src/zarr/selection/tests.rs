@@ -135,7 +135,9 @@ fn zarr_alg_rejects_unknown_and_unsupported_single_band_algorithms() {
     // #3297: single-band Zarr supports cast, min, max, mean, sum (matching titiler.xarray).
     assert!(matches!(
         ZarrAlg::from_name("cast", &dem, 0.5, 5, 1.0, false).unwrap(),
-        ZarrAlg::Cast
+        ZarrAlg::Cast {
+            target: cogzilla_raster::SampleType::Uint8
+        }
     ));
     for (name, expected_dtype) in [
         ("min", None),
@@ -154,9 +156,17 @@ fn zarr_alg_rejects_unknown_and_unsupported_single_band_algorithms() {
         AlgorithmId::LuptonRgb,
         AlgorithmId::Pansharpen,
     ] {
-        let err =
-            ZarrAlg::from_algorithm_id(unsupported, unsupported.as_str(), &dem, 0.0, 5, 1.0, false)
-                .unwrap_err();
+        let err = ZarrAlg::from_algorithm_id(
+            unsupported,
+            unsupported.as_str(),
+            &dem,
+            0.0,
+            5,
+            1.0,
+            false,
+            None,
+        )
+        .unwrap_err();
         assert!(
             err.to_string()
                 .contains("not supported on single-band Zarr variables"),

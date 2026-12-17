@@ -725,6 +725,36 @@ pub(super) async fn handle_cog_tile(
     // When tile caching is disabled (max_bytes == 0), every request renders via `open_query_urls`,
     // which already checks freshness on `open_uri` — skipping `ensure_uris_fresh` avoids a
     // duplicate stat/freshness check per tile request.
+    // Reject impossible raster tile coords/scales/formats BEFORE freshness checks or opening
+    // sources (#3355), while preserving missing-URL 400 precedence.
+    let is_special_tile = matches!(
+        parsed_xyz,
+        Some((_, _, _, None, Some("terrain")))
+            | Some((_, _, _, _, Some("mvt" | "pbf" | "geojson")))
+    );
+    if !is_special_tile {
+        if let CogSource::Urls(urls) = source
+            && urls.is_empty()
+        {
+            return error_to_http_response(&TilerError::BadRequest(
+                "missing required 'url' query parameter".into(),
+            ));
+        }
+        let Some((z, x, y, sc, ext)) = parsed_xyz else {
+            return error_to_http_response(&TilerError::BadRequest(
+                "invalid z/x/y tile coord".into(),
+            ));
+        };
+        if let Err(e) = crate::http::ogc::prevalidate_tile_grid_for_tms(
+            pq,
+            TileCoord::new(z, x, y),
+            sc,
+            ext,
+            tms,
+        ) {
+            return error_to_http_response(&e);
+        }
+    }
     if let CogSource::Urls(urls) = source
         && engine.tile_cache.max_bytes() > 0
         && let Err(e) = ensure_sources_fresh_for_cache(engine, urls, pq.dem_url.as_deref()).await
@@ -808,12 +838,13 @@ async fn render_cog_raster_tile(
         raw_query,
         ..
     } = *req;
-    let cogs = source
-        .open(engine, pq.nodata, pq.nodata_i64, pq.nodata_u64)
-        .await?;
     let Some((z, x, y, sc, ext)) = parsed_xyz else {
         return Err(TilerError::BadRequest("invalid z/x/y tile coord".into()));
     };
+    crate::http::ogc::prevalidate_tile_grid_for_tms(&pq, TileCoord::new(z, x, y), sc, ext, tms)?;
+    let cogs = source
+        .open(engine, pq.nodata, pq.nodata_i64, pq.nodata_u64)
+        .await?;
     let db = cog_band_count(&cogs);
     let st = widest_sample_type(&cogs);
     let vector_alg = pq

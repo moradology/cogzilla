@@ -584,7 +584,27 @@ fn eval_zarr_plane_with_halo<'a>(
         }
         Some(ZarrAlg::Ceil) => map_finite(&|v| crate::algorithm_math::wrap_u8_f32(v.ceil())),
         Some(ZarrAlg::Floor) => map_finite(&|v| crate::algorithm_math::wrap_u8_f32(v.floor())),
-        Some(ZarrAlg::Cast) => map_finite(&crate::algorithm_math::wrap_u8_f32),
+        Some(ZarrAlg::Cast { target }) => {
+            let out: Vec<f32> = base_plane
+                .iter()
+                .map(|&v| {
+                    if v.is_finite() {
+                        crate::array_type::astype_exact_f64(target, f64::from(v)) as f32
+                    } else {
+                        f32::NAN
+                    }
+                })
+                .collect();
+            let cast_rescale = target
+                .storable_range()
+                .map(|(lo, hi)| (lo as f32, hi as f32))
+                .unwrap_or(default_rescale);
+            ZarrEvaluatedPlane::Scalar {
+                plane: Cow::Owned(out),
+                default_rescale: cast_rescale,
+                default_cmap: None,
+            }
+        }
         Some(ZarrAlg::Bitonal { threshold }) => {
             map_finite(&|v| crate::algorithm_math::bitonal_f32(v, threshold))
         }

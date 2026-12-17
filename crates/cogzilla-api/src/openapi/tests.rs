@@ -546,3 +546,40 @@ fn colormap_2d_is_documented_on_cog_image_routes() {
     }
     assert!(!has("/stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}"));
 }
+
+#[test]
+fn sized_bbox_and_feature_routes_omit_width_height_query_params_3355() {
+    let spec = build_openapi_spec();
+    let has_query_param = |path: &str, method: &str, name: &str| {
+        spec["paths"][path][method]["parameters"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["in"] == "query" && p["name"] == name))
+    };
+    for (path, method) in [
+        (
+            "/cog/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}",
+            "get",
+        ),
+        ("/cog/feature/{width}x{height}.{format}", "post"),
+        ("/cog/preview/{width}x{height}.{format}", "get"),
+        (
+            "/zarr/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}",
+            "get",
+        ),
+        ("/zarr/preview/{width}x{height}.{format}", "get"),
+    ] {
+        assert!(
+            !has_query_param(path, method, "width"),
+            "{path} must not advertise query width"
+        );
+        assert!(
+            !has_query_param(path, method, "height"),
+            "{path} must not advertise query height"
+        );
+    }
+    assert!(has_query_param(
+        "/cog/bbox/{minx},{miny},{maxx},{maxy}.{format}",
+        "get",
+        "width"
+    ));
+}
