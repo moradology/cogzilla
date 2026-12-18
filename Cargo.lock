@@ -485,12 +485,6 @@ dependencies = [
 
 [[package]]
 name = "blosc-decode"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "302f49e6c0521fc41d23bbcb5522bfc4f88e08075ea2c36c6b36f57bd4260b88"
-
-[[package]]
-name = "blosc-decode"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86cac1f3bc06e85635514b4dbdf1d1bd63d206d93e96b79d0bd3a8f5302eb605"
@@ -1152,7 +1146,7 @@ name = "cogzilla-zarr"
 version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
- "blosc-decode 0.3.0",
+ "blosc-decode",
  "bytes",
  "cogzilla-codec",
  "cogzilla-kernel",
@@ -3206,11 +3200,11 @@ dependencies = [
 
 [[package]]
 name = "parqour"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59c82f23f60baec3ea56bf8ea3c37b4d0bc7c6117071f1d24f4c083be5c3dbed"
+checksum = "ddf1c4c73b2eea258726339b658335c6da45009610b5a23ae3edcfd8298d1dd1"
 dependencies = [
- "blosc-decode 0.2.0",
+ "blosc-decode",
  "brotli",
  "serde_json",
  "snap",
@@ -5574,7 +5568,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "938f71ab72d31af2bdabd40027d929e2e11f339ee6c7003de4534a1ce0a45b5c"
 dependencies = [
  "base64 0.23.1",
- "blosc-decode 0.3.0",
+ "blosc-decode",
  "bytes",
  "futures-util",
  "serde_json",
