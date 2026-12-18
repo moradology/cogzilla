@@ -6,13 +6,170 @@ use cogzilla_kernel::expr_vm::wire::{Arity, Op};
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, RgbStyle, sample_cubic};
 use rastermath::conformance::{PILOT_EXPR_CASES, PilotCase};
+macro_rules! gpu_or_skip {
+    ($v:ident = $init:expr, $what:literal) => {
+        let Some($v) = $init else {
+            eprintln!(concat!("skipping ", $what, " (no adapter)"));
+            return;
+        };
+    };
+}
+
+type Slab = Arc<cogzilla_gpu::GpuMultiBandSlab>;
+
+/// Single-block, no-nodata U16 band filled from `f(x, y)`.
+fn u16_band(w: u32, h: u32, min: f32, max: f32, f: impl Fn(u32, u32) -> u16) -> DecodedBand {
+    let data = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| f(x, y));
+    DecodedBand {
+        width: w,
+        height: h,
+        data: BandData::U16 {
+            data: data.collect(),
+            nodata: None,
+        },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min,
+            max,
+        },
+    }
+}
+
+fn f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn rgb_diff(a: &[u8], b: &[u8]) -> i32 {
+    (0..3)
+        .map(|c| (a[c] as i32 - b[c] as i32).abs())
+        .max()
+        .unwrap()
+}
+
+fn upload(gpu: &GpuBackend, bands: &[&[f32]], w: u32, h: u32) -> Slab {
+    Arc::new(cogzilla_gpu::GpuMultiBandSlab::upload_bands(&gpu.ctx.device, bands, w, h, w).unwrap())
+}
+
+/// Compile `expr`, run it on the GPU over a `w`x`h` identity nearest-sample grid, return the raw f32 output.
+fn run_expr(
+    gpu: &GpuBackend,
+    slab: &Slab,
+    (w, h): (u32, u32),
+    expr: &str,
+) -> (ExprProgram, Vec<f32>) {
+    let prog = ExprProgram::compile(expr).unwrap();
+    let mut instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
+    // Map prog.used_bands slots directly into the slab (b1 -> 0, b2 -> 1)
+    for ins in &mut instrs {
+        if ins.opcode == Op::LoadBand(0).wire_opcode().unwrap() {
+            ins.imm_u32 = (prog.used_bands[ins.imm_u32 as usize] - 1) as u32;
+        }
+    }
+    let bytes = gpu
+        .coalescer
+        .submit(CoalescedJob::Expr {
+            slab: Arc::clone(slab),
+            plan: OwnedCoordPlan::Separable1D {
+                u: (0..w).map(|x| x as f32).collect(),
+                v: (0..h).map(|y| y as f32).collect(),
+            },
+            mode: map_resample(ResampleMode::Nearest).unwrap(),
+            instrs,
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            lut_u32: [0u32; 256],
+            output: CoalescedOutput::RawF32,
+        })
+        .unwrap_or_else(|e| panic!("GPU failed to render {expr}: {e}"));
+    (prog, f32s(&bytes))
+}
+
+fn median_req<'a>(
+    input: MosaicCompositeInput<'a>,
+    output: MosaicCompositeOutput,
+) -> MosaicCompositeRequest<'a> {
+    MosaicCompositeRequest {
+        width: 512,
+        height: 512,
+        input,
+        method: Selection::Median,
+        output,
+    }
+}
+
+fn zonal_cfg<'a>(covs: &'a [f32], win_w: usize, row_areas: &'a [f32]) -> WeightedZonalConfig<'a> {
+    WeightedZonalConfig {
+        covs,
+        win_w,
+        row_areas,
+        area_weighted: false,
+        cov_eps: 0.0,
+        pixel_set_eps: 0.0,
+        num_bins: 10,
+        hist_range: None,
+        percentiles: &[50.0],
+    }
+}
+
+/// 2x2 Zarr v3 store: `data` (`dtype`/`fill`/`raw`) plus float64 `y`/`x` coordinate arrays.
+fn zarr_store(dtype: &str, fill: &str, raw: Vec<u8>) -> cogzilla_zarr::MemoryStore {
+    let arr = |shape: &str, dtype: &str, fill: &str, dim: &str, attrs: &str| {
+        format!(
+            r#"{{"zarr_format":3,"node_type":"array","shape":{shape},"data_type":"{dtype}",
+            "chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":{shape}}}}},
+            "chunk_key_encoding":{{"name":"default"}},"fill_value":{fill},
+            "codecs":[{{"name":"bytes","configuration":{{"endian":"little"}}}}],
+            "dimension_names":{dim},"attributes":{attrs}}}"#
+        )
+        .into_bytes()
+    };
+    let mut store = cogzilla_zarr::MemoryStore::new();
+    store.insert(
+        "zarr.json",
+        br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
+    );
+    store.insert(
+        "data/zarr.json",
+        arr("[2, 2]", dtype, fill, r#"["y", "x"]"#, "{}"),
+    );
+    store.insert("data/c/0/0", raw);
+    for (name, std, units, vals) in [
+        ("y", "latitude", "degrees_north", [1.5f64, 0.5]),
+        ("x", "longitude", "degrees_east", [0.5, 1.5]),
+    ] {
+        let attrs = format!(r#"{{"standard_name":"{std}","units":"{units}"}}"#);
+        store.insert(
+            format!("{name}/zarr.json"),
+            arr(
+                "[2]",
+                "float64",
+                r#""NaN""#,
+                &format!(r#"["{name}"]"#),
+                &attrs,
+            ),
+        );
+        store.insert(
+            format!("{name}/c/0"),
+            vals.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+    }
+    store
+}
 
 #[test]
 fn forced_gpu_stats_returns_observed_median_and_modes() {
-    let Some(gpu) = GpuBackend::try_init_always(64 << 20) else {
-        eprintln!("skipping forced GPU statistics test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_always(64 << 20),
+        "forced GPU statistics test"
+    );
     let stats = crate::band_stats::compute_f32_band_stats_with_gpu(
         Some(&gpu),
         &[0.0, 0.25, 1024.0, 1024.0],
@@ -27,41 +184,21 @@ fn forced_gpu_stats_returns_observed_median_and_modes() {
 
 #[test]
 fn multiblock_u16_stitch_and_crop_matches_cpu() {
-    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
-        eprintln!("skipping GPU multi-block test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_test(64 * 1024 * 1024),
+        "GPU multi-block test"
+    );
 
     // 2x2 grid of 256x256 U16 blocks = 512x512 virtual raster
-    let tw = 256u32;
-    let th = 256u32;
-    let mut bands = Vec::new();
-    for ty in 0..2u32 {
-        for tx in 0..2u32 {
-            let mut data = vec![0u16; (tw * th) as usize];
-            for y in 0..th {
-                for x in 0..tw {
-                    let gx = tx * tw + x;
-                    let gy = ty * th + y;
-                    data[(y * tw + x) as usize] = (500 + (gx * 2 + gy * 3) % 2000) as u16;
-                }
-            }
-            bands.push(DecodedBand {
-                data: BandData::U16 {
-                    data: data.into_boxed_slice(),
-                    nodata: None,
-                },
-                width: tw,
-                height: th,
-                stats: BlockStats {
-                    all_nodata: false,
-                    no_nodata: true,
-                    min: 500.0,
-                    max: 2500.0,
-                },
-            });
-        }
-    }
+    let (tw, th) = (256u32, 256u32);
+    let bands: Vec<_> = (0..4u32)
+        .map(|t| {
+            let (ox, oy) = ((t % 2) * tw, (t / 2) * th);
+            u16_band(tw, th, 500.0, 2500.0, |x, y| {
+                (500 + ((ox + x) * 2 + (oy + y) * 3) % 2000) as u16
+            })
+        })
+        .collect();
     let refs: Vec<Option<&DecodedBand>> = bands.iter().map(Some).collect();
     let src = BandSource::new(512, 512, tw, th, 0, 0, 2, 2, &refs);
 
@@ -70,9 +207,7 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
     let u_coords: Vec<f32> = (0..n)
         .map(|i| 4.0 + i as f32 * (504.0 / n as f32))
         .collect();
-    let v_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + i as f32 * (504.0 / n as f32))
-        .collect();
+    let v_coords = u_coords.clone();
     let style = SingleBandStyle {
         rescale_min: 500.0,
         rescale_max: 2500.0,
@@ -112,10 +247,7 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
                 let ci = ((v - 500.0) * inv255).clamp(0.0, 255.0) as usize;
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
-                for ch in 0..3 {
-                    max_diff =
-                        max_diff.max((lut.rgb()[ci][ch] as i32 - rgba[off + ch] as i32).abs());
-                }
+                max_diff = max_diff.max(rgb_diff(&lut.rgb()[ci], &rgba[off..]));
             }
         }
         assert!(
@@ -239,10 +371,10 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
 
 #[test]
 fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
-    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
-        eprintln!("skipping GPU expr parity test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_test(64 * 1024 * 1024),
+        "GPU expr parity test"
+    );
     let w = 256u32;
     let h = 256u32;
     let n = (w * h) as usize;
@@ -255,47 +387,30 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
     }
     // Inject edge-case pixels: NaN, signed zeros (±0.0, ±0.0), -1.0, out-of-domain ±1.5,
     // small ±1e-5, and single-zero `arctan2` cases (`(±0, ±1)`, `(±1, -0)`).
-    let edge_b1 = [
-        f32::NAN,
-        0.0,
-        0.0,
-        -0.0,
-        -0.0,
-        -1.0,
-        1.5,
-        -1.5,
-        1e-5,
-        -1e-5,
-        0.0,
-        -0.0,
-        -0.0,
-        1.0,
-        -1.0,
+    let edge: [(f32, f32); 15] = [
+        (f32::NAN, 1.0),
+        (0.0, 0.0),
+        (0.0, -0.0),
+        (-0.0, 0.0),
+        (-0.0, -0.0),
+        (-1.0, 2.0),
+        (1.5, f32::NAN),
+        (-1.5, -2.5),
+        (1e-5, 1e-5),
+        (-1e-5, -1e-5),
+        (0.0, -1.0),
+        (-0.0, -1.0),
+        (-0.0, 1.0),
+        (1.0, -0.0),
+        (-1.0, -0.0),
     ];
-    let edge_b2 = [
-        1.0,
-        0.0,
-        -0.0,
-        0.0,
-        -0.0,
-        2.0,
-        f32::NAN,
-        -2.5,
-        1e-5,
-        -1e-5,
-        -1.0,
-        -1.0,
-        1.0,
-        -0.0,
-        -0.0,
-    ];
-    for (idx, (&x, &y)) in edge_b1.iter().zip(edge_b2.iter()).enumerate() {
+    for (idx, &(x, y)) in edge.iter().enumerate() {
         b1_vals[idx] = x;
         b2_vals[idx] = y;
     }
     // Every case declared in `with_pilot_expr_ops!`, one pixel each after the edge pixels.
     let mut declared = Vec::new();
-    let mut px = edge_b1.len();
+    let mut px = edge.len();
     for op in PILOT_EXPR_CASES {
         let first = px;
         for case in op.cases {
@@ -308,20 +423,8 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
         }
     }
     // The CPU-vs-GPU sweep below keeps its tolerances for the generated range only.
-    let declared_px = edge_b1.len()..px;
-    let slab = Arc::new(
-        cogzilla_gpu::GpuMultiBandSlab::upload_bands(
-            &gpu.ctx.device,
-            &[b1_vals.as_slice(), b2_vals.as_slice()],
-            w,
-            h,
-            w,
-        )
-        .unwrap(),
-    );
-
-    let u: Vec<f32> = (0..w).map(|x| x as f32).collect();
-    let v: Vec<f32> = (0..h).map(|y| y as f32).collect();
+    let declared_px = edge.len()..px;
+    let slab = upload(&gpu, &[b1_vals.as_slice(), b2_vals.as_slice()], w, h);
 
     let fixed = [
         "b2 % 3.0",
@@ -351,34 +454,7 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
     );
     for (expr, declared) in exprs {
         let expr = expr.as_str();
-        let prog = ExprProgram::compile(expr).unwrap();
-        let mut instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
-        // Map prog.used_bands slots directly into our 2-band slab (b1 -> 0, b2 -> 1)
-        for ins in &mut instrs {
-            if ins.opcode == Op::LoadBand(0).wire_opcode().unwrap() {
-                ins.imm_u32 = (prog.used_bands[ins.imm_u32 as usize] - 1) as u32;
-            }
-        }
-        let gpu_bytes = gpu
-            .coalescer
-            .submit(CoalescedJob::Expr {
-                slab: Arc::clone(&slab),
-                plan: OwnedCoordPlan::Separable1D {
-                    u: u.clone(),
-                    v: v.clone(),
-                },
-                mode: map_resample(ResampleMode::Nearest).unwrap(),
-                instrs,
-                rescale_min: 0.0,
-                rescale_max: 1.0,
-                lut_u32: [0u32; 256],
-                output: CoalescedOutput::RawF32,
-            })
-            .unwrap_or_else(|e| panic!("GPU failed to render {expr}: {e}"));
-        let gpu_f32: Vec<f32> = gpu_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let (prog, gpu_f32) = run_expr(&gpu, &slab, (w, h), expr);
         let mut max_err = 0.0f32;
         for i in (0..n).filter(|i| !declared_px.contains(i)) {
             let slot_vals: Vec<f32> = prog
@@ -457,10 +533,10 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
 
 #[test]
 fn gpu_expr_vm_bitwise_qa_matches_cpu() {
-    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
-        eprintln!("skipping GPU QA bitwise parity test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_test(64 * 1024 * 1024),
+        "GPU QA bitwise parity test"
+    );
     let w = 64u32;
     let h = 64u32;
     let n = (w * h) as usize;
@@ -482,18 +558,7 @@ fn gpu_expr_vm_bitwise_qa_matches_cpu() {
         b1_vals[i] = qa_cases[i % qa_cases.len()];
         b2_vals[i] = ((i % 20) as f32) - 2.0;
     }
-    let slab = Arc::new(
-        cogzilla_gpu::GpuMultiBandSlab::upload_bands(
-            &gpu.ctx.device,
-            &[b1_vals.as_slice(), b2_vals.as_slice()],
-            w,
-            h,
-            w,
-        )
-        .unwrap(),
-    );
-    let u: Vec<f32> = (0..w).map(|x| x as f32).collect();
-    let v: Vec<f32> = (0..h).map(|y| y as f32).collect();
+    let slab = upload(&gpu, &[b1_vals.as_slice(), b2_vals.as_slice()], w, h);
 
     for expr in [
         "b1 & 24",
@@ -512,33 +577,7 @@ fn gpu_expr_vm_bitwise_qa_matches_cpu() {
         "in(b2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)",
         "where(~in(b2, 3, 8, 9, 10), b1, 0/0)",
     ] {
-        let prog = ExprProgram::compile(expr).unwrap();
-        let mut instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
-        for ins in &mut instrs {
-            if ins.opcode == Op::LoadBand(0).wire_opcode().unwrap() {
-                ins.imm_u32 = (prog.used_bands[ins.imm_u32 as usize] - 1) as u32;
-            }
-        }
-        let gpu_bytes = gpu
-            .coalescer
-            .submit(CoalescedJob::Expr {
-                slab: Arc::clone(&slab),
-                plan: OwnedCoordPlan::Separable1D {
-                    u: u.clone(),
-                    v: v.clone(),
-                },
-                mode: map_resample(ResampleMode::Nearest).unwrap(),
-                instrs,
-                rescale_min: 0.0,
-                rescale_max: 1.0,
-                lut_u32: [0u32; 256],
-                output: CoalescedOutput::RawF32,
-            })
-            .unwrap_or_else(|e| panic!("GPU failed to render {expr}: {e}"));
-        let gpu_f32: Vec<f32> = gpu_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let (prog, gpu_f32) = run_expr(&gpu, &slab, (w, h), expr);
         for i in 0..n {
             let slot_vals: Vec<f32> = prog
                 .used_bands
@@ -558,34 +597,16 @@ fn gpu_expr_vm_bitwise_qa_matches_cpu() {
 
 #[test]
 fn bbox_exact2d_masked_single_and_dem_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
-        eprintln!("skipping GPU bbox Exact2D test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_test(64 * 1024 * 1024),
+        "GPU bbox Exact2D test"
+    );
 
     let w = 256u32;
     let h = 256u32;
-    let mut vals = vec![0u16; (w * h) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            vals[(y * w + x) as usize] =
-                (100.0 + 50.0 * (x as f32 * 0.04).sin() + 40.0 * (y as f32 * 0.05).cos()) as u16;
-        }
-    }
-    let b0 = DecodedBand {
-        width: w,
-        height: h,
-        data: BandData::U16 {
-            data: vals.into_boxed_slice(),
-            nodata: None,
-        },
-        stats: BlockStats {
-            all_nodata: false,
-            no_nodata: true,
-            min: 0.0,
-            max: 200.0,
-        },
-    };
+    let b0 = u16_band(w, h, 0.0, 200.0, |x, y| {
+        (100.0 + 50.0 * (x as f32 * 0.04).sin() + 40.0 * (y as f32 * 0.05).cos()) as u16
+    });
     let blocks = [Some(&b0)];
     let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &blocks);
 
@@ -655,10 +676,7 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
                         ResampleMode::Lanczos,
                     );
                     let ci = (v * inv255).clamp(0.0, 255.0) as usize;
-                    for ch in 0..3 {
-                        max_diff =
-                            max_diff.max((lut.rgb()[ci][ch] as i32 - rgba[off + ch] as i32).abs());
-                    }
+                    max_diff = max_diff.max(rgb_diff(&lut.rgb()[ci], &rgba[off..]));
                     checked_inside += 1;
                 }
             }
@@ -673,10 +691,10 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
 
 #[test]
 fn rgb_color_formula_and_multiband_cache_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init_test_exclusive(64 * 1024 * 1024) else {
-        eprintln!("skipping GPU RGB color_formula test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_test_exclusive(64 * 1024 * 1024),
+        "GPU RGB color_formula test"
+    );
     let cf = ColorFormula::parse("Gamma RGB 1.5 Sigmoidal RGB 15 0.35 Saturation 1.2").unwrap();
     assert!(cf.as_single_pass().is_some());
     // Multi-stage post-saturation LUT must fall back cleanly to CPU
@@ -685,29 +703,11 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
 
     let w = 256u32;
     let h = 256u32;
-    let mk_band = |offset: f32| -> DecodedBand {
-        let mut vals = vec![0u16; (w * h) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                vals[(y * w + x) as usize] =
-                    (offset + 400.0 * (x as f32 * 0.03).sin() + 300.0 * (y as f32 * 0.04).cos())
-                        .max(0.0) as u16;
-            }
-        }
-        DecodedBand {
-            width: w,
-            height: h,
-            data: BandData::U16 {
-                data: vals.into_boxed_slice(),
-                nodata: None,
-            },
-            stats: BlockStats {
-                all_nodata: false,
-                no_nodata: true,
-                min: 0.0,
-                max: 2000.0,
-            },
-        }
+    let mk_band = |offset: f32| {
+        u16_band(w, h, 0.0, 2000.0, |x, y| {
+            (offset + 400.0 * (x as f32 * 0.03).sin() + 300.0 * (y as f32 * 0.04).cos()).max(0.0)
+                as u16
+        })
     };
     let b0 = mk_band(900.0);
     let b1 = mk_band(700.0);
@@ -725,9 +725,7 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
     let u_coords: Vec<f32> = (0..n)
         .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
         .collect();
-    let v_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
-        .collect();
+    let v_coords = u_coords.clone();
     let style = RgbStyle {
         rescale_min: [0.0; 3],
         rescale_max: [2000.0; 3],
@@ -743,30 +741,16 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
         lupton: None,
         color_formula: Some(&cf),
     };
-    let first = gpu.try_render_bbox_rgb(
-        key,
-        BboxCoordSource::Separable {
-            u: &u_coords,
-            v: &v_coords,
-        },
-        &srcs,
-        rgb_opts,
-        true,
-    );
+    let coords = || BboxCoordSource::Separable {
+        u: &u_coords,
+        v: &v_coords,
+    };
+    let first = gpu.try_render_bbox_rgb(key, coords(), &srcs, rgb_opts, true);
     if let Some(rgba1) = first {
         let st1 = gpu.multi_slab_cache.stats();
         assert_eq!(st1.entries, 1);
         let rgba2 = gpu
-            .try_render_bbox_rgb(
-                key,
-                BboxCoordSource::Separable {
-                    u: &u_coords,
-                    v: &v_coords,
-                },
-                &srcs,
-                rgb_opts,
-                true,
-            )
+            .try_render_bbox_rgb(key, coords(), &srcs, rgb_opts, true)
             .expect("warm cached RGB render should use GPU");
         assert_eq!(
             rgba1, rgba2,
@@ -778,30 +762,16 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
         let mut max_diff = 0i32;
         for py in (0..n).step_by(19) {
             for px in (0..n).step_by(19) {
-                let sr = cogzilla_kernel::sample_general_scaled(
-                    &srcs[0],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    1.0,
-                    ResampleMode::Lanczos,
-                );
-                let sg = cogzilla_kernel::sample_general_scaled(
-                    &srcs[1],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    1.0,
-                    ResampleMode::Lanczos,
-                );
-                let sb = cogzilla_kernel::sample_general_scaled(
-                    &srcs[2],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    1.0,
-                    ResampleMode::Lanczos,
-                );
+                let [sr, sg, sb] = [0, 1, 2].map(|b| {
+                    cogzilla_kernel::sample_general_scaled(
+                        &srcs[b],
+                        u_coords[px],
+                        v_coords[py],
+                        1.0,
+                        1.0,
+                        ResampleMode::Lanczos,
+                    )
+                });
                 let [cr, cg, cb] = cf.apply([
                     (sr * inv).clamp(0.0, 255.0) as u8,
                     (sg * inv).clamp(0.0, 255.0) as u8,
@@ -824,37 +794,34 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
 
 #[test]
 fn mosaic_median_and_styled_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
-        eprintln!("skipping GPU mosaic test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_test(64 * 1024 * 1024),
+        "GPU mosaic test"
+    );
 
     let w = 512u32;
     let h = 512u32;
     let n_px = (w * h) as usize;
     let n_scenes = 12usize;
-    let mut scenes: Vec<Vec<f32>> = Vec::with_capacity(n_scenes);
-    for s in 0..n_scenes {
-        let mut plane = vec![f32::NAN; n_px];
-        for i in 0..n_px {
-            // Sprinkle 15% nodata holes across scenes
-            if (i + s * 37) % 7 != 0 {
-                plane[i] =
-                    100.0 + 50.0 * ((i as f32) * 0.001 + (s as f32) * 0.7).sin() + (s as f32) * 8.0;
-            }
-        }
-        scenes.push(plane);
-    }
+    let scenes: Vec<Vec<f32>> = (0..n_scenes)
+        .map(|s| {
+            (0..n_px)
+                .map(|i| {
+                    // Sprinkle 15% nodata holes across scenes
+                    if (i + s * 37) % 7 == 0 {
+                        return f32::NAN;
+                    }
+                    100.0 + 50.0 * ((i as f32) * 0.001 + (s as f32) * 0.7).sin() + (s as f32) * 8.0
+                })
+                .collect()
+        })
+        .collect();
     let refs: Vec<&[f32]> = scenes.iter().map(Vec::as_slice).collect();
 
+    let f32_out = || MosaicCompositeOutput::F32;
+    let single = || MosaicCompositeInput::Single(&refs);
     if let Some(gpu_med) = gpu
-        .try_composite_mosaic(&MosaicCompositeRequest {
-            width: w,
-            height: h,
-            input: MosaicCompositeInput::Single(&refs),
-            method: Selection::Median,
-            output: MosaicCompositeOutput::F32,
-        })
+        .try_composite_mosaic(&median_req(single(), f32_out()))
         .and_then(MosaicCompositeResult::into_f32)
     {
         assert_eq!(gpu_med.len(), n_px);
@@ -886,19 +853,14 @@ fn mosaic_median_and_styled_match_cpu() {
         );
     }
 
+    let styled = |format, return_mask| MosaicCompositeOutput::Styled {
+        rescale: (50.0, 250.0),
+        colormap: ColormapName::Viridis,
+        format,
+        return_mask,
+    };
     if let Some(png) = gpu
-        .try_composite_mosaic(&MosaicCompositeRequest {
-            width: w,
-            height: h,
-            input: MosaicCompositeInput::Single(&refs),
-            method: Selection::Median,
-            output: MosaicCompositeOutput::Styled {
-                rescale: (50.0, 250.0),
-                colormap: ColormapName::Viridis,
-                format: OutputFormat::Png,
-                return_mask: true,
-            },
-        })
+        .try_composite_mosaic(&median_req(single(), styled(OutputFormat::Png, true)))
         .and_then(MosaicCompositeResult::into_bytes)
     {
         assert!(
@@ -909,18 +871,10 @@ fn mosaic_median_and_styled_match_cpu() {
 
     // 1-pass fused Mosaic -> GPU JPEG
     if let Some(jpg) = gpu
-        .try_composite_mosaic(&MosaicCompositeRequest {
-            width: w,
-            height: h,
-            input: MosaicCompositeInput::Single(&refs),
-            method: Selection::Median,
-            output: MosaicCompositeOutput::Styled {
-                rescale: (50.0, 250.0),
-                colormap: ColormapName::Viridis,
-                format: OutputFormat::Jpeg { quality: 85 },
-                return_mask: false,
-            },
-        })
+        .try_composite_mosaic(&median_req(
+            single(),
+            styled(OutputFormat::Jpeg { quality: 85 }, false),
+        ))
         .and_then(MosaicCompositeResult::into_bytes)
     {
         assert!(
@@ -932,21 +886,12 @@ fn mosaic_median_and_styled_match_cpu() {
     // 1-submit batched 3-band RGB median must be bit-exact vs per-band GPU median
     let band_planes: Vec<Vec<&[f32]>> = vec![refs.clone(), refs.clone(), refs.clone()];
     if let (Some(single), Some(batched)) = (
-        gpu.try_composite_mosaic(&MosaicCompositeRequest {
-            width: w,
-            height: h,
-            input: MosaicCompositeInput::Single(&refs),
-            method: Selection::Median,
-            output: MosaicCompositeOutput::F32,
-        })
-        .and_then(MosaicCompositeResult::into_f32),
-        gpu.try_composite_mosaic(&MosaicCompositeRequest {
-            width: w,
-            height: h,
-            input: MosaicCompositeInput::Bands(&band_planes),
-            method: Selection::Median,
-            output: MosaicCompositeOutput::F32,
-        })
+        gpu.try_composite_mosaic(&median_req(single(), f32_out()))
+            .and_then(MosaicCompositeResult::into_f32),
+        gpu.try_composite_mosaic(&median_req(
+            MosaicCompositeInput::Bands(&band_planes),
+            f32_out(),
+        ))
         .and_then(MosaicCompositeResult::into_f32_bands),
     ) {
         assert_eq!(batched.len(), 3);
@@ -965,18 +910,15 @@ fn mosaic_median_and_styled_match_cpu() {
     // 1-pass fused 3-band RGB Mosaic -> GPU JPEG & RawRgba
     let rgb_planes: [&[&[f32]]; 3] = [&refs, &refs, &refs];
     if let Some(rgb_jpg) = gpu
-        .try_composite_mosaic(&MosaicCompositeRequest {
-            width: w,
-            height: h,
-            input: MosaicCompositeInput::Rgb(&rgb_planes),
-            method: Selection::Median,
-            output: MosaicCompositeOutput::RgbStyled {
-                rescale_min: [50.0, 50.0, 50.0],
-                rescale_max: [250.0, 250.0, 250.0],
+        .try_composite_mosaic(&median_req(
+            MosaicCompositeInput::Rgb(&rgb_planes),
+            MosaicCompositeOutput::RgbStyled {
+                rescale_min: [50.0; 3],
+                rescale_max: [250.0; 3],
                 format: OutputFormat::Jpeg { quality: 85 },
                 return_mask: false,
             },
-        })
+        ))
         .and_then(MosaicCompositeResult::into_bytes)
     {
         assert!(
@@ -1009,7 +951,7 @@ fn extract_png_chunk<'a>(png: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
 
 #[test]
 fn gpu_indexed_png_palette_matches_cpu_for_all_named_colormaps() {
-    let named: Vec<(&str, ColormapName)> = vec![
+    let named: Vec<(&str, ColormapName)> = [
         ("Viridis", ColormapName::Viridis),
         ("Magma", ColormapName::Magma),
         ("Plasma", ColormapName::Plasma),
@@ -1019,18 +961,13 @@ fn gpu_indexed_png_palette_matches_cpu_for_all_named_colormaps() {
         ("Coolwarm", ColormapName::Coolwarm),
         ("Ndvi/RdYlGn", ColormapName::Ndvi),
         ("Grayscale", ColormapName::Grayscale),
-        ("gray", cogzilla_kernel::parse_catalog_name("gray").unwrap()),
-        (
-            "spectral",
-            cogzilla_kernel::parse_catalog_name("spectral").unwrap(),
-        ),
-        ("jet", cogzilla_kernel::parse_catalog_name("jet").unwrap()),
-        (
-            "cividis",
-            cogzilla_kernel::parse_catalog_name("cividis").unwrap(),
-        ),
-        ("bwr", cogzilla_kernel::parse_catalog_name("bwr").unwrap()),
-    ];
+    ]
+    .into_iter()
+    .chain(
+        ["gray", "spectral", "jet", "cividis", "bwr"]
+            .map(|n| (n, cogzilla_kernel::parse_catalog_name(n).unwrap())),
+    )
+    .collect();
 
     for (label, cmap) in named {
         let lut = cmap.lut();
@@ -1051,10 +988,10 @@ fn gpu_indexed_png_palette_matches_cpu_for_all_named_colormaps() {
 
 #[test]
 fn gpu_indexed_png_with_nodata_matches_cpu() {
-    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
-        eprintln!("skipping GPU indexed-PNG parity test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_always(64 * 1024 * 1024),
+        "GPU indexed-PNG parity test"
+    );
 
     const N: usize = 256;
     let w = N as u32;
@@ -1091,12 +1028,8 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
     };
     let src = BandSource::new(base + w, h, w, h, 196608, 0, 1, 1, &blocks).with_origin(origin);
 
-    let mut u_arr = [0.0f32; N];
-    let mut v_arr = [0.0f32; N];
-    for i in 0..N {
-        u_arr[i] = i as f32 - 17.;
-        v_arr[i] = i as f32 - 31.;
-    }
+    let u_arr: [f32; N] = std::array::from_fn(|i| i as f32 - 17.);
+    let v_arr: [f32; N] = std::array::from_fn(|i| i as f32 - 31.);
     let plan = cogzilla_proj::CoordPlan::Separable1D {
         origin,
         u: Box::new(u_arr),
@@ -1171,10 +1104,7 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
                 nodata_count += 1;
             } else {
                 valid_count += 1;
-                for ch in 0..3 {
-                    let d = (gpu_rgba[off + ch] as i32 - cpu_rgba[off + ch] as i32).abs();
-                    max_rgb_diff = max_rgb_diff.max(d);
-                }
+                max_rgb_diff = max_rgb_diff.max(rgb_diff(&gpu_rgba[off..], &cpu_rgba[off..]));
             }
         }
         assert!(nodata_count > 0 && valid_count > 0);
@@ -1187,28 +1117,17 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
 
 #[test]
 fn gpu_expr_vm_integer_exact_ops_match_cpu_1284() {
-    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
-        eprintln!("skipping GPU expr integer-exact parity test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_always(64 * 1024 * 1024),
+        "GPU expr integer-exact parity test"
+    );
 
     // 1. Exhaustive int16 sweep (-32768..=32767) in a 256x256 slab: covers b1 = -2989 and b1 = 32767.
     let w = 256u32;
     let h = 256u32;
     let n = (w * h) as usize;
     let i16_vals: Vec<f32> = (0..n).map(|i| (i as i32 - 32768) as f32).collect();
-    let slab_i16 = Arc::new(
-        cogzilla_gpu::GpuMultiBandSlab::upload_bands(
-            &gpu.ctx.device,
-            &[i16_vals.as_slice()],
-            w,
-            h,
-            w,
-        )
-        .unwrap(),
-    );
-    let u256: Vec<f32> = (0..w).map(|x| x as f32).collect();
-    let v256: Vec<f32> = (0..h).map(|y| y as f32).collect();
+    let slab_i16 = upload(&gpu, &[i16_vals.as_slice()], w, h);
 
     for expr in [
         "floor(b1/7)",
@@ -1221,28 +1140,7 @@ fn gpu_expr_vm_integer_exact_ops_match_cpu_1284() {
         "b1**0",
         "b1**1",
     ] {
-        let prog = ExprProgram::compile(expr).unwrap();
-        let instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
-        let gpu_bytes = gpu
-            .coalescer
-            .submit(CoalescedJob::Expr {
-                slab: Arc::clone(&slab_i16),
-                plan: OwnedCoordPlan::Separable1D {
-                    u: u256.clone(),
-                    v: v256.clone(),
-                },
-                mode: map_resample(ResampleMode::Nearest).unwrap(),
-                instrs,
-                rescale_min: 0.0,
-                rescale_max: 1.0,
-                lut_u32: [0u32; 256],
-                output: CoalescedOutput::RawF32,
-            })
-            .unwrap_or_else(|e| panic!("GPU failed to render {expr}: {e}"));
-        let gpu_f32: Vec<f32> = gpu_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let (prog, gpu_f32) = run_expr(&gpu, &slab_i16, (w, h), expr);
         for i in 0..n {
             let cpu_v = prog.eval(&[i16_vals[i]]);
             let gpu_v = gpu_f32[i];
@@ -1307,42 +1205,10 @@ fn gpu_expr_vm_integer_exact_ops_match_cpu_1284() {
     let eh = 32u32;
     let en = (ew * eh) as usize;
     let edge_vals: Vec<f32> = (0..en).map(|i| edge_cases[i % edge_cases.len()]).collect();
-    let slab_edge = Arc::new(
-        cogzilla_gpu::GpuMultiBandSlab::upload_bands(
-            &gpu.ctx.device,
-            &[edge_vals.as_slice()],
-            ew,
-            eh,
-            ew,
-        )
-        .unwrap(),
-    );
-    let u32_c: Vec<f32> = (0..ew).map(|x| x as f32).collect();
-    let v32_c: Vec<f32> = (0..eh).map(|y| y as f32).collect();
+    let slab_edge = upload(&gpu, &[edge_vals.as_slice()], ew, eh);
 
     for expr in ["b1%7", "b1%-7", "b1%3", "b1%256", "floor(b1/7)", "b1**2"] {
-        let prog = ExprProgram::compile(expr).unwrap();
-        let instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
-        let gpu_bytes = gpu
-            .coalescer
-            .submit(CoalescedJob::Expr {
-                slab: Arc::clone(&slab_edge),
-                plan: OwnedCoordPlan::Separable1D {
-                    u: u32_c.clone(),
-                    v: v32_c.clone(),
-                },
-                mode: map_resample(ResampleMode::Nearest).unwrap(),
-                instrs,
-                rescale_min: 0.0,
-                rescale_max: 1.0,
-                lut_u32: [0u32; 256],
-                output: CoalescedOutput::RawF32,
-            })
-            .unwrap_or_else(|e| panic!("GPU failed to render {expr}: {e}"));
-        let gpu_f32: Vec<f32> = gpu_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let (prog, gpu_f32) = run_expr(&gpu, &slab_edge, (ew, eh), expr);
         for (i, &x) in edge_cases.iter().enumerate() {
             let cpu_v = prog.eval(&[x]);
             let gpu_v = gpu_f32[i];
@@ -1361,75 +1227,10 @@ fn gpu_expr_vm_integer_exact_ops_match_cpu_1284() {
 
 #[tokio::test]
 async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
-    let Some(gpu) = GpuBackend::try_init_always_async(64 * 1024 * 1024).await else {
-        eprintln!("skipping Zarr .tif GPU-vs-CPU parity test (no adapter)");
-        return;
-    };
-
-    let build_2x2_v3 = |dtype: &str, fill: &str, raw: Vec<u8>| {
-        let mut store = cogzilla_zarr::MemoryStore::new();
-        store.insert(
-            "zarr.json",
-            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
-        );
-        let data_json = format!(
-            r#"{{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [2, 2],
-                "data_type": "{dtype}",
-                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [2, 2]}}}},
-                "chunk_key_encoding": {{"name": "default"}},
-                "fill_value": {fill},
-                "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
-                "dimension_names": ["y", "x"],
-                "attributes": {{}}
-            }}"#
-        );
-        store.insert("data/zarr.json", data_json.into_bytes());
-        store.insert("data/c/0/0", raw);
-        let y_json = r#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-            "chunk_key_encoding": {"name": "default"},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y"],
-            "attributes": {"standard_name": "latitude", "units": "degrees_north"}
-        }"#;
-        store.insert("y/zarr.json", y_json.as_bytes().to_vec());
-        store.insert(
-            "y/c/0",
-            [1.5f64, 0.5f64]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-        let x_json = r#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-            "chunk_key_encoding": {"name": "default"},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["x"],
-            "attributes": {"standard_name": "longitude", "units": "degrees_east"}
-        }"#;
-        store.insert("x/zarr.json", x_json.as_bytes().to_vec());
-        store.insert(
-            "x/c/0",
-            [0.5f64, 1.5f64]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-        store
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_always_async(64 * 1024 * 1024).await,
+        "Zarr .tif GPU-vs-CPU parity test"
+    );
 
     let cases: [(&str, &str, Vec<u8>, cogzilla_raster::SampleType); 3] = [
         (
@@ -1464,7 +1265,7 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
     let spec = crate::zarr::ZarrRenderSpec::default();
 
     for (dtype, fill, raw, expected_st) in cases {
-        let store = build_2x2_v3(dtype, fill, raw);
+        let store = zarr_store(dtype, fill, raw);
         let hier = cogzilla_zarr::ZarrHierarchy::open(&store).await.unwrap();
         let group = hier.group(None).unwrap();
         let sel_var = cogzilla_zarr::select_variable(&hier, None, Some("data")).unwrap();
@@ -1553,79 +1354,12 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
 
 #[tokio::test]
 async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
-    let Some(gpu) = GpuBackend::try_init_always_fresh(64 * 1024 * 1024) else {
-        eprintln!("skipping GPU device-lost fallback test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_always_fresh(64 * 1024 * 1024),
+        "GPU device-lost fallback test"
+    );
 
-    let mut store = cogzilla_zarr::MemoryStore::new();
-    store.insert(
-        "zarr.json",
-        br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
-    );
-    store.insert(
-        "data/zarr.json",
-        br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2, 2],
-            "data_type": "uint8",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
-            "chunk_key_encoding": {"name": "default"},
-            "fill_value": 0,
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y", "x"],
-            "attributes": {}
-        }"#
-        .to_vec(),
-    );
-    store.insert("data/c/0/0", vec![10u8, 42, 128, 255]);
-    store.insert(
-        "y/zarr.json",
-        br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-            "chunk_key_encoding": {"name": "default"},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y"],
-            "attributes": {"standard_name": "latitude", "units": "degrees_north"}
-        }"#
-        .to_vec(),
-    );
-    store.insert(
-        "y/c/0",
-        [1.5f64, 0.5f64]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<u8>>(),
-    );
-    store.insert(
-        "x/zarr.json",
-        br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-            "chunk_key_encoding": {"name": "default"},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["x"],
-            "attributes": {"standard_name": "longitude", "units": "degrees_east"}
-        }"#
-        .to_vec(),
-    );
-    store.insert(
-        "x/c/0",
-        [0.5f64, 1.5f64]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<u8>>(),
-    );
+    let store = zarr_store("uint8", "0", vec![10u8, 42, 128, 255]);
 
     let hier = cogzilla_zarr::ZarrHierarchy::open(&store).await.unwrap();
     let group = hier.group(None).unwrap();
@@ -1706,73 +1440,63 @@ async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
 fn gpu_policy_decline_and_error_reason_mapping_is_exhaustive() {
     use cogzilla_gpu::{DispatchReason, GpuError};
 
-    assert_eq!(
-        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::PolicyForcedCpu),
-        Some(GpuPolicyDeclineReason::PolicyForcedCpu)
-    );
-    assert_eq!(
-        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::QueueBackpressure),
-        Some(GpuPolicyDeclineReason::QueueBackpressure)
-    );
-    assert_eq!(
-        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::CpuFasterOrBelowMargin),
-        Some(GpuPolicyDeclineReason::CpuFasterOrBelowMargin)
-    );
-    assert_eq!(
-        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::PolicyForcedGpu),
-        None
-    );
-    assert_eq!(
-        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::GpuFasterByMargin),
-        None
-    );
-    assert_eq!(
-        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::SizeThresholdMet),
-        None
-    );
-    assert_eq!(
-        GpuPolicyDeclineReason::from_dispatch_reason(DispatchReason::BelowSizeThreshold),
-        None
-    );
+    for (reason, want) in [
+        (
+            DispatchReason::PolicyForcedCpu,
+            Some(GpuPolicyDeclineReason::PolicyForcedCpu),
+        ),
+        (
+            DispatchReason::QueueBackpressure,
+            Some(GpuPolicyDeclineReason::QueueBackpressure),
+        ),
+        (
+            DispatchReason::CpuFasterOrBelowMargin,
+            Some(GpuPolicyDeclineReason::CpuFasterOrBelowMargin),
+        ),
+        (DispatchReason::PolicyForcedGpu, None),
+        (DispatchReason::GpuFasterByMargin, None),
+        (DispatchReason::SizeThresholdMet, None),
+        (DispatchReason::BelowSizeThreshold, None),
+    ] {
+        assert_eq!(GpuPolicyDeclineReason::from_dispatch_reason(reason), want);
+    }
 
-    assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::InvalidDimensions("x".into())),
-        GpuFallbackReason::InvalidDimensions
-    );
-    assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::Unsupported("x".into())),
-        GpuFallbackReason::Unsupported
-    );
-    assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::BufferMap("x".into())),
-        GpuFallbackReason::BufferMap
-    );
-    assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::QueueFull),
-        GpuFallbackReason::QueueFull
-    );
-    assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::WorkerUnavailable),
-        GpuFallbackReason::WorkerUnavailable
-    );
-    assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::ReplyClosed),
-        GpuFallbackReason::WorkerReplyClosed
-    );
-    assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::DeviceLost("x".into())),
-        GpuFallbackReason::DeviceLost
-    );
-    assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::DeviceError("x".into())),
-        GpuFallbackReason::DeviceError
-    );
-    assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::NoAdapter {
-            requested_index: None
-        }),
-        GpuFallbackReason::Other
-    );
+    for (err, want) in [
+        (
+            GpuError::InvalidDimensions("x".into()),
+            GpuFallbackReason::InvalidDimensions,
+        ),
+        (
+            GpuError::Unsupported("x".into()),
+            GpuFallbackReason::Unsupported,
+        ),
+        (
+            GpuError::BufferMap("x".into()),
+            GpuFallbackReason::BufferMap,
+        ),
+        (GpuError::QueueFull, GpuFallbackReason::QueueFull),
+        (
+            GpuError::WorkerUnavailable,
+            GpuFallbackReason::WorkerUnavailable,
+        ),
+        (GpuError::ReplyClosed, GpuFallbackReason::WorkerReplyClosed),
+        (
+            GpuError::DeviceLost("x".into()),
+            GpuFallbackReason::DeviceLost,
+        ),
+        (
+            GpuError::DeviceError("x".into()),
+            GpuFallbackReason::DeviceError,
+        ),
+        (
+            GpuError::NoAdapter {
+                requested_index: None,
+            },
+            GpuFallbackReason::Other,
+        ),
+    ] {
+        assert_eq!(GpuFallbackReason::from_gpu_error(&err), want);
+    }
 }
 
 #[tokio::test]
@@ -1787,10 +1511,10 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
     use crate::ortho::OrthoOptions;
     use crate::plan::{RenderPath, RenderStyle};
 
-    let Some(gpu) = GpuBackend::try_init_always_exclusive_async(64 * 1024 * 1024).await else {
-        eprintln!("skipping decode_mask GPU cache isolation test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_always_exclusive_async(64 * 1024 * 1024).await,
+        "decode_mask GPU cache isolation test"
+    );
 
     // 16x16 chunky U8 RGBA COG: left half opaque (A=255), right half transparent (A=0),
     // with R=42, G=77, B=111 across every pixel (including under alpha=0).
@@ -1811,19 +1535,14 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
             }),
     );
 
-    let gpu_store = MemoryByteStore::new();
-    gpu_store.insert("mem://rgba_mask_1835.tif", tif_bytes.clone());
-    let gpu_ctx = TilerContext::new_with_gpu(
-        gpu_store,
-        4 * 1024 * 1024,
-        crate::gpu::GpuSlot::ready(Arc::clone(&gpu.gpu)),
-    );
+    let ctx_with = |slot| {
+        let store = MemoryByteStore::new();
+        store.insert("mem://rgba_mask_1835.tif", tif_bytes.clone());
+        TilerContext::new_with_gpu(store, 4 * 1024 * 1024, slot)
+    };
+    let gpu_ctx = ctx_with(crate::gpu::GpuSlot::ready(Arc::clone(&gpu.gpu)));
     let gpu_cog = gpu_ctx.open_cog("mem://rgba_mask_1835.tif").await.unwrap();
-
-    let cpu_store = MemoryByteStore::new();
-    cpu_store.insert("mem://rgba_mask_1835.tif", tif_bytes);
-    let cpu_ctx =
-        TilerContext::new_with_gpu(cpu_store, 4 * 1024 * 1024, crate::gpu::GpuSlot::none());
+    let cpu_ctx = ctx_with(crate::gpu::GpuSlot::none());
     let cpu_cog = cpu_ctx.open_cog("mem://rgba_mask_1835.tif").await.unwrap();
 
     let ortho = OrthoOptions::default();
@@ -1837,13 +1556,6 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
-    };
-
-    let parse_f32s = |bytes: &[u8]| -> Vec<f32> {
-        bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
     };
 
     let assert_f32_parity = |gpu_vals: &[f32], cpu_vals: &[f32], label: &str| {
@@ -1909,8 +1621,7 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
                 );
                 assert_eq!(cpu_path, RenderPath::FusedCpu);
 
-                let gpu_vals = parse_f32s(&gpu_bytes);
-                let cpu_vals = parse_f32s(&cpu_bytes);
+                let (gpu_vals, cpu_vals) = (f32s(&gpu_bytes), f32s(&cpu_bytes));
                 let label = format!("{order_name}/step{step}/{mode_name}/mask={return_mask}");
                 assert_f32_parity(&gpu_vals, &cpu_vals, &label);
 
@@ -1944,10 +1655,10 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
 
 #[test]
 fn gpu_backend_shares_jpeg_and_stats_pipelines_with_coalescer() {
-    let Some(gpu) = GpuBackend::try_init_test(16 * 1024 * 1024) else {
-        eprintln!("skipping GPU pipeline sharing test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_test(16 * 1024 * 1024),
+        "GPU pipeline sharing test"
+    );
     let jpeg_guard = gpu.jpeg.lock().expect("jpeg mutex");
     let stats_guard = gpu.stats.lock().expect("stats mutex");
     assert!(
@@ -1962,10 +1673,10 @@ fn gpu_backend_shares_jpeg_and_stats_pipelines_with_coalescer() {
 
 #[test]
 fn forced_gpu_enforces_hard_caps_for_9_bands_and_33_scenes() {
-    let Some(gpu) = GpuBackend::try_init_always_fresh(16 * 1024 * 1024) else {
-        eprintln!("skipping GPU hard-cap test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_always_fresh(16 * 1024 * 1024),
+        "GPU hard-cap test"
+    );
     assert_eq!(gpu.policy.override_mode, PolicyOverride::Always);
 
     // 1. 9 raw bands into weighted zonal expr stats -> hard cap (1..=8) rejects BEFORE PolicyOverride::Always.
@@ -1976,17 +1687,7 @@ fn forced_gpu_enforces_hard_caps_for_9_bands_and_33_scenes() {
     let band_ids: Vec<u16> = (1..=9).collect();
     let prog = ExprProgram::compile("b1").expect("compile b1");
     let progs: Vec<&ExprProgram> = vec![&prog];
-    let cfg = WeightedZonalConfig {
-        covs: &covs,
-        win_w: 8,
-        row_areas: &row_areas,
-        area_weighted: false,
-        cov_eps: 0.0,
-        pixel_set_eps: 0.0,
-        num_bins: 10,
-        hist_range: None,
-        percentiles: &[50.0],
-    };
+    let cfg = zonal_cfg(&covs, 8, &row_areas);
     let before = gpu.fallback_snapshot();
     assert!(
         gpu.try_reduce_weighted_zonal_expr_stats(&band_ids, &nine_bands, &progs, &cfg)
@@ -2036,10 +1737,10 @@ fn forced_gpu_enforces_hard_caps_for_9_bands_and_33_scenes() {
 
 #[test]
 fn production_gpu_op_routing_records_observable_policy_declines() {
-    let Some(raw) = GpuBackend::try_init_test_fresh(16 * 1024 * 1024) else {
-        eprintln!("skipping GPU policy decline test (no adapter)");
-        return;
-    };
+    gpu_or_skip!(
+        raw = GpuBackend::try_init_test_fresh(16 * 1024 * 1024),
+        "GPU policy decline test"
+    );
     let mut backend = Arc::try_unwrap(raw).expect("unique fresh backend");
     backend.policy.override_mode = PolicyOverride::Auto;
     let gpu = Arc::new(backend);
@@ -2066,17 +1767,7 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
     let poly_px = vec![1.0f32; 100 * 100];
     let covs = vec![1.0f32; 100 * 100];
     let row_areas = vec![1.0f32; 100];
-    let cfg = WeightedZonalConfig {
-        covs: &covs,
-        win_w: 100,
-        row_areas: &row_areas,
-        area_weighted: false,
-        cov_eps: 0.0,
-        pixel_set_eps: 0.0,
-        num_bins: 10,
-        hist_range: None,
-        percentiles: &[50.0],
-    };
+    let cfg = zonal_cfg(&covs, 100, &row_areas);
     assert!(
         gpu.try_reduce_weighted_zonal_stats(&[poly_px.as_slice()], &cfg)
             .is_none()
