@@ -736,14 +736,12 @@ impl CogSource {
                     .await
                 }
                 CloudTarget::Gcs { ctx, bucket, key } => {
-                    crate::cloud::fetch_gcs_range_with_meta(
-                        &ctx, bucket, key, start, end, validator,
-                    )
-                    .await
+                    let range = Some((start, end));
+                    crate::cloud::fetch_gcs(&ctx, bucket, key, range, None, None, validator).await
                 }
                 CloudTarget::Azure { ctx, target } => {
-                    crate::cloud::fetch_azure_range_with_meta(&ctx, target, start, end, validator)
-                        .await
+                    let range = Some((start, end));
+                    crate::cloud::fetch_azure(&ctx, target, range, None, None, validator).await
                 }
             };
         }
@@ -801,23 +799,17 @@ impl CogSource {
             return Ok(None);
         }
         if let Some(cloud) = self.cloud_target() {
+            let range_hdr = format!("bytes=-{suffix_bytes}");
+            let (hdr, cap) = (Some(range_hdr.as_str()), suffix_bytes as usize);
             let res = match cloud {
                 CloudTarget::S3 { ctx, bucket, key } => {
-                    let range_hdr = format!("bytes=-{suffix_bytes}");
-                    crate::s3::fetch_s3_suffix_with_meta(
-                        &ctx,
-                        bucket,
-                        key,
-                        &range_hdr,
-                        suffix_bytes as usize,
-                    )
-                    .await
+                    crate::s3::fetch_s3(&ctx, bucket, key, hdr, cap, None).await
                 }
                 CloudTarget::Gcs { ctx, bucket, key } => {
-                    crate::cloud::fetch_gcs_suffix_with_meta(&ctx, bucket, key, suffix_bytes).await
+                    crate::cloud::fetch_gcs(&ctx, bucket, key, None, hdr, Some(cap), None).await
                 }
                 CloudTarget::Azure { ctx, target } => {
-                    crate::cloud::fetch_azure_suffix_with_meta(&ctx, target, suffix_bytes).await
+                    crate::cloud::fetch_azure(&ctx, target, None, hdr, Some(cap), None).await
                 }
             };
             return normalize_suffix_response(res, suffix_bytes);
@@ -902,19 +894,20 @@ impl CogSource {
     /// `Range: bytes=0-0` GET on S3/GCS/Azure/HTTP when total size is needed.
     pub async fn fetch_size(&self) -> Result<Option<u64>, IoError> {
         if let Some(cloud) = self.cloud_target() {
-            return match cloud {
-                CloudTarget::S3 { ctx, bucket, key } => map_size_status(
-                    crate::s3::fetch_s3_suffix_with_size(&ctx, bucket, key, "bytes=0-0", 1)
-                        .await
-                        .map(|(_, tot)| tot),
-                ),
+            let res = match cloud {
+                CloudTarget::S3 { ctx, bucket, key } => {
+                    crate::s3::fetch_s3(&ctx, bucket, key, Some("bytes=0-0"), 1, None).await
+                }
                 CloudTarget::Gcs { ctx, bucket, key } => {
-                    crate::cloud::fetch_gcs_size(&ctx, bucket, key).await
+                    let range = Some((0, 1));
+                    crate::cloud::fetch_gcs(&ctx, bucket, key, range, None, Some(1), None).await
                 }
                 CloudTarget::Azure { ctx, target } => {
-                    crate::cloud::fetch_azure_size_ctx(&ctx, target).await
+                    let range = Some((0, 1));
+                    crate::cloud::fetch_azure(&ctx, target, range, None, Some(1), None).await
                 }
             };
+            return map_size_status(res.map(|rr| rr.total_size));
         }
         match self {
             Self::LocalFile { file, .. } => Ok(Some(file.metadata()?.len())),
@@ -979,27 +972,8 @@ impl CogSource {
 
     /// Fetch a whole object (cloud, HTTP(S), or local file) up to `max_bytes`.
     pub(crate) async fn fetch_object_capped(&self, max_bytes: usize) -> Result<Bytes, IoError> {
-        if let Some(cloud) = self.cloud_target() {
-            return match cloud {
-                CloudTarget::S3 { ctx, bucket, key } => {
-                    crate::s3::fetch_s3_object_capped(&ctx, bucket, key, None, max_bytes).await
-                }
-                CloudTarget::Gcs { ctx, bucket, key } => {
-                    crate::cloud::fetch_gcs_object_capped(&ctx, bucket, key, max_bytes).await
-                }
-                CloudTarget::Azure { ctx, target } => {
-                    crate::cloud::fetch_azure_object_capped_with_cache(
-                        ctx.client,
-                        target,
-                        ctx.cfg,
-                        ctx.token_cache,
-                        max_bytes,
-                        ctx.metrics,
-                        ctx.limiter,
-                    )
-                    .await
-                }
-            };
+        if self.cloud_target().is_some() {
+            return Ok(self.fetch_object_capped_with_meta(max_bytes).await?.bytes);
         }
         match self {
             Self::RemoteHttp {
@@ -1175,16 +1149,8 @@ impl CogSource {
                 let prefix = strip_probe(&target.blob);
                 let mut target = target.clone();
                 target.blob = prefix.clone();
-                let keys = crate::cloud::list_azure_prefix_with_cache(
-                    ctx.client,
-                    &target,
-                    ctx.cfg,
-                    ctx.token_cache,
-                    max_keys,
-                    ctx.metrics,
-                    ctx.limiter,
-                )
-                .await?;
+                let keys =
+                    crate::cloud::list_azure_prefix_with_cache(&ctx, &target, max_keys).await?;
                 Ok((prefix, keys))
             }
             None => Err(IoError::Unsupported(
@@ -1201,14 +1167,14 @@ impl CogSource {
     ) -> Result<RangeResponse, IoError> {
         match self.cloud_target() {
             Some(CloudTarget::S3 { ctx, bucket, key }) => {
-                crate::s3::fetch_s3_object_capped_with_meta(&ctx, bucket, key, None, max_bytes)
-                    .await
+                crate::s3::fetch_s3(&ctx, bucket, key, None, max_bytes, None).await
             }
             Some(CloudTarget::Gcs { ctx, bucket, key }) => {
-                crate::cloud::fetch_gcs_object_capped_with_meta(&ctx, bucket, key, max_bytes).await
+                let cap = Some(max_bytes);
+                crate::cloud::fetch_gcs(&ctx, bucket, key, None, None, cap, None).await
             }
             Some(CloudTarget::Azure { ctx, target }) => {
-                crate::cloud::fetch_azure_object_capped_with_meta(&ctx, target, max_bytes).await
+                crate::cloud::fetch_azure(&ctx, target, None, None, Some(max_bytes), None).await
             }
             None => Err(IoError::Unsupported(
                 "fetch_object_capped_with_meta is only supported for cloud sources".into(),
