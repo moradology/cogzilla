@@ -639,9 +639,9 @@ async fn cf_mercator_uses_projection_parameters_issue_1255() {
     let ref_3832 = CrsModel::from_epsg(3832).unwrap();
     assert_eq!(crs_3832.model, ref_3832);
     // A point at (160.0°E, 10.0°N) must round-trip near 160°E (NOT 10°E!)
-    let (x0, y0) = ref_3832.from_lonlat_deg(160.0, 10.0);
-    let (lon_left, _) = crs_3832.model.to_lonlat_deg(x0 - 300.0, y0);
-    let (lon_right, _) = crs_3832.model.to_lonlat_deg(x0 + 780.0, y0);
+    let (x0, y0) = ref_3832.from_lonlat_deg_raw(160.0, 10.0);
+    let (lon_left, _) = crs_3832.model.to_lonlat_deg_raw(x0 - 300.0, y0);
+    let (lon_right, _) = crs_3832.model.to_lonlat_deg_raw(x0 + 780.0, y0);
     assert!(
         (lon_left - 159.997_3).abs() < 1e-3 && (lon_right - 160.007_0).abs() < 1e-3,
         "EPSG:3832 lon range should be ~159.997..160.007, got {lon_left}..{lon_right}"
@@ -667,8 +667,8 @@ async fn cf_mercator_uses_projection_parameters_issue_1255() {
     ));
     let ref_3994 = CrsModel::from_epsg(3994).unwrap();
     assert_eq!(crs_3994.model, ref_3994);
-    let (mx, my) = ref_3994.from_lonlat_deg(170.0, -45.0);
-    let (rlon, rlat) = crs_3994.model.to_lonlat_deg(mx, my);
+    let (mx, my) = ref_3994.from_lonlat_deg_raw(170.0, -45.0);
+    let (rlon, rlat) = crs_3994.model.to_lonlat_deg_raw(mx, my);
     assert!(
         (rlon - 170.0).abs() < 1e-9 && (rlat - (-45.0)).abs() < 1e-9,
         "EPSG:3994 point mismatch: ({rlon}, {rlat})"
@@ -692,11 +692,11 @@ async fn cf_mercator_uses_projection_parameters_issue_1255() {
     ));
     assert_eq!(crs_1sp.model, expected_1sp);
     // At origin (110°E, 0°N), easting/northing must equal false_easting/false_northing
-    let (ox, oy) = crs_1sp.model.from_lonlat_deg(110.0, 0.0);
+    let (ox, oy) = crs_1sp.model.from_lonlat_deg_raw(110.0, 0.0);
     assert!((ox - 3_900_000.0).abs() < 1e-6 && (oy - 900_000.0).abs() < 1e-6);
     // At (115°E, 5°N), verify inverse round-trip
-    let (px, py) = crs_1sp.model.from_lonlat_deg(115.0, 5.0);
-    let (lon, lat) = crs_1sp.model.to_lonlat_deg(px, py);
+    let (px, py) = crs_1sp.model.from_lonlat_deg_raw(115.0, 5.0);
+    let (lon, lat) = crs_1sp.model.to_lonlat_deg_raw(px, py);
     assert!((lon - 115.0).abs() < 1e-9 && (lat - 5.0).abs() < 1e-9);
 
     // 4. CF-only 2SP (+lat_ts=-41 +lon_0=100)
@@ -842,14 +842,14 @@ async fn cf_earth_radius_builds_spherical_ellipsoid_issue_1256() {
             0.0,
         ),
     ));
-    let (sx, sy) = lcc.model.from_lonlat_deg(-105.0, 45.0);
-    let (bx, by) = buggy_lcc.from_lonlat_deg(-105.0, 45.0);
+    let (sx, sy) = lcc.model.from_lonlat_deg_raw(-105.0, 45.0);
+    let (bx, by) = buggy_lcc.from_lonlat_deg_raw(-105.0, 45.0);
     let lcc_diff = (sx - bx).hypot(sy - by);
     assert!(
         lcc_diff > 1_000.0,
         "spherical LCC should differ substantially from WGS84-flattened, diff={lcc_diff} m"
     );
-    let (rlon, rlat) = lcc.model.to_lonlat_deg(sx, sy);
+    let (rlon, rlat) = lcc.model.to_lonlat_deg_raw(sx, sy);
     let dlon = (rlon - (-105.0)).rem_euclid(360.0);
     let dlon_err = dlon.min(360.0 - dlon);
     assert!(
@@ -880,8 +880,8 @@ async fn cf_earth_radius_builds_spherical_ellipsoid_issue_1256() {
             0.0,
         ),
     ));
-    let (px, py) = pstere.model.from_lonlat_deg(-105.0, 45.0);
-    let (bpx, bpy) = buggy_pstere.from_lonlat_deg(-105.0, 45.0);
+    let (px, py) = pstere.model.from_lonlat_deg_raw(-105.0, 45.0);
+    let (bpx, bpy) = buggy_pstere.from_lonlat_deg_raw(-105.0, 45.0);
     let pstere_diff = (px - bpx).hypot(py - bpy);
     assert!(
         pstere_diff > 5_000.0,
@@ -910,8 +910,8 @@ async fn cf_earth_radius_builds_spherical_ellipsoid_issue_1256() {
             0.0,
         ),
     ));
-    let (lx, ly) = laea.model.from_lonlat_deg(-95.0, 50.0);
-    let (blx, bly) = buggy_laea.from_lonlat_deg(-95.0, 50.0);
+    let (lx, ly) = laea.model.from_lonlat_deg_raw(-95.0, 50.0);
+    let (blx, bly) = buggy_laea.from_lonlat_deg_raw(-95.0, 50.0);
     let laea_diff = (lx - blx).hypot(ly - bly);
     assert!(
         laea_diff > 1_000.0,
@@ -970,10 +970,10 @@ async fn cf_polar_stereographic_variant_a_and_b_both_poles_issue_1166() {
     assert_eq!(ups_n.model, ref_32661);
     assert_eq!(ups_n.model, ref_5041);
     // Verify exact reference coordinates at (20°E, 80°N)
-    let (x, y) = ups_n.model.from_lonlat_deg(20.0, 80.0);
-    let (rx, ry) = ref_32661.from_lonlat_deg(20.0, 80.0);
+    let (x, y) = ups_n.model.from_lonlat_deg_raw(20.0, 80.0);
+    let (rx, ry) = ref_32661.from_lonlat_deg_raw(20.0, 80.0);
     assert!((x - rx).abs() < 1e-6 && (y - ry).abs() < 1e-6);
-    let (lon, lat) = ups_n.model.to_lonlat_deg(x, y);
+    let (lon, lat) = ups_n.model.to_lonlat_deg_raw(x, y);
     assert!((lon - 20.0).abs() < 1e-9 && (lat - 80.0).abs() < 1e-9);
 
     // 2. CF-only Variant A: UPS South (matches EPSG:32761)
@@ -991,8 +991,8 @@ async fn cf_polar_stereographic_variant_a_and_b_both_poles_issue_1166() {
     .unwrap();
     let ref_32761 = CrsModel::from_epsg(32761).unwrap();
     assert_eq!(ups_s.model, ref_32761);
-    let (xs, ys) = ups_s.model.from_lonlat_deg(20.0, -80.0);
-    let (lons, lats) = ups_s.model.to_lonlat_deg(xs, ys);
+    let (xs, ys) = ups_s.model.from_lonlat_deg_raw(20.0, -80.0);
+    let (lons, lats) = ups_s.model.to_lonlat_deg_raw(xs, ys);
     assert!((lons - 20.0).abs() < 1e-9 && (lats - (-80.0)).abs() < 1e-9);
 
     // 3. CF-only Variant A with non-zero central meridian (-45°), both poles
@@ -1011,12 +1011,12 @@ async fn cf_polar_stereographic_variant_a_and_b_both_poles_issue_1166() {
             PolarStereographic::new_pole_scale(Ellipsoid::WGS84, false, 0.994, -45.0, 0.0, 0.0),
         ));
     assert_eq!(rot_n.model, expected_rot_n);
-    let (rnx, rny) = rot_n.model.from_lonlat_deg(-45.0, 75.0);
+    let (rnx, rny) = rot_n.model.from_lonlat_deg_raw(-45.0, 75.0);
     assert!(
         rnx.abs() < 1e-6 && rny < 0.0,
         "north pole along lon0=-45 should have x=0, y<0"
     );
-    let (rnlon, rnlat) = rot_n.model.to_lonlat_deg(rnx, rny);
+    let (rnlon, rnlat) = rot_n.model.to_lonlat_deg_raw(rnx, rny);
     assert!((rnlon - (-45.0)).abs() < 1e-9 && (rnlat - 75.0).abs() < 1e-9);
 
     let rot_s = resolve_cf_grid_mapping(serde_json::json!({
@@ -1034,12 +1034,12 @@ async fn cf_polar_stereographic_variant_a_and_b_both_poles_issue_1166() {
             PolarStereographic::new_pole_scale(Ellipsoid::WGS84, true, 0.994, -45.0, 0.0, 0.0),
         ));
     assert_eq!(rot_s.model, expected_rot_s);
-    let (rsx, rsy) = rot_s.model.from_lonlat_deg(-45.0, -75.0);
+    let (rsx, rsy) = rot_s.model.from_lonlat_deg_raw(-45.0, -75.0);
     assert!(
         rsx.abs() < 1e-6 && rsy > 0.0,
         "south pole along lon0=-45 should have x=0, y>0"
     );
-    let (rslon, rslat) = rot_s.model.to_lonlat_deg(rsx, rsy);
+    let (rslon, rslat) = rot_s.model.to_lonlat_deg_raw(rsx, rsy);
     assert!((rslon - (-45.0)).abs() < 1e-9 && (rslat - (-75.0)).abs() < 1e-9);
 
     // 4. CF-only Variant B (`standard_parallel`), north (EPSG:3413) & south (EPSG:3031)
@@ -1244,8 +1244,8 @@ async fn cf_grid_mapping_honors_epsg_datum_shifts_2m_gate_and_linear_units_issue
     .await
     .unwrap();
     assert!(!airy_shifted.model.datum_bridge().is_wgs84());
-    let (ax, ay) = airy_shifted.model.from_lonlat_deg(-0.1276, 51.5072);
-    let (bx, by) = bng.model.from_lonlat_deg(-0.1276, 51.5072);
+    let (ax, ay) = airy_shifted.model.from_lonlat_deg_raw(-0.1276, 51.5072);
+    let (bx, by) = bng.model.from_lonlat_deg_raw(-0.1276, 51.5072);
     assert!((ax - bx).hypot(ay - by) < 1e-3);
 
     // 9. Hand-written CF transverse_mercator with x/y `units: "km"`
@@ -1265,8 +1265,8 @@ async fn cf_grid_mapping_honors_epsg_datum_shifts_2m_gate_and_linear_units_issue
     .unwrap();
     assert!((tm_km.model.linear_unit().metres() - 1000.0).abs() < 1e-9);
     let utm30 = CrsModel::from_epsg(32630).unwrap();
-    let (xm, ym) = utm30.from_lonlat_deg(-1.5, 52.0);
-    let (xkm, ykm) = tm_km.model.from_lonlat_deg(-1.5, 52.0);
+    let (xm, ym) = utm30.from_lonlat_deg_raw(-1.5, 52.0);
+    let (xkm, ykm) = tm_km.model.from_lonlat_deg_raw(-1.5, 52.0);
     assert!((xkm * 1000.0 - xm).abs() < 1e-4 && (ykm * 1000.0 - ym).abs() < 1e-4);
 
     // 10. Mismatched or unknown projected coordinate units are refused
@@ -1312,7 +1312,7 @@ async fn cf_grid_mapping_honors_epsg_datum_shifts_2m_gate_and_linear_units_issue
     .unwrap();
     assert_eq!(epsg_km.epsg, Some(32630));
     assert!((epsg_km.model.linear_unit().metres() - 1000.0).abs() < 1e-9);
-    let (ekx, eky) = epsg_km.model.from_lonlat_deg(-1.5, 52.0);
+    let (ekx, eky) = epsg_km.model.from_lonlat_deg_raw(-1.5, 52.0);
     assert!((ekx * 1000.0 - xm).abs() < 1e-4 && (eky * 1000.0 - ym).abs() < 1e-4);
 }
 
@@ -1384,7 +1384,10 @@ fn pure_unit_epsg_datum_and_projjson_helpers_handle_edge_cases() {
                 {"name": "Satellite height", "value": 35_786.023, "unit": "km"}
             ]
         },
-        "coordinate_system": {"axis": [{"name": "Easting", "unit": "m"}]}
+        "coordinate_system": {"subtype": "Cartesian", "axis": [
+            {"name": "Easting", "abbreviation": "E", "direction": "east", "unit": "m"},
+            {"name": "Northing", "abbreviation": "N", "direction": "north", "unit": "m"}
+        ]}
     });
     let extracted = extract_params_from_projjson(&geos_pj);
     assert!(
@@ -1999,7 +2002,7 @@ async fn cf_cea_scale_factor() {
         attrs["inverse_flattening"] = inv_f.into();
         attrs["scale_factor_at_projection_origin"] = scale.into();
         let crs = resolve_cf_grid_mapping(attrs.clone()).await.unwrap();
-        let (x, y) = crs.model.from_lonlat_deg(3.3686823154482064, 0.0);
+        let (x, y) = crs.model.from_lonlat_deg_raw(3.3686823154482064, 0.0);
         assert!(
             (x - expected_x).abs() < 1e-6 && y.abs() < 1e-6,
             "{attrs}: {x}, {y}"
@@ -2036,7 +2039,7 @@ async fn cf_oblique_mercator_rectified_grid_angle() {
         let crs = resolve_cf_grid_mapping(attrs.clone()).await.unwrap();
         let (x, y) = crs
             .model
-            .from_lonlat_deg(-95.40716005298955, 36.23044367598445);
+            .from_lonlat_deg_raw(-95.40716005298955, 36.23044367598445);
         assert!(
             (x - expected_x).abs() < 1e-6 && (y - expected_y).abs() < 1e-6,
             "{attrs}: {x}, {y}"

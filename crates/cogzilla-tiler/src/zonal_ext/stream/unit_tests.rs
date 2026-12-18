@@ -108,7 +108,7 @@ fn polar_zone_filter_includes_central_meridian_between_grid_samples() {
     let SpatialFilter::Bounds([west, south, east, north]) = filter else {
         panic!("expected polar bounds, got {filter:?}");
     };
-    let (x, y) = crs.from_lonlat_deg(-45.0, 71.0);
+    let (x, y) = crs.from_lonlat_deg_raw(-45.0, 71.0);
     assert!((west..=east).contains(&x) && (south..=north).contains(&y));
 }
 

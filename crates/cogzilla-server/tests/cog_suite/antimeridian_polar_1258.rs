@@ -68,7 +68,7 @@ fn assert_matches_analytic(label: &str, grid: &AnalyticGrid<'_>, vals: &[f32], m
             }
             valid_count += 1;
             let x = bbox[0] + (px as f64 + 0.5) * dlx;
-            let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
+            let (lon, lat) = dst_crs.to_lonlat_deg_raw(x, y);
             assert!(
                 lon.is_finite() && lat.is_finite(),
                 "{label}: non-finite analytic lon/lat at ({px},{py})"

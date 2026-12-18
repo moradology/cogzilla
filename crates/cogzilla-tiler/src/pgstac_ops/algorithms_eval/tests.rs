@@ -351,7 +351,7 @@ fn point_op_cast_truth_table_and_pgstac_multiband_parity_3386() {
         -257.0,
         255.9,
         256.1,
-        2_147_483_648.0,        // 2^31
+        2_147_483_648.0,              // 2^31
         9_223_372_036_854_775_808.0,  // 2^63
         -9_223_372_036_854_775_808.0, // -2^63
     ];
@@ -431,9 +431,7 @@ fn point_op_cast_truth_table_and_pgstac_multiband_parity_3386() {
         assert!(got_f32[0].is_nan());
         assert!(got_f32[1].is_nan());
         assert!(got_f32[2].is_nan());
-        let expected_f32: &[f32] = &[
-            0.0, 0.0, 0.0, 255.0, 255.0, 255.0, 0.0, 0.0, 255.0, 0.0,
-        ];
+        let expected_f32: &[f32] = &[0.0, 0.0, 0.0, 255.0, 255.0, 255.0, 0.0, 0.0, 255.0, 0.0];
         assert_eq!(&got_f32[3..], expected_f32);
     }
 }

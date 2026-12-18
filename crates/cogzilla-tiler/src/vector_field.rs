@@ -216,9 +216,9 @@ fn render_glyphs(
             return None;
         }
         let (x, y) = af.forward(c as f64 + 0.5, r as f64 + 0.5);
-        let (lon, lat) = grid.crs.to_lonlat_deg(x, y);
+        let (lon, lat) = grid.crs.to_lonlat_deg_raw(x, y);
         let (east, north) = if rotates {
-            let (sx, sy) = source.from_lonlat_deg(lon, lat);
+            let (sx, sy) = source.from_lonlat_deg_raw(lon, lat);
             let gamma = source.local_frame(sx, sy)?.grid_convergence_rad;
             if !gamma.is_finite() {
                 return None;
@@ -278,8 +278,8 @@ fn rotate_to_earth(u: &mut [f32], v: &mut [f32], grid: &GeoBox, source: &CrsMode
     );
     let convergence_at = |col: f64, row: f64| -> Option<(f64, f64)> {
         let (x, y) = grid.affine.forward(col, row);
-        let (lon, lat) = grid.crs.to_lonlat_deg(x, y);
-        let (sx, sy) = source.from_lonlat_deg(lon, lat);
+        let (lon, lat) = grid.crs.to_lonlat_deg_raw(x, y);
+        let (sx, sy) = source.from_lonlat_deg_raw(lon, lat);
         let angle = source.local_frame(sx, sy)?.grid_convergence_rad;
         angle.is_finite().then(|| angle.sin_cos())
     };
@@ -392,7 +392,7 @@ mod tests {
         // The top lattice row sits on the pole, where EPSG:3413 has no defined grid convergence;
         // the pixel centres below it do.
         let source = CrsModel::from_epsg(3413).unwrap();
-        let (sx, sy) = source.from_lonlat_deg(0.0, 90.0);
+        let (sx, sy) = source.from_lonlat_deg_raw(0.0, 90.0);
         assert!(
             source
                 .local_frame(sx, sy)

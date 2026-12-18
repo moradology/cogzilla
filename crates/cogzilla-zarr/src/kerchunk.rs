@@ -12,7 +12,7 @@ use cogzilla_rt::uri::{classify_uri_base, resolve_against_base};
 use zarr_virtual as zv;
 
 pub use crate::virtual_bridge::MAX_KERCHUNK_MANIFEST_BYTES;
-pub use zv::is_kerchunk_json_path;
+pub use zv::kerchunk::is_kerchunk_json_path;
 
 use crate::virtual_bridge::{Bridged, ReadPath, ZvBacking, virtual_config};
 use crate::{ZarrError, ZarrHierarchy, ZarrStore, ZarrVersion};

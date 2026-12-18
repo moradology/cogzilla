@@ -12,7 +12,7 @@ use parqour::{CompressionCodec, Encoding, ParquetError};
 
 pub use super::pages::wrap_data_page_v1;
 pub use super::raw_writer::GeoParquetSpec;
-pub use parqour::wkb::{
+pub use crate::wkb::{
     encode_wkb_bbox_polygon, encode_wkb_multipolygon, encode_wkb_point, encode_wkb_polygon,
 };
 

@@ -14,8 +14,8 @@ fn seam_contact_and_shifted_web_mercator_bounds() {
     ));
     let merc = CrsModel::WEB_MERCATOR;
     let bounds = reproject_wgs84_bounds([200.0, 0.0, 210.0, 1.0], &merc).unwrap();
-    assert_eq!(bounds[0], merc.from_lonlat_deg(-160.0, 0.0).0);
-    assert_eq!(bounds[2], merc.from_lonlat_deg(-150.0, 1.0).0);
+    assert_eq!(bounds[0], merc.from_lonlat_deg_raw(-160.0, 0.0).0);
+    assert_eq!(bounds[2], merc.from_lonlat_deg_raw(-150.0, 1.0).0);
     let crossing = reproject_wgs84_bounds([170.0, 0.0, -170.0, 1.0], &merc).unwrap();
     assert_eq!(
         [crossing[0], crossing[2]],

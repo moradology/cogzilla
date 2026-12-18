@@ -39,7 +39,7 @@ fn catalog_reads_brotli_pages() -> Result<(), parqour::ParquetError> {
     let id = file.leaf_index(&["id"])?;
     let mut group = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
     assert_eq!(
-        group.take_required(id)?.into_flat_i64()?,
+        group.take_required(id)?.read::<Vec<Option<i64>>>()?,
         [Some(1), Some(2)]
     );
     Ok(())

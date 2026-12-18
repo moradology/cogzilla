@@ -357,7 +357,7 @@ async fn prepared_point_timeseries_handles_single_batch_crs_errors_and_eval() {
     assert_eq!(single.chunk_to_slot.get(&(0, 0)), Some(&0));
 
     // Single point via EPSG:3857 reprojection
-    let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg(0.5, 3.5);
+    let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(0.5, 3.5);
     let single_3857 = PreparedPointTimeseries::prepare_single(
         sel_var.meta,
         &sel_var.dims,

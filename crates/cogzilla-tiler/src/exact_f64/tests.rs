@@ -1972,8 +1972,8 @@ async fn rotated_complex_average_weights_cartesian_components() {
 #[tokio::test]
 async fn vertical_polar_step_across_antimeridian_keeps_local_footprint() {
     let polar = CrsModel::from_epsg(3413).unwrap();
-    let (x, y) = polar.from_lonlat_deg(-179.9, 80.);
-    let (lon, _) = polar.to_lonlat_deg(x, y + 10_000.);
+    let (x, y) = polar.from_lonlat_deg_raw(-179.9, 80.);
+    let (lon, _) = polar.to_lonlat_deg_raw(x, y + 10_000.);
     assert!(lon > 179. && lon <= 180., "{lon}");
     let tif = RawTiffBuilder::new(1, 3)
         .geo_4326_bbox([-180.9, 77., -178.9, 83.])

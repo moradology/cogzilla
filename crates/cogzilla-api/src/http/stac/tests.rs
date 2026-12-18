@@ -182,8 +182,8 @@ async fn feature_projects_vertices_and_mask_into_destination_grid() {
         let image = index.full_res();
         let dst = CrsModel::from_epsg(code).unwrap();
         let vertices = ring.map(|[x, y]| {
-            let (lon, lat) = src.to_lonlat_deg(x, y);
-            dst.from_lonlat_deg(lon, lat)
+            let (lon, lat) = src.to_lonlat_deg_raw(x, y);
+            dst.from_lonlat_deg_raw(lon, lat)
         });
         let xs = vertices.map(|p| p.0);
         let ys = vertices.map(|p| p.1);

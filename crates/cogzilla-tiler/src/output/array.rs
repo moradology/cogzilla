@@ -311,7 +311,7 @@ pub fn shown_array_bytes(
     let selected = Selected { bands, values };
     let grey = bands < 3 && spec.colormap == ColormapName::Grayscale && custom.is_none();
     let formula = match spec.color_formula {
-        Some(s) => Some(ColorFormula::parse(s).ok()?),
+        Some(s) => Some(s.parse::<ColorFormula>().ok()?),
         None => None,
     };
     let rescales = if spec.has_rescale {

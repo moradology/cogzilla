@@ -897,39 +897,39 @@ pub(crate) fn encode_geotiff_f64_chw_output(
     #[cfg(feature = "writer")]
     {
         let n_px = (geobox.width as usize).saturating_mul(geobox.height as usize);
-    let vals: Vec<f64> = raw
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|c| f64::from_le_bytes(*c))
-        .collect();
-    let bands = if n_px > 0 && vals.len() >= n_px {
-        vals.len() / n_px
-    } else {
-        1
-    };
-    let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
-        width: geobox.width,
-        height: geobox.height,
-        bbox,
-        epsg,
-        return_mask,
-        options,
-    };
-    let aff = geobox.affine;
-    let bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64_affine_with_options(
-        &vals,
-        bands,
-        sample_type,
-        nodata,
-        grid_spec,
-        Some([aff.a, aff.b, aff.c, aff.d, aff.e, aff.f]),
-    );
-    Ok(EncodedOutput {
-        bytes,
-        content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
-        path,
-    })
+        let vals: Vec<f64> = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect();
+        let bands = if n_px > 0 && vals.len() >= n_px {
+            vals.len() / n_px
+        } else {
+            1
+        };
+        let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: geobox.width,
+            height: geobox.height,
+            bbox,
+            epsg,
+            return_mask,
+            options,
+        };
+        let aff = geobox.affine;
+        let bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64_affine_with_options(
+            &vals,
+            bands,
+            sample_type,
+            nodata,
+            grid_spec,
+            Some([aff.a, aff.b, aff.c, aff.d, aff.e, aff.f]),
+        );
+        Ok(EncodedOutput {
+            bytes,
+            content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
+            path,
+        })
     }
 }
 
@@ -1465,7 +1465,7 @@ fn encode_raster_buffer_validated(
                     }
                 }
             } else {
-                let lut = colormap.lut().rgb();
+                let lut = colormap.lut().rgb_table();
                 for i in 0..n {
                     let idx = (normalize_rescale(plane[i], lo, hi) * 255.0).round() as usize;
                     let rgb = lut[idx.min(255)];
@@ -1598,6 +1598,12 @@ fn numeric_histogram_from_json(
 #[cfg(feature = "zonal")]
 pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
     let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
+    let scalar = |x: &serde_json::Value| {
+        x.as_u64()
+            .map(StatScalar::U64)
+            .or_else(|| x.as_i64().map(StatScalar::I64))
+            .or_else(|| x.as_f64().map(StatScalar::F64))
+    };
     let count_field = |k: &str| {
         v.get(k)
             .and_then(|x| {
@@ -1643,22 +1649,22 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
             if let Some(rest) = k.strip_prefix("percentile_")
                 && let Ok(p) = rest.parse::<f64>()
             {
-                percentiles.push((p, val.as_f64().map(StatScalar::F64)));
+                percentiles.push((p, scalar(val)));
             }
         }
     }
     percentiles.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     BandStats {
-        min: f("min").map(StatScalar::F64),
-        max: f("max").map(StatScalar::F64),
+        min: v.get("min").and_then(scalar),
+        max: v.get("max").and_then(scalar),
         mean: f("mean"),
         count: count_field("count"),
         sum: f("sum").unwrap_or(0.0),
         std: f("std"),
-        median: f("median").map(StatScalar::F64),
-        majority: f("majority").map(StatScalar::F64),
-        minority: f("minority").map(StatScalar::F64),
+        median: v.get("median").and_then(scalar),
+        majority: v.get("majority").and_then(scalar),
+        minority: v.get("minority").and_then(scalar),
         unique: count_field("unique"),
         valid_percent: f("valid_percent").unwrap_or(0.0),
         masked_pixels: count_field("masked_pixels"),

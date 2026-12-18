@@ -1,10 +1,10 @@
-//! 2D bivariate colormaps (`colormap_2d=`): re-exports [`Lut2d`], [`Colormap2d`], and
-//! [`Colormap2dName`] from `cmaps::bivariate`, plus `cogzilla-kernel` raster colorization
+//! 2D bivariate colormaps (`colormap_2d=`): re-exports [`Lut2d`] and
+//! [`Colormap2dName`] from `cmaps`, plus `cogzilla-kernel` raster colorization
 //! and PNG legend rendering.
 
 use bytes::Bytes;
 
-pub use cmaps::bivariate::{Colormap2d, Colormap2dName, Lut2d};
+pub use cmaps::{Colormap2dName, Lut2d};
 
 use crate::render::rescale_byte;
 

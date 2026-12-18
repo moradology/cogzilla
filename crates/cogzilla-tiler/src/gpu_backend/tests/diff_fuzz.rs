@@ -343,7 +343,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
             resample: ResampleMode::Nearest,
             format: OutputFormat::Png,
         };
-        let lut = *style.colormap.lut().rgb();
+        let lut = *style.colormap.lut().rgb_table();
         assert!(
             lut_supports_indexed_u8(&lut),
             "pin1: Accent palette has identical entries 0/1 so lut_supports_indexed_u8 must be true"
@@ -404,7 +404,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
         let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &grid);
         let u: Vec<f32> = (0..w).map(|i| i as f32).collect();
         let v: Vec<f32> = (0..h).map(|i| i as f32).collect();
-        let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
+        let cf = "Gamma RGB 2.0".parse::<ColorFormula>().unwrap();
         let lut =
             GpuBackend::resolve_styled_rgb_lut(ColormapName::Viridis, None, Some(&cf)).unwrap();
         let style = SingleBandStyle {
@@ -426,7 +426,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 },
             )
             .expect("pin2: GPU must dispatch viridis + Gamma RGB 2.0");
-        let viridis = *ColormapName::Viridis.lut().rgb();
+        let viridis = *ColormapName::Viridis.lut().rgb_table();
         let mut cpu_rgba = vec![0u8; (w * h * 4) as usize];
         for i in 0..vals.len() {
             let b = (i % 256) as u8;
@@ -538,7 +538,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 resample: ResampleMode::Nearest,
                 format: OutputFormat::RawRgba,
             };
-            let lut = *style.colormap.lut().rgb();
+            let lut = *style.colormap.lut().rgb_table();
             let gpu_rgba = gpu
                 .try_render_bbox_single_band_with_lut(
                     None,
@@ -641,7 +641,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
             resample: ResampleMode::Nearest,
             format: OutputFormat::RawRgba,
         };
-        let cf = ColorFormula::parse("Saturation 2").unwrap();
+        let cf = "Saturation 2".parse::<ColorFormula>().unwrap();
         let gpu_rgba = gpu
             .try_render_bbox_rgb(
                 None,
@@ -764,7 +764,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             resample,
             format: OutputFormat::RawRgba,
         };
-        let lut = *colormap.lut().rgb();
+        let lut = *colormap.lut().rgb_table();
         let ctx = format!(
             "seed={seed} pipe=colormap case={case} dim={dw}x{dh} rs={resample:?} cm={colormap:?} rm={return_mask}"
         );
@@ -852,7 +852,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             ResampleMode::Cubic,
         ]);
         let formula_s = *rng.pick(&formulas);
-        let cf = formula_s.map(|s| ColorFormula::parse(s).unwrap());
+        let cf = formula_s.map(|s| s.parse::<ColorFormula>().unwrap());
         let return_mask = rng.bool();
         let (u, v) = sep_coords(sw, sh, dw, dh, rng.f32_range(0.0, 0.3));
         let mut bands = Vec::with_capacity(3);
@@ -1121,7 +1121,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
                     dem_params,
                     StyledOutput {
                         style: &style,
-                        rgb_lut: style.colormap.lut().rgb(),
+                        rgb_lut: style.colormap.lut().rgb_table(),
                         return_mask: true,
                     },
                 )

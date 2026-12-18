@@ -146,9 +146,9 @@ fn rasterize_all_touched_densifies_curved_crs_lines() {
     // Constant-latitude parallel (lat=70°, lon=-30..30) in North Polar Stereographic (EPSG:3413)
     // curves strongly; its projected midpoint (0°, 70°) must be touched.
     let polar = CrsModel::from_epsg(3413).unwrap();
-    let (x0, y0) = polar.from_lonlat_deg(-30.0, 70.0);
-    let (x1, y1) = polar.from_lonlat_deg(30.0, 70.0);
-    let (xm, ym) = polar.from_lonlat_deg(0.0, 70.0);
+    let (x0, y0) = polar.from_lonlat_deg_raw(-30.0, 70.0);
+    let (x1, y1) = polar.from_lonlat_deg_raw(30.0, 70.0);
+    let (xm, ym) = polar.from_lonlat_deg_raw(0.0, 70.0);
     let min_x = x0.min(x1).min(xm) - 50_000.0;
     let max_x = x0.max(x1).max(xm) + 50_000.0;
     let min_y = y0.min(y1).min(ym) - 50_000.0;

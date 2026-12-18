@@ -32,7 +32,7 @@ impl ExprProgram {
 
     /// [`Self::compile`] with room for `max_ops` ops (band math built from several expressions).
     pub fn compile_with_limit(expr: &str, max_ops: usize) -> Result<Self, String> {
-        Program::compile_with(expr, &CompileOptions::new().max_ops(max_ops))
+        Program::compile_with(expr, &CompileOptions::new().with_max_ops(max_ops))
             .map(Self::from)
             .map_err(|e| e.to_string())
     }
@@ -139,7 +139,11 @@ impl ExprProgram {
         full_h: usize,
         out: &mut [f32],
     ) {
-        let res = self.program.eval_plane(planes, full_w, full_h, out);
+        let res = self.program.eval_plane(
+            planes,
+            cogzilla_kernel::expr_vm::PlaneSize::new(full_w, full_h),
+            out,
+        );
         debug_assert!(res.is_ok(), "ExprProgram::eval_plane_with_halo: {res:?}");
         if res.is_err() {
             out.fill(f32::NAN);

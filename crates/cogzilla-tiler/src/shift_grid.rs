@@ -1285,7 +1285,7 @@ pub fn dataset_lonlat_box(
         for j in 0..=8 {
             let (px, py) = (w * f64::from(i) / 8.0, h * f64::from(j) / 8.0);
             let (x, y) = (t.a * px + t.b * py + t.c, t.d * px + t.e * py + t.f);
-            let (lon, lat) = model.to_lonlat_deg(x, y);
+            let (lon, lat) = model.to_lonlat_deg_raw(x, y);
             if lon.is_finite() && lat.is_finite() {
                 b = [b[0].min(lon), b[1].min(lat), b[2].max(lon), b[3].max(lat)];
             }

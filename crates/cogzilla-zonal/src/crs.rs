@@ -89,7 +89,7 @@ pub fn extract_geojson_crs(val: &serde_json::Value) -> Result<Option<CrsModel>, 
     };
     let parse = |s: &str| {
         CrsModel::from_user_str(s)
-            .map(|(model, _)| Some(model))
+            .map(Some)
             .map_err(|e| ZonalError::InvalidInput(format!("invalid GeoJSON crs: {e}")))
     };
     if let Some(s) = crs_obj.as_str() {
@@ -149,10 +149,10 @@ pub fn lonlat_to_dataset_crs(
     if is_wgs84_geo {
         (lon + lon_shift_deg, lat)
     } else if is_geo_dataset {
-        let (gx, gy) = crs.from_lonlat_deg(lon, lat);
+        let (gx, gy) = crs.from_lonlat_deg_raw(lon, lat);
         (gx + lon_shift_deg, gy)
     } else {
-        crs.from_lonlat_deg(lon + lon_shift_deg, lat)
+        crs.from_lonlat_deg_raw(lon + lon_shift_deg, lat)
     }
 }
 
@@ -472,7 +472,7 @@ impl PolygonMaskCrsExt for PolygonMask {
         };
         let effective = coord_crs.or(owned_geojson_crs.as_ref());
         let built = match effective {
-            Some(crs) => Self::from_geojson_with(val, |x, y| Some(crs.to_lonlat_deg(x, y))),
+            Some(crs) => Self::from_geojson_with(val, |x, y| Some(crs.to_lonlat_deg_raw(x, y))),
             None => Self::from_geojson(val),
         };
         finish_crs_mask(built, effective, || {
@@ -485,7 +485,9 @@ impl PolygonMaskCrsExt for PolygonMask {
         effective_crs: Option<&CrsModel>,
     ) -> Result<(Self, [f64; 4]), ZonalError> {
         let built = match effective_crs {
-            Some(crs) => Self::from_zone_geometry_with(geom, |x, y| Some(crs.to_lonlat_deg(x, y))),
+            Some(crs) => {
+                Self::from_zone_geometry_with(geom, |x, y| Some(crs.to_lonlat_deg_raw(x, y)))
+            }
             None => Self::from_zone_geometry(geom),
         };
         finish_crs_mask(built, effective_crs, || {
@@ -585,7 +587,7 @@ pub fn cell_areas_in_crs(crs: &CrsModel, grid: &Grid, window: Window) -> CellAre
             );
         }
     }
-    let mapped = CellAreas::from_mapping(grid, window, |x, y| crs.to_lonlat_deg(x, y));
+    let mapped = CellAreas::from_mapping(grid, window, |x, y| crs.to_lonlat_deg_raw(x, y));
     // Every cell of an ellipsoidal equal-area projection has the same ground area; a spherical
     // one does not once measured on the ellipsoid, which the mapped lattice reveals.
     if is_equal_area_projection(crs)
@@ -706,10 +708,10 @@ impl GroundMapping<'_> {
     #[allow(clippy::wrong_self_convention)]
     fn to_lonlat(&self, x: f64, y: f64) -> (f64, f64) {
         match self {
-            Self::Crs(crs) => crs.to_lonlat_deg(x, y),
+            Self::Crs(crs) => crs.to_lonlat_deg_raw(x, y),
             Self::Gcp { crs, poly } => {
                 let (sx, sy) = poly.pixel_to_crs(x, y);
-                crs.to_lonlat_deg(sx, sy)
+                crs.to_lonlat_deg_raw(sx, sy)
             }
             Self::Mapped(f) => f(x, y),
         }
@@ -1100,8 +1102,8 @@ fn transform_between<'a>(
         if identity {
             return Some((x, y));
         }
-        let (lon, lat) = src.to_lonlat_deg(x, y);
-        Some(dst.from_lonlat_deg(lon, lat))
+        let (lon, lat) = src.to_lonlat_deg_raw(x, y);
+        Some(dst.from_lonlat_deg_raw(lon, lat))
     }
 }
 
@@ -1235,15 +1237,15 @@ pub fn compute_exact_polygon_stats_on_grid<T: exactcover::Sample>(
     let bands: Vec<&[T]> = planes.iter().map(|&(_, _, data)| data).collect();
     let (src, mask) = pm.source();
     let stats = if crs.is_wgs84_degrees() && pm.source_geometry.is_none() {
-        exactcover::zonal_stats(grid, mask, &bands, &core, None)?
+        exactcover::zonal_stats(grid, mask, &bands, &core)?
     } else {
         // The forward closure receives source coordinates, while ground areas
         // always need the inverse mapping from the destination to WGS84.
         let mapping = exactcover::CrsMapping {
             lonlat_to_grid: &transform_between(src, crs),
-            grid_to_lonlat: &|x, y| crs.to_lonlat_deg(x, y),
+            grid_to_lonlat: &|x, y| crs.to_lonlat_deg_raw(x, y),
         };
-        exactcover::zonal_stats(grid, mask, &bands, &core, Some(mapping))?
+        exactcover::zonal_stats_with(grid, mask, &bands, &core, Some(mapping))?
     };
     for (&(key, desc, _), s) in planes.iter().zip(stats) {
         out.insert(
@@ -1315,7 +1317,7 @@ pub fn zone_geometry_to_geojson(
     effective_crs: Option<&CrsModel>,
 ) -> serde_json::Value {
     match effective_crs {
-        Some(crs) => geom.to_geojson_with(|x, y| crs.to_lonlat_deg(x, y)),
+        Some(crs) => geom.to_geojson_with(|x, y| crs.to_lonlat_deg_raw(x, y)),
         None => geom.to_geojson(),
     }
 }

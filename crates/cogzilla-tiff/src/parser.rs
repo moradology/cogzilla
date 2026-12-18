@@ -75,16 +75,16 @@ impl HeaderBytes {
     }
 
     /// A buffer holding `bytes` read from file offset `offset` (typically a speculative prefix).
-    pub fn with_chunk(offset: u64, bytes: Vec<u8>) -> Self {
+    pub fn with_chunk(offset: u64, bytes: Vec<u8>) -> Result<Self, TiffError> {
         let mut buf = ch::HeaderBuffer::new();
-        buf.insert_owned(offset, bytes);
-        Self { buf }
+        buf.insert(offset, bytes).map_err(tiff_error)?;
+        Ok(Self { buf })
     }
 
     /// Add `bytes` read from file offset `offset`. Bytes already resident are kept (the file is
     /// assumed immutable); bytes past `u64::MAX` are dropped.
-    pub fn insert(&mut self, offset: u64, bytes: &[u8]) {
-        self.buf.insert(offset, bytes);
+    pub fn insert(&mut self, offset: u64, bytes: &[u8]) -> Result<(), TiffError> {
+        self.buf.insert(offset, bytes).map_err(tiff_error)
     }
 
     /// Total resident bytes.
@@ -124,11 +124,7 @@ impl HeaderBytes {
     /// resident IFDs, plus the next IFD), so a typical COG completes in one or two rounds.
     /// Never returns [`TiffError::NeedMoreBytes`] / [`TiffError::NeedRange`].
     pub fn parse(&self) -> Result<HeaderParse, TiffError> {
-        match self
-            .buf
-            .parse(&ch::ParseLimits::default())
-            .map_err(tiff_error)?
-        {
+        match self.buf.parse().map_err(tiff_error)? {
             ch::Parse::Complete(index) => {
                 let mut index = cog_index(index)?;
                 if let Some(range) = ghost_range(&index)

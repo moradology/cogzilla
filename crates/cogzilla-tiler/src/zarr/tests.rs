@@ -454,8 +454,8 @@ async fn zarr_and_geotiff_line_length_is_physical_metres_and_resolution_invarian
 
     let bbox = [500_000.0, 4_200_000.0, 500_600.0, 4_200_600.0];
     let utm = CrsModel::from_epsg(32610).expect("UTM 10N");
-    let (lon0, lat0) = utm.to_lonlat_deg(500_120.0, 4_200_300.0);
-    let (lon1, lat1) = utm.to_lonlat_deg(500_420.0, 4_200_300.0);
+    let (lon0, lat0) = utm.to_lonlat_deg_raw(500_120.0, 4_200_300.0);
+    let (lon1, lat1) = utm.to_lonlat_deg_raw(500_420.0, 4_200_300.0);
     let line_json = json!({
         "type": "LineString",
         "coordinates": [[lon0, lat0], [lon1, lat1]]
@@ -1112,11 +1112,8 @@ async fn zarr_cf_valid_range_masks_tiles_point_stats_packed_and_timeseries_1857(
         .await
         .unwrap();
     let b1 = stats.bands.get("b1").unwrap();
-    let scalar_f64 = |s: Option<cogzilla_zonal::StatScalar>| match s {
-        Some(cogzilla_zonal::StatScalar::F32(v)) => Some(f64::from(v)),
-        Some(cogzilla_zonal::StatScalar::F64(v)) => Some(v),
-        None => None,
-    };
+    let scalar_f64 =
+        |s: Option<cogzilla_zonal::StatScalar>| s.map(cogzilla_zonal::StatScalar::as_f64);
     assert_eq!(scalar_f64(b1.min), Some(30.0));
     assert_eq!(scalar_f64(b1.max), Some(30.0));
     assert_eq!(b1.mean, Some(30.0));

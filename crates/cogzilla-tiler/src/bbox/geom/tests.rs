@@ -161,8 +161,8 @@ async fn select_ifd_for_bbox_overviews_native_preview_and_crs_variants() {
     assert!((np_rx - 4.0).abs() < 1e-6 && (np_ry - 4.0).abs() < 1e-6);
 
     // EPSG:3857 destination CRS
-    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(10.0, 10.0);
-    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(30.0, 30.0);
+    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(10.0, 10.0);
+    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(30.0, 30.0);
     let (_, _, _, _, m_rx, m_ry) = select_ifd_for_bbox(
         &ctx,
         &cog,
@@ -178,8 +178,8 @@ async fn select_ifd_for_bbox_overviews_native_preview_and_crs_variants() {
 
     // Projected non-3857 destination CRS (UTM 31N covers 0..6°E)
     let utm31n = CrsModel::from_epsg(32631).expect("UTM 31N");
-    let (ux0, uy0) = utm31n.from_lonlat_deg(1.0, 10.0);
-    let (ux1, uy1) = utm31n.from_lonlat_deg(5.0, 14.0);
+    let (ux0, uy0) = utm31n.from_lonlat_deg_raw(1.0, 10.0);
+    let (ux1, uy1) = utm31n.from_lonlat_deg_raw(5.0, 14.0);
     let (_, _, _, _, u_rx, u_ry) =
         select_ifd_for_bbox(&ctx, &cog, [ux0, uy0, ux1, uy1], &utm31n, false, 16, 16)
             .expect("UTM dst select_ifd");
@@ -433,8 +433,8 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
 
     // Compute WGS84 bounds of the UTM raster center
     let utm10 = CrsModel::from_epsg(32610).unwrap();
-    let (lon0, lat0) = utm10.to_lonlat_deg(504_000.0, 4_104_000.0);
-    let (lon1, lat1) = utm10.to_lonlat_deg(512_000.0, 4_112_000.0);
+    let (lon0, lat0) = utm10.to_lonlat_deg_raw(504_000.0, 4_104_000.0);
+    let (lon1, lat1) = utm10.to_lonlat_deg_raw(512_000.0, 4_112_000.0);
     let center_bbox = [
         lon0.min(lon1),
         lat0.min(lat1),

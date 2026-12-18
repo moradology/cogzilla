@@ -66,7 +66,7 @@ pub fn apply_batch_expression(
     };
     let n_bands = matrix.band_names.len();
     let expanded = expand_batch_spectral_presets(expr, n_bands)?;
-    let prog = PointProgram::parse(&expanded, n_bands)
+    let prog = PointProgram::compile(&expanded, n_bands)
         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     let out_len = prog.outputs().len();
     let descs = crate::shims::point_describe(&prog, &matrix.band_descriptions);

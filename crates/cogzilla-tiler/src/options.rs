@@ -260,7 +260,7 @@ pub struct RenderOptions {
     pub rescale_rgb: Option<[(f32, f32); 3]>,
     /// Optional colormap name (validated strictly via [`parse_colormap`]).
     pub colormap: Option<String>,
-    /// Optional rio-color formula string (validated via [`ColorFormula::parse`]).
+    /// Optional rio-color formula string (validated by parsing it as a [`ColorFormula`]).
     pub color_formula: Option<String>,
     /// Optional nodata override.
     pub nodata: Option<f64>,
@@ -580,7 +580,10 @@ impl RenderOptions {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| ColorFormula::parse(s).map_err(|e| TilerError::BadRequest(e.to_string())))
+            .map(|s| {
+                s.parse::<ColorFormula>()
+                    .map_err(|e| TilerError::BadRequest(e.to_string()))
+            })
             .transpose()?;
 
         let mut plan = RenderPlan::new(style, format);

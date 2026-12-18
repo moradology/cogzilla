@@ -261,7 +261,7 @@ async fn compute_on_target<S: CogBlockStore>(
                         }
                     })
                     .collect();
-                let dtype = HistDtype::for_expression(expr_str, band_dtype);
+                let dtype = crate::statistics::expression_hist_dtype(expr_str, band_dtype);
                 out.insert(
                     format!("b{}", i + 1),
                     finish(floats(values), expr_str, dtype),

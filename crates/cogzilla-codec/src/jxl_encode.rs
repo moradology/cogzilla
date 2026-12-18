@@ -2,19 +2,20 @@
 
 use crate::CodecError;
 
-pub use jxlite::{
-    AlphaMode, BitDepth as JxlBitDepth, EncodeOptions as JxlEncodeOptions, Planes as JxlPlanes,
-};
+pub use jxlite::{AlphaMode, Planes as JxlPlanes, Quality as JxlQuality};
 
-/// Build [`JxlEncodeOptions`] (no alpha semantics) from the legacy `quality` / `lossless` pair:
-/// `quality` enables near-lossless encoding, and `lossless` then forces (or clears) bit-exactness.
-pub fn jxl_encode_options(quality: Option<f32>, lossless: bool) -> JxlEncodeOptions {
-    let opts = JxlEncodeOptions::default();
-    let opts = match quality {
-        Some(q) => opts.with_quality(q),
-        None => opts,
-    };
-    opts.with_lossless(lossless)
+/// Preserve the visual encoder's default quality and explicit lossless override.
+pub fn jxl_quality(quality: Option<f32>, lossless: bool) -> JxlQuality {
+    if lossless {
+        JxlQuality::Lossless
+    } else {
+        JxlQuality::Lossy(
+            quality
+                .filter(|v| v.is_finite())
+                .unwrap_or(85.0)
+                .clamp(1.0, 100.0),
+        )
+    }
 }
 
 fn map_err(e: jxlite::Error) -> CodecError {
@@ -34,7 +35,7 @@ pub fn encode_jxl_rgba8(
     quality: Option<f32>,
     lossless: bool,
 ) -> Result<Vec<u8>, CodecError> {
-    jxlite::encode_rgba8(src, width, height, jxl_encode_options(quality, lossless)).map_err(map_err)
+    jxlite::encode_rgba8(src, width, height, jxl_quality(quality, lossless)).map_err(map_err)
 }
 
 /// Encode an all-transparent RGBA8 tile to a minimal JPEG-XL Modular codestream.
@@ -50,7 +51,7 @@ pub fn encode_jxl_rgb8(
     quality: Option<f32>,
     lossless: bool,
 ) -> Result<Vec<u8>, CodecError> {
-    jxlite::encode_rgb8(src, width, height, jxl_encode_options(quality, lossless)).map_err(map_err)
+    jxlite::encode_rgb8(src, width, height, jxl_quality(quality, lossless)).map_err(map_err)
 }
 
 /// Encode an interleaved 8-bit GrayAlpha image to a JPEG-XL Modular codestream.
@@ -61,8 +62,7 @@ pub fn encode_jxl_gray_alpha8(
     quality: Option<f32>,
     lossless: bool,
 ) -> Result<Vec<u8>, CodecError> {
-    jxlite::encode_gray_alpha8(src, width, height, jxl_encode_options(quality, lossless))
-        .map_err(map_err)
+    jxlite::encode_gray_alpha8(src, width, height, jxl_quality(quality, lossless)).map_err(map_err)
 }
 
 /// Encode planar multi-band data (uint8/uint16/int16/float32) to a JPEG-XL Modular codestream.
@@ -70,8 +70,8 @@ pub fn encode_jxl_planes(
     planes: JxlPlanes<'_>,
     width: u32,
     height: u32,
-    bit_depth: JxlBitDepth,
-    options: JxlEncodeOptions,
+    alpha: AlphaMode,
+    quality: JxlQuality,
 ) -> Result<Vec<u8>, CodecError> {
-    jxlite::encode_planes(planes, width, height, bit_depth, options).map_err(map_err)
+    jxlite::encode_planes(planes, width, height, alpha, quality).map_err(map_err)
 }

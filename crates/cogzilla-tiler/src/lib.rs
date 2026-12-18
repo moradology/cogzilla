@@ -251,8 +251,6 @@ pub use crate::vector_grid::ContourGrid;
 pub use cogzilla_catalog::GeoparquetCatalog;
 #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_catalog::load_catalog_json_file;
-#[cfg(all(feature = "mosaic", feature = "parquet"))]
-pub use cogzilla_catalog::wkb_envelope;
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
     CatalogError, CatalogLookup, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog,
@@ -270,6 +268,8 @@ pub use cogzilla_catalog::{
     geoparquet::normalize_query_bbox, is_geoparquet_catalog_uri, is_geoparquet_path,
     query_geoparquet_extents,
 };
+#[cfg(all(feature = "mosaic", feature = "parquet"))]
+pub use cogzilla_catalog::{wkb, wkb_envelope};
 pub use cogzilla_codec::{
     CodecError, compress_brotli, compress_gzip, decode_png_rgba, decompress_gzip_limited,
 };
@@ -371,7 +371,7 @@ pub use cogzilla_zarr::{
 };
 #[cfg(feature = "zonal")]
 pub use cogzilla_zonal::{
-    BurnMerge, BurnMode, BurnModeKind, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask,
+    BurnMerge, BurnMode, BurnModeKind, BurnedLabels, COV_EPS, MAX_POLYGON_VERTICES, PolygonMask,
     PolygonMaskCrsExt, SCALAR_STAT_NAMES, StatsOptions, ZonalError, ZonalErrorExt,
     burn_zones_to_grid, compute_f32_band_stats, extract_geojson_crs, percentile_key,
     quantile_linear_type7_f32, zone_value_to_json,

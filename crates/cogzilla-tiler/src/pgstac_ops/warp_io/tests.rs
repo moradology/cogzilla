@@ -7,7 +7,7 @@ use cogzilla_tiff::geotiff::{
 use cogzilla_zonal::PolygonMaskCrsExt;
 
 fn lonlat_to_mercator_m(lon: f64, lat: f64) -> (f64, f64) {
-    CrsModel::WEB_MERCATOR.from_lonlat_deg(lon, lat)
+    CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(lon, lat)
 }
 
 #[allow(clippy::too_many_arguments)]

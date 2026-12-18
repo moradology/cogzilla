@@ -226,9 +226,7 @@ pub(crate) fn to_virtual_error(key: &str, err: ZarrError) -> zv::Error {
             chunk_key,
             bytes,
             cap,
-        } => {
-            zv::Error::new_limit("read size in bytes", bytes as u64, cap as u64).with_key(chunk_key)
-        }
+        } => zv::Error::limit("read size in bytes", bytes as u64, cap as u64).with_key(chunk_key),
         ZarrError::UnsupportedOperation { detail } => {
             zv::Error::new(ErrorKind::Unsupported, detail).with_key(key)
         }
@@ -240,7 +238,7 @@ pub(crate) fn to_virtual_error(key: &str, err: ZarrError) -> zv::Error {
 }
 
 fn zv_range(key: &str, offset: u64, len: u64) -> Result<zv::ByteRange, ZarrError> {
-    zv::ByteRange::new(offset, len).map_err(|_| ZarrError::Codec {
+    zv::ByteRange::from_offset_len(offset, len).map_err(|_| ZarrError::Codec {
         codec: "byte_range".into(),
         chunk_key: key.to_string(),
         detail: format!("byte range {offset}+{len} overflows u64"),
@@ -254,19 +252,29 @@ fn zv_ranges(key: &str, ranges: &[(u64, u64)]) -> Result<Vec<zv::ByteRange>, Zar
         .collect()
 }
 
-fn too_large(key: &str, len: usize, cap: u64) -> zv::Error {
-    zv::Error::new_limit("read size in bytes", len as u64, cap).with_key(key)
+fn too_large(key: &str, len: u64, cap: u64) -> zv::Error {
+    zv::Error::limit("read size in bytes", len, cap).with_key(key)
 }
 
 fn check_max_bytes(key: &str, bytes: &[u8], max: Option<u64>) -> Result<(), zv::Error> {
     match max {
-        Some(cap) if bytes.len() as u64 > cap => Err(too_large(key, bytes.len(), cap)),
+        Some(cap) if bytes.len() as u64 > cap => Err(too_large(key, bytes.len() as u64, cap)),
         _ => Ok(()),
     }
 }
 
-fn all_present(parts: Vec<Option<Vec<u8>>>) -> Option<Vec<Bytes>> {
-    parts.into_iter().map(|p| p.map(Bytes::from)).collect()
+fn checked_parts(
+    key: &str,
+    parts: Vec<Option<Vec<u8>>>,
+    max: Option<u64>,
+) -> Result<Option<Vec<Bytes>>, zv::Error> {
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Some(bytes) = part else { return Ok(None) };
+        check_max_bytes(key, &bytes, max)?;
+        out.push(Bytes::from(bytes));
+    }
+    Ok(Some(out))
 }
 
 fn origin_of(remote: bool) -> Origin {
@@ -305,11 +313,11 @@ where
             }),
             Some(GetRange::Bounded(r)) => match opts.if_match {
                 Some(v) => store
-                    .get_range_validated(key, r.offset(), r.end(), Some(v))
+                    .get_range_validated(key, r.start(), r.end(), Some(v))
                     .await?
                     .map(|b| (GetResult::new(b), Some(v.to_string()))),
                 None => store
-                    .get_range_with_validator(key, r.offset(), r.end())
+                    .get_range_with_validator(key, r.start(), r.end())
                     .await?
                     .map(|(b, v)| (GetResult::new(b), v)),
             },
@@ -335,7 +343,7 @@ where
                     .map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX)),
             },
             Some(GetRange::Bounded(r)) => ExternalRead::Range {
-                offset: r.offset(),
+                offset: r.start(),
                 len: r.len(),
             },
             Some(GetRange::Suffix(n)) => ExternalRead::Suffix(n),
@@ -405,13 +413,13 @@ where
         ranges: &[zv::ByteRange],
         opts: GetOptions<'_>,
     ) -> Result<Option<Vec<Bytes>>, zv::Error> {
-        let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.offset(), r.len())).collect();
+        let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start(), r.len())).collect();
         let parts = self
             .0
             .get_ranges_for_key_validated(key, &pairs, opts.if_match)
             .await
             .map_err(|e| to_virtual_error(key, e))?;
-        Ok(all_present(parts))
+        checked_parts(key, parts, opts.max_bytes)
     }
 
     async fn list_dir(&self, prefix: &str) -> Result<Option<Vec<String>>, zv::Error> {
@@ -441,15 +449,36 @@ where
         &self,
         uri: &zv::AuthorizedUri,
         ranges: &[zv::ByteRange],
+        opts: GetOptions<'_>,
     ) -> Result<Option<Vec<Bytes>>, zv::Error> {
         let key = uri.as_str();
-        let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.offset(), r.len())).collect();
+        // A byte limit applies per range. Keep the coalesced read for unpinned requests.
+        if let Some(cap) = opts.max_bytes
+            && let Some(range) = ranges.iter().find(|r| r.len() > cap)
+        {
+            return Err(too_large(key, range.len(), cap));
+        }
+        // Only the single-object transport returns validators.
+        if opts.if_match.is_some() || opts.if_unmodified_since.is_some() {
+            let mut parts = Vec::with_capacity(ranges.len());
+            for &range in ranges {
+                let Some(part) = self
+                    .get_external(uri, opts.with_range(GetRange::Bounded(range)))
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                parts.push(part.bytes);
+            }
+            return Ok(Some(parts));
+        }
+        let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start(), r.len())).collect();
         let parts = self
             .0
             .get_external_ranges(key, &pairs)
             .await
             .map_err(|e| to_virtual_error(key, e))?;
-        Ok(all_present(parts))
+        checked_parts(key, parts, opts.max_bytes)
     }
 }
 
@@ -515,7 +544,7 @@ fn from_virtual_location(loc: zv::ChunkLocation) -> Option<ChunkLocation> {
             range: Some(r),
         } => ChunkLocation::StoreKey(format!(
             "{NATIVE_SLICE_PREFIX}{}/{}/{key}",
-            r.offset(),
+            r.start(),
             r.len()
         )),
         zv::ChunkLocation::External { uri, range: None } => ChunkLocation::WholeObject { uri },
@@ -524,7 +553,7 @@ fn from_virtual_location(loc: zv::ChunkLocation) -> Option<ChunkLocation> {
             range: Some(r),
         } => ChunkLocation::ByteRange {
             uri,
-            offset: r.offset(),
+            offset: r.start(),
             length: r.len(),
         },
         _ => return None,
@@ -540,7 +569,7 @@ fn chunk_target(loc: zv::ChunkLocation) -> Option<ChunkTarget> {
             range: Some(r),
         } => ChunkTarget::StoreByteRange {
             key: key.to_string(),
-            offset: r.offset(),
+            offset: r.start(),
             length: r.len(),
         },
         zv::ChunkLocation::External { uri, range: None } => {
@@ -551,7 +580,7 @@ fn chunk_target(loc: zv::ChunkLocation) -> Option<ChunkTarget> {
             range: Some(r),
         } => ChunkTarget::ExternalByteRange {
             uri,
-            offset: r.offset(),
+            offset: r.start(),
             length: r.len(),
         },
         _ => return None,
@@ -922,10 +951,16 @@ where
         Box::pin(async move {
             let auth = self.authorize(uri)?;
             let wanted = zv_ranges(uri, ranges)?;
-            Ok(match self.zv.get_external_ranges(&auth, &wanted).await? {
-                Some(parts) => parts.into_iter().map(|b| Some(Vec::from(b))).collect(),
-                None => vec![None; ranges.len()],
-            })
+            Ok(
+                match self
+                    .zv
+                    .get_external_ranges(&auth, &wanted, GetOptions::default())
+                    .await?
+                {
+                    Some(parts) => parts.into_iter().map(|b| Some(Vec::from(b))).collect(),
+                    None => vec![None; ranges.len()],
+                },
+            )
         })
     }
 

@@ -318,7 +318,11 @@ fn finalize_staged_never_sniffs_png_npy_or_tiff_magic_in_raw_f32_3387() {
     )
     .expect("RawF32 with PNG+IHDR prefix must encode as 16-bit PNG");
     assert_eq!(ct, "image/png");
-    assert_ne!(png.as_ref(), raw.as_slice(), "must not pass raw bytes through");
+    assert_ne!(
+        png.as_ref(),
+        raw.as_slice(),
+        "must not pass raw bytes through"
+    );
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     // RawF32 starting with NPY magic or Classic TIFF magic must still encode as GeoTIFF/PNG16.
@@ -454,7 +458,10 @@ fn finalize_staged_geotiff_deflate_tiled_overviews_and_exact_u64_3387() {
     let idx = cogzilla_tiff::parse_cog(&tif).expect("parse geotiff");
     assert_eq!(idx.ifds.len(), 2);
     assert_eq!(idx.full_res().compression, Compression::Deflate);
-    assert_eq!((idx.full_res().tile_width, idx.full_res().tile_height), (16, 16));
+    assert_eq!(
+        (idx.full_res().tile_width, idx.full_res().tile_height),
+        (16, 16)
+    );
 
     // 2. Exact u64 NPY -> GeoTIFF preserves 64-bit integer nodata tag & sample type.
     let exact_u64: u64 = 9_007_199_254_740_995;

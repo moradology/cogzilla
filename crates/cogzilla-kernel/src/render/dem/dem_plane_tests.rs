@@ -111,7 +111,7 @@ fn shaded_relief_plane_dispatch() {
         dx_m: 10.0,
         dy_m: 10.0,
     };
-    let lut_rgb = crate::colormap::ColormapName::Terrain.lut().rgb();
+    let lut_rgb = crate::colormap::ColormapName::Terrain.lut().rgb_table();
     let make_sr = |cast_shadows| DemAlgorithm::ShadedRelief {
         azimuth_deg: 90.0,
         altitude_deg: 25.0,

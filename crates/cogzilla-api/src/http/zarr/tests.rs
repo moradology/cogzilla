@@ -1358,7 +1358,7 @@ async fn zarr_info_and_point_resolve_and_refuse_crs_attrs_issue_1266() {
     // Compute a WGS84 lon/lat inside the UTM 11N grid (400045, 3799955)
     let (lon, lat) = CrsModel::from_epsg(32611)
         .unwrap()
-        .to_lonlat_deg(400_045.0, 3_799_955.0);
+        .to_lonlat_deg_raw(400_045.0, 3_799_955.0);
 
     for (name, attrs) in resolved_cases {
         let url = write_utm_store(name, attrs);

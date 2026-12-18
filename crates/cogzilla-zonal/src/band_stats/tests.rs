@@ -56,7 +56,7 @@ fn stats_options_core_maps_histogram_and_weighting() {
     assert_eq!(
         cat.core().histogram,
         Some(HistogramSpec::Categorical {
-            categories: Some(vec![1.0])
+            categories: Some(vec![1.0.into()])
         })
     );
     let cats_only = StatsOptions {
@@ -468,4 +468,61 @@ fn categorical_keys_match_histogram_labels() {
         assert!(label.is_f64());
         assert_eq!(doc["categories"][label.to_string()], 1, "{doc}");
     }
+}
+
+#[test]
+fn integer_categories_survive_nodata_and_json_without_rounding() {
+    let opts = StatsOptions {
+        categorical: true,
+        ..Default::default()
+    };
+    let reduce = |sample, data: BandData, nodata| {
+        let mut acc = band_stats_acc_for(sample, 3);
+        let params = BandStatsFinalize {
+            denom_pixels: 3,
+            unscale: false,
+            scale: 1.0,
+            offset: 0.0,
+            nodata_override: Some(nodata),
+            description: "c",
+            opts: &opts,
+            dtype: None,
+        };
+        acc.push_tile_unmasked(&band_data(&data), 3, 3, 1, params.transform())
+            .unwrap();
+        acc.finalize(&params)
+    };
+    // All three raw samples in each tile narrow to the same f64.
+    let lo = i64::MIN;
+    let signed = reduce(
+        SampleType::Int64,
+        BandData::I64 {
+            data: vec![lo, lo + 1, lo + 2].into_boxed_slice(),
+            nodata: None,
+            valid: None,
+        },
+        lo as f64,
+    );
+    assert_eq!(
+        signed["categories"],
+        serde_json::json!({(lo+1).to_string():1, (lo+2).to_string():1})
+    );
+    assert_eq!(signed["histogram"][1], serde_json::json!([lo + 1, lo + 2]));
+    let hi = u64::MAX;
+    // 2^64 is out of range and must not exclude u64::MAX.
+    let unsigned = reduce(
+        SampleType::Uint64,
+        BandData::U64 {
+            data: vec![hi, hi - 1, hi].into_boxed_slice(),
+            nodata: None,
+            valid: None,
+        },
+        hi as f64,
+    );
+    assert_eq!(
+        unsigned["categories"],
+        serde_json::json!({(hi-1).to_string():1, hi.to_string():2})
+    );
+    assert_eq!(unsigned["histogram"][1], serde_json::json!([hi - 1, hi]));
+    assert_eq!(unsigned["majority"], hi);
 }

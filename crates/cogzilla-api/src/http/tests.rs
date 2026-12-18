@@ -292,7 +292,7 @@ fn an_array_asked_with_a_rescale_is_the_pictures_bytes() {
         "rescale=0,100&colormap_name=viridis",
         &f32_npy(&[50.0, f32::NAN], true),
     );
-    let rgb = ColormapName::Viridis.lut().rgb()[127];
+    let rgb = ColormapName::Viridis.lut().rgb_table()[127];
     assert_eq!(body(&mapped), [rgb[0], 0, rgb[1], 0, rgb[2], 0, 255, 0]);
 
     let bare = shown(
@@ -360,7 +360,7 @@ fn a_pixel_selection_keeps_a_range_given_upside_down() {
             None
         )
         .unwrap()[..3],
-        ColormapName::Viridis.lut().rgb()[255]
+        ColormapName::Viridis.lut().rgb_table()[255]
     );
     let rgb = RenderStyle::Rgb {
         require_all_valid: false,
@@ -417,7 +417,7 @@ fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
             None
         )
         .unwrap()[..3],
-        ColormapName::Viridis.lut().rgb()[64]
+        ColormapName::Viridis.lut().rgb_table()[64]
     );
     let rgb = RenderStyle::Rgb {
         require_all_valid: false,
@@ -442,7 +442,7 @@ fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
 #[test]
 fn a_pixel_selection_takes_a_colour_formula_before_the_colour_map() {
     let pq = parse_query(Some("color_formula=gamma%20rgb%202"));
-    let formula = ColorFormula::parse("gamma rgb 2").unwrap();
+    let formula = "gamma rgb 2".parse::<ColorFormula>().unwrap();
     let levels = paint::formula_levels(&formula);
     assert_ne!(levels[64], 64);
 
@@ -457,7 +457,7 @@ fn a_pixel_selection_takes_a_colour_formula_before_the_colour_map() {
     assert_eq!(
         (&rgba[..3], &rgba[3..]),
         (
-            &ColormapName::Viridis.lut().rgb()[usize::from(levels[64])][..],
+            &ColormapName::Viridis.lut().rgb_table()[usize::from(levels[64])][..],
             &[255, 0, 0, 0, 0][..]
         )
     );
@@ -1394,7 +1394,7 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     ] {
         let crs = CrsModel::from_epsg(epsg).unwrap();
         let b = reproject_wgs84_bounds(bbox, &crs).unwrap();
-        let (x, y) = crs.from_lonlat_deg(lon, lat);
+        let (x, y) = crs.from_lonlat_deg_raw(lon, lat);
         assert!(
             x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3],
             "EPSG:{epsg} ({x},{y}) outside {b:?}"
@@ -1496,7 +1496,7 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     // 11-18. Antimeridian, polar, CDB buffer cap, 0..360 bbox intersection, OGC tileset prefix
     let utm01s = CrsModel::from_epsg(32701).unwrap();
     let fiji_b = reproject_wgs84_bounds([177.0, -20.0, -178.0, -16.0], &utm01s).unwrap();
-    let (fx, fy) = utm01s.from_lonlat_deg(179.5, -18.0);
+    let (fx, fy) = utm01s.from_lonlat_deg_raw(179.5, -18.0);
     assert!(
         fx >= fiji_b[0]
             && fx <= fiji_b[2]
@@ -1522,7 +1522,7 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
 
     let utm31 = CrsModel::from_epsg(32631).unwrap();
     let utm31_global = reproject_wgs84_bounds([-180.0, -90.0, 180.0, 90.0], &utm31).unwrap();
-    assert!(utm31.from_lonlat_deg(3.0, 78.0).1 <= utm31_global[3]);
+    assert!(utm31.from_lonlat_deg_raw(3.0, 78.0).1 <= utm31_global[3]);
 
     assert!(
         build_tile_request_for_tms(
@@ -1817,8 +1817,8 @@ fn audit91_native_bbox_dims_aspect_antimeridian_and_0_360() {
     assert!((1200..=1400).contains(&gw) && (550..=700).contains(&gh));
     let utm60 = cogzilla_tiler::CrsModel::from_epsg(32660).unwrap();
     let ((x0, y0), (x1, y1)) = (
-        utm60.from_lonlat_deg(179.0, 1.0),
-        utm60.from_lonlat_deg(-179.0, -1.0),
+        utm60.from_lonlat_deg_raw(179.0, 1.0),
+        utm60.from_lonlat_deg_raw(-179.0, -1.0),
     );
     let (aw, ah) = native_bbox_dims_in_crs(
         &make_ifd(512, 512, (x1 - x0) / 512.0, (y1 - y0) / 512.0, x0, y0),
@@ -3972,8 +3972,8 @@ async fn jxl_visual_scientific_wide_and_accept_negotiation_791() {
         cogzilla_codec::jxl_encode::JxlPlanes::F32(&[&f32_vals]),
         256,
         256,
-        cogzilla_codec::jxl_encode::JxlBitDepth::Float32,
-        cogzilla_codec::jxl_encode::JxlEncodeOptions::lossless(),
+        cogzilla_codec::jxl_encode::AlphaMode::None,
+        cogzilla_codec::jxl_encode::JxlQuality::Lossless,
     )
     .unwrap();
     let f32_cog = cogzilla_tiff::fixture::RawTiffBuilder::new(256, 256)

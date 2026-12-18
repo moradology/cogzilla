@@ -126,7 +126,7 @@ async fn issue_1165_rioxarray_datum_shifts_linear_units_and_2m_gate() {
     let (lon_uk, lat_uk) = (-0.1276, 51.5072);
     let (cx_bng, cy_bng) = CrsModel::from_epsg(27700)
         .unwrap()
-        .from_lonlat_deg(lon_uk, lat_uk);
+        .from_lonlat_deg_raw(lon_uk, lat_uk);
     let bng_dir = tmp.path().join("epsg27700.zarr");
     write_xy_index_store(
         &bng_dir,
@@ -156,7 +156,7 @@ async fn issue_1165_rioxarray_datum_shifts_linear_units_and_2m_gate() {
     let (lon_sf, lat_sf) = (-122.4194, 37.7749);
     let (cx_nad27, cy_nad27) = CrsModel::from_epsg(4267)
         .unwrap()
-        .from_lonlat_deg(lon_sf, lat_sf);
+        .from_lonlat_deg_raw(lon_sf, lat_sf);
     let nad27_dir = tmp.path().join("epsg4267.zarr");
     write_xy_index_store(
         &nad27_dir,
@@ -180,7 +180,7 @@ async fn issue_1165_rioxarray_datum_shifts_linear_units_and_2m_gate() {
     // 3. rioxarray EPSG:2227 (CA State Plane Zone 3 in US survey feet, no `units` on x/y)
     let (cx_2227, cy_2227) = CrsModel::from_epsg(2227)
         .unwrap()
-        .from_lonlat_deg(lon_sf, lat_sf);
+        .from_lonlat_deg_raw(lon_sf, lat_sf);
     let ca_dir = tmp.path().join("epsg2227.zarr");
     write_xy_index_store(
         &ca_dir,
@@ -210,7 +210,7 @@ async fn issue_1165_rioxarray_datum_shifts_linear_units_and_2m_gate() {
     let (lon_km, lat_km) = (-1.5, 52.0);
     let (xm, ym) = CrsModel::from_epsg(32630)
         .unwrap()
-        .from_lonlat_deg(lon_km, lat_km);
+        .from_lonlat_deg_raw(lon_km, lat_km);
     let km_dir = tmp.path().join("cf_tm_km.zarr");
     write_xy_index_store(
         &km_dir,
@@ -291,7 +291,7 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
     // 1. rioxarray EPSG:32661 (UPS North, variant A) centered on (20°E, 80°N), 1 km grid
     let (cx_32661, cy_32661) = CrsModel::from_epsg(32661)
         .unwrap()
-        .from_lonlat_deg(20.0, 80.0);
+        .from_lonlat_deg_raw(20.0, 80.0);
     let ups_n_dir = tmp.path().join("epsg32661.zarr");
     write_xy_index_store(
         &ups_n_dir,
@@ -353,7 +353,7 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
             0.0,
         ),
     ));
-    let (cx_an, cy_an) = model_a_n.from_lonlat_deg(-30.0, 78.0);
+    let (cx_an, cy_an) = model_a_n.from_lonlat_deg_raw(-30.0, 78.0);
     let cf_a_n_dir = tmp.path().join("cf_ps_a_north_m45.zarr");
     write_xy_index_store(
         &cf_a_n_dir,
@@ -396,7 +396,7 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
     // 3. CF-only Variant A South Pole (UPS South / EPSG:32761 params)
     let (cx_as, cy_as) = CrsModel::from_epsg(32761)
         .unwrap()
-        .from_lonlat_deg(20.0, -80.0);
+        .from_lonlat_deg_raw(20.0, -80.0);
     let cf_a_s_dir = tmp.path().join("cf_ps_a_south.zarr");
     write_xy_index_store(
         &cf_a_s_dir,
@@ -429,7 +429,7 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
     // 4. CF-only Variant B (`standard_parallel`), North (EPSG:3413) & South (EPSG:3031)
     let (cx_3413, cy_3413) = CrsModel::from_epsg(3413)
         .unwrap()
-        .from_lonlat_deg(-45.0, 72.0);
+        .from_lonlat_deg_raw(-45.0, 72.0);
     let cf_b_n_dir = tmp.path().join("cf_ps_b_north.zarr");
     write_xy_index_store(
         &cf_b_n_dir,
@@ -460,7 +460,7 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
 
     let (cx_3031, cy_3031) = CrsModel::from_epsg(3031)
         .unwrap()
-        .from_lonlat_deg(15.0, -75.0);
+        .from_lonlat_deg_raw(15.0, -75.0);
     let cf_b_s_dir = tmp.path().join("cf_ps_b_south.zarr");
     write_xy_index_store(
         &cf_b_s_dir,

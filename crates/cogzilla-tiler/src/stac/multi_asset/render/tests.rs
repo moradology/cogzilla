@@ -586,7 +586,7 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     let png_plain = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req_rgb, None)
         .await
         .unwrap();
-    let formula = ColorFormula::parse("Gamma RGB 2.0").unwrap();
+    let formula = "Gamma RGB 2.0".parse::<ColorFormula>().unwrap();
     let png_gamma = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,

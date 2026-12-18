@@ -208,7 +208,7 @@ impl BandAlgorithm {
                         "Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into(),
                     ));
                 }
-                let lut = cogzilla_kernel::ColormapName::Terrain.lut().rgb();
+                let lut = cogzilla_kernel::ColormapName::Terrain.lut().rgb_table();
                 let ramp = cogzilla_raster::RescaleSpec::new(*minz as f32, *maxz as f32);
                 let alg = DemAlgorithm::ShadedRelief {
                     azimuth_deg: (*azimuth as f32 - 90.0).rem_euclid(360.0),

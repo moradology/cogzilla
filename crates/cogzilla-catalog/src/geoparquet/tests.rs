@@ -1721,13 +1721,10 @@ async fn geoparquet_cql2_int64_precision_matches_with_and_without_row_group_stat
     let bytes_with_stats = build_int64_precision_geoparquet(&rows, true);
     let bytes_without_stats = build_int64_precision_geoparquet(&rows, false);
 
-    // Verify Parquet row-group statistics pruning directly on FileMetaData.
-    let meta_with = parqour::ParquetFile::from_slice(&bytes_with_stats)
-        .unwrap()
-        .into_metadata();
-    let meta_without = parqour::ParquetFile::from_slice(&bytes_without_stats)
-        .unwrap()
-        .into_metadata();
+    let file_with = parqour::ParquetFile::from_slice(&bytes_with_stats).unwrap();
+    let file_without = parqour::ParquetFile::from_slice(&bytes_without_stats).unwrap();
+    let meta_with = file_with.metadata();
+    let meta_without = file_without.metadata();
     let scene_no_idx = meta_with
         .leaves()
         .iter()
@@ -1737,8 +1734,9 @@ async fn geoparquet_cql2_int64_precision_matches_with_and_without_row_group_stat
     let decisions_with: Vec<PruneDecision> = meta_with
         .row_groups()
         .iter()
-        .map(|rg| {
-            f_eq_b.prune_row_group(&meta_with, rg, &|p| {
+        .enumerate()
+        .map(|(rg, _)| {
+            f_eq_b.prune_row_group(&file_with, rg, &|p| {
                 (p == "scene_no").then_some(scene_no_idx)
             })
         })
@@ -1754,8 +1752,9 @@ async fn geoparquet_cql2_int64_precision_matches_with_and_without_row_group_stat
     let decisions_without: Vec<PruneDecision> = meta_without
         .row_groups()
         .iter()
-        .map(|rg| {
-            f_eq_b.prune_row_group(&meta_without, rg, &|p| {
+        .enumerate()
+        .map(|(rg, _)| {
+            f_eq_b.prune_row_group(&file_without, rg, &|p| {
                 (p == "scene_no").then_some(scene_no_idx)
             })
         })
@@ -2081,7 +2080,7 @@ fn build_rich_stac_geoparquet_handles_empty_row_group() {
     assert!(bytes.ends_with(PARQUET_MAGIC));
 }
 
-use parqour::wkb::{
+use crate::wkb::{
     encode_wkb_bbox_polygon as encode_wkb_rect_polygon_le, encode_wkb_point as encode_wkb_point_le,
 };
 

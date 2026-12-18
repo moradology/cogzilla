@@ -648,7 +648,7 @@ pub(crate) async fn sample_cog_inner<S: CogBlockStore>(
                 .model
                 .forward_to_ifd_corner(norm_lon, lat, elev, rpc_scale_x, rpc_scale_y)
         } else {
-            let (sx, sy) = crs.from_lonlat_deg(norm_lon, lat);
+            let (sx, sy) = crs.from_lonlat_deg_raw(norm_lon, lat);
             let sx = lon_domain.wrap(sx);
             ifd.crs_to_pixel_pt(sx, sy)
         };

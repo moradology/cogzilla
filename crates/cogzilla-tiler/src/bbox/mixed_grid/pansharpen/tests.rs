@@ -651,7 +651,7 @@ async fn render_pansharpen_strips_formats_rescale_color_formula_and_asset_bands(
 
     // 4. ColorFormula modifies RGBA channels in place while keeping alpha=255
     //    (rio-color `gamma RGB 2.0` applies x^(1/2.0), brightening mid-tone G: 204 -> ~228).
-    let cf = ColorFormula::parse("gamma RGB 2.0").unwrap();
+    let cf = "gamma RGB 2.0".parse::<ColorFormula>().unwrap();
     let mut p_cf = p_rgba;
     p_cf.color_formula = Some(&cf);
     let rgba_cf = render_pansharpen_strips(&ctx, &cogs, &p_cf).await.unwrap();

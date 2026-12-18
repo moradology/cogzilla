@@ -1115,15 +1115,30 @@ fn encode_single_band_rows_with_scratch_raw_rgba_rescale_edges_and_raw_formats()
     let lut = ColormapName::Viridis.lut();
     assert_eq!(
         &rgba_clean[0..4],
-        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+        &[
+            lut.rgb_table()[0][0],
+            lut.rgb_table()[0][1],
+            lut.rgb_table()[0][2],
+            255
+        ]
     );
     assert_eq!(
         &rgba_clean[4..8],
-        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+        &[
+            lut.rgb_table()[0][0],
+            lut.rgb_table()[0][1],
+            lut.rgb_table()[0][2],
+            255
+        ]
     );
     assert_eq!(
         &rgba_clean[12..16],
-        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
+        &[
+            lut.rgb_table()[255][0],
+            lut.rgb_table()[255][1],
+            lut.rgb_table()[255][2],
+            255
+        ]
     );
 
     // Reversed rescale (min > max) + CLEAN=false NaN -> [0,0,0,0]

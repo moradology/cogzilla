@@ -1,8 +1,8 @@
 //! Fast PNG encoding helpers built on the standalone `pnjet` crate's [`pnjet::Encoder`].
 //!
 //! Callers Sub-filter scanlines into a scratch buffer (fused with their per-pixel render loops)
-//! and hand the prefiltered rows to [`pnjet::Encoder::encode_prefiltered_into`] /
-//! [`pnjet::Encoder::encode_indexed_prefiltered_into`]. A thread-local encoder is reused so the
+//! and hand the prefiltered rows to [`pnjet::Encoder::encode_filtered`] /
+//! [`pnjet::Encoder::encode_indexed_filtered`]. A thread-local encoder is reused so the
 //! compressor state is allocated once per thread.
 
 use std::cell::RefCell;
@@ -120,11 +120,8 @@ pub fn encode_filtered_png_depth(
 ) -> Bytes {
     let color = color_type_from_code(color_type);
     let depth = bit_depth_from_bits(bit_depth);
-    let mut out = Vec::new();
-    with_encoder(|enc| {
-        enc.encode_prefiltered_into(filtered, width, height, color, depth, &mut out)
-    })
-    .unwrap_or_else(|e| panic!("png_fast: prefiltered PNG encode failed: {e}"));
+    let out = with_encoder(|enc| enc.encode_filtered(filtered, width, height, color, depth))
+        .unwrap_or_else(|e| panic!("png_fast: prefiltered PNG encode failed: {e}"));
     Bytes::from(out)
 }
 
@@ -140,11 +137,8 @@ pub fn encode_indexed_png(
     trns: Option<&[u8]>,
     filtered: &[u8],
 ) -> Bytes {
-    let mut out = Vec::new();
-    with_encoder(|enc| {
-        enc.encode_indexed_prefiltered_into(filtered, width, height, plte, trns, &mut out)
-    })
-    .unwrap_or_else(|e| panic!("png_fast: indexed PNG encode failed: {e}"));
+    let out = with_encoder(|enc| enc.encode_indexed_filtered(filtered, width, height, plte, trns))
+        .unwrap_or_else(|e| panic!("png_fast: indexed PNG encode failed: {e}"));
     Bytes::from(out)
 }
 

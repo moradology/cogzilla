@@ -500,7 +500,7 @@ fn lupton_rgb_matches_cpu() {
     let v_coords: Vec<f32> = (0..n)
         .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
         .collect();
-    let cf = ColorFormula::parse("Saturation 1.25").unwrap();
+    let cf = "Saturation 1.25".parse::<ColorFormula>().unwrap();
     let key = GpuBackend::multiband_key(889, 0, DecodeMask::Apply, &[1, 2, 3], &srcs);
     if let Some(gpu_rgba) = gpu.try_render_bbox_lupton_rgb(
         key,
@@ -670,7 +670,7 @@ fn batched_single_band_tiles_match_single_render() {
                     &src,
                     StyledOutput {
                         style: &style,
-                        rgb_lut: style.colormap.lut().rgb(),
+                        rgb_lut: style.colormap.lut().rgb_table(),
                         return_mask: true,
                     },
                 )
@@ -738,7 +738,9 @@ fn sar_rgb_and_color_formula_match_cpu() {
         resample: ResampleMode::Lanczos,
         format: OutputFormat::RawRgba,
     };
-    let cf = ColorFormula::parse("Gamma RGB 1.3 Saturation 1.15").unwrap();
+    let cf = "Gamma RGB 1.3 Saturation 1.15"
+        .parse::<ColorFormula>()
+        .unwrap();
     let key = GpuBackend::multiband_key(5555, 0, DecodeMask::Apply, &[1, 2], &srcs);
 
     if let Some(rgba) = gpu.try_render_bbox_sar_rgb(
@@ -804,7 +806,8 @@ fn sar_rgb_and_color_formula_match_cpu() {
 
 #[test]
 fn color_formula_and_custom_lut_folding_match_cpu() {
-    let cf = ColorFormula::parse("Gamma RGB 1.6 Sigmoidal RGB 6 0.5 Saturation 1.4")
+    let cf = "Gamma RGB 1.6 Sigmoidal RGB 6 0.5 Saturation 1.4"
+        .parse::<ColorFormula>()
         .expect("valid color_formula");
     // Verify direct_lookup or transparent custom LUT safely declines GPU
     let mut entries = [[100u8, 120, 140, 255]; 256];
@@ -952,7 +955,9 @@ fn custom_expr_rgb_and_color_formula_match_cpu() {
         ExprProgram::compile("sqrt(b3)*0.02").unwrap(),
     ];
     let unique_bands = [1u16, 2, 3];
-    let cf = ColorFormula::parse("Gamma RGB 1.5 Sigmoidal RGB 6 0.5 Saturation 1.3").unwrap();
+    let cf = "Gamma RGB 1.5 Sigmoidal RGB 6 0.5 Saturation 1.3"
+        .parse::<ColorFormula>()
+        .unwrap();
     let style = RgbStyle {
         rescale_min: [-1.0, 0.0, 0.0],
         rescale_max: [1.0, 1.5, 1.0],
@@ -1130,7 +1135,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     s0,
                     StyledOutput {
                         style: &cm_style,
-                        rgb_lut: lut.rgb(),
+                        rgb_lut: lut.rgb_table(),
                         return_mask: true,
                     },
                 )
@@ -1164,8 +1169,9 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                         );
                         let ci = ((cv - 0.0) * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
                         for ch in 0..3 {
-                            cm_max_diff = cm_max_diff
-                                .max((lut.rgb()[ci][ch] as i32 - cm_rgba[off + ch] as i32).abs());
+                            cm_max_diff = cm_max_diff.max(
+                                (lut.rgb_table()[ci][ch] as i32 - cm_rgba[off + ch] as i32).abs(),
+                            );
                         }
                     }
                 }
@@ -1273,7 +1279,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     },
                     StyledOutput {
                         style: &expr_style,
-                        rgb_lut: lut.rgb(),
+                        rgb_lut: lut.rgb_table(),
                         return_mask: true,
                     },
                 )
@@ -1308,8 +1314,9 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                         assert_eq!(expr_rgba[off + 3], 255);
                         let ci = ((cv + 500.0) * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
                         for ch in 0..3 {
-                            expr_max_diff = expr_max_diff
-                                .max((lut.rgb()[ci][ch] as i32 - expr_rgba[off + ch] as i32).abs());
+                            expr_max_diff = expr_max_diff.max(
+                                (lut.rgb_table()[ci][ch] as i32 - expr_rgba[off + ch] as i32).abs(),
+                            );
                         }
                     }
                 }
@@ -1341,7 +1348,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
             s0,
             StyledOutput {
                 style: &over_style,
-                rgb_lut: lut.rgb(),
+                rgb_lut: lut.rgb_table(),
                 return_mask: true,
             },
         )
@@ -1456,7 +1463,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
                 s0,
                 StyledOutput {
                     style: &batch_style,
-                    rgb_lut: lut.rgb(),
+                    rgb_lut: lut.rgb_table(),
                     return_mask: true,
                 },
             )
@@ -1478,8 +1485,9 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
                     assert_eq!(batch[1][off + 3], 255);
                     let ci = (cv * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
                     for ch in 0..3 {
-                        batch_max_diff = batch_max_diff
-                            .max((lut.rgb()[ci][ch] as i32 - batch[1][off + ch] as i32).abs());
+                        batch_max_diff = batch_max_diff.max(
+                            (lut.rgb_table()[ci][ch] as i32 - batch[1][off + ch] as i32).abs(),
+                        );
                     }
                 }
             }

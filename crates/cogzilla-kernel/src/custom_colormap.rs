@@ -77,7 +77,7 @@ impl CustomColormapLookup {
         match self.map.view() {
             ColormapView::Discrete { dense, .. } => {
                 for (i, dst) in out.iter_mut().enumerate() {
-                    *dst = dense.rgba(i as u8);
+                    *dst = dense.rgba_at(i as u8);
                 }
             }
             _ => {
@@ -135,6 +135,11 @@ impl CustomColormapLookup {
     pub fn color(&self, v: f32, min: f32, max: f32) -> [u8; 4] {
         match self.keys {
             ColormapKeys::Raw => self.map.color_at(f64::from(v)),
+            // Not `color_at_rescaled`: since cmaps 0.3 its discrete lookup rounds to the
+            // nearest byte, where rio-tiler (and cogzilla's named, interval and pgSTAC
+            // colormaps) truncate.
+            ColormapKeys::Rescaled if self.discrete => self
+                .byte_key(Rescale::new(f64::from(min), f64::from(max)).to_byte(f64::from(v))),
             ColormapKeys::Rescaled => self
                 .map
                 .color_at_rescaled(f64::from(v), Rescale::new(f64::from(min), f64::from(max))),
@@ -194,9 +199,11 @@ mod tests {
 
     #[test]
     fn rescaled_discrete_keys_truncate_and_ramps_do_not() {
-        let classes = CustomColormap::discrete([(127, [5, 5, 5, 255])]).unwrap();
+        let classes =
+            CustomColormap::discrete([(127, [5, 5, 5, 255]), (128, [1, 1, 1, 255])]).unwrap();
         let lookup = CustomColormapLookup::new(classes, ColormapKeys::Rescaled);
         assert_eq!(lookup.color(500.0, 0.0, 1000.0), [5, 5, 5, 255]);
+        assert_eq!(lookup.color(503.0, 0.0, 1000.0), [1, 1, 1, 255]);
         assert_eq!(
             lookup.color_scaled(500.0, 0.0, 255.0 / 1000.0),
             [5, 5, 5, 255]

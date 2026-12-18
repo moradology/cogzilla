@@ -1258,7 +1258,7 @@ fn blosc_prefix_extract_zero_blocksize_header_falls_back_instead_of_dividing_by_
 #[test]
 fn blosc_bridge_preserves_variant_and_kind() {
     use crate::ZarrErrorKind as K;
-    use blosc_decode::{Compressor, Error as E, HeaderError, Unsupported, lz4};
+    use blosc_decode::{Compressor, Error as E, HeaderError, Unsupported};
 
     let err = blosc_err(
         "c",
@@ -1326,8 +1326,6 @@ fn blosc_bridge_preserves_variant_and_kind() {
         },
         E::OutputTooSmall { needed: 3, got: 2 },
         E::ScratchTooSmall { needed: 3, got: 2 },
-        E::Lz4(lz4::Error::Malformed),
-        E::Lz4(lz4::Error::OutputTooSmall),
         E::InvalidArgument("bad argument"),
     ] {
         let err = blosc_err("c", source);

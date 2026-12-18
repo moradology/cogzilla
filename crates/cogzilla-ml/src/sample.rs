@@ -8,8 +8,8 @@ use std::sync::Arc;
 use cogzilla_tiler::cql2::{Cql2Filter, RowValue};
 use cogzilla_tiler::is_geoparquet_path;
 use cogzilla_tiler::{
-    Affine2D, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel, DatasetReader,
-    GeoBox, LonSpan, SceneExtent, TilerContext, auto_utm_epsg, burn_zones_to_grid,
+    Affine2D, BurnMode, BurnedLabels, ByteStore, COV_EPS, CogBlockStore, CogReader, CrsModel,
+    DatasetReader, GeoBox, LonSpan, SceneExtent, TilerContext, auto_utm_epsg, burn_zones_to_grid,
     query_geoparquet_extents,
 };
 
@@ -460,7 +460,12 @@ impl CogFootprint {
                 max_bytes: None,
             },
         )?;
-        Ok(matches!(burned, BurnedLabels::FractionalF32 { data, .. } if data[0] > 0.0))
+        // Since exactcover 0.3, round-off residue (e.g. 5.6e-17 where a reprojected edge
+        // grazes a window corner) is no longer snapped to zero; it is not overlap.
+        Ok(matches!(
+            burned,
+            BurnedLabels::FractionalF32 { data, .. } if f64::from(data[0]) > COV_EPS
+        ))
     }
 }
 

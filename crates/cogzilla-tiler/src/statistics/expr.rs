@@ -1,7 +1,7 @@
 //! Expression-based statistics computation (CPU + GPU fast paths).
 
 use cogzilla_io::OpenedCog;
-use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
+use cogzilla_zonal::{PolygonMask, StatsOptions};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize};
 
@@ -190,7 +190,7 @@ pub(super) fn compute_expression_statistics_cpu(
     let mut out = serde_json::Map::new();
     for (i, ((expr_str, _), vals)) in exprs.iter().zip(accs).enumerate() {
         let dtype = opts.hist_dtype.unwrap_or_else(|| {
-            HistDtype::for_expression(
+            crate::statistics::expression_hist_dtype(
                 expr_str,
                 cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale),
             )

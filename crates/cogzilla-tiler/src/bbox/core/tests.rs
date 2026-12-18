@@ -1120,7 +1120,7 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
     assert_eq!(decode_f64(&raw_unscale), expected_vals);
 
     // color_formula.is_some() bypasses exact_f64, computes in f32, and widens to true RawF64 (128 bytes)
-    let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
+    let cf = "Gamma RGB 2.0".parse::<ColorFormula>().unwrap();
     let cf_req =
         BboxRenderRequest::test_default([0.0, 0.0, 4.0, 4.0], 4, 4, &style, OutputFormat::RawF64)
             .styling(None, Some(&cf));
@@ -1484,7 +1484,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
     assert!(npy.starts_with(b"\x93NUMPY"));
 
     // ColorFormula + CustomColormapLookup on PNG
-    let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
+    let cf = "Gamma RGB 2.0".parse::<ColorFormula>().unwrap();
     let lut = CustomColormapLookup::from_json(
         r#"{"0":[0,0,0,255],"255":[255,0,0,255]}"#,
         cogzilla_kernel::colormap::JsonKind::Discrete,

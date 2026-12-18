@@ -150,7 +150,7 @@ impl MapAfterFormula {
         for px in rgba.chunks_exact_mut(4) {
             if px[3] != 0 {
                 let level = self.levels[usize::from(px[0])];
-                px[..3].copy_from_slice(&lut.rgb()[usize::from(level)]);
+                px[..3].copy_from_slice(&lut.rgb_table()[usize::from(level)]);
             }
         }
     }

@@ -108,7 +108,10 @@ impl StatsOptions {
     fn core_with(&self, categorical: bool, dtype: Option<HistDtype>) -> exactcover::StatsOptions {
         let histogram = if categorical {
             HistogramSpec::Categorical {
-                categories: self.categories.clone(),
+                categories: self
+                    .categories
+                    .as_ref()
+                    .map(|values| values.iter().copied().map(StatScalar::F64).collect()),
             }
         } else if let Some(edges) = self.histogram_edges.as_ref().filter(|e| e.len() >= 2) {
             HistogramSpec::Edges(edges.clone())
@@ -157,6 +160,8 @@ impl From<&StatsOptions> for exactcover::StatsOptions {
 
 fn stat_scalar_json(v: Option<StatScalar>) -> serde_json::Value {
     match v {
+        Some(StatScalar::I64(v)) => v.into(),
+        Some(StatScalar::U64(v)) => v.into(),
         Some(StatScalar::F32(v)) => serde_json::json!(v),
         Some(StatScalar::F64(v)) => serde_json::json!(v),
         None => serde_json::Value::Null,
@@ -217,13 +222,17 @@ pub enum StatsFlavor {
         /// Whether every valid sample is a whole number.
         integral_values: bool,
     },
-    /// Exact coverage-weighted zonal statistics: coverage-sum counts, float labels, and the
+    /// Exact coverage-weighted zonal statistics: coverage-sum counts, exact integer or floating labels, and the
     /// zone's `area` / `length` / `category_areas`.
     Zonal,
 }
 
 impl StatsFlavor {
-    fn category_label(self, v: f64) -> serde_json::Value {
+    fn category_label(self, value: StatScalar) -> serde_json::Value {
+        if matches!(value, StatScalar::I64(_) | StatScalar::U64(_)) {
+            return stat_scalar_json(Some(value));
+        }
+        let v = value.as_f64();
         match self {
             StatsFlavor::Dense
             | StatsFlavor::WeightedStep {
@@ -593,9 +602,8 @@ pub fn streaming_stats_json(stats: &exactcover::BandStats, description: &str) ->
         );
         obj.insert("valid_pixels".into(), serde_json::json!(0));
     } else {
-        let scalar = |v: Option<StatScalar>| serde_json::json!(v.map(StatScalar::as_f64));
-        obj.insert("min".into(), scalar(stats.min));
-        obj.insert("max".into(), scalar(stats.max));
+        obj.insert("min".into(), stat_scalar_json(stats.min));
+        obj.insert("max".into(), stat_scalar_json(stats.max));
         obj.insert("mean".into(), serde_json::json!(stats.mean));
         obj.insert("count".into(), serde_json::json!(stats.count.as_f64()));
         obj.insert("sum".into(), serde_json::json!(stats.sum));
@@ -652,7 +660,12 @@ fn category_number(v: f64) -> Option<serde_json::Number> {
 }
 
 /// Format a numeric category as a statistics object key.
-pub fn format_category_key(v: f64) -> String {
+pub fn format_category_key(value: impl Into<StatScalar>) -> String {
+    let v = match value.into() {
+        StatScalar::I64(v) => return v.to_string(),
+        StatScalar::U64(v) => return v.to_string(),
+        v => v.as_f64(),
+    };
     category_number(v).map_or_else(|| v.to_string(), |n| n.to_string())
 }
 

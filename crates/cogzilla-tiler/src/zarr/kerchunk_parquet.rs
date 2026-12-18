@@ -506,14 +506,14 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         let path_col = path_leaf.and_then(|li| decoded.take(li));
         let offsets = match offset_leaf.and_then(|li| decoded.take(li)) {
             Some(dc) => Some(
-                dc.into_flat_i64()
+                dc.read::<Vec<Option<i64>>>()
                     .map_err(|e| parquet_err(&footer.parq_key, e))?,
             ),
             None => None,
         };
         let sizes = match size_leaf.and_then(|li| decoded.take(li)) {
             Some(dc) => Some(
-                dc.into_flat_i64()
+                dc.read::<Vec<Option<i64>>>()
                     .map_err(|e| parquet_err(&footer.parq_key, e))?,
             ),
             None => None,
