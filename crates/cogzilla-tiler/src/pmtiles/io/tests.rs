@@ -1,4 +1,5 @@
 use super::*;
+use cogzilla_io::test_store::HookByteStore;
 use cogzilla_pmtiles::PMTILES_HEADER_LEN;
 
 macro_rules! delegate_byte_store_tail {
@@ -93,6 +94,7 @@ impl ByteStore for SwapOnValidatedFetchStore {
     delegate_byte_store_tail!(inner);
 }
 impl CogBlockStore for SwapOnValidatedFetchStore {}
+impl CogBlockStore for HookByteStore {}
 
 #[tokio::test]
 async fn pmtiles_open_isolates_distinct_cog_stores() {
@@ -449,47 +451,12 @@ async fn memory_byte_store_and_unversioned_store_detect_replacement_with_ttl_zer
     assert_eq!(got_b_z1.as_ref(), b"tile-b-z1");
 
     // 2. Truly unversioned generic ByteStore (no etag / last_modified, TTL 0):
-    #[derive(Clone)]
-    struct UnversionedStore(MemoryByteStore);
-
-    impl ByteStore for UnversionedStore {
-        fn get_range(
-            &self,
-            uri: &str,
-            offset: u64,
-            len: u64,
-        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend {
-            let fut = self.0.get_range(uri, offset, len);
-            async move {
-                let mut resp = fut.await?;
-                resp.etag = None;
-                resp.last_modified = None;
-                Ok(resp)
-            }
-        }
-        fn get_suffix(
-            &self,
-            uri: &str,
-            suffix_len: u64,
-        ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + cogzilla_io::MaybeSend
-        {
-            let fut = self.0.get_suffix(uri, suffix_len);
-            async move {
-                let mut opt = fut.await?;
-                if let Some(ref mut r) = opt {
-                    r.etag = None;
-                    r.last_modified = None;
-                }
-                Ok(opt)
-            }
-        }
-        delegate_byte_store_tail!(0);
-    }
-    impl CogBlockStore for UnversionedStore {}
-
     let unv_inner = MemoryByteStore::new();
     unv_inner.insert(uri, bytes_a);
-    let unv = UnversionedStore(unv_inner.clone());
+    let unv = HookByteStore::new(unv_inner.clone()).tweak(|_, r| {
+        r.etag = None;
+        r.last_modified = None;
+    });
     let pmtiles_unv = PmTilesState::new();
 
     let u_a = open_pmtiles(&unv, &pmtiles_unv, uri).await.unwrap();

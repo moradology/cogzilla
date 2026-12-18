@@ -741,11 +741,10 @@ async fn end_to_end_http_33_request_accounting_with_real_router_and_304() {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use cogzilla_tiler::ByteStore;
+    use cogzilla_io::test_store::{Gate, HookByteStore, Op};
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
     use hyper::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
-    use tokio::sync::Notify;
 
     // Build a valid tiny 64x64 EPSG:3857 GeoTIFF in memory.
     let f32_bytes: Vec<u8> = std::iter::repeat_n(128.0f32.to_le_bytes(), 64 * 64)
@@ -760,88 +759,31 @@ async fn end_to_end_http_33_request_accounting_with_real_router_and_304() {
         false,
     );
 
-    // Custom ByteStore that pauses the FIRST tile-data read (after header open) on a barrier so
-    // 31 concurrent HTTP requests deterministically enroll as singleflight followers.
-    #[derive(Clone)]
-    struct GateStore {
-        mem: cogzilla_tiler::MemoryByteStore,
-        gate_armed: Arc<AtomicBool>,
-        entered_flag: Arc<AtomicBool>,
-        entered: Arc<Notify>,
-        released: Arc<AtomicBool>,
-        release: Arc<Notify>,
-    }
-
-    impl ByteStore for GateStore {
-        fn store_id(&self) -> u64 {
-            888_033
-        }
-
-        async fn get_range(
-            &self,
-            uri: &str,
-            offset: u64,
-            len: u64,
-        ) -> Result<cogzilla_tiler::RangeResponse, cogzilla_tiler::IoError> {
-            if self.gate_armed.load(Ordering::Acquire) {
-                self.entered_flag.store(true, Ordering::Release);
-                self.entered.notify_waiters();
-                while !self.released.load(Ordering::Acquire) {
-                    let fut = self.release.notified();
-                    if self.released.load(Ordering::Acquire) {
-                        break;
-                    }
-                    fut.await;
-                }
-            }
-            self.mem.get_range(uri, offset, len).await
-        }
-
-        async fn get_suffix(
-            &self,
-            uri: &str,
-            suffix_len: u64,
-        ) -> Result<Option<cogzilla_tiler::RangeResponse>, cogzilla_tiler::IoError> {
-            self.mem.get_suffix(uri, suffix_len).await
-        }
-
-        async fn get_size(&self, uri: &str) -> Result<Option<u64>, cogzilla_tiler::IoError> {
-            self.mem.get_size(uri).await
-        }
-
-        async fn get_bytes_capped(
-            &self,
-            uri: &str,
-            max_bytes: usize,
-        ) -> Result<Bytes, cogzilla_tiler::IoError> {
-            self.mem.get_bytes_capped(uri, max_bytes).await
-        }
-    }
-
+    // Gated store: once armed, every tile-data read parks on `gate`, so 31 concurrent HTTP
+    // requests deterministically enroll as singleflight followers.
     let uri = "acct://scene.tif";
     let mem = cogzilla_tiler::MemoryByteStore::new();
     mem.insert(uri, tif_bytes);
+    let gate = Arc::new(Gate::default());
     let gate_armed = Arc::new(AtomicBool::new(false));
-    let entered_flag = Arc::new(AtomicBool::new(false));
-    let entered = Arc::new(Notify::new());
-    let released = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(Notify::new());
+    let hooked = HookByteStore::new(mem).on(Op::Range, {
+        let (gate, armed) = (Arc::clone(&gate), Arc::clone(&gate_armed));
+        move |_| {
+            let (gate, armed) = (Arc::clone(&gate), Arc::clone(&armed));
+            async move {
+                if armed.load(Ordering::Acquire) {
+                    gate.pass().await;
+                }
+                Ok(())
+            }
+        }
+    });
 
     // Disable block cache (`cache_mb(0)`) so `open_cog` warms only metadata while the
-    // tile-data read deterministically hits `GateStore::get_range` and pauses on the barrier.
+    // tile-data read deterministically hits the gated `get_range` and pauses on the barrier.
     let store = cogzilla_tiler::CogStore::builder()
         .cache_mb(0)
-        .register_scheme_store(
-            "acct",
-            GateStore {
-                mem,
-                gate_armed: Arc::clone(&gate_armed),
-                entered_flag: Arc::clone(&entered_flag),
-                entered: Arc::clone(&entered),
-                released: Arc::clone(&released),
-                release: Arc::clone(&release),
-            },
-        )
+        .register_scheme_store("acct", hooked)
         .expect("register acct scheme")
         .build();
     let engine = Arc::new(
@@ -857,22 +799,15 @@ async fn end_to_end_http_33_request_accounting_with_real_router_and_304() {
     let req_uri = "/cog/tiles/WebMercatorQuad/0/0/0.png?url=acct://scene.tif";
 
     // 1. Fire cold leader HTTP request and wait until it enters the gated block read.
+    let entered = gate.entered.notified();
     let leader_eng = Arc::clone(&engine);
     let leader_task = tokio::spawn(async move {
         let req = Request::get(req_uri).body(Full::new(Bytes::new())).unwrap();
         crate::http::handle_request(leader_eng, req).await.unwrap()
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !entered_flag.load(Ordering::Acquire) {
-            let fut = entered.notified();
-            if entered_flag.load(Ordering::Acquire) {
-                break;
-            }
-            fut.await;
-        }
-    })
-    .await
-    .expect("leader should reach GateStore::get_range within 10s");
+    tokio::time::timeout(Duration::from_secs(10), entered)
+        .await
+        .expect("leader should reach the gated get_range within 10s");
 
     // 2. Fire 31 concurrent follower HTTP requests on the exact same URL.
     let mut follower_tasks = Vec::with_capacity(31);
@@ -892,8 +827,7 @@ async fn end_to_end_http_33_request_accounting_with_real_router_and_304() {
     .expect("all 31 followers should enroll in singleflight within 10s");
 
     // 3. Release the leader and verify all 32 HTTP responses.
-    released.store(true, Ordering::Release);
-    release.notify_waiters();
+    gate.release.notify_waiters();
 
     let leader_resp = tokio::time::timeout(Duration::from_secs(10), leader_task)
         .await
