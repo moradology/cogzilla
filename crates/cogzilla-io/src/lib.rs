@@ -169,6 +169,13 @@ pub mod sync_map;
 ))]
 pub mod test_http;
 #[forbid(unsafe_code)]
+#[cfg(all(
+    feature = "native-io",
+    not(target_arch = "wasm32"),
+    any(test, feature = "test-util")
+))]
+pub mod test_store;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod upstream_wait;
 #[forbid(unsafe_code)]
