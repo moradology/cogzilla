@@ -28,11 +28,11 @@ Owns CPU raster rendering: band-source sampling and resampling, band-math expres
 - `render_f32_array`, `render_f32_array_to_size`, `encode_f32_array` — in-memory grids to PNG/WebP/JPEG or numeric arrays
 - `render_single_band`, `render_rgb_bands`, `render_lupton_rgb` — tile renderers
 - `render_bandmath`, `render_expr_vm` — expression-driven renderers
-- `ExprProgram` — compiled band-math expression
+- `Program`, `PointwiseProgram` — compiled band-math expressions
 - `SpectralExpr` — built-in indices such as NDVI and EVI
 - `BandSource`, `ResampleMode` — input sampling with nodata handling
 - `ColormapName`, `ColormapLut`, `ColorFormula` — color styling
-- `vector::march_contours`, `vector::encode_mvt_tile` — vector outputs
+- `vector::NodeGrid::contours`, `vector::mvt::encode_tile` — vector outputs
 
 ## Related invariants
 

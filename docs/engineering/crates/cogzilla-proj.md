@@ -15,19 +15,19 @@ paths:
 
 - `src/lib.rs` re-exports the spatial vocabulary.
 - `src/crs_bridge.rs` translates between Cogzilla and upstream models.
+- `src/edge_bounds.rs` accumulates raster edge-walk bounding boxes and seam crossings.
 - `src/plan.rs` builds coordinate plans and adaptive grids.
 - `src/zoom.rs` selects resolution and zoom levels.
 
 ## Key types and entrypoints
 
-- `CrsModel::from_epsg` / `from_user_str` — resolve a CRS from an EPSG code or string
-- `CrsModel::transform_point` / `to_lonlat_deg` — transform to and from WGS84 lon/lat
-- `parse_coord_crs_with_epsg`, `extract_epsg_from_wkt` — WKT and EPSG extraction
-- `validate_wkt_against_epsg` — checks declared WKT parameters against an EPSG definition
-- `lookup_epsg` / `EpsgDef` — built-in EPSG projection definitions
+- `CrsModel::from_epsg` / `from_user_str` / `from_wkt` — resolve a CRS from an EPSG code, string, or WKT
+- `CrsModel::transformer_to` / `from_lonlat_deg_raw` / `to_lonlat_deg_raw` — transform between CRSs and WGS84 lon/lat
+- `wkt::extract_epsg`, `wkt::DeclaredCrs` — WKT EPSG extraction and declared CRS validation
+- `epsg_codes` — built-in EPSG projection code list
 - `CoordPlan`, `RpcPlanSpec`, `fill_adaptive_grid`, `AdaptiveGridConfig` — tile and bbox reprojection plans
 - `geodesic_inverse`, `geodesic_direct`, `unwrap_lon_near` — WGS84 geodesic solvers
-- `fit_gcps`, `gcp_pixel_to_crs`, `gcp_crs_to_pixel` — GCP fit and evaluation
+- `fit_gcps`, `GcpPoly` — GCP fit and evaluation
 - `RpcModel`, `ElevationSampler` — RPC orthorectification inputs
 
 ## Related invariants
