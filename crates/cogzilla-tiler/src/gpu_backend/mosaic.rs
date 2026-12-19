@@ -135,7 +135,7 @@ impl GpuBackend {
                         *format,
                         *return_mask,
                         false,
-                        colormap.lut().rgb(),
+                        colormap.lut().rgb_table(),
                     );
                     out_kind.map(|out_kind| {
                         let rb = match (format, out_kind) {
@@ -280,7 +280,7 @@ impl GpuBackend {
                 out_kind,
             ) => {
                 let lut = colormap.lut();
-                let lut_u32 = pack_rgb_lut(lut.rgb());
+                let lut_u32 = pack_rgb_lut(lut.rgb_table());
                 let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
                 let upload = MosaicUpload::Direct {
                     planes,
@@ -321,7 +321,7 @@ impl GpuBackend {
                 drop(mosaic_guard);
                 let bytes = match out_kind {
                     GpuPixelOutput::IndexedU8 => {
-                        encode_indexed_u8_png(&raw, width, height, lut.rgb())
+                        encode_indexed_u8_png(&raw, width, height, lut.rgb_table())
                     }
                     GpuPixelOutput::Rgba8 => encode_rgba(raw, format, return_mask),
                 };

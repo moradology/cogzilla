@@ -276,7 +276,7 @@ impl ElevationSampler for PrefetchedDem {
         if self.grid_w == 0 || self.grid_h == 0 || !lon_deg.is_finite() || !lat_deg.is_finite() {
             return None;
         }
-        let (sx, sy) = self.crs.from_lonlat_deg(lon_deg, lat_deg);
+        let (sx, sy) = self.crs.from_lonlat_deg_raw(lon_deg, lat_deg);
         let sx = self.lon_domain.wrap(sx);
         if !sx.is_finite() || !sy.is_finite() {
             return None;
@@ -343,9 +343,9 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
     let (dem_rx, dem_ry) = {
         let dlon = target_deg_res.0.abs().max(1e-9);
         let dlat = target_deg_res.1.abs().max(1e-9);
-        let (x0, y0) = dem_crs.from_lonlat_deg(cx, cy);
-        let (x1, y1) = dem_crs.from_lonlat_deg(cx + dlon, cy);
-        let (x2, y2) = dem_crs.from_lonlat_deg(cx, cy + dlat);
+        let (x0, y0) = dem_crs.from_lonlat_deg_raw(cx, cy);
+        let (x1, y1) = dem_crs.from_lonlat_deg_raw(cx + dlon, cy);
+        let (x2, y2) = dem_crs.from_lonlat_deg_raw(cx, cy + dlat);
         let rx = (x1 - x0).hypot(y1 - y0);
         let ry = (x2 - x0).hypot(y2 - y0);
         if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
@@ -369,7 +369,7 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
             let lat = s + (n - s) * (iy as f64 / 4.0);
             for ix in 0..=4 {
                 let lon = w + (e - w) * (ix as f64 / 4.0);
-                let (sx, sy) = dem_crs.from_lonlat_deg(lon, lat);
+                let (sx, sy) = dem_crs.from_lonlat_deg_raw(lon, lat);
                 let sx = full_lon_domain.wrap(sx);
                 if sx.is_finite() && sy.is_finite() {
                     let (col, row) = ifd.crs_to_pixel_pt(sx, sy);
@@ -442,13 +442,13 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
     // Check if one 16x16 grid cell spans more than 1 DEM pixel in either axis.
     let (dem_ifd_rx, dem_ifd_ry) = dem_ifd.pixel_resolution();
     let cell_crs_w = {
-        let (x0, _) = dem_crs.from_lonlat_deg(w, cy);
-        let (x1, _) = dem_crs.from_lonlat_deg(e, cy);
+        let (x0, _) = dem_crs.from_lonlat_deg_raw(w, cy);
+        let (x1, _) = dem_crs.from_lonlat_deg_raw(e, cy);
         (x1 - x0).abs() / 16.0
     };
     let cell_crs_h = {
-        let (_, y0) = dem_crs.from_lonlat_deg(cx, s);
-        let (_, y1) = dem_crs.from_lonlat_deg(cx, n);
+        let (_, y0) = dem_crs.from_lonlat_deg_raw(cx, s);
+        let (_, y1) = dem_crs.from_lonlat_deg_raw(cx, n);
         (y1 - y0).abs() / 16.0
     };
     let subcell_relief = (dem_ifd_rx > 0.0 && cell_crs_w > dem_ifd_rx * 1.1)
@@ -527,9 +527,9 @@ pub fn target_deg_res_for_bbox(
     }
     let cx = 0.5 * (bbox[0] + bbox[2]);
     let cy = 0.5 * (bbox[1] + bbox[3]);
-    let (lon0, lat0) = dst_crs.to_lonlat_deg(cx, cy);
-    let (lon1, lat1) = dst_crs.to_lonlat_deg(cx + dlx, cy);
-    let (lon2, lat2) = dst_crs.to_lonlat_deg(cx, cy + dly);
+    let (lon0, lat0) = dst_crs.to_lonlat_deg_raw(cx, cy);
+    let (lon1, lat1) = dst_crs.to_lonlat_deg_raw(cx + dlx, cy);
+    let (lon2, lat2) = dst_crs.to_lonlat_deg_raw(cx, cy + dly);
     let rx = (lon1 - lon0).hypot(lat1 - lat0);
     let ry = (lon2 - lon0).hypot(lat2 - lat0);
     if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
@@ -567,7 +567,7 @@ pub fn dst_xy_to_lonlat_deg(dst_crs: &CrsModel, x: f64, y: f64) -> (f64, f64) {
             (lon, y)
         }
         CrsModel::WEB_MERCATOR => cogzilla_proj::mercator_to_lonlat_deg(x, y),
-        _ => dst_crs.to_lonlat_deg(x, y),
+        _ => dst_crs.to_lonlat_deg_raw(x, y),
     }
 }
 
@@ -630,7 +630,7 @@ pub fn tile_box_intersects_rpc(
     ] {
         let (lon, lat) = model.inverse_pixel_h(sx, sy, base_height);
         if lon.is_finite() && lat.is_finite() {
-            let (dx, dy) = dst_crs.from_lonlat_deg(lon, lat);
+            let (dx, dy) = dst_crs.from_lonlat_deg_raw(lon, lat);
             if dx.is_finite() && dy.is_finite() && dx >= tx0 && dx <= tx1 && dy >= ty0 && dy <= ty1
             {
                 return true;

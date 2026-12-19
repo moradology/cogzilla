@@ -160,7 +160,7 @@ pub fn encode_contours_rgb_f64(
     };
     let idx = (((data - minz) / denom) * 254.0 + 1.0).clamp(1.0, 255.0) as u8;
     let lut = crate::colormap::ColormapName::Terrain.lut();
-    lut.rgb()[idx as usize]
+    lut.rgb_table()[idx as usize]
 }
 
 #[inline(always)]
@@ -2426,7 +2426,7 @@ pub fn render_dem_algorithm<const N: usize>(
             let lut = style.colormap.lut();
             let sr_style = ShadedReliefStyle {
                 ramp,
-                lut_rgb: lut.rgb(),
+                lut_rgb: lut.rgb_table(),
                 custom: None,
                 alg,
             };

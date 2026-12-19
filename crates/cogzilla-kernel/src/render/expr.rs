@@ -658,7 +658,11 @@ fn render_expr_vm_halo<const N: usize>(
         .map(|b| &halo_planes[b * plane_len..(b + 1) * plane_len])
         .collect();
     if prog
-        .eval_plane(&plane_refs, pad, pad, &mut out_plane[..out_len])
+        .eval_plane(
+            &plane_refs,
+            rastermath::PlaneSize::new(pad, pad),
+            &mut out_plane[..out_len],
+        )
         .is_err()
     {
         // Fewer sources than band slots: every pixel is nodata.

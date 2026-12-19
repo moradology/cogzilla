@@ -4,9 +4,7 @@
 use std::collections::BTreeSet;
 
 #[cfg(feature = "parquet")]
-use parqour::{
-    ColumnOrder, ColumnStats, FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData, TimeUnit,
-};
+use parqour::{ParquetFile, PhysicalType, TimeUnit};
 use serde_json::Value;
 
 use super::text as cql2_text;
@@ -163,20 +161,15 @@ impl Cql2Filter {
     #[cfg(feature = "parquet")]
     pub fn prune_row_group<F>(
         &self,
-        meta: &FileMetaData,
-        rg: &RowGroupMetaData,
+        file: &ParquetFile,
+        row_group: usize,
         leaf_lookup: &F,
     ) -> PruneDecision
     where
         F: Fn(&str) -> Option<usize>,
     {
         let lookup = |prop: &str| -> Option<ColumnStatSummary> {
-            let li = leaf_lookup(prop)?;
-            let leaf = meta.leaves().get(li)?;
-            let cm = rg.columns().get(li)?.meta_data()?;
-            let st = cm.statistics()?;
-            let order = meta.column_order(li);
-            Some(summary_from_parquet_stats(leaf, order, st, rg.num_rows()))
+            summary_from_parquet_stats(file, row_group, leaf_lookup(prop)?)
         };
         self.prune_with(&lookup)
     }
@@ -218,42 +211,44 @@ impl Cql2Filter {
     }
 }
 
-/// Convert Parquet `ColumnStats` + `LeafColumn` + `ColumnOrder` into a typed [`ColumnStatSummary`].
+/// Read a typed summary when the column has row-group statistics.
 #[cfg(feature = "parquet")]
 pub fn summary_from_parquet_stats(
-    leaf: &LeafColumn,
-    order: ColumnOrder,
-    stats: &ColumnStats,
-    num_rows: u64,
-) -> ColumnStatSummary {
+    file: &ParquetFile,
+    row_group: usize,
+    index: usize,
+) -> Option<ColumnStatSummary> {
+    let leaf = file.metadata().leaves().get(index)?;
+    let rg = file.metadata().row_groups().get(row_group)?;
+    let stats = rg.columns().get(index)?.meta_data()?.statistics()?;
     let bound = if leaf.is_decimal() {
         None
     } else if let Some(tu) = leaf.timestamp_unit() {
-        stats.min_max_i64(leaf, order).map(|(lo, hi)| {
+        file.min_max::<i64>(row_group, index).map(|(lo, hi)| {
             PropertyBound::TimestampNs(scale_ts_to_ns(lo, tu.unit), scale_ts_to_ns(hi, tu.unit))
         })
     } else if leaf.is_date() {
-        stats.min_max_i64(leaf, order).map(|(lo, hi)| {
+        file.min_max::<i64>(row_group, index).map(|(lo, hi)| {
             PropertyBound::TimestampNs((lo as i128) * NS_PER_DAY, (hi as i128) * NS_PER_DAY)
         })
     } else {
         match leaf.physical_type() {
-            PhysicalType::Int32 | PhysicalType::Int64 => stats
-                .min_max_i64(leaf, order)
+            PhysicalType::Int32 | PhysicalType::Int64 => file
+                .min_max::<i64>(row_group, index)
                 .map(|(lo, hi)| PropertyBound::Int(lo, hi)),
-            PhysicalType::Float | PhysicalType::Double => stats
-                .min_max_f64(leaf, order)
+            PhysicalType::Float | PhysicalType::Double => file
+                .min_max::<f64>(row_group, index)
                 .map(|(lo, hi)| PropertyBound::Float(lo, hi)),
-            PhysicalType::Boolean => stats
-                .min_max_bool(leaf, order)
+            PhysicalType::Boolean => file
+                .min_max::<bool>(row_group, index)
                 .map(|(lo, hi)| PropertyBound::Bool(lo, hi)),
-            PhysicalType::ByteArray => stats
-                .min_max_str(leaf, order)
-                .map(|(lo, hi)| PropertyBound::StrRange(lo.to_string(), hi.to_string())),
+            PhysicalType::ByteArray => file
+                .min_max::<String>(row_group, index)
+                .map(|(lo, hi)| PropertyBound::StrRange(lo, hi)),
             _ => None,
         }
     };
-    ColumnStatSummary {
+    Some(ColumnStatSummary {
         bound,
         // Repeated statistics count slots (including empty-list markers), not
         // scenes. Min/max still bound every defined element, but cannot prove
@@ -263,8 +258,8 @@ pub fn summary_from_parquet_stats(
         } else {
             stats.null_count().and_then(|n| i64::try_from(n).ok())
         },
-        num_rows: Some(i64::try_from(num_rows).unwrap_or(i64::MAX)),
-    }
+        num_rows: Some(i64::try_from(rg.num_rows()).unwrap_or(i64::MAX)),
+    })
 }
 
 #[inline]

@@ -540,13 +540,21 @@ fn manifest_geometry(patches: &[ManifestPatch]) -> (serde_json::Value, Vec<u8>) 
         .unwrap()
         .admit(&Unbounded)
         .unwrap()
-        .decode_file_bytes(&bytes, &DecodeOptions::new())
+        .decode_slice(&bytes, &DecodeOptions::new())
         .unwrap();
     for (index, axis) in [(xmin, 0), (xmax, 2)] {
-        let values = cols.take(index).unwrap().into_flat_f64().unwrap();
+        let values = cols
+            .take(index)
+            .unwrap()
+            .read::<Vec<Option<f64>>>()
+            .unwrap();
         assert_eq!(values[0], info["bbox"][axis].as_f64());
     }
-    let wkb = cols.take(geom).unwrap().into_flat_bytes().unwrap();
+    let wkb = cols
+        .take(geom)
+        .unwrap()
+        .read::<Vec<Option<Vec<u8>>>>()
+        .unwrap();
     (info.clone(), wkb.into_iter().next().unwrap().unwrap())
 }
 

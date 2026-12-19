@@ -223,8 +223,8 @@ async fn polygon_stats_sparse_mosaic_preserves_empty_zone() {
 async fn polygon_stats_exact_web_mercator_fractional_cells() {
     let store = cogzilla_io::MemoryByteStore::new();
     let crs = CrsModel::from_epsg(3857).unwrap();
-    let (west, south) = crs.from_lonlat_deg(10., 50.);
-    let (east, north) = crs.from_lonlat_deg(12., 52.);
+    let (west, south) = crs.from_lonlat_deg_raw(10., 50.);
+    let (east, north) = crs.from_lonlat_deg_raw(12., 52.);
     let tif = cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 2)
         .epsg(3857)
         .bounds([west, south, east, north])
@@ -249,7 +249,7 @@ async fn polygon_stats_exact_web_mercator_fractional_cells() {
     .await
     .unwrap();
     // The zone spans 1.25 columns, but its height in Mercator differs from 1.5 rows.
-    let (_, top) = crs.from_lonlat_deg(10., 51.5);
+    let (_, top) = crs.from_lonlat_deg_raw(10., 51.5);
     let rows = 2. * (top - south) / (north - south);
     for (key, expected) in [("count", 1.25 * rows), ("sum", 2.75 * rows), ("mean", 2.2)] {
         assert!(

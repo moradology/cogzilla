@@ -446,8 +446,8 @@ async fn resolve_reprojected_crs_and_polygon_mask() {
     let cog = ctx.open_cog("mem://reproj.tif").await.expect("open COG");
 
     // 1. EPSG:3857 destination CRS
-    let (mx0, my0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(10.0, 10.0);
-    let (mx1, my1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(25.0, 25.0);
+    let (mx0, my0) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(10.0, 10.0);
+    let (mx1, my1) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(25.0, 25.0);
     let req_3857 = ResolveCogGridRequest {
         bbox: [mx0, my0, mx1, my1],
         dst_crs: &CrsModel::WEB_MERCATOR,
@@ -469,8 +469,8 @@ async fn resolve_reprojected_crs_and_polygon_mask() {
 
     // 2. Non-separable projected CRS (UTM 31N)
     let utm31n = CrsModel::from_epsg(32631).expect("UTM 31N");
-    let (ux0, uy0) = utm31n.from_lonlat_deg(1.0, 10.0);
-    let (ux1, uy1) = utm31n.from_lonlat_deg(5.0, 14.0);
+    let (ux0, uy0) = utm31n.from_lonlat_deg_raw(1.0, 10.0);
+    let (ux1, uy1) = utm31n.from_lonlat_deg_raw(5.0, 14.0);
     let req_utm = base_req([ux0, uy0, ux1, uy1], &utm31n, 16, 16);
     let gutm = resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &req_utm)
         .await

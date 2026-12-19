@@ -436,7 +436,7 @@ async fn stac_mosaicjson_zarr_and_coord_crs_work_end_to_end() {
     // WebMercator EPSG:3857 coordinate input via `?coord_crs=EPSG:3857` and GeoJSON `"crs"` member
     let (mx, my) = CrsModel::from_epsg(3857)
         .unwrap()
-        .from_lonlat_deg(-122.45, 37.95);
+        .from_lonlat_deg_raw(-122.45, 37.95);
     let (st_zm, r_zm) = post_json(
         &engine,
         &format!("/zarr/points?url={z_url}&variable=temp&coord_crs=EPSG:3857&resampling=nearest"),

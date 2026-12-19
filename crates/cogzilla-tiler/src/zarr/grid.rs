@@ -53,8 +53,8 @@ pub(super) fn straddles_src_branch_cut(
         return false;
     };
     let [min_x, _, max_x, max_y] = dst_bounds;
-    let (lon_w_deg, _) = dst_crs.to_lonlat_deg(min_x, max_y);
-    let (lon_e_deg, _) = dst_crs.to_lonlat_deg(max_x, max_y);
+    let (lon_w_deg, _) = dst_crs.to_lonlat_deg_raw(min_x, max_y);
+    let (lon_e_deg, _) = dst_crs.to_lonlat_deg_raw(max_x, max_y);
     let wrap = |d: f64| {
         (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
     };
@@ -67,11 +67,11 @@ pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) ->
     let sx = if same_3857 || same_geo {
         dx
     } else {
-        let (lon, _) = dst_crs.to_lonlat_deg(dx, 0.0);
+        let (lon, _) = dst_crs.to_lonlat_deg_raw(dx, 0.0);
         if !lon.is_finite() {
             return None;
         }
-        geo.crs.model.from_lonlat_deg(lon, 0.0).0
+        geo.crs.model.from_lonlat_deg_raw(lon, 0.0).0
     };
     if !sx.is_finite() {
         return None;
@@ -98,7 +98,7 @@ pub(super) fn map_separable_y_val(
     let sy = if same_3857 || same_geo {
         dy
     } else {
-        let (_, lat) = dst_crs.to_lonlat_deg(mid_x, dy);
+        let (_, lat) = dst_crs.to_lonlat_deg_raw(mid_x, dy);
         if !lat.is_finite() {
             return None;
         }
@@ -108,7 +108,7 @@ pub(super) fn map_separable_y_val(
             Projection::Mercator(p) => p.lon0_deg(),
             _ => 0.0,
         };
-        geo.crs.model.from_lonlat_deg(src_lon_ref, lat).1
+        geo.crs.model.from_lonlat_deg_raw(src_lon_ref, lat).1
     };
     if !sy.is_finite() {
         return None;
@@ -393,9 +393,9 @@ impl<'a> ZarrDstProjector<'a> {
         if self.identity {
             Some((dx, dy))
         } else {
-            let (lon, lat) = self.dst_crs.to_lonlat_deg(dx, dy);
+            let (lon, lat) = self.dst_crs.to_lonlat_deg_raw(dx, dy);
             (lon.is_finite() && lat.is_finite())
-                .then(|| self.geo.crs.model.from_lonlat_deg(lon, lat))
+                .then(|| self.geo.crs.model.from_lonlat_deg_raw(lon, lat))
         }
     }
 
@@ -469,9 +469,9 @@ pub(super) fn fill_adaptive_uv_grid(
                 (bx1, by1),
                 (0.5 * (bx0 + bx1), 0.5 * (by0 + by1)),
             ] {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+                let (lon, lat) = dst_crs.to_lonlat_deg_raw(dx, dy);
                 if lon.is_finite() && lat.is_finite() {
-                    let (sx, sy) = geo.crs.model.from_lonlat_deg(lon, lat);
+                    let (sx, sy) = geo.crs.model.from_lonlat_deg_raw(lon, lat);
                     if sx.is_finite() && sy.is_finite() {
                         sx_min = sx_min.min(sx);
                         sx_max = sx_max.max(sx);

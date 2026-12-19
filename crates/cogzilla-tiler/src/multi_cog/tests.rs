@@ -868,7 +868,7 @@ async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
         let got = rgba_pixel(&viridis_rgba, 256, sx * 16 + 8, sy * 16 + 8);
         assert_rgb_close(
             got,
-            viridis_lut.rgb()[idx],
+            viridis_lut.rgb_table()[idx],
             2,
             &format!("SingleBand Viridis at ({sx},{sy})"),
         );
@@ -1041,7 +1041,7 @@ async fn render_multi_cog_tile_spectral_and_expr_vm_math() {
         let got = rgba_pixel(&spec_rgba, 256, sx * 16 + 8, sy * 16 + 8);
         assert_rgb_close(
             got,
-            viridis_lut.rgb()[idx],
+            viridis_lut.rgb_table()[idx],
             2,
             &format!("Spectral NormalizedDiff at ({sx},{sy})"),
         );

@@ -29,7 +29,7 @@ pub fn parse_crs(raw: &str) -> PyResult<CrsModel> {
 /// Parse a CRS string into `(CrsModel, epsg_code)` when an EPSG code can be extracted.
 fn parse_crs_with_epsg(raw: &str) -> PyResult<(CrsModel, Option<u32>)> {
     let s = raw.trim();
-    if let Ok((model, code)) = CrsModel::from_user_str(s) {
+    if let Ok((model, code)) = CrsModel::from_user_str_with_authority(s) {
         // The parser also returns ESRI's World Mollweide code, which is not an EPSG tag.
         return Ok((model, code.filter(|&code| code != 54009)));
     }

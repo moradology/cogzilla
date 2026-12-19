@@ -822,7 +822,7 @@ pub(super) fn encode_opaque_u8_index_rows_wh(
                 fill_u8_row(py, row_idx);
                 let row_off = py * width * 3;
                 for px in 0..width {
-                    let rgb = lut.rgb()[usize::from(row_idx[px])];
+                    let rgb = lut.rgb_table()[usize::from(row_idx[px])];
                     let off = row_off + px * 3;
                     buf[off] = rgb[0];
                     buf[off + 1] = rgb[1];

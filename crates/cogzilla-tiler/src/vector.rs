@@ -419,7 +419,7 @@ fn reproject_xy(src: &CrsModel, dst: &CrsModel, p: [f64; 2]) -> Option<[f64; 2]>
     let (lon, lat) = if src.is_wgs84_degrees() {
         (p[0], p[1])
     } else {
-        src.to_lonlat_deg(p[0], p[1])
+        src.to_lonlat_deg_raw(p[0], p[1])
     };
     if !lon.is_finite() || !lat.is_finite() {
         return None;
@@ -430,7 +430,7 @@ fn reproject_xy(src: &CrsModel, dst: &CrsModel, p: [f64; 2]) -> Option<[f64; 2]>
         let (mx, my) = cogzilla_proj::lonlat_deg_to_mercator(lon, lat);
         (mx.is_finite() && my.is_finite()).then_some([mx, my])
     } else {
-        let (dx, dy) = dst.from_lonlat_deg(lon, lat);
+        let (dx, dy) = dst.from_lonlat_deg_raw(lon, lat);
         (dx.is_finite() && dy.is_finite()).then_some([dx, dy])
     }
 }

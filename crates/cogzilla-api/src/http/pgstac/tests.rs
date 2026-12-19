@@ -895,9 +895,14 @@ fn selected_values_are_painted_with_the_requests_own_rescale() {
     let vlut = ColormapName::Viridis.lut();
     assert_eq!(
         rgba[..4],
-        [vlut.rgb()[0][0], vlut.rgb()[0][1], vlut.rgb()[0][2], 255]
+        [
+            vlut.rgb_table()[0][0],
+            vlut.rgb_table()[0][1],
+            vlut.rgb_table()[0][2],
+            255
+        ]
     );
-    assert_eq!(rgba[4..7], vlut.rgb()[255]);
+    assert_eq!(rgba[4..7], vlut.rgb_table()[255]);
     let rgb = Paint::of(&RenderStyle::Rgb {
         require_all_valid: false,
         bands_1based: [1, 2, 3],
@@ -1600,12 +1605,12 @@ fn pictures_take_the_projections_pixel_in_hostile_cases() {
             } else {
                 (a, u)
             };
-            crs.from_lonlat_deg(lon, lat)
+            crs.from_lonlat_deg_raw(lon, lat)
         };
         let h = if mercator && matches!(*crs, CrsModel::WEB_MERCATOR) {
             lonlat_deg_to_mercator(home.0, home.1)
         } else {
-            crs.from_lonlat_deg(home.0, home.1)
+            crs.from_lonlat_deg_raw(home.0, home.1)
         };
         let centre = if h.0.is_finite() && h.1.is_finite() {
             h
@@ -2984,7 +2989,7 @@ fn a_colour_formula_comes_before_the_colour_map() {
         bands: 1,
         values: vec![64.0, f32::NAN],
     };
-    let formula = cogzilla_tiler::ColorFormula::parse("gamma r 2").unwrap();
+    let formula = "gamma r 2".parse::<cogzilla_tiler::ColorFormula>().unwrap();
     let mut px = [[64u8, 64, 64, 255]];
     formula.apply_rgba(&mut px, cogzilla_kernel::color_formula::Transparent::Skip);
     let level = px[0];
@@ -3002,16 +3007,16 @@ fn a_colour_formula_comes_before_the_colour_map() {
     assert_eq!(
         (&got[..3], &got[3..]),
         (
-            ColormapName::Viridis.lut().rgb()[usize::from(level[0])].as_slice(),
+            ColormapName::Viridis.lut().rgb_table()[usize::from(level[0])].as_slice(),
             &[255, 0, 0, 0, 0][..]
         )
     );
 }
 #[test]
 fn the_renderers_grey_takes_the_formula_and_then_the_map() {
-    let formula = cogzilla_tiler::ColorFormula::parse("gamma r 2").unwrap();
+    let formula = "gamma r 2".parse::<cogzilla_tiler::ColorFormula>().unwrap();
     let level = formula_levels(&formula)[64];
-    let want_rgb = ColormapName::Viridis.lut().rgb()[usize::from(level)];
+    let want_rgb = ColormapName::Viridis.lut().rgb_table()[usize::from(level)];
     let mut bands = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 255.0),
@@ -3099,8 +3104,8 @@ fn pgstac_spatial_expressions_reject_point_and_route_away_from_planes_preferred(
         "dy(b1)",
         "grad(b1)",
     ] {
-        let err =
-            cogzilla_kernel::point_expr::NumexprProgram::parse(op, 2).expect_err("expected error");
+        let err = cogzilla_kernel::point_expr::NumexprProgram::compile(op, 2)
+            .expect_err("expected error");
         assert!(
             err.to_string().contains(op.split('(').next().unwrap()),
             "{op}: {err}"

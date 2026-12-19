@@ -297,27 +297,20 @@ async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, Ml
         let mut max_s: Option<String> = None;
         let mut min_i: Option<i64> = None;
         let mut max_i: Option<i64> = None;
-        let order = meta.column_order(dt_leaf.leaf_index());
-        for rg in meta.row_groups() {
-            let st = rg
-                .columns()
-                .get(dt_leaf.leaf_index())
-                .and_then(|c| c.meta_data())
-                .and_then(|m| m.statistics());
-            if let Some(st) = st {
-                if let Some((lo, hi)) = st.min_max_str(dt_leaf, order) {
-                    min_s = Some(match min_s {
-                        Some(cur) if cur.as_str() <= lo => cur,
-                        _ => lo.to_string(),
-                    });
-                    max_s = Some(match max_s {
-                        Some(cur) if cur.as_str() >= hi => cur,
-                        _ => hi.to_string(),
-                    });
-                } else if let Some((lo, hi)) = st.min_max_i64(dt_leaf, order) {
-                    min_i = Some(min_i.map_or(lo, |c| c.min(lo)));
-                    max_i = Some(max_i.map_or(hi, |c| c.max(hi)));
-                }
+        let index = dt_leaf.leaf_index();
+        for rg in 0..meta.row_groups().len() {
+            if let Some((lo, hi)) = file.min_max::<String>(rg, index) {
+                min_s = Some(match min_s {
+                    Some(cur) => cur.min(lo),
+                    None => lo,
+                });
+                max_s = Some(match max_s {
+                    Some(cur) => cur.max(hi),
+                    None => hi,
+                });
+            } else if let Some((lo, hi)) = file.min_max::<i64>(rg, index) {
+                min_i = Some(min_i.map_or(lo, |c| c.min(lo)));
+                max_i = Some(max_i.map_or(hi, |c| c.max(hi)));
             }
         }
         match (min_s, max_s, min_i, max_i) {

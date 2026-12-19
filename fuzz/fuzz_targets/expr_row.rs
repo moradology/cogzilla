@@ -1,6 +1,6 @@
 //! The tile VM's two interpreters against each other: the vectorised scanline evaluator
-//! (`ExprProgram::eval_row`, what a tile render runs) and the one-pixel evaluator
-//! (`ExprProgram::eval`, what a point query and the row fallback run). The same program
+//! (`Program::eval_row`, what a tile render runs) and the one-pixel evaluator
+//! (`Program::eval`, what a point query and the row fallback run). The same program
 //! over the same band values has to give the same pixel from both.
 #![no_main]
 

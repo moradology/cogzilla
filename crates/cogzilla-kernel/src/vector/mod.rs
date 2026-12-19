@@ -8,7 +8,7 @@
 
 pub use isoline::{
     CellGrid, ClassPolygons, Contour, Error, GridError, Isoband, Limits, NodeGrid, Polygon,
-    Resource, mvt,
+    Resource, Scalar, mvt,
 };
 
 pub mod quantized_mesh;

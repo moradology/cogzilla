@@ -134,7 +134,7 @@ pub(in crate::http) fn strict_render_error(
             )),
             "color_formula" => (value.is_empty()
                 || value.starts_with(char::is_whitespace)
-                || (cogzilla_tiler::ColorFormula::parse(value).is_err()
+                || (value.parse::<cogzilla_tiler::ColorFormula>().is_err()
                     && !value.split_whitespace().next().is_some_and(|op| {
                         matches!(
                             op.to_ascii_lowercase().as_str(),

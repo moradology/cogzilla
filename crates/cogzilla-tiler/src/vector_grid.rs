@@ -287,8 +287,8 @@ impl ContourGrid {
     ) -> Result<Vec<Contour>, VectorError> {
         let lim = limits(max_vertices);
         match &self.values {
-            ScalarGridValues::F64(v) => self.node_grid_f64(v)?.contours_with_limits(levels, lim),
-            ScalarGridValues::F32(v) => self.node_grid_f32(v)?.contours_with_limits(levels, lim),
+            ScalarGridValues::F64(v) => self.node_grid(v)?.contours_with_limits(levels, lim),
+            ScalarGridValues::F32(v) => self.node_grid(v)?.contours_with_limits(levels, lim),
         }
         .map_err(VectorError::from)
     }
@@ -307,8 +307,8 @@ impl ContourGrid {
     ) -> Result<Vec<Isoband>, VectorError> {
         let lim = limits(max_vertices);
         match &self.values {
-            ScalarGridValues::F64(v) => self.node_grid_f64(v)?.isobands_with_limits(breaks, lim),
-            ScalarGridValues::F32(v) => self.node_grid_f32(v)?.isobands_with_limits(breaks, lim),
+            ScalarGridValues::F64(v) => self.node_grid(v)?.isobands_with_limits(breaks, lim),
+            ScalarGridValues::F32(v) => self.node_grid(v)?.isobands_with_limits(breaks, lim),
         }
         .map_err(VectorError::from)
     }
@@ -337,32 +337,21 @@ impl ContourGrid {
         match &self.values {
             ScalarGridValues::F64(v) => CellGrid::new(bbox, self.width, self.height, v.as_slice())?
                 .polygonize_with_limits(lim),
-            ScalarGridValues::F32(v) => {
-                CellGrid::from_f32(bbox, self.width, self.height, v.as_slice())?
-                    .polygonize_with_limits(lim)
-            }
+            ScalarGridValues::F32(v) => CellGrid::new(bbox, self.width, self.height, v.as_slice())?
+                .polygonize_with_limits(lim),
         }
         .map_err(VectorError::from)
     }
 
-    fn node_grid_f64<'a>(&self, values: &'a [f64]) -> Result<NodeGrid<'a, f64>, VectorError> {
+    fn node_grid<'a, T: cogzilla_kernel::vector::Scalar>(
+        &self,
+        values: &'a [T],
+    ) -> Result<NodeGrid<'a, T>, VectorError> {
         match self.layout {
             Layout::PixelCenters | Layout::PixelClasses => {
                 NodeGrid::pixel_centers(self.bbox, self.width, self.height, values)
             }
             Layout::VertexCorners => NodeGrid::vertices(self.bbox, self.width, self.height, values),
-        }
-        .map_err(VectorError::from)
-    }
-
-    fn node_grid_f32<'a>(&self, values: &'a [f32]) -> Result<NodeGrid<'a, f32>, VectorError> {
-        match self.layout {
-            Layout::PixelCenters | Layout::PixelClasses => {
-                NodeGrid::pixel_centers_f32(self.bbox, self.width, self.height, values)
-            }
-            Layout::VertexCorners => {
-                NodeGrid::vertices_f32(self.bbox, self.width, self.height, values)
-            }
         }
         .map_err(VectorError::from)
     }

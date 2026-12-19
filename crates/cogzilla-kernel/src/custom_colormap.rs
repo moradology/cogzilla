@@ -77,7 +77,7 @@ impl CustomColormapLookup {
         match self.map.view() {
             ColormapView::Discrete { dense, .. } => {
                 for (i, dst) in out.iter_mut().enumerate() {
-                    *dst = dense.rgba(i as u8);
+                    *dst = dense.rgba_at(i as u8);
                 }
             }
             _ => {

@@ -167,7 +167,7 @@ fn map_separable_x_and_y_handle_regular_rectilinear_curvilinear_and_singular() {
     assert!((map_separable_y_val(&reg, &CrsModel::WGS84, 12.0, 23.5).unwrap() - 0.5).abs() < 1e-9);
 
     // Cross-CRS (EPSG:3857 -> Geographic) maps the same point accurately.
-    let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg(12.5, 21.5);
+    let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(12.5, 21.5);
     assert!((map_separable_x_val(&reg, &CrsModel::WEB_MERCATOR, mx).unwrap() - 2.5).abs() < 1e-6);
     assert!(
         (map_separable_y_val(&reg, &CrsModel::WEB_MERCATOR, mx, my).unwrap() - 2.5).abs() < 1e-6

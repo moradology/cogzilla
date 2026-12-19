@@ -927,7 +927,7 @@ fn histogram_edges_range_and_categorical_options() {
     // Custom histogram_edges + explicit hist_dtype
     let opts_edges = StatsOptions {
         histogram_edges: Some(vec![0.0, 10.0, 20.0, 30.0]),
-        hist_dtype: Some(HistDtype::Float64),
+        hist_dtype: Some(cogzilla_zonal::HistDtype::Float64),
         ..StatsOptions::default()
     };
     let out_edges = compute_expression_statistics_cpu(

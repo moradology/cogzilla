@@ -111,7 +111,7 @@ fn main() {
 
     let mut comp = GpuMosaicCompositor::new(&ctx);
     let lut = ColormapName::Viridis.lut();
-    let lut_u32 = pack_rgb_lut(lut.rgb());
+    let lut_u32 = pack_rgb_lut(lut.rgb_table());
 
     println!("| Method | Scenes | Output | CPU (us) | GPU Warm IdxU8 (us) | Speedup |");
     println!("| :--- | ---: | :--- | ---: | ---: | ---: |");

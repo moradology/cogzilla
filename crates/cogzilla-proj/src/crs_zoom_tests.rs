@@ -453,7 +453,7 @@ fn antimeridian_utm_bounds_and_zoom_range_are_accurate() {
         k.projected_cs_type = Some(32660);
     }))
     .unwrap();
-    let (cx, cy) = crs.from_lonlat_deg(180.0, 0.0);
+    let (cx, cy) = crs.from_lonlat_deg_raw(180.0, 0.0);
     let aff = Affine2D {
         a: 10.0,
         b: 0.0,
@@ -632,7 +632,7 @@ fn geographic_0_360_wraps_western_hemisphere() {
             .point(lon, lat)
             .ok()
             .unwrap();
-        let (rlon, rlat) = world.to_lonlat_deg(mx, my);
+        let (rlon, rlat) = world.to_lonlat_deg_raw(mx, my);
         assert!(
             (rlon - lon).abs() < 1e-9 && (rlat - lat).abs() < 1e-9,
             "EPSG:3395 round-trip failed for ({lon}, {lat}) -> ({rlon}, {rlat})"
@@ -820,12 +820,12 @@ fn ease_grid_6933_3410_and_equal_earth_8857_match_proj() {
         let crs =
             CrsModel::from_epsg(u32::from(code)).unwrap_or_else(|e| panic!("EPSG:{code}: {e}"));
         for &(lon, lat, ex, ey) in pts {
-            let (gx, gy) = crs.from_lonlat_deg(lon, lat);
+            let (gx, gy) = crs.from_lonlat_deg_raw(lon, lat);
             assert!(
                 (gx - ex).abs() < 1e-5 && (gy - ey).abs() < 1e-5,
                 "EPSG:{code} forward ({lon},{lat}): got ({gx:.6},{gy:.6}), expected ({ex:.6},{ey:.6})"
             );
-            let (rlon, rlat) = crs.to_lonlat_deg(gx, gy);
+            let (rlon, rlat) = crs.to_lonlat_deg_raw(gx, gy);
             assert!(
                 (rlon - lon).abs() < 1e-9 && (rlat - lat).abs() < 1e-9,
                 "EPSG:{code} inverse ({gx:.6},{gy:.6}): got ({rlon:.9},{rlat:.9}), expected ({lon},{lat})"

@@ -528,7 +528,9 @@ mod async_tests {
         assert!((scaled_pt.values[0].unwrap() - 105.0).abs() < 1e-4);
 
         // 3. Reprojected point from EPSG:3857 corresponding to (0.5, 3.5) deg.
-        let (mx, my) = CrsModel::from_epsg(3857).unwrap().from_lonlat_deg(0.5, 3.5);
+        let (mx, my) = CrsModel::from_epsg(3857)
+            .unwrap()
+            .from_lonlat_deg_raw(0.5, 3.5);
         let proj_pt = query_zarr_point_bands_with_ctx(
             var_ctx,
             &asset.geo,

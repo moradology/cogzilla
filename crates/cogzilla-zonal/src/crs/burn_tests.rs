@@ -106,8 +106,8 @@ fn burn_zone_iter_streaming_and_antimeridian() {
     );
 
     // Actual geographic antimeridian test: source in EPSG:3857 polygon at [-180..-178.5] lon
-    let p0 = CrsModel::WEB_MERCATOR.from_lonlat_deg(-179.9, -1.0);
-    let p1 = CrsModel::WEB_MERCATOR.from_lonlat_deg(-178.5, 1.0);
+    let p0 = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(-179.9, -1.0);
+    let p1 = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(-178.5, 1.0);
     let f_merc = feat(
         ZoneGeometry::Polygon(vec![rect(p0.0, p0.1, p1.0, p1.1)]),
         vec![("cls", ZoneValue::String("water".into()))],
@@ -308,7 +308,7 @@ fn cross_crs_geographic_to_utm_exact_fractional() {
     let ring_ll: Vec<[f64; 2]> = corners_utm
         .iter()
         .map(|&(x, y)| {
-            let (lon, lat) = utm.to_lonlat_deg(x, y);
+            let (lon, lat) = utm.to_lonlat_deg_raw(x, y);
             [lon, lat]
         })
         .collect();
@@ -352,7 +352,7 @@ fn cross_crs_mercator_point_to_geographic_grid() {
         f: 4.0,
     };
     // Point at lon=2.5, lat=1.5 => col=2, row=2 in geographic grid.
-    let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg(2.5, 1.5);
+    let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(2.5, 1.5);
     let f = feat(ZoneGeometry::Point([mx, my]), vec![]);
     let data = unwrap_i32(
         burn_zones_to_grid(

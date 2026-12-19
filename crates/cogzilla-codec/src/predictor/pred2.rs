@@ -31,12 +31,12 @@ pub fn reconstruct_predictor2(
     if bands_in_tile == 1 && byte_order == ByteOrder::Little {
         let mut slab = AlignedF32Slab::new_uninit(pixels);
         let layout = deltiff::Layout::new(w, h, 1).map_err(map_deltiff_err)?;
-        let stats = deltiff::stats::decode_f32_predictor2_with_stats(
+        let stats = deltiff::stats::decode_predictor2(
             raw,
             layout,
+            slab.as_mut_slice(),
             deltiff::ByteOrder::Little,
             finite_nodata,
-            slab.as_mut_slice(),
         )
         .map_err(map_deltiff_err)?;
         return Ok(vec![DecodedBand {
@@ -121,7 +121,7 @@ pub fn reconstruct_u16(
         let mut max_u = u16::MIN;
         if pixels > 0 {
             let row_layout = deltiff::Layout::new(w, 1, 1).map_err(map_deltiff_err)?;
-            let codec = deltiff::predictor2::RowCodec::new(
+            let codec = deltiff::Predictor2::new(
                 row_layout,
                 deltiff::SampleWidth::Two,
                 deltiff::ByteOrder::Little,
@@ -1065,7 +1065,8 @@ pub fn encode_predictor2_le(
     let width = deltiff::SampleWidth::try_from(bytes_per_sample).map_err(map_err)?;
     let layout =
         deltiff::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile).map_err(map_err)?;
-    deltiff::predictor2::encode_in_place(buf, layout, width, deltiff::ByteOrder::Little)
+    deltiff::Predictor2::new(layout, width, deltiff::ByteOrder::Little)
+        .encode_in_place(buf)
         .map_err(map_err)
 }
 

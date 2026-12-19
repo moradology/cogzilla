@@ -27,9 +27,8 @@ pub fn reconstruct_predictor1(
         let mut slab = AlignedF32Slab::new_uninit(pixels);
 
         if byte_order == ByteOrder::Little {
-            let stats =
-                deltiff::stats::copy_f32_le_with_stats(raw, slab.as_mut_slice(), finite_nodata)
-                    .map_err(map_deltiff_err)?;
+            let stats = deltiff::stats::copy_le(raw, slab.as_mut_slice(), finite_nodata)
+                .map_err(map_deltiff_err)?;
             return Ok(vec![DecodedBand {
                 data: BandData::F32(slab),
                 width: tile_w,

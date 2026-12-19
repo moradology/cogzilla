@@ -328,7 +328,7 @@ pub fn discretize_native_profile(
         TilerError::BadRequest("raster geotransform is singular for mode=native".into())
     })?;
     let (cx_crs, cy_crs) = p2c.forward(img_w as f64 * 0.5, img_h as f64 * 0.5);
-    let (center_lon, _) = crs.to_lonlat_deg(cx_crs, cy_crs);
+    let (center_lon, _) = crs.to_lonlat_deg_raw(cx_crs, cy_crs);
     let ref_lon = if center_lon.is_finite() {
         center_lon
     } else {
@@ -354,7 +354,7 @@ pub fn discretize_native_profile(
         } else {
             lon
         };
-        let (sx, sy) = crs.from_lonlat_deg(lon, lat);
+        let (sx, sy) = crs.from_lonlat_deg_raw(lon, lat);
         let (x, y) = p2c_inv.forward(sx, sy);
         [x, y]
     };

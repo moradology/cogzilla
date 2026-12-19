@@ -377,7 +377,7 @@ fn encode_visual_rgba_single_custom_lut_color_formula_dem_and_terrain() {
     assert_eq!(&raw[12..16], &[0, 0, 0, 0]);
 
     // ColorFormula (MapAfterFormula) shifts midtone before colormap
-    let cf = ColorFormula::parse("gamma rgb 2").unwrap();
+    let cf = "gamma rgb 2".parse::<ColorFormula>().unwrap();
     let cf_params = VisualEncodeParams {
         color_formula: Some(&cf),
         ..base_params
@@ -441,7 +441,7 @@ fn encode_visual_rgba_single_custom_lut_color_formula_dem_and_terrain() {
     assert_eq!(&t_raw[12..16], &[fr, fg, fb, 255]);
 
     // Color formula modifies valid pixels without corrupting packed nodata_height fill.
-    let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
+    let cf = "Gamma RGB 2.0".parse::<ColorFormula>().unwrap();
     let cf_params = VisualEncodeParams {
         color_formula: Some(&cf),
         ..base_params
@@ -496,7 +496,7 @@ fn encode_visual_rgba_rgb_spectral_lupton_sar_speckle_and_coherence() {
     assert!(raw[1].is_nan() && raw[5].is_nan() && raw[9].is_nan());
 
     // RGB with post-render ColorFormula (cf_single_lut is None)
-    let cf = ColorFormula::parse("gamma rgb 2").unwrap();
+    let cf = "gamma rgb 2".parse::<ColorFormula>().unwrap();
     let r_cf = encode_visual_rgba(
         &ctx,
         &rgb,

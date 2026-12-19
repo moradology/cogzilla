@@ -171,7 +171,7 @@ fn tms_zoom_range(
     } else {
         let project = |col: f64, row: f64| -> Option<(f64, f64)> {
             let (sx, sy) = pixel_to_crs.forward(col, row);
-            let (lon, lat) = crs.to_lonlat_deg(sx, sy);
+            let (lon, lat) = crs.to_lonlat_deg_raw(sx, sy);
             if !lon.is_finite() || !lat.is_finite() {
                 return None;
             }
@@ -198,7 +198,8 @@ fn tms_zoom_range(
             // EPSG:3031 or Arctic UPS) and match GDAL's warped-extent diagonal resolution.
             let mut pole_res = None;
             if tms == ZoomTms::WebMercator {
-                let (north, south) = crs.poles_inside_raster(pixel_to_crs, wf, hf, false);
+                let crate::Poles { north, south } =
+                    crs.poles_inside_raster(pixel_to_crs, wf, hf, false);
                 if north || south {
                     acc.min_x = -ORIGIN_SHIFT;
                     acc.max_x = ORIGIN_SHIFT;

@@ -109,9 +109,10 @@ pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderS
     };
     let color_formula = match p.color_formula {
         Some(s) => Some(
-            ColorFormula::parse(s).map_err(|e| ZarrError::InvalidSelection {
-                detail: format!("invalid color_formula '{s}': {e}"),
-            })?,
+            s.parse::<ColorFormula>()
+                .map_err(|e| ZarrError::InvalidSelection {
+                    detail: format!("invalid color_formula '{s}': {e}"),
+                })?,
         ),
         None => None,
     };

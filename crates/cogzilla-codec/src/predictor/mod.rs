@@ -317,7 +317,9 @@ pub(super) fn deltiff_p2_decode_in_place(
     } else {
         deltiff::ByteOrder::Little
     };
-    deltiff::predictor2::decode_in_place(raw, layout, width, order).map_err(map_deltiff_err)
+    deltiff::Predictor2::new(layout, width, order)
+        .decode_in_place(raw)
+        .map_err(map_deltiff_err)
 }
 
 pub(super) fn deltiff_prefix_sum_row(row: &mut [u8], stride: usize) {
@@ -326,12 +328,12 @@ pub(super) fn deltiff_prefix_sum_row(row: &mut [u8], stride: usize) {
     }
     if row.len().is_multiple_of(stride)
         && let Ok(layout) = deltiff::Layout::new(row.len() / stride, 1, stride)
-        && deltiff::predictor2::decode_row_in_place(
-            row,
+        && deltiff::Predictor2::new(
             layout,
             deltiff::SampleWidth::One,
             deltiff::ByteOrder::Little,
         )
+        .decode_row_in_place(row)
         .is_ok()
     {
         return;

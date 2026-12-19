@@ -266,8 +266,8 @@ async fn step_m_mode_native_antimeridian_and_overview_selection_work() {
 
     // 4. coord_crs=EPSG:3857 works, while projected coords without coord_crs return 400 (§1.7)
     let crs3857 = CrsModel::from_epsg(3857).unwrap();
-    let (mx0, my0) = crs3857.from_lonlat_deg(-121.99, 46.99);
-    let (mx1, my1) = crs3857.from_lonlat_deg(-121.95, 46.99);
+    let (mx0, my0) = crs3857.from_lonlat_deg_raw(-121.99, 46.99);
+    let (mx1, my1) = crs3857.from_lonlat_deg_raw(-121.95, 46.99);
     let mline = json!({ "type": "LineString", "coordinates": [[mx0, my0], [mx1, my1]] });
     assert_eq!(
         post_json(&engine, &format!("/cog/profile?url={grad_url}"), &mline)

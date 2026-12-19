@@ -183,7 +183,7 @@ pub fn render_pmtiles_general_terrain(
             };
             if resolved.is_colorized_rgba() {
                 let ramp = cogzilla_raster::RescaleSpec::new(rescale.0, rescale.1);
-                let lut_rgb = &colormap.lut().rgb();
+                let lut_rgb = &colormap.lut().rgb_table();
                 let sr_style = cogzilla_kernel::ShadedReliefStyle {
                     ramp,
                     lut_rgb,

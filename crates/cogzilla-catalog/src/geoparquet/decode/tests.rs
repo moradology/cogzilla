@@ -168,6 +168,7 @@ fn repeated(values: TypedValues, max_def: u16, def: Vec<u16>, rep: Vec<u16>) -> 
         Levels::Repeated {
             max_def,
             max_rep: 1,
+            repeated_def_level: Some(2),
             def,
             rep,
         },

@@ -418,7 +418,7 @@ async fn render_decoded_raster_fast_256_post_rgba_and_general_fallback() {
     let sem = tokio::sync::Semaphore::new(4);
 
     // 1. Fast 256 path with continuous alpha + color_formula (exercises needs_post_rgba branch)
-    let cf = ColorFormula::parse("Gamma RGB 2.0").expect("formula");
+    let cf = "Gamma RGB 2.0".parse::<ColorFormula>().expect("formula");
     let mut p_fast = base_params();
     p_fast.z = 0;
     p_fast.x = 0;

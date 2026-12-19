@@ -19,7 +19,7 @@ pub fn point_expression(
     values: &[Value],
     descriptions: &[String],
 ) -> Result<PointExpressionResult, TilerError> {
-    let program = cogzilla_kernel::point_expr::NumexprProgram::parse(expression, values.len())
+    let program = cogzilla_kernel::point_expr::NumexprProgram::compile(expression, values.len())
         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     let described = crate::shims::point_describe(&program, descriptions);
     let numbers: Vec<_> = values
