@@ -135,6 +135,15 @@ impl CustomColormapLookup {
     pub fn color(&self, v: f32, min: f32, max: f32) -> [u8; 4] {
         match self.keys {
             ColormapKeys::Raw => self.map.color_at(f64::from(v)),
+            // Not `color_at_rescaled`: since cmaps 0.3 its discrete lookup rounds to the
+            // nearest byte, where rio-tiler (and cogzilla's named, interval and pgSTAC
+            // colormaps) truncate.
+            ColormapKeys::Rescaled if self.discrete => {
+                if v.is_nan() {
+                    return [0; 4];
+                }
+                self.byte_key(Rescale::new(f64::from(min), f64::from(max)).to_byte(f64::from(v)))
+            }
             ColormapKeys::Rescaled => self
                 .map
                 .color_at_rescaled(f64::from(v), Rescale::new(f64::from(min), f64::from(max))),
@@ -148,6 +157,9 @@ impl CustomColormapLookup {
     pub fn color_scaled(&self, v: f32, min: f32, inv_range: f32) -> [u8; 4] {
         if self.keys == ColormapKeys::Raw {
             return self.map.color_at(f64::from(v));
+        }
+        if v.is_nan() {
+            return [0; 4];
         }
         let x = if v != min && 255.0 / (v - min) == inv_range {
             255.0
@@ -194,12 +206,28 @@ mod tests {
 
     #[test]
     fn rescaled_discrete_keys_truncate_and_ramps_do_not() {
-        let classes = CustomColormap::discrete([(127, [5, 5, 5, 255])]).unwrap();
+        let classes =
+            CustomColormap::discrete([(127, [5, 5, 5, 255]), (128, [1, 1, 1, 255])]).unwrap();
         let lookup = CustomColormapLookup::new(classes, ColormapKeys::Rescaled);
         assert_eq!(lookup.color(500.0, 0.0, 1000.0), [5, 5, 5, 255]);
+        assert_eq!(lookup.color(503.0, 0.0, 1000.0), [1, 1, 1, 255]);
         assert_eq!(
             lookup.color_scaled(500.0, 0.0, 255.0 / 1000.0),
             [5, 5, 5, 255]
+        );
+        // NaN stays transparent across normal and degenerate ranges, matching cmaps 0.3.
+        let with_zero = CustomColormap::discrete([
+            (0, [9, 9, 9, 255]),
+            (127, [5, 5, 5, 255]),
+            (128, [1, 1, 1, 255]),
+        ])
+        .unwrap();
+        let with_zero = CustomColormapLookup::new(with_zero, ColormapKeys::Rescaled);
+        assert_eq!(with_zero.color(f32::NAN, 0.0, 1000.0), [0; 4]);
+        assert_eq!(with_zero.color(f32::NAN, 5.0, 5.0), [0; 4]);
+        assert_eq!(
+            with_zero.color_scaled(f32::NAN, 0.0, 255.0 / 1000.0),
+            [0; 4]
         );
 
         let lookup = CustomColormapLookup::new(ramp(), ColormapKeys::Rescaled);
