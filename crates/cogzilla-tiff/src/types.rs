@@ -456,7 +456,11 @@ pub struct CogIndex {
     /// Full `f64` precision additive offsets parsed from `GDAL_METADATA`.
     pub offsets_f64: Vec<f64>,
     /// Per-band GDAL metadata key/value tags parsed from `GDAL_METADATA` (`sample="k"`).
+    /// Role-less items, including one named `COLORINTERP`, are plain metadata here.
     pub band_metadata: Vec<Vec<(String, String)>>,
+    /// Per-band `GDAL_METADATA` `role="colorinterp"` value as written, which overrides the
+    /// colour interpretation inferred from Photometric/ExtraSamples (GDAL `OpenOffset`).
+    pub band_color_interp: Vec<Option<String>>,
     /// Optional per-band descriptions parsed from `GDAL_METADATA` (`name="DESCRIPTION"`).
     pub band_descriptions: Vec<String>,
     /// Optional embedded TIFF palette (Tag 320 `ColorMap`) as RGBA entries `[r, g, b, 255]`.

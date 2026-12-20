@@ -718,9 +718,9 @@ dependencies = [
 
 [[package]]
 name = "cog-header"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19ff4f32e9a269669c531062d6f25f82f98027176d04bfa462cccb7224a063c5"
+checksum = "d51a6518553167fee01672294779e8424c503b2d7ce5ee5f77c05375b66a1bf4"
 dependencies = [
  "libm",
  "pure-proj-core",

@@ -149,33 +149,9 @@ fn mask_block_layout(v: &ch::MaskBlockLayout) -> Result<cc::MaskBlockLayout, Tif
     })
 }
 
-pub(crate) fn rpc_coeffs(v: ch::RpcCoeffs) -> cr::RpcCoeffs {
-    cr::RpcCoeffs {
-        err_bias: v.err_bias,
-        err_rand: v.err_rand,
-        line_off: v.line_off,
-        samp_off: v.samp_off,
-        lat_off: v.lat_off,
-        long_off: v.long_off,
-        height_off: v.height_off,
-        line_scale: v.line_scale,
-        samp_scale: v.samp_scale,
-        lat_scale: v.lat_scale,
-        long_scale: v.long_scale,
-        height_scale: v.height_scale,
-        line_num_coeff: v.line_num_coeff,
-        line_den_coeff: v.line_den_coeff,
-        samp_num_coeff: v.samp_num_coeff,
-        samp_den_coeff: v.samp_den_coeff,
-        pixel_is_area: v.pixel_is_area,
-    }
-}
-
+/// GDAL_METADATA `role="colorinterp"` value; a role-less `COLORINTERP` item is plain metadata.
 fn band_colorinterp(band: &ch::Band) -> Option<&str> {
-    band.metadata
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
-        .map(|(_, ci)| ci.trim())
+    band.color_interp().map(str::trim)
 }
 
 fn mask_ifd(v: ch::MaskIfd) -> Result<MaskIfdMeta, TiffError> {
@@ -268,24 +244,6 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         _ => (Georef::None { rpc_unusable }, None),
     };
 
-    // GCP warp: fit from `cog-header`'s already-parsed `tiepoints` into `pure-proj`'s `GcpPoly`
-    // (which keeps its coefficients private), then scale per overview.
-    let base_poly = if parts
-        .full_res
-        .transform()
-        .and_then(ch::PixelTransform::gcp_poly)
-        .is_some()
-        && !parts.tiepoints.is_empty()
-    {
-        let pixel_is_point = parts.geo_keys.raster_type == Some(2);
-        cr::fit_gcps(&parts.tiepoints, pixel_is_point)
-            .ok()
-            .and_then(|fit| fit.into_parts().1)
-    } else {
-        None
-    };
-
-    let (bw, bh) = parts.full_res.size();
     let main_ifd_offset = parts.full_res.offset();
     let mut ifd_offsets = Vec::with_capacity(1 + parts.overviews.len());
     ifd_offsets.push(main_ifd_offset);
@@ -293,13 +251,18 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         ifd_offsets.push(ov.offset());
     }
 
+    // GCP warp: cog-header fits the polynomial from the tiepoints and scales it per overview.
+    let gcp_poly = |level: &ch::Ifd| -> Option<cr::GcpPoly> {
+        level
+            .transform()
+            .and_then(ch::PixelTransform::gcp_poly)
+            .map(|p| AsRef::<cr::GcpPoly>::as_ref(p).clone())
+    };
     let mut ifds_vec = Vec::with_capacity(1 + parts.overviews.len());
-    ifds_vec.push(ifd(parts.full_res, base_poly.clone())?);
+    let poly = gcp_poly(&parts.full_res);
+    ifds_vec.push(ifd(parts.full_res, poly)?);
     for level in parts.overviews {
-        let poly = base_poly.as_ref().map(|p| {
-            let (w, h) = level.size();
-            p.scaled_for_overview(f64::from(bw) / f64::from(w), f64::from(bh) / f64::from(h))
-        });
+        let poly = gcp_poly(&level);
         ifds_vec.push(ifd(level, poly)?);
     }
 
@@ -367,6 +330,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
     let mut scales_f64 = Vec::with_capacity(n_bands);
     let mut offsets_f64 = Vec::with_capacity(n_bands);
     let mut band_metadata = Vec::with_capacity(n_bands);
+    let mut band_color_interp = Vec::with_capacity(n_bands);
     let mut band_descriptions = Vec::with_capacity(n_bands);
     for band in parts.bands {
         scales.push(band.scale as f32);
@@ -374,6 +338,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         scales_f64.push(band.scale);
         offsets_f64.push(band.offset);
         band_metadata.push(band.metadata);
+        band_color_interp.push(band.color_interp);
         band_descriptions.push(band.description);
     }
 
@@ -381,7 +346,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         byte_order: byte_order(parts.byte_order),
         is_bigtiff: parts.variant == ch::TiffVariant::Big,
         georef,
-        rpc: rpc.map(|r| Box::new(rpc_coeffs(r.into_coeffs()))),
+        rpc: rpc.map(|r| Box::new(r.into_coeffs())),
         main_ifd_offset,
         known_incompatible_edition: false,
         ifd_offsets,
@@ -395,6 +360,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         scales_f64,
         offsets_f64,
         band_metadata,
+        band_color_interp,
         band_descriptions,
         color_map: parts.color_map.map(Vec::from),
         geo_keys: parts.geo_keys,

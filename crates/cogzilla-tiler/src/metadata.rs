@@ -51,7 +51,7 @@ fn normalize_gdal_colorinterp(raw: &str) -> Option<&'static str> {
 fn infer_colorinterp(
     full: &cogzilla_tiff::IfdMeta,
     has_color_map: bool,
-    band_metadata: &[Vec<(String, String)>],
+    band_color_interp: &[Option<String>],
 ) -> Vec<&'static str> {
     let count = full.samples_per_pixel as usize;
     let mut out: Vec<&'static str> = if has_color_map || full.photometric == 3 {
@@ -89,15 +89,11 @@ fn infer_colorinterp(
             },
         }
     };
-    // #3255: explicit GDAL_METADATA COLORINTERP overrides take precedence over Photometric/ExtraSamples.
+    // #3255: an explicit GDAL_METADATA `role="colorinterp"` overrides Photometric/ExtraSamples.
+    // Like GDAL's `GDALGetColorInterpretationByName`, a name it does not know means Undefined.
     for (i, slot) in out.iter_mut().enumerate() {
-        if let Some(meta) = band_metadata.get(i)
-            && let Some((_, raw)) = meta
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
-            && let Some(ci) = normalize_gdal_colorinterp(raw)
-        {
-            *slot = ci;
+        if let Some(Some(raw)) = band_color_interp.get(i) {
+            *slot = normalize_gdal_colorinterp(raw).unwrap_or("undefined");
         }
     }
     out
@@ -140,7 +136,7 @@ fn describe_cog_dataset<S: CogBlockStore>(
     let colorinterp = infer_colorinterp(
         full,
         cog.index.color_map.is_some(),
-        &cog.index.band_metadata,
+        &cog.index.band_color_interp,
     );
     let scales: Vec<f64> = (0..count)
         .map(|i| cog.index.scales_f64.get(i).copied().unwrap_or(1.0))
@@ -250,13 +246,15 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
             let mut m = serde_json::Map::new();
             if let Some(tags) = cog.index.band_metadata.get(i) {
                 for (k, v) in tags {
-                    // `role="colorinterp"` sets band color interpretation, not band metadata
-                    // (matching GDAL/TiTiler `src.tags(bidx)`).
-                    if k.eq_ignore_ascii_case("colorinterp") {
-                        continue;
-                    }
                     m.insert(k.clone(), serde_json::json!(v));
                 }
+            }
+            // GDAL keeps a `role="colorinterp"` name it does not recognise as
+            // `COLOR_INTERPRETATION` band metadata (TiTiler `src.tags(bidx)`).
+            if let Some(Some(raw)) = cog.index.band_color_interp.get(i)
+                && normalize_gdal_colorinterp(raw).is_none()
+            {
+                m.insert("COLOR_INTERPRETATION".into(), serde_json::json!(raw));
             }
             serde_json::json!([format!("b{}", i + 1), serde_json::Value::Object(m)])
         })

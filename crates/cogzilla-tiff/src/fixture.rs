@@ -711,6 +711,7 @@ impl CogIndexBuilder {
             scales_f64,
             offsets_f64,
             band_metadata: vec![Vec::new(); n_bands],
+            band_color_interp: vec![None; n_bands],
             band_descriptions: vec![String::new(); n_bands],
             color_map: None,
             geo_keys: self.geo_keys,
