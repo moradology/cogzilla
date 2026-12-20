@@ -4,7 +4,10 @@
 //! to stop scanning scenes as soon as every sample in the target window or bbox is covered.
 
 mod sample_grid;
-pub use exactcover::{Polygon, Ring};
+/// A single ring of `[x, y]` vertices.
+pub type Ring = Vec<[f64; 2]>;
+/// A polygon represented as `[exterior, hole1, ...]`.
+pub type Polygon = Vec<Ring>;
 pub use sample_grid::{SampleCoverage as Coverage, SampleGrid};
 
 /// Result of decoding an ISO WKB / EWKB geometry's envelope and polygons in one checked pass.

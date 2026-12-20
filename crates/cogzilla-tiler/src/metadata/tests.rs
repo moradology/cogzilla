@@ -117,6 +117,26 @@ fn uncompressed_ycbcr_1x1_advertises_honest_rgb_colorinterp_1698() {
 }
 
 #[test]
+fn cog_info_omits_colorinterp_role_from_band_metadata() {
+    let mut cog_idx = (*synthetic_cog(9004, false, GeoKeys::default()).index).clone();
+    cog_idx.band_metadata = vec![vec![
+        ("COLORINTERP".to_string(), "Undefined".to_string()),
+        ("STATISTICS_MINIMUM".to_string(), "0".to_string()),
+    ]];
+    let cog = OpenedCog::from_index(9004, "mem://colorinterp.tif", cog_idx);
+    let ctx = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
+    let val = build_cog_info_with_ortho(&ctx, &cog, &crate::ortho::OrthoOptions::default())
+        .expect("build_cog_info");
+    let b1_meta = val["band_metadata"][0][1].as_object().expect("b1 metadata");
+    assert!(!b1_meta.contains_key("COLORINTERP"));
+    assert_eq!(
+        b1_meta.get("STATISTICS_MINIMUM").and_then(|v| v.as_str()),
+        Some("0")
+    );
+    assert_eq!(val["colorinterp"][0].as_str(), Some("undefined"));
+}
+
+#[test]
 fn scalar_nodata_preserves_64bit_integers_3304() {
     use cogzilla_raster::ScalarValue;
 

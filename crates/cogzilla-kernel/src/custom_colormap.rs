@@ -136,7 +136,7 @@ impl CustomColormapLookup {
         match self.keys {
             ColormapKeys::Raw => self.map.color_at(f64::from(v)),
             // Not `color_at_rescaled`: since cmaps 0.3 its discrete lookup rounds to the
-            // nearest byte, where rio-tiler (and cogzilla's named, interval and pgSTAC
+            // nearest byte, where rio-tiler (and cogzilla's named and pgSTAC discrete/interval
             // colormaps) truncate.
             ColormapKeys::Rescaled if self.discrete => {
                 if v.is_nan() {
@@ -169,12 +169,16 @@ impl CustomColormapLookup {
         self.byte_key(x)
     }
 
-    /// Colour for an already-rescaled key `x` in `0.0..=255.0` (or NaN).
+    /// Colour for an already-rescaled finite key `x` in `0.0..=255.0`.
     #[inline]
     fn byte_key(&self, x: f64) -> [u8; 4] {
         if self.discrete {
-            // Truncate like a `uint8` cast (NaN -> 0).
-            self.map.color_at(f64::from(x as u8))
+            // Index the dense table directly (keys 0..=255 always map to dense), truncating
+            // like a `uint8` cast.
+            match self.map.view() {
+                ColormapView::Discrete { dense, .. } => dense.rgba_at(x as u8),
+                _ => self.map.color_at(f64::from(x as u8)),
+            }
         } else {
             self.map.color_at(x)
         }

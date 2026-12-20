@@ -171,61 +171,28 @@ pub(crate) fn rpc_coeffs(v: ch::RpcCoeffs) -> cr::RpcCoeffs {
     }
 }
 
-/// Linear `(tile_offsets, tile_byte_counts)` tables.
-type BlockTables = (Box<[u64]>, Box<[u32]>);
-
-/// Offset/byte-count tables for `tiles_across x tiles_down` blocks (times `planes` for planar
-/// layouts), in cogzilla's band-major linear order; sparse blocks are `(0, 0)`.
-fn block_tables(
-    planes: u16,
-    (tiles_across, tiles_down): (u32, u32),
-    mut tile: impl FnMut(u32, u32, u16) -> Result<ch::TileLocation, ch::TiffError>,
-) -> Result<BlockTables, TiffError> {
-    let n = usize::from(planes)
-        .checked_mul(tiles_across as usize)
-        .and_then(|n| n.checked_mul(tiles_down as usize))
-        .ok_or(TiffError::Corrupt("tile table size overflows usize"))?;
-    let mut offsets = Vec::with_capacity(n);
-    let mut counts = Vec::with_capacity(n);
-    for band in 0..planes {
-        for ty in 0..tiles_down {
-            for tx in 0..tiles_across {
-                match tile(tx, ty, band).map_err(tiff_error)? {
-                    ch::TileLocation::Data(r) => {
-                        offsets.push(r.start());
-                        counts.push(
-                            u32::try_from(r.len())
-                                .map_err(|_| TiffError::Corrupt("tile byte count exceeds u32"))?,
-                        );
-                    }
-                    ch::TileLocation::Sparse => {
-                        offsets.push(0);
-                        counts.push(0);
-                    }
-                }
-            }
-        }
-    }
-    Ok((offsets.into_boxed_slice(), counts.into_boxed_slice()))
+fn band_colorinterp(band: &ch::Band) -> Option<&str> {
+    band.metadata
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
+        .map(|(_, ci)| ci.trim())
 }
 
-fn mask_ifd(v: &ch::MaskIfd) -> Result<MaskIfdMeta, TiffError> {
-    let (width, height) = v.size();
-    let layout = mask_block_layout(v.layout())?;
-    let (tiles_across, tiles_down) = v.tile_grid();
-    let (tile_offsets, tile_byte_counts) =
-        block_tables(1, (tiles_across, tiles_down), |tx, ty, _| v.tile(tx, ty))?;
+fn mask_ifd(v: ch::MaskIfd) -> Result<MaskIfdMeta, TiffError> {
+    let p = v.into_full_parts();
+    let layout = mask_block_layout(&p.layout)?;
+    let (tile_offsets, tile_byte_counts) = p.tile_table.into_arrays();
     Ok(MaskIfdMeta {
-        width,
-        height,
+        width: p.width,
+        height: p.height,
         tile_width: layout.tile_width,
         tile_height: layout.tile_height,
-        tiles_across,
-        tiles_down,
+        tiles_across: p.tiles_across,
+        tiles_down: p.tiles_down,
         bits_per_sample: layout.bits_per_sample,
         compression: layout.compression,
         predictor: layout.predictor,
-        is_stripped: matches!(v.layout().chunking(), ch::Chunking::Strips { .. }),
+        is_stripped: matches!(p.layout.chunking(), ch::Chunking::Strips { .. }),
         layout,
         tile_offsets,
         tile_byte_counts,
@@ -233,17 +200,8 @@ fn mask_ifd(v: &ch::MaskIfd) -> Result<MaskIfdMeta, TiffError> {
 }
 
 fn ifd(v: ch::Ifd, gcp_poly: Option<cr::GcpPoly>) -> Result<IfdMeta, TiffError> {
-    let (width, height) = v.size();
-    let (tiles_across, tiles_down) = v.tile_grid();
-    let planes = match v.layout().planar_config() {
-        ch::PlanarConfig::Chunky => 1,
-        ch::PlanarConfig::Planar => v.layout().samples_per_pixel(),
-    };
-    let (tile_offsets, tile_byte_counts) =
-        block_tables(planes, (tiles_across, tiles_down), |tx, ty, b| {
-            v.tile(tx, ty, b)
-        })?;
-    let (pixel_to_crs, crs_to_pixel) = match v.transform() {
+    let p = v.into_full_parts();
+    let (pixel_to_crs, crs_to_pixel) = match p.transform {
         Some(t) => {
             let fwd = t.affine();
             // `PixelTransform` guarantees an invertible affine.
@@ -251,15 +209,16 @@ fn ifd(v: ch::Ifd, gcp_poly: Option<cr::GcpPoly>) -> Result<IfdMeta, TiffError> 
         }
         None => (IDENTITY, IDENTITY),
     };
-    let mask_ifd = v.mask().map(mask_ifd).transpose()?.map(Box::new);
-    let layout = block_layout(v.into_layout())?;
+    let mask_ifd = p.mask.map(mask_ifd).transpose()?.map(Box::new);
+    let (tile_offsets, tile_byte_counts) = p.tile_table.into_arrays();
+    let layout = block_layout(p.layout)?;
     Ok(IfdMeta {
-        width,
-        height,
+        width: p.width,
+        height: p.height,
         tile_width: layout.tile_width,
         tile_height: layout.tile_height,
-        tiles_across,
-        tiles_down,
+        tiles_across: p.tiles_across,
+        tiles_down: p.tiles_down,
         sample_type: layout.sample_type,
         samples_per_pixel: layout.samples_per_pixel,
         planar_config: layout.planar_config,
@@ -359,13 +318,8 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
             let base = spp - extra_len;
             let mut changed = false;
             for (pos, es) in meta_ifd.extra_samples.iter_mut().enumerate() {
-                if let Some(band) = parts.bands.get(base + pos)
-                    && let Some((_, ci)) = band
-                        .metadata
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
-                {
-                    let is_alpha = ci.trim().eq_ignore_ascii_case("alpha");
+                if let Some(ci) = parts.bands.get(base + pos).and_then(band_colorinterp) {
+                    let is_alpha = ci.eq_ignore_ascii_case("alpha");
                     if (*es == 1 || *es == 2) && !is_alpha {
                         *es = 0;
                         changed = true;
@@ -391,12 +345,11 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
                 let mut synthesized = vec![0u16; spp - base];
                 let mut found_alpha = false;
                 for (pos, es) in synthesized.iter_mut().enumerate() {
-                    if let Some(band) = parts.bands.get(base + pos)
-                        && let Some((_, ci)) = band
-                            .metadata
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
-                        && ci.trim().eq_ignore_ascii_case("alpha")
+                    if parts
+                        .bands
+                        .get(base + pos)
+                        .and_then(band_colorinterp)
+                        .is_some_and(|ci| ci.eq_ignore_ascii_case("alpha"))
                     {
                         *es = 2;
                         found_alpha = true;

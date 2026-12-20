@@ -143,4 +143,32 @@ mod tests {
             f32::INFINITY.atan2(f32::NEG_INFINITY)
         );
     }
+
+    #[cfg(feature = "expr-vm")]
+    #[test]
+    fn fast_db_matches_rastermath_vm() {
+        let prog = rastermath::PointwiseProgram::compile("db(b1)").expect("compile db(b1)");
+        for p in [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            f32::from_bits(1),
+            1e-20,
+            1e-6,
+            1.0,
+            10.0,
+            1e10,
+            f32::INFINITY,
+        ] {
+            let got = fast_db_from_power(p);
+            let want = prog.eval_by_band_number(&[p]);
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "db({p}): local {got} != rastermath {want}"
+            );
+        }
+    }
 }

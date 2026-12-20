@@ -541,16 +541,26 @@ impl PolygonMaskCrsExt for PolygonMask {
         bbox: [f64; 4],
         dst_crs: &CrsModel,
     ) -> (Vec<u32>, usize) {
-        let bools = self.rasterize_all_touched_in_crs(w, h, bbox, dst_crs);
-        let mut words = vec![0u32; bools.len().div_ceil(32)];
-        let mut covered = 0usize;
-        for (i, &on) in bools.iter().enumerate() {
-            if on {
-                words[i / 32] |= 1 << (i % 32);
-                covered += 1;
-            }
-        }
-        (words, covered)
+        let (src, mask) = self.source();
+        let n = w.saturating_mul(h);
+        let kind = if dst_crs.is_geographic() {
+            GridKind::Geographic
+        } else {
+            GridKind::Planar
+        };
+        let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else {
+            return (vec![0u32; n.div_ceil(32)], 0);
+        };
+        Grid::from_bbox(bbox, wu, hu, kind)
+            .and_then(|grid| {
+                if same_crs(src, dst_crs) {
+                    mask.rasterize_all_touched_bits(&grid)
+                } else {
+                    mask.rasterize_all_touched_bits_with(&grid, transform_between(src, dst_crs))
+                }
+            })
+            .map(|bm| (bm.words, bm.covered))
+            .unwrap_or_else(|_| (vec![0u32; n.div_ceil(32)], 0))
     }
 }
 

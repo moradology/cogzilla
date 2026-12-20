@@ -387,6 +387,43 @@ fn checked_result(
     Ok(result)
 }
 
+async fn collect_ranges<F, Fut>(
+    key: &str,
+    ranges: &[zv::ByteRange],
+    read_one: F,
+) -> Result<Option<Vec<Bytes>>, zv::Error>
+where
+    F: Fn(zv::ByteRange) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<GetResult>, zv::Error>>,
+{
+    use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
+    // Index rather than iterate `ranges` so the future stays `Send` (rust-lang/rust#102211).
+    let results: Vec<Option<GetResult>> = stream::iter(0..ranges.len())
+        .map(|i| read_one(ranges[i]))
+        .buffered(4)
+        .try_collect()
+        .await?;
+    let mut parts = Vec::with_capacity(results.len());
+    for (res, range) in results.into_iter().zip(ranges) {
+        let Some(res) = res else {
+            return Ok(None);
+        };
+        if res.bytes.len() as u64 != range.len() {
+            return Err(zv::Error::new(
+                ErrorKind::Backend,
+                format!(
+                    "store returned {} bytes for a {}-byte range",
+                    res.bytes.len(),
+                    range.len()
+                ),
+            )
+            .with_key(key));
+        }
+        parts.push(res.bytes);
+    }
+    Ok(Some(parts))
+}
+
 impl<P> zv::Store for ZvBacking<P>
 where
     P: std::ops::Deref + zv::MaybeSend + zv::MaybeSync,
@@ -421,20 +458,10 @@ where
         // `get_ranges_for_key_validated` only checks `if_match`; delegate `if_unmodified_since`
         // to `get` so the single-object validator check applies consistently.
         if opts.if_unmodified_since.is_some() {
-            use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
-            let results: Vec<Option<GetResult>> = stream::iter(0..ranges.len())
-                .map(|i| self.get(key, opts.with_range(GetRange::Bounded(ranges[i]))))
-                .buffered(4)
-                .try_collect()
-                .await?;
-            let mut parts = Vec::with_capacity(results.len());
-            for res in results {
-                let Some(res) = res else {
-                    return Ok(None);
-                };
-                parts.push(res.bytes);
-            }
-            return Ok(Some(parts));
+            return collect_ranges(key, ranges, |range| {
+                self.get(key, opts.with_range(GetRange::Bounded(range)))
+            })
+            .await;
         }
         let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start(), r.len())).collect();
         let parts = self
@@ -483,20 +510,10 @@ where
         }
         // Only the single-object transport returns validators; match zarr-virtual's 4-way fanout.
         if opts.if_match.is_some() || opts.if_unmodified_since.is_some() {
-            use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
-            let results: Vec<Option<GetResult>> = stream::iter(0..ranges.len())
-                .map(|i| self.get_external(uri, opts.with_range(GetRange::Bounded(ranges[i]))))
-                .buffered(4)
-                .try_collect()
-                .await?;
-            let mut parts = Vec::with_capacity(results.len());
-            for res in results {
-                let Some(res) = res else {
-                    return Ok(None);
-                };
-                parts.push(res.bytes);
-            }
-            return Ok(Some(parts));
+            return collect_ranges(key, ranges, |range| {
+                self.get_external(uri, opts.with_range(GetRange::Bounded(range)))
+            })
+            .await;
         }
         let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start(), r.len())).collect();
         let parts = self

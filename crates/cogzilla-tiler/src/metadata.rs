@@ -250,6 +250,11 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
             let mut m = serde_json::Map::new();
             if let Some(tags) = cog.index.band_metadata.get(i) {
                 for (k, v) in tags {
+                    // `role="colorinterp"` sets band color interpretation, not band metadata
+                    // (matching GDAL/TiTiler `src.tags(bidx)`).
+                    if k.eq_ignore_ascii_case("colorinterp") {
+                        continue;
+                    }
                     m.insert(k.clone(), serde_json::json!(v));
                 }
             }

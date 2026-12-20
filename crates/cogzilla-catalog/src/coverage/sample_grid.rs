@@ -5,7 +5,7 @@
 //! allowing callers to stop scanning once every sample is covered.
 // Retained from exactcover 0.2 for incremental catalog pruning.
 
-use exactcover::Polygon;
+use super::Polygon;
 
 /// The sample points of a request: `cols` by `rows` over the bounding box of its geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

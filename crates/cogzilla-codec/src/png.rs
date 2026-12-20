@@ -10,7 +10,7 @@ pub(super) fn dimensions(src: &[u8]) -> Result<(u32, u32), CodecError> {
     pnjet::dimensions(src).map_err(map_err)
 }
 
-/// Decode a PNG stream into a [`DecodedImage`] (Gray, GrayAlpha, RGB, or RGBA).
+/// Decode a PNG stream into a [`DecodedImage`] (Gray, RGB, or RGBA).
 pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     let img = pnjet::decode(src).map_err(map_err)?;
     Ok(DecodedImage {

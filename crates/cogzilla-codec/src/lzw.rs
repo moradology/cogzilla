@@ -44,14 +44,10 @@ impl LzwDecoder {
         if allow_prefix {
             self.0.decode_prefix(src, out).map_err(map_err)
         } else {
-            match self.0.decode_complete(src, out) {
-                Ok(n) => Ok(n),
-                // Tolerate streams missing a trailing EOI when they did not overflow `out`:
-                // exact-size blocks decode cleanly and truncated streams surface `SizeMismatch`
-                // from the caller's length check.
-                Err(tifflzw::Error::MissingEoi) => self.0.decode_prefix(src, out).map_err(map_err),
-                Err(e) => Err(map_err(e)),
-            }
+            // Tolerate streams missing a trailing EOI when they did not overflow `out`:
+            // exact-size blocks decode cleanly and truncated streams surface `SizeMismatch`
+            // from the caller's length check.
+            self.0.decode_complete_tolerant(src, out).map_err(map_err)
         }
     }
 }

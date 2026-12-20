@@ -809,7 +809,6 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
  "cogzilla-zonal",
- "exactcover",
  "futures-util",
  "parqour",
  "serde_json",
@@ -865,7 +864,7 @@ name = "cogzilla-io"
 version = "0.17.0"
 dependencies = [
  "ahash",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "cogzilla-codec",
  "cogzilla-io",
@@ -925,7 +924,7 @@ dependencies = [
 name = "cogzilla-lambda"
 version = "0.17.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "cogzilla-api",
  "lambda_http",
@@ -960,7 +959,7 @@ dependencies = [
 name = "cogzilla-pgstac"
 version = "0.17.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "cogzilla-catalog",
  "cogzilla-raster",
  "cogzilla-rt",
@@ -1145,7 +1144,7 @@ dependencies = [
 name = "cogzilla-zarr"
 version = "0.17.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blosc-decode",
  "bytes",
  "cogzilla-codec",
