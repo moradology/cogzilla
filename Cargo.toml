@@ -138,7 +138,7 @@ needless_range_loop = "allow"
 
 [workspace.dependencies]
 # Extracted external crates (moradology/*).
-blosc-decode = "0.3"
+blosc-decode = "0.3.1"
 isoline = "0.2"
 cmaps = "0.3.2"
 zarr-virtual = "0.3"
@@ -222,7 +222,6 @@ tokio-postgres-rustls = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
 image-webp = "0.2"
 ravif = { version = "0.13", default-features = false }
 wasm-bindgen = "=0.2.130"
@@ -264,7 +263,7 @@ opt-level = 3
 opt-level = 3
 [profile.wasm-release.package.image-webp]
 opt-level = 3
-[profile.wasm-release.package.ruzstd]
+[profile.wasm-release.package.blosc-decode]
 opt-level = 3
 
 [profile.bench]

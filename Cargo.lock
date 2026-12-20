@@ -485,9 +485,9 @@ dependencies = [
 
 [[package]]
 name = "blosc-decode"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86cac1f3bc06e85635514b4dbdf1d1bd63d206d93e96b79d0bd3a8f5302eb605"
+checksum = "5145d9a0e6ab0323746c22971cac0c9e4bc07090897ff9113d6df3210ea2ede1"
 
 [[package]]
 name = "borsh"
@@ -821,6 +821,7 @@ dependencies = [
 name = "cogzilla-codec"
 version = "0.17.0"
 dependencies = [
+ "blosc-decode",
  "brotli",
  "cogzilla-raster",
  "cogzilla-rt",
@@ -837,7 +838,6 @@ dependencies = [
  "libwebp-sys",
  "pnjet",
  "proptest",
- "ruzstd",
  "thiserror",
  "tifflzw",
  "zstd-sys",
@@ -4026,15 +4026,6 @@ dependencies = [
  "quick-error 1.2.3",
  "tempfile",
  "wait-timeout",
-]
-
-[[package]]
-name = "ruzstd"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
-dependencies = [
- "twox-hash",
 ]
 
 [[package]]

@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `default` = `["all-pure", "c-codecs", "jxl-encode"]`
 - `jxl-encode` — enables JPEG XL encoding via `jxlite`.
 - `c-codecs` — enables C-accelerated `libdeflater`, `zstd-sys`, and `libwebp-sys` on non-WASM targets (**requires a C compiler**).
-- `all-pure` — enables all pure-Rust codecs: `deflate` (`flate2`), `zstd` (`ruzstd`), `brotli`, `jpeg` (`zune-jpeg`), `webp` (`image-webp`), `jxl` (`jxl-oxide`/`jxl-render`), and `lerc` (`lerc-core`/`lerc-reader`).
+- `all-pure` — enables all pure-Rust codecs: `deflate` (`flate2`), `zstd` (`blosc-decode`), `brotli`, `jpeg` (`zune-jpeg`), `webp` (`image-webp`), `jxl` (`jxl-oxide`/`jxl-render`), and `lerc` (`lerc-core`/`lerc-reader`).
 - Individual format features (`deflate`, `zstd`, `brotli`, `jpeg`, `webp`, `jxl`, `lerc`) can be selected with `--no-default-features` for minimal pure-Rust builds.
 
 ## Pre-1.0 Compatibility
