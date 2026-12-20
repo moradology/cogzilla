@@ -507,16 +507,6 @@ impl PyDatasetReader {
         params: RenderGeoboxParams<'_>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let plan = build_render_plan(|| reader.band_count(), params)?;
-        if matches!(
-            plan.format,
-            TilerOutputFormat::Auto | TilerOutputFormat::Raster(OutputFormat::Png)
-        ) && u64::from(gbox.width) * u64::from(gbox.height) > 67_108_864
-        {
-            return Err(BadRequestError::new_err(format!(
-                "PNG output rejects {}x{} image (exceeds 256 MiB limit)",
-                gbox.width, gbox.height
-            )));
-        }
         let out = self.ctx.run_gil_free(
             py,
             async move { reader.render(&gbox, &plan).await },

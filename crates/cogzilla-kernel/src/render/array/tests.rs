@@ -163,12 +163,3 @@ fn render_f32_array_to_size_upsample_and_downsample() {
     let direct = render_f32_array(&data, src_w, src_h, &style).unwrap();
     assert_eq!(same, direct);
 }
-
-#[test]
-fn png_rejects_dimensions_over_pnjet_limit_instead_of_panicking() {
-    assert!(ensure_visual_format(OutputFormat::Png, 8192, 8192).is_ok());
-    assert!(matches!(
-        ensure_visual_format(OutputFormat::Png, 8193, 8193),
-        Err(CodecError::Unsupported(_))
-    ));
-}

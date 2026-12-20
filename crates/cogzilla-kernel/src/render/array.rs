@@ -41,15 +41,15 @@ fn validate_dims(width: u32, height: u32) -> Result<usize, CodecError> {
     })
 }
 
-fn ensure_visual_format(format: OutputFormat, width: u32, height: u32) -> Result<(), CodecError> {
+fn ensure_visual_format(format: OutputFormat) -> Result<(), CodecError> {
     match format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             Err(CodecError::Unsupported(format!(
                 "render_f32_array only supports visual output formats (got {format}); use encode_f32_array for numeric array encodings"
             )))
         }
-        OutputFormat::Png => crate::png_fast::check_png_dimensions(width, height),
-        OutputFormat::Webp { .. }
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
         | OutputFormat::Avif { .. }
         | OutputFormat::Jxl { .. }
         | OutputFormat::Jpeg { .. }
@@ -167,7 +167,7 @@ pub fn render_f32_array(
             got: data.len(),
         });
     }
-    ensure_visual_format(style.format, width, height)?;
+    ensure_visual_format(style.format)?;
 
     let w = width as usize;
     let h = height as usize;
@@ -255,7 +255,7 @@ pub fn render_f32_array_to_size(
             got: data.len(),
         });
     }
-    ensure_visual_format(style.format, dst_w, dst_h)?;
+    ensure_visual_format(style.format)?;
     if src_w == dst_w && src_h == dst_h {
         return render_f32_array(data, src_w, src_h, style);
     }

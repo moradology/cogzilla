@@ -1802,9 +1802,9 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pnjet"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62b2cede309a3dc8691ffe7ac202309e054f703cc969bf7fcd6d1ceb9e46112b"
+checksum = "b765f070a9980466f42d13acda2d620346cd4b06c810d79017bc249670eb8dc9"
 dependencies = [
  "crc32fast",
  "flate2",
