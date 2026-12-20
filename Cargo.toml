@@ -140,7 +140,7 @@ needless_range_loop = "allow"
 # Extracted external crates (moradology/*).
 blosc-decode = "0.3"
 isoline = "0.2"
-cmaps = "0.3"
+cmaps = "0.3.2"
 zarr-virtual = "0.3"
 cog-header = "0.6"
 deltiff = "0.4"

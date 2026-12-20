@@ -7,7 +7,7 @@
 
 use cmaps::{
     ColormapError, ColormapErrorKind, ColormapSpace, ColormapView, CustomColormap, JsonKind,
-    Rescale,
+    Rescale, Rounding,
 };
 
 /// How pixel values are turned into [`CustomColormap`] keys.
@@ -36,18 +36,23 @@ impl ColormapKeys {
 pub struct CustomColormapLookup {
     map: CustomColormap,
     keys: ColormapKeys,
-    /// Discrete maps take the truncated rescaled byte; ramps and intervals the unrounded one.
-    discrete: bool,
+    /// TiTiler rescales into a `uint8` array before `apply_cmap`, so class and interval maps
+    /// look up the truncated byte; linear ramps keep their continuous lookup.
+    rounding: Rounding,
 }
 
 impl CustomColormapLookup {
     /// Pair `map` with how pixel values become its keys.
     pub fn new(map: CustomColormap, keys: ColormapKeys) -> Self {
-        let discrete = matches!(map.view(), ColormapView::Discrete { .. });
+        let rounding = if matches!(map.view(), ColormapView::Linear { .. }) {
+            Rounding::Nearest
+        } else {
+            Rounding::Truncate
+        };
         Self {
             map,
             keys,
-            discrete,
+            rounding,
         }
     }
 
@@ -135,52 +140,10 @@ impl CustomColormapLookup {
     pub fn color(&self, v: f32, min: f32, max: f32) -> [u8; 4] {
         match self.keys {
             ColormapKeys::Raw => self.map.color_at(f64::from(v)),
-            // Not `color_at_rescaled`: since cmaps 0.3 its discrete lookup rounds to the
-            // nearest byte, where rio-tiler (and cogzilla's named and pgSTAC discrete/interval
-            // colormaps) truncate.
-            ColormapKeys::Rescaled if self.discrete => {
-                if v.is_nan() {
-                    return [0; 4];
-                }
-                self.byte_key(Rescale::new(f64::from(min), f64::from(max)).to_byte(f64::from(v)))
-            }
-            ColormapKeys::Rescaled => self
-                .map
-                .color_at_rescaled(f64::from(v), Rescale::new(f64::from(min), f64::from(max))),
-        }
-    }
-
-    /// [`Self::color`] for callers holding a reciprocal scale `inv_range = 255 / (max - min)`
-    /// instead of the upper endpoint. A value whose own reciprocal span rounds to
-    /// `inv_range` is the upper endpoint and maps to `255`.
-    #[inline]
-    pub fn color_scaled(&self, v: f32, min: f32, inv_range: f32) -> [u8; 4] {
-        if self.keys == ColormapKeys::Raw {
-            return self.map.color_at(f64::from(v));
-        }
-        if v.is_nan() {
-            return [0; 4];
-        }
-        let x = if v != min && 255.0 / (v - min) == inv_range {
-            255.0
-        } else {
-            ((f64::from(v) - f64::from(min)) * f64::from(inv_range)).clamp(0.0, 255.0)
-        };
-        self.byte_key(x)
-    }
-
-    /// Colour for an already-rescaled finite key `x` in `0.0..=255.0`.
-    #[inline]
-    fn byte_key(&self, x: f64) -> [u8; 4] {
-        if self.discrete {
-            // Index the dense table directly (keys 0..=255 always map to dense), truncating
-            // like a `uint8` cast.
-            match self.map.view() {
-                ColormapView::Discrete { dense, .. } => dense.rgba_at(x as u8),
-                _ => self.map.color_at(f64::from(x as u8)),
-            }
-        } else {
-            self.map.color_at(x)
+            ColormapKeys::Rescaled => self.map.color_at_rescaled(
+                f64::from(v),
+                Rescale::new(f64::from(min), f64::from(max)).with_rounding(self.rounding),
+            ),
         }
     }
 }
@@ -204,21 +167,25 @@ mod tests {
             CustomColormap::discrete([(300, [1, 2, 3, 255]), (7, [9, 9, 9, 255])]).unwrap();
         let lookup = CustomColormapLookup::new(classes, ColormapKeys::Raw);
         assert_eq!(lookup.color(300.0, 0.0, 1.0), [1, 2, 3, 255]);
-        assert_eq!(lookup.color_scaled(7.0, 0.0, 255.0), [9, 9, 9, 255]);
+        assert_eq!(lookup.color(7.0, 0.0, 255.0), [9, 9, 9, 255]);
         assert_eq!(lookup.color(7.5, 0.0, 1.0), [0; 4], "fractional class key");
     }
 
     #[test]
-    fn rescaled_discrete_keys_truncate_and_ramps_do_not() {
+    fn rescaled_class_and_interval_keys_truncate_and_ramps_do_not() {
         let classes =
             CustomColormap::discrete([(127, [5, 5, 5, 255]), (128, [1, 1, 1, 255])]).unwrap();
         let lookup = CustomColormapLookup::new(classes, ColormapKeys::Rescaled);
         assert_eq!(lookup.color(500.0, 0.0, 1000.0), [5, 5, 5, 255]);
         assert_eq!(lookup.color(503.0, 0.0, 1000.0), [1, 1, 1, 255]);
-        assert_eq!(
-            lookup.color_scaled(500.0, 0.0, 255.0 / 1000.0),
-            [5, 5, 5, 255]
-        );
+        // 501.9 rescales to byte 127.98, which TiTiler's uint8 cast puts in [127, 128).
+        let spans = CustomColormap::intervals([
+            (0.0, 127.5, [5, 5, 5, 255]),
+            (127.5, 256.0, [1, 1, 1, 255]),
+        ])
+        .unwrap();
+        let spans = CustomColormapLookup::new(spans, ColormapKeys::Rescaled);
+        assert_eq!(spans.color(501.9, 0.0, 1000.0), [5, 5, 5, 255]);
         // NaN stays transparent across normal and degenerate ranges, matching cmaps 0.3.
         let with_zero = CustomColormap::discrete([
             (0, [9, 9, 9, 255]),
@@ -229,10 +196,6 @@ mod tests {
         let with_zero = CustomColormapLookup::new(with_zero, ColormapKeys::Rescaled);
         assert_eq!(with_zero.color(f32::NAN, 0.0, 1000.0), [0; 4]);
         assert_eq!(with_zero.color(f32::NAN, 5.0, 5.0), [0; 4]);
-        assert_eq!(
-            with_zero.color_scaled(f32::NAN, 0.0, 255.0 / 1000.0),
-            [0; 4]
-        );
 
         let lookup = CustomColormapLookup::new(ramp(), ColormapKeys::Rescaled);
         assert_eq!(lookup.color(500.0, 0.0, 1000.0), [128, 128, 128, 255]);
@@ -242,7 +205,7 @@ mod tests {
             [0, 0, 0, 255],
             "empty range -> key 0"
         );
-        assert_eq!(lookup.color_scaled(1000.0, 0.0, 255.0 / 1000.0), [255; 4]);
+        assert_eq!(lookup.color(1000.0, 0.0, 1000.0), [255; 4]);
     }
 
     #[test]

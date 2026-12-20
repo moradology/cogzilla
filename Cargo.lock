@@ -691,9 +691,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cmaps"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "553d1c720b8cafafd8087825dbadd62c5aedb1e6d69626bc1a9ca512119d9a5b"
+checksum = "9ed71849428fbe5ec19296d98c16947d621022b3d2a0ee8fcb32f683550f045b"
 dependencies = [
  "serde",
  "serde_json",
