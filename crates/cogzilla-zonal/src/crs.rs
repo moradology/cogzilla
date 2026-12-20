@@ -525,9 +525,9 @@ impl PolygonMaskCrsExt for PolygonMask {
                 if same_crs(src, dst_crs) {
                     mask.rasterize_all_touched(&grid)
                 } else {
-                    // Keep source edges intact until exactcover can subdivide them
-                    // adaptively in pixel space. Projecting vertices first loses
-                    // cells touched only by the curve between those vertices.
+                    // Keep source edges intact so exactcover subdivides them adaptively
+                    // in pixel space; projecting vertices first loses cells touched only
+                    // by the curve between those vertices.
                     mask.rasterize_all_touched_with(&grid, transform_between(src, dst_crs))
                 }
             })

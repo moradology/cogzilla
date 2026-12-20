@@ -9,14 +9,7 @@ fn map_err(e: tifflzw::Error) -> CodecError {
             expected: capacity,
             got: required,
         },
-        other => CodecError::Lzw(lzw_static_msg(&other)),
-    }
-}
-
-fn lzw_static_msg(e: &tifflzw::Error) -> &'static str {
-    match e {
-        tifflzw::Error::MissingEoi => "LZW stream ended without EOI",
-        _ => "invalid TIFF LZW stream",
+        _ => CodecError::Lzw("invalid TIFF LZW stream"),
     }
 }
 

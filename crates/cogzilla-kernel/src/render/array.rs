@@ -41,15 +41,26 @@ fn validate_dims(width: u32, height: u32) -> Result<usize, CodecError> {
     })
 }
 
-fn ensure_visual_format(format: OutputFormat) -> Result<(), CodecError> {
+fn ensure_visual_format(format: OutputFormat, width: u32, height: u32) -> Result<(), CodecError> {
     match format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             Err(CodecError::Unsupported(format!(
                 "render_f32_array only supports visual output formats (got {format}); use encode_f32_array for numeric array encodings"
             )))
         }
-        OutputFormat::Png
-        | OutputFormat::Webp { .. }
+        OutputFormat::Png => {
+            // `pnjet 0.2` rejects encodes where width * height * channels > MAX_DECODED_BYTES
+            // (GrayAlpha and indexed+tRNS count as 4 channels), and `png_fast` panics on encode
+            // errors; return a typed error instead.
+            if u64::from(width) * u64::from(height) * 4 > pnjet::MAX_DECODED_BYTES as u64 {
+                return Err(CodecError::Unsupported(format!(
+                    "PNG encoder rejects {width}x{height} image (exceeds {} MiB limit)",
+                    pnjet::MAX_DECODED_BYTES / (1024 * 1024)
+                )));
+            }
+            Ok(())
+        }
+        OutputFormat::Webp { .. }
         | OutputFormat::Avif { .. }
         | OutputFormat::Jxl { .. }
         | OutputFormat::Jpeg { .. }
@@ -167,7 +178,7 @@ pub fn render_f32_array(
             got: data.len(),
         });
     }
-    ensure_visual_format(style.format)?;
+    ensure_visual_format(style.format, width, height)?;
 
     let w = width as usize;
     let h = height as usize;
@@ -255,7 +266,7 @@ pub fn render_f32_array_to_size(
             got: data.len(),
         });
     }
-    ensure_visual_format(style.format)?;
+    ensure_visual_format(style.format, dst_w, dst_h)?;
     if src_w == dst_w && src_h == dst_h {
         return render_f32_array(data, src_w, src_h, style);
     }

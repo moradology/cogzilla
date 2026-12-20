@@ -311,7 +311,10 @@ fn main() {
     assert!(!compressed.is_empty());
 
     // 3. cogzilla-proj: embedded PROJ-derived EPSG table + CRS transform
-    assert!(epsg_codes().contains(&32610), "EPSG:32610 present in bundled table");
+    assert!(
+        epsg_codes().any(|c| c == 32610),
+        "EPSG:32610 present in bundled table"
+    );
     let model = CrsModel::from_epsg(32610).expect("CrsModel::from_epsg(32610)");
     let (lon, lat) = model.to_lonlat_deg_raw(551_000.0, 4_180_000.0);
     assert!((-123.0..=-122.0).contains(&lon) && (37.0..=38.5).contains(&lat));
@@ -319,7 +322,7 @@ fn main() {
     // 4. cogzilla-tms: embedded morecantile-derived OGC TileMatrixSet 2.0 table
     let tms = lookup_tms_or_err("WebMercatorQuad").expect("WebMercatorQuad TMS");
     let (ox, oy, span_x, span_y) =
-        tile_origin_span(&tms.matrices[0], 0, 0).expect("zoom 0 tile span");
+        tile_origin_span(tms.matrix(0).expect("zoom 0 matrix"), 0, 0).expect("zoom 0 tile span");
     assert!(span_x > 0.0 && span_y > 0.0 && ox < 0.0 && oy > 0.0);
 
     // 5. cogzilla-kernel: embedded colormaps_all.bin catalog

@@ -75,6 +75,8 @@ impl HeaderBytes {
     }
 
     /// A buffer holding `bytes` read from file offset `offset` (typically a speculative prefix).
+    ///
+    /// Returns an error if the span exceeds addressable memory (for example on 32-bit/WASM targets).
     pub fn with_chunk(offset: u64, bytes: Vec<u8>) -> Result<Self, TiffError> {
         let mut buf = ch::HeaderBuffer::new();
         buf.insert(offset, bytes).map_err(tiff_error)?;
@@ -82,7 +84,7 @@ impl HeaderBytes {
     }
 
     /// Add `bytes` read from file offset `offset`. Bytes already resident are kept (the file is
-    /// assumed immutable); bytes past `u64::MAX` are dropped.
+    /// assumed immutable); returns an error if the span cannot be represented in memory.
     pub fn insert(&mut self, offset: u64, bytes: &[u8]) -> Result<(), TiffError> {
         self.buf.insert(offset, bytes).map_err(tiff_error)
     }

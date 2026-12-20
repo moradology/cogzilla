@@ -147,6 +147,8 @@ mod tests {
     #[cfg(feature = "expr-vm")]
     #[test]
     fn fast_db_matches_rastermath_vm() {
+        // Tripwire against silent drift: rastermath does not guarantee exact bit patterns
+        // across 0.3.x patch releases, so update this copy if upstream changes the approximation.
         let prog = rastermath::PointwiseProgram::compile("db(b1)").expect("compile db(b1)");
         for p in [
             f32::NAN,
