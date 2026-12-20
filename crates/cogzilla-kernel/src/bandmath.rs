@@ -1,5 +1,5 @@
-use crate::math_fast::DIV_EPSILON;
-pub use crate::math_fast::fast_db_from_power;
+const DIV_EPSILON: f32 = rastermath::Program::DIV_EPSILON;
+pub use rastermath::math::fast_db_from_power;
 
 /// Tile-rendering division policy: `|d| < DIV_EPSILON` maps to `NaN` (transparent/nodata).
 #[inline(always)]

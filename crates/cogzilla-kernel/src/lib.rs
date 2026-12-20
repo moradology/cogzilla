@@ -138,7 +138,6 @@ pub use rastermath_compat::{expr_ast, expr_focal, expr_vm};
 pub mod colormap2d;
 pub mod jpeg_fast;
 pub mod jxl;
-pub(crate) mod math_fast;
 pub mod pixel_selection;
 pub mod png_fast;
 #[cfg(feature = "expr-vm")]

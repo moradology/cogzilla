@@ -2058,9 +2058,9 @@ dependencies = [
 
 [[package]]
 name = "rastermath"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddb330c6d3a88d6577ecff62aad914c8f54ae8c1f9bb742f92058a5afd60a801"
+checksum = "4702b130e3599e4a9f0657775f3d5148870d51f469b3f52cb57019ff98f1e443"
 
 [[package]]
 name = "rav1e"

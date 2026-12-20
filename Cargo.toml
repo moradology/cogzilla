@@ -151,7 +151,7 @@ pure-proj = "0.2"
 pure-proj-core = { version = "0.2", features = ["std"] }
 pure-proj-sensor = { version = "0.2", features = ["std"] }
 exactcover = { version = "0.3.2", default-features = false }
-rastermath = "0.3"
+rastermath = "0.3.1"
 parqour = { version = "0.2.1", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
 # Crates with default features set `default-features = false` here so members can
