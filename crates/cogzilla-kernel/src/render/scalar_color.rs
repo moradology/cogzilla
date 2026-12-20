@@ -130,6 +130,26 @@ impl<'a> ScalarColorizer<'a> {
         rgba
     }
 
+    /// [`Self::colorize_into`] for the pixels whose `mask` byte is non-zero. Masked-out pixels
+    /// are transparent and skip the colour lookup (they go through as NaN).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mask.len() < plane.len()` or `dst.len() / 4 < plane.len()`.
+    pub fn colorize_masked_into(&self, dst: &mut [u8], plane: &[f32], mask: &[u8]) {
+        let mask = &mask[..plane.len()];
+        if mask.contains(&0) {
+            let kept: Vec<f32> = plane
+                .iter()
+                .zip(mask)
+                .map(|(&v, &a)| if a == 0 { f32::NAN } else { v })
+                .collect();
+            self.colorize_into(dst, &kept);
+        } else {
+            self.colorize_into(dst, plane);
+        }
+    }
+
     /// Colorize `plane` into the packed RGBA destination slice `dst` (`dst.len() >= plane.len() * 4`).
     ///
     /// Non-finite samples write `[0, 0, 0, 0]`. Extra trailing bytes in `dst` are left untouched.
@@ -172,15 +192,22 @@ impl<'a> ScalarColorizer<'a> {
                 formula,
                 palette_alpha,
             } => {
-                let rmin = self.rmin;
-                for (px, &val) in active.chunks_exact_mut(4).zip(plane) {
-                    if val.is_finite() {
-                        px.copy_from_slice(&cmap.color(val, rmin, self.rmax));
-                        if !palette_alpha {
+                let pixels = active.as_chunks_mut::<4>().0;
+                cmap.colors_into(plane, self.rmin, self.rmax, pixels);
+                // NaN is already transparent. Infinities are too here, where cmaps maps them to
+                // the ends of the ramp.
+                if plane.iter().any(|v| v.is_infinite()) {
+                    for (px, &val) in pixels.iter_mut().zip(plane) {
+                        if val.is_infinite() {
+                            *px = [0; 4];
+                        }
+                    }
+                }
+                if !palette_alpha {
+                    for (px, &val) in pixels.iter_mut().zip(plane) {
+                        if val.is_finite() {
                             px[3] = 255;
                         }
-                    } else {
-                        px.copy_from_slice(&[0; 4]);
                     }
                 }
                 if let Some(cf) = formula {

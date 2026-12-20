@@ -39,6 +39,9 @@ pub struct CustomColormapLookup {
     /// TiTiler rescales into a `uint8` array before `apply_cmap`, so class and interval maps
     /// look up the truncated byte; linear ramps keep their continuous lookup.
     rounding: Rounding,
+    /// For class and interval maps under rescaled keys, the colour of each truncated byte
+    /// `0..=255`, so [`Self::color`] costs one index per pixel.
+    bytes: Option<Box<[[u8; 4]; 256]>>,
 }
 
 impl CustomColormapLookup {
@@ -49,10 +52,13 @@ impl CustomColormapLookup {
         } else {
             Rounding::Truncate
         };
+        let bytes = (keys == ColormapKeys::Rescaled && rounding == Rounding::Truncate)
+            .then(|| Box::new(std::array::from_fn(|i| map.color_at(i as f64))));
         Self {
             map,
             keys,
             rounding,
+            bytes,
         }
     }
 
@@ -138,11 +144,35 @@ impl CustomColormapLookup {
     /// [`ColormapKeys::Raw`]. An empty range (`min == max`) maps every value to key `0`.
     #[inline]
     pub fn color(&self, v: f32, min: f32, max: f32) -> [u8; 4] {
+        let rescale = Rescale::new(f64::from(min), f64::from(max));
+        match (self.keys, &self.bytes) {
+            (ColormapKeys::Raw, _) => self.map.color_at(f64::from(v)),
+            (ColormapKeys::Rescaled, Some(bytes)) => {
+                if v.is_nan() {
+                    return [0; 4];
+                }
+                let byte = rescale
+                    .with_rounding(Rounding::Truncate)
+                    .to_index(f64::from(v));
+                bytes[usize::from(byte)]
+            }
+            (ColormapKeys::Rescaled, None) => self.map.color_at_rescaled(f64::from(v), rescale),
+        }
+    }
+
+    /// [`Self::color`] for every value of `src`, written to `dst`, with the map's dispatch done
+    /// once for the slice: use it for whole planes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `src.len() != dst.len()`.
+    pub fn colors_into(&self, src: &[f32], min: f32, max: f32, dst: &mut [[u8; 4]]) {
         match self.keys {
-            ColormapKeys::Raw => self.map.color_at(f64::from(v)),
-            ColormapKeys::Rescaled => self.map.color_at_rescaled(
-                f64::from(v),
+            ColormapKeys::Raw => self.map.apply_f32(src, dst),
+            ColormapKeys::Rescaled => self.map.apply_f32_rescaled(
+                src,
                 Rescale::new(f64::from(min), f64::from(max)).with_rounding(self.rounding),
+                dst,
             ),
         }
     }
