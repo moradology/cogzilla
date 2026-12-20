@@ -456,7 +456,8 @@ where
             return Err(too_large(key, range.len(), cap));
         }
         // `get_ranges_for_key_validated` only checks `if_match`; delegate `if_unmodified_since`
-        // to `get` so the single-object validator check applies consistently.
+        // to `get` (note `read` currently has no `last_modified_secs`, so store-key reads with
+        // `if_unmodified_since` fail closed with `SourceChanged`).
         if opts.if_unmodified_since.is_some() {
             return collect_ranges(key, ranges, |range| {
                 self.get(key, opts.with_range(GetRange::Bounded(range)))

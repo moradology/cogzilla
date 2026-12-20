@@ -1125,6 +1125,13 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
     } = *target;
     use crate::plan::RenderPath;
     spec.validate_expr()?;
+    if fmt == OutputFormat::Png {
+        cogzilla_kernel::png_fast::check_png_dimensions(out_w, out_h).map_err(|e| {
+            ZarrError::InvalidSelection {
+                detail: e.to_string(),
+            }
+        })?;
+    }
     if let Some(ZarrAlg::Vector(name)) = spec.alg {
         return Err(ZarrError::InvalidSelection {
             detail: format!(

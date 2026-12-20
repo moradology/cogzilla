@@ -727,7 +727,7 @@ pub fn extract_vector_mvt(
     if let Some((data_min, data_max)) = grid.finite_min_max() {
         let mut world = layer
             .in_world(unbuffered_tile_bounds)
-            .map_err(|e| TilerError::Internal(format!("invalid MVT tile bounds: {e}")))?;
+            .map_err(|e| TilerError::BadRequest(format!("invalid MVT tile bounds: {e}")))?;
         match mode {
             VectorExtractMode::Contours => {
                 let levels = resolve_contour_levels(data_min, data_max, spec)?;

@@ -541,26 +541,29 @@ impl PolygonMaskCrsExt for PolygonMask {
         bbox: [f64; 4],
         dst_crs: &CrsModel,
     ) -> (Vec<u32>, usize) {
-        let (src, mask) = self.source();
-        let n = w.saturating_mul(h);
-        let kind = if dst_crs.is_geographic() {
-            GridKind::Geographic
-        } else {
-            GridKind::Planar
-        };
-        let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else {
-            return (vec![0u32; n.div_ceil(32)], 0);
-        };
-        Grid::from_bbox(bbox, wu, hu, kind)
-            .and_then(|grid| {
-                if same_crs(src, dst_crs) {
-                    mask.rasterize_all_touched_bits(&grid)
-                } else {
-                    mask.rasterize_all_touched_bits_with(&grid, transform_between(src, dst_crs))
-                }
-            })
-            .map(|bm| (bm.words, bm.covered))
-            .unwrap_or_else(|_| (vec![0u32; n.div_ceil(32)], 0))
+        let bools = self.rasterize_all_touched_in_crs(w, h, bbox, dst_crs);
+        // Pack word-at-a-time on the calling thread: avoids spawning 2-8 threads per call
+        // at >= 4096 words in exactcover's parallel packer, which regresses under server load.
+        let (chunks, tail) = bools.as_chunks::<32>();
+        let mut words = Vec::with_capacity(bools.len().div_ceil(32));
+        let mut covered = 0usize;
+        for chunk in chunks {
+            let mut word = 0u32;
+            for (bit, &on) in chunk.iter().enumerate() {
+                word |= u32::from(on) << bit;
+            }
+            covered += word.count_ones() as usize;
+            words.push(word);
+        }
+        if !tail.is_empty() {
+            let mut word = 0u32;
+            for (bit, &on) in tail.iter().enumerate() {
+                word |= u32::from(on) << bit;
+            }
+            covered += word.count_ones() as usize;
+            words.push(word);
+        }
+        (words, covered)
     }
 }
 

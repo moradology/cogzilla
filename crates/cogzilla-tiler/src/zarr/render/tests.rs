@@ -866,7 +866,10 @@ async fn zarr_wide_u32_and_i32_cast_preserves_exact_values_without_f32_rounding_
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        assert_eq!(&f32_words[..3], &[4_294_967_295, 4_294_967_294, 4_294_967_039]);
+        assert_eq!(
+            &f32_words[..3],
+            &[4_294_967_295, 4_294_967_294, 4_294_967_039]
+        );
         if return_mask {
             assert_eq!(&f32_words[4..8], &[u32::MAX, u32::MAX, u32::MAX, 0]);
         }

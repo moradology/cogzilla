@@ -48,18 +48,7 @@ fn ensure_visual_format(format: OutputFormat, width: u32, height: u32) -> Result
                 "render_f32_array only supports visual output formats (got {format}); use encode_f32_array for numeric array encodings"
             )))
         }
-        OutputFormat::Png => {
-            // `pnjet 0.2` rejects encodes where width * height * channels > MAX_DECODED_BYTES
-            // (GrayAlpha and indexed+tRNS count as 4 channels), and `png_fast` panics on encode
-            // errors; return a typed error instead.
-            if u64::from(width) * u64::from(height) * 4 > pnjet::MAX_DECODED_BYTES as u64 {
-                return Err(CodecError::Unsupported(format!(
-                    "PNG encoder rejects {width}x{height} image (exceeds {} MiB limit)",
-                    pnjet::MAX_DECODED_BYTES / (1024 * 1024)
-                )));
-            }
-            Ok(())
-        }
+        OutputFormat::Png => crate::png_fast::check_png_dimensions(width, height),
         OutputFormat::Webp { .. }
         | OutputFormat::Avif { .. }
         | OutputFormat::Jxl { .. }

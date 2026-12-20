@@ -89,6 +89,18 @@ pub fn filter_sub_ga_row(src_ga: &[u8], dst_filtered: &mut [u8]) {
     filter_sub_row::<2>(src_ga, dst_filtered);
 }
 
+/// Ensure `width x height` fits within `pnjet 0.2`'s `MAX_DECODED_BYTES` limit (256 MiB, where
+/// RGBA, GrayAlpha, and indexed+tRNS each count as 4 bytes/pixel).
+pub fn check_png_dimensions(width: u32, height: u32) -> Result<(), cogzilla_codec::CodecError> {
+    if u64::from(width) * u64::from(height) * 4 > pnjet::MAX_DECODED_BYTES as u64 {
+        return Err(cogzilla_codec::CodecError::Unsupported(format!(
+            "PNG encoder rejects {width}x{height} image (exceeds {} MiB limit)",
+            pnjet::MAX_DECODED_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 /// Ensure `scratch` holds at least `filtered_len` initialized bytes for PNG-filtered scanlines.
 #[inline]
 pub fn prepare_png_scratch(scratch: &mut Vec<u8>, filtered_len: usize) {

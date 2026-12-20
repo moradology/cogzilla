@@ -202,11 +202,7 @@ fn mask_ifd(v: ch::MaskIfd) -> Result<MaskIfdMeta, TiffError> {
 fn ifd(v: ch::Ifd, gcp_poly: Option<cr::GcpPoly>) -> Result<IfdMeta, TiffError> {
     let p = v.into_full_parts();
     let (pixel_to_crs, crs_to_pixel) = match p.transform {
-        Some(t) => {
-            let fwd = t.affine();
-            // `PixelTransform` guarantees an invertible affine.
-            (fwd, fwd.invert().unwrap_or(IDENTITY))
-        }
+        Some(t) => (t.affine(), t.inverse()),
         None => (IDENTITY, IDENTITY),
     };
     let mask_ifd = p.mask.map(mask_ifd).transpose()?.map(Box::new);
