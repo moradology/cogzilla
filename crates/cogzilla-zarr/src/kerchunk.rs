@@ -7,8 +7,6 @@
 
 use std::sync::Arc;
 
-use cogzilla_rt::text::normalize_path_segments;
-use cogzilla_rt::uri::{classify_uri_base, resolve_against_base};
 use zarr_virtual as zv;
 
 pub use crate::virtual_bridge::MAX_KERCHUNK_MANIFEST_BYTES;
@@ -22,40 +20,11 @@ pub type KerchunkStore<S> = Bridged<zv::KerchunkStore<ZvBacking<Arc<S>>>, S>;
 
 /// Resolve a manifest `target` (relative or absolute) against `manifest_uri`.
 ///
-/// Explicit URIs and absolute paths pass through untouched (so endpoint policy sees exactly what
-/// the manifest named); relative targets resolve against the manifest's URL or parent directory.
+/// Delegates to zarr-virtual's RFC 3986 resolver, the one its JSON Kerchunk store uses, so
+/// Parquet and JSON references resolve identically. Explicit URIs and absolute paths pass
+/// through untouched, so endpoint policy sees exactly what the manifest named.
 pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, ZarrError> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        return Err(ZarrError::BadField {
-            field: "refs",
-            detail: "empty external target URI in Kerchunk reference".into(),
-        });
-    }
-    if trimmed.contains("://") || trimmed.starts_with('/') {
-        return Ok(trimmed.to_string());
-    }
-    if let Some(base) = classify_uri_base(manifest_uri)
-        && let Some(resolved) = resolve_against_base(base, trimmed)
-    {
-        return Ok(resolved);
-    }
-    // Relative local filesystem manifest path: resolve relative to its parent directory.
-    let (target_path, target_suffix) = match trimmed.find(['?', '#']) {
-        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
-        None => (trimmed, ""),
-    };
-    let manifest_base = manifest_uri
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(manifest_uri)
-        .trim();
-    let parent = match manifest_base.rfind('/') {
-        Some(idx) => &manifest_base[..=idx],
-        None => "",
-    };
-    let norm = normalize_path_segments(parent.trim_matches('/'), target_path, false);
-    Ok(format!("{norm}{target_suffix}"))
+    Ok(zv::kerchunk::resolve_target_uri(manifest_uri, target)?)
 }
 
 impl<S: ZarrStore + 'static> KerchunkStore<S> {
