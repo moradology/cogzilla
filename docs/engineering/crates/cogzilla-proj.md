@@ -15,7 +15,7 @@ paths:
 
 - `src/lib.rs` re-exports the spatial vocabulary.
 - `src/crs_bridge.rs` translates between Cogzilla and upstream models.
-- `src/edge_bounds.rs` accumulates raster edge-walk bounding boxes and seam crossings.
+- `edge_bounds` re-exports `pure_proj::edge_bounds`, which accumulates raster edge-walk bounding boxes and seam crossings.
 - `src/plan.rs` builds coordinate plans and adaptive grids.
 - `src/zoom.rs` selects resolution and zoom levels.
 

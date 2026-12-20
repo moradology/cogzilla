@@ -77,7 +77,7 @@ impl<T: ElevationSampler + ?Sized> ElevationSampler for &T {
     }
 }
 
-pub mod edge_bounds;
+pub use pure_proj::edge_bounds;
 
 pub use pure_proj::{
     Affine2D, Bounds, CrsError, CrsModel, DatumBridge, Ellipsoid, GeoBounds, GridFallback,

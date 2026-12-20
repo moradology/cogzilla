@@ -147,7 +147,7 @@ deltiff = "0.4"
 tifflzw = "0.1.2"
 jxlite = "0.4"
 pnjet = { version = "0.2", default-features = false }
-pure-proj = "0.2"
+pure-proj = "0.2.2"
 pure-proj-core = { version = "0.2", features = ["std"] }
 pure-proj-sensor = { version = "0.2", features = ["std"] }
 exactcover = { version = "0.3.2", default-features = false }

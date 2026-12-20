@@ -1865,9 +1865,9 @@ dependencies = [
 
 [[package]]
 name = "pure-proj"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21dd1b43cd2df51e310113137bb01df9334e57c9524866de59abe5bf382fde2f"
+checksum = "c136481e22598592f309df9b9948504beb32253f3f7edb002ecc1e52df4d3f32"
 dependencies = [
  "pure-proj-core",
  "pure-proj-sensor",
