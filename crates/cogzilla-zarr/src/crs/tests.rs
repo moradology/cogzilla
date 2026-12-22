@@ -1408,9 +1408,9 @@ fn pure_unit_epsg_datum_and_projjson_helpers_handle_edge_cases() {
 
     // Geostationary x/y unit mismatch between international ft and US survey ft must fail.
     assert!(
-        resolve_geostationary_linear_unit(
+        resolve_linear_unit(
             "CF:geostationary",
-            35_786_023.0,
+            Some(35_786_023.0),
             Some("ft"),
             Some("ftus"),
             None

@@ -347,16 +347,21 @@ fn translate_slice_range(
         });
     }
     let req_len = end - start;
-    if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: logical_key.to_string(),
-            bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
-            cap: MAX_DECODED_CHUNK_BYTES,
-        });
-    }
+    check_request_len(logical_key, req_len)?;
     let abs_start = base_offset + start;
     let abs_end = base_offset + end;
     Ok((abs_start, abs_end))
+}
+
+fn check_request_len(logical_key: &str, len: u64) -> Result<(), ZarrError> {
+    if len > MAX_DECODED_CHUNK_BYTES as u64 {
+        return Err(ZarrError::ChunkTooLarge {
+            chunk_key: logical_key.to_string(),
+            bytes: usize::try_from(len).unwrap_or(usize::MAX),
+            cap: MAX_DECODED_CHUNK_BYTES,
+        });
+    }
+    Ok(())
 }
 
 fn translate_slice_ranges(
@@ -437,13 +442,7 @@ async fn fetch_single_external_range(
     req_len: u64,
 ) -> Result<Vec<u8>, ZarrError> {
     outer.check_external_uri(uri)?;
-    if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: logical_key.to_string(),
-            bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
-            cap: MAX_DECODED_CHUNK_BYTES,
-        });
-    }
+    check_request_len(logical_key, req_len)?;
     check_virtual_range(logical_key, abs_start, req_len)?;
     if req_len == 0 {
         return Ok(Vec::new());
@@ -537,29 +536,37 @@ pub async fn fetch_target_size(
             check_virtual_range(logical_key, offset, length)?;
             Ok(Some(length))
         }
-        ChunkTarget::ExternalWholeObject { uri } => fetch_target_get(
-            outer,
-            inner,
-            logical_key,
-            ChunkTarget::ExternalWholeObject { uri },
-        )
-        .await
-        .map(|opt| opt.map(|b| b.len() as u64)),
+        ChunkTarget::ExternalWholeObject { .. } => fetch_target_get(outer, inner, logical_key, target)
+            .await
+            .map(|opt| opt.map(|b| b.len() as u64)),
     }
 }
 
 /// Shared [`ZarrStore::get_range`] implementation for a resolved [`ChunkTarget`].
-pub async fn fetch_target_range(
+pub fn fetch_target_range(
     outer: &dyn ZarrStore,
     inner: &dyn ZarrStore,
     logical_key: &str,
     target: ChunkTarget,
     start: u64,
     end: u64,
+) -> impl Future<Output = Result<Option<Vec<u8>>, ZarrError>> {
+    fetch_target_range_validated(outer, inner, logical_key, target, start, end, None)
+}
+
+/// Shared [`ZarrStore::get_range_validated`] implementation for a resolved [`ChunkTarget`].
+pub async fn fetch_target_range_validated(
+    outer: &dyn ZarrStore,
+    inner: &dyn ZarrStore,
+    logical_key: &str,
+    target: ChunkTarget,
+    start: u64,
+    end: u64,
+    validator: Option<&str>,
 ) -> Result<Option<Vec<u8>>, ZarrError> {
     match target {
         ChunkTarget::Inline(bytes) => Ok(Some(slice_inline(logical_key, &bytes, start, end)?)),
-        ChunkTarget::StoreKey(k) => inner.get_range(&k, start, end).await,
+        ChunkTarget::StoreKey(k) => inner.get_range_validated(&k, start, end, validator).await,
         ChunkTarget::StoreByteRange {
             key,
             offset,
@@ -567,10 +574,14 @@ pub async fn fetch_target_range(
         } => {
             let (abs_start, abs_end) =
                 translate_slice_range(logical_key, offset, length, start, end)?;
-            if abs_start == abs_end {
+            // With a validator, even an empty read must reject a stale revision.
+            if abs_start == abs_end && validator.is_none() {
                 return Ok(Some(Vec::new()));
             }
-            match inner.get_range(&key, abs_start, abs_end).await {
+            match inner
+                .get_range_validated(&key, abs_start, abs_end, validator)
+                .await
+            {
                 Ok(Some(raw)) => Ok(Some(raw)),
                 Ok(None) => Err(virtual_target_error(logical_key, &key, None)),
                 Err(err) => Err(virtual_target_error(logical_key, &key, Some(err))),
@@ -594,7 +605,7 @@ pub async fn fetch_target_range(
                 .await?,
             ))
         }
-        ChunkTarget::ExternalWholeObject { uri } => {
+        ChunkTarget::ExternalWholeObject { .. } => {
             if start > end {
                 return Err(ZarrError::Io {
                     key: logical_key.to_string(),
@@ -602,21 +613,8 @@ pub async fn fetch_target_range(
                 });
             }
             let req_len = end - start;
-            if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
-                return Err(ZarrError::ChunkTooLarge {
-                    chunk_key: logical_key.to_string(),
-                    bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
-                    cap: MAX_DECODED_CHUNK_BYTES,
-                });
-            }
-            let Some(all) = fetch_target_get(
-                outer,
-                inner,
-                logical_key,
-                ChunkTarget::ExternalWholeObject { uri },
-            )
-            .await?
-            else {
+            check_request_len(logical_key, req_len)?;
+            let Some(all) = fetch_target_get(outer, inner, logical_key, target).await? else {
                 return Ok(None);
             };
             Ok(Some(slice_inline(logical_key, &all, start, end)?))
@@ -643,38 +641,6 @@ pub async fn fetch_target_range_with_validator(
     }
 }
 
-/// Shared [`ZarrStore::get_range_validated`] implementation for a resolved [`ChunkTarget`].
-pub async fn fetch_target_range_validated(
-    outer: &dyn ZarrStore,
-    inner: &dyn ZarrStore,
-    logical_key: &str,
-    target: ChunkTarget,
-    start: u64,
-    end: u64,
-    validator: Option<&str>,
-) -> Result<Option<Vec<u8>>, ZarrError> {
-    match target {
-        ChunkTarget::StoreKey(k) => inner.get_range_validated(&k, start, end, validator).await,
-        ChunkTarget::StoreByteRange {
-            key,
-            offset,
-            length,
-        } => {
-            let (abs_start, abs_end) =
-                translate_slice_range(logical_key, offset, length, start, end)?;
-            match inner
-                .get_range_validated(&key, abs_start, abs_end, validator)
-                .await
-            {
-                Ok(Some(raw)) => Ok(Some(raw)),
-                Ok(None) => Err(virtual_target_error(logical_key, &key, None)),
-                Err(err) => Err(virtual_target_error(logical_key, &key, Some(err))),
-            }
-        }
-        other => fetch_target_range(outer, inner, logical_key, other, start, end).await,
-    }
-}
-
 /// Shared [`ZarrStore::get_suffix_with_size`] implementation for a resolved [`ChunkTarget`].
 pub async fn fetch_target_suffix_with_size(
     outer: &dyn ZarrStore,
@@ -697,15 +663,8 @@ pub async fn fetch_target_suffix_with_size(
                 fetch_target_range(outer, inner, logical_key, target, rel_start, length).await?;
             Ok(raw.map(|b| (b, length)))
         }
-        ChunkTarget::ExternalWholeObject { uri } => {
-            let Some(all) = fetch_target_get(
-                outer,
-                inner,
-                logical_key,
-                ChunkTarget::ExternalWholeObject { uri },
-            )
-            .await?
-            else {
+        ChunkTarget::ExternalWholeObject { .. } => {
+            let Some(all) = fetch_target_get(outer, inner, logical_key, target).await? else {
                 return Ok(None);
             };
             let total = all.len() as u64;
@@ -763,38 +722,46 @@ pub async fn fetch_target_shard_index_tail(
                 .await
         }
         other => {
-            let Some((raw, total_size, validator)) = fetch_target_suffix_with_size_and_validator(
+            let suffix = fetch_target_suffix_with_size_and_validator(
                 outer,
                 inner,
                 logical_key,
                 other,
                 index_bytes,
             )
-            .await?
-            else {
-                return Ok(None);
-            };
-            let start = total_size.saturating_sub(raw.len() as u64);
-            Ok(Some(ShardIndexTail {
-                raw,
-                start,
-                total_size,
-                validator,
-            }))
+            .await?;
+            Ok(suffix.map(ShardIndexTail::from_suffix))
         }
     }
 }
 
 /// Shared [`ZarrStore::get_ranges_for_key`] implementation for a resolved [`ChunkTarget`].
-pub async fn fetch_target_ranges_for_key(
+pub fn fetch_target_ranges_for_key(
     outer: &dyn ZarrStore,
     inner: &dyn ZarrStore,
     logical_key: &str,
     target: ChunkTarget,
     ranges: &[(u64, u64)],
+) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+    fetch_target_ranges_for_key_validated(outer, inner, logical_key, target, ranges, None)
+}
+
+/// Shared [`ZarrStore::get_ranges_for_key_validated`] implementation for a resolved
+/// [`ChunkTarget`].
+pub async fn fetch_target_ranges_for_key_validated(
+    outer: &dyn ZarrStore,
+    inner: &dyn ZarrStore,
+    logical_key: &str,
+    target: ChunkTarget,
+    ranges: &[(u64, u64)],
+    validator: Option<&str>,
 ) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
     match target {
-        ChunkTarget::StoreKey(k) => inner.get_ranges_for_key(&k, ranges).await,
+        ChunkTarget::StoreKey(k) => {
+            inner
+                .get_ranges_for_key_validated(&k, ranges, validator)
+                .await
+        }
         ChunkTarget::Inline(bytes) => slice_inline_ranges(logical_key, &bytes, ranges),
         ChunkTarget::StoreByteRange {
             key,
@@ -806,7 +773,7 @@ pub async fn fetch_target_ranges_for_key(
             }
             let translated = translate_slice_ranges(logical_key, offset, length, ranges)?;
             let payloads = inner
-                .get_ranges_for_key(&key, &translated)
+                .get_ranges_for_key_validated(&key, &translated, validator)
                 .await
                 .map_err(|err| virtual_target_error(logical_key, &key, Some(err)))?;
             validate_range_batch_payloads(logical_key, &key, ranges.len(), payloads)
@@ -827,68 +794,20 @@ pub async fn fetch_target_ranges_for_key(
                 .map_err(|err| virtual_target_error(logical_key, &uri, Some(err)))?;
             validate_range_batch_payloads(logical_key, &uri, ranges.len(), payloads)
         }
-        ChunkTarget::ExternalWholeObject { uri } => {
-            outer.check_external_uri(&uri)?;
+        ChunkTarget::ExternalWholeObject { ref uri } => {
+            outer.check_external_uri(uri)?;
             if ranges.is_empty() {
                 return Ok(Vec::new());
             }
             for &(off, len) in ranges {
-                if len > MAX_DECODED_CHUNK_BYTES as u64 {
-                    return Err(ZarrError::ChunkTooLarge {
-                        chunk_key: logical_key.to_string(),
-                        bytes: usize::try_from(len).unwrap_or(usize::MAX),
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    });
-                }
+                check_request_len(logical_key, len)?;
                 checked_range_end(logical_key, off, len)?;
             }
-            let Some(all) = fetch_target_get(
-                outer,
-                inner,
-                logical_key,
-                ChunkTarget::ExternalWholeObject { uri },
-            )
-            .await?
-            else {
+            let Some(all) = fetch_target_get(outer, inner, logical_key, target).await? else {
                 return Ok(vec![None; ranges.len()]);
             };
             slice_inline_ranges(logical_key, &all, ranges)
         }
-    }
-}
-
-/// Shared [`ZarrStore::get_ranges_for_key_validated`] implementation for a resolved
-/// [`ChunkTarget`].
-pub async fn fetch_target_ranges_for_key_validated(
-    outer: &dyn ZarrStore,
-    inner: &dyn ZarrStore,
-    logical_key: &str,
-    target: ChunkTarget,
-    ranges: &[(u64, u64)],
-    validator: Option<&str>,
-) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
-    match target {
-        ChunkTarget::StoreKey(k) => {
-            inner
-                .get_ranges_for_key_validated(&k, ranges, validator)
-                .await
-        }
-        ChunkTarget::StoreByteRange {
-            key,
-            offset,
-            length,
-        } => {
-            if ranges.is_empty() {
-                return Ok(Vec::new());
-            }
-            let translated = translate_slice_ranges(logical_key, offset, length, ranges)?;
-            let payloads = inner
-                .get_ranges_for_key_validated(&key, &translated, validator)
-                .await
-                .map_err(|err| virtual_target_error(logical_key, &key, Some(err)))?;
-            validate_range_batch_payloads(logical_key, &key, ranges.len(), payloads)
-        }
-        other => fetch_target_ranges_for_key(outer, inner, logical_key, other, ranges).await,
     }
 }
 

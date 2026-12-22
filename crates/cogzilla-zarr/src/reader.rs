@@ -2251,6 +2251,21 @@ where
             /// against the shard's observed revision (#1703).
             band: Option<T>,
         }
+        fn keep_warm<T>(
+            warm_by_shard: &mut FxHashMap<String, Vec<WarmShardedHit<T>>>,
+            job: ShardedJob,
+            validator: Option<String>,
+            band: Option<T>,
+        ) {
+            warm_by_shard
+                .entry(job.shard_key.clone())
+                .or_default()
+                .push(WarmShardedHit {
+                    job,
+                    validator,
+                    band,
+                });
+        }
 
         let mut pending: Vec<ShardedJob> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
@@ -2341,14 +2356,7 @@ where
                             if entry.payload.len() == expected_cached_bytes =>
                         {
                             let band = extract_warm_plane(job.tx, job.ty, &entry)?;
-                            warm_by_shard
-                                .entry(job.shard_key.clone())
-                                .or_default()
-                                .push(WarmShardedHit {
-                                    job,
-                                    validator: entry.validator.clone(),
-                                    band: Some(band),
-                                });
+                            keep_warm(&mut warm_by_shard, job, entry.validator.clone(), Some(band));
                         }
                         crate::DecodedChunkClaim::Hit(_) => {
                             misses.push((job, None));
@@ -2368,14 +2376,7 @@ where
                         && entry.payload.len() == expected_cached_bytes
                     {
                         let band = extract_warm_plane(job.tx, job.ty, &entry)?;
-                        warm_by_shard
-                            .entry(job.shard_key.clone())
-                            .or_default()
-                            .push(WarmShardedHit {
-                                job,
-                                validator: entry.validator.clone(),
-                                band: Some(band),
-                            });
+                        keep_warm(&mut warm_by_shard, job, entry.validator.clone(), Some(band));
                     } else {
                         misses.push((job, None));
                     }
@@ -2518,24 +2519,10 @@ where
                             if entry.payload.len() == expected_cached_bytes =>
                         {
                             let band = extract_warm_plane(job.tx, job.ty, &entry)?;
-                            warm_by_shard
-                                .entry(job.shard_key.clone())
-                                .or_default()
-                                .push(WarmShardedHit {
-                                    job,
-                                    validator: entry.validator.clone(),
-                                    band: Some(band),
-                                });
+                            keep_warm(&mut warm_by_shard, job, entry.validator.clone(), Some(band));
                         }
                         Some(crate::DecodedFlightResult::Missing { validator }) => {
-                            warm_by_shard
-                                .entry(job.shard_key.clone())
-                                .or_default()
-                                .push(WarmShardedHit {
-                                    job,
-                                    validator,
-                                    band: None,
-                                });
+                            keep_warm(&mut warm_by_shard, job, validator, None);
                         }
                         _ => retry_jobs.push(job),
                     }
