@@ -907,7 +907,6 @@ mod simd {
         out_row: &mut [f32],
     ) -> usize {
         const L: usize = ops::LANES;
-        const L4: usize = 4 * L;
         // SAFETY: py names a padded input row and out_row has w elements. Each batch ends at or before w.
         unsafe {
             let row_base = (py + halo) * pad + halo;
@@ -916,58 +915,44 @@ mod simd {
             let v_zero = ops::splat(0.0);
             let v_one = ops::splat(1.0);
 
+            // Whole batches of `$n` vectors from `px` on.
+            macro_rules! batches {
+                ($n:literal, |$base:ident, $out:ident| $eval:expr) => {
+                    while px + $n * L <= w {
+                        let $base = elev.as_ptr().add(row_base + px);
+                        let $out = out_ptr.add(px);
+                        $eval;
+                        px += $n * L;
+                    }
+                };
+            }
+
             match *op {
                 FlatOp::Svf { rays } => {
                     let inv_d = ops::splat(1.0 / (rays.len().max(1) as f32));
-                    while px + L4 <= w {
-                        eval_svf_chunk::<4>(
-                            elev.as_ptr().add(row_base + px),
-                            out_ptr.add(px),
-                            pad,
-                            rays,
-                            inv_d,
-                        );
-                        px += L4;
-                    }
-                    while px + L <= w {
-                        eval_svf_chunk::<1>(
-                            elev.as_ptr().add(row_base + px),
-                            out_ptr.add(px),
-                            pad,
-                            rays,
-                            inv_d,
-                        );
-                        px += L;
-                    }
+                    batches!(4, |base, out| eval_svf_chunk::<4>(
+                        base, out, pad, rays, inv_d
+                    ));
+                    batches!(1, |base, out| eval_svf_chunk::<1>(
+                        base, out, pad, rays, inv_d
+                    ));
                 }
                 FlatOp::Openness { kind, rays } => {
                     let inv_d = ops::splat(1.0 / (rays.len().max(1) as f32));
-                    while px + L4 <= w {
-                        let base = elev.as_ptr().add(row_base + px);
-                        let out = out_ptr.add(px);
-                        match kind {
-                            OpennessKind::Positive => {
-                                eval_openness_chunk::<false, 4>(base, out, pad, rays, inv_d)
-                            }
-                            OpennessKind::Negative => {
-                                eval_openness_chunk::<true, 4>(base, out, pad, rays, inv_d)
-                            }
-                        }
-                        px += L4;
+                    macro_rules! openness {
+                        ($n:literal) => {
+                            batches!($n, |base, out| match kind {
+                                OpennessKind::Positive => {
+                                    eval_openness_chunk::<false, $n>(base, out, pad, rays, inv_d)
+                                }
+                                OpennessKind::Negative => {
+                                    eval_openness_chunk::<true, $n>(base, out, pad, rays, inv_d)
+                                }
+                            })
+                        };
                     }
-                    while px + L <= w {
-                        let base = elev.as_ptr().add(row_base + px);
-                        let out = out_ptr.add(px);
-                        match kind {
-                            OpennessKind::Positive => {
-                                eval_openness_chunk::<false, 1>(base, out, pad, rays, inv_d)
-                            }
-                            OpennessKind::Negative => {
-                                eval_openness_chunk::<true, 1>(base, out, pad, rays, inv_d)
-                            }
-                        }
-                        px += L;
-                    }
+                    openness!(4);
+                    openness!(1);
                 }
                 FlatOp::Shadows {
                     ray,

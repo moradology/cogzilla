@@ -78,18 +78,19 @@ fn f32_band(w: u32, h: u32, no_nodata: bool, f: impl Fn(u32, u32) -> f32) -> Dec
     f32_band_strided(w, h, w, no_nodata, f)
 }
 
+fn row_major<T>(w: u32, h: u32, f: impl Fn(u32, u32) -> T) -> Box<[T]> {
+    (0..h)
+        .flat_map(|r| (0..w).map(move |c| (c, r)))
+        .map(|(c, r)| f(c, r))
+        .collect()
+}
+
 fn u16_band(w: u32, h: u32, nodata: Option<u16>, f: impl Fn(u32, u32) -> u16) -> DecodedBand {
-    let mut data = Vec::with_capacity((w * h) as usize);
-    for r in 0..h {
-        for c in 0..w {
-            data.push(f(c, r));
-        }
-    }
     DecodedBand {
         width: w,
         height: h,
         data: BandData::U16 {
-            data: data.into_boxed_slice(),
+            data: row_major(w, h, f),
             nodata,
         },
         stats: if nodata.is_none() {
@@ -101,17 +102,11 @@ fn u16_band(w: u32, h: u32, nodata: Option<u16>, f: impl Fn(u32, u32) -> u16) ->
 }
 
 fn u8_band(w: u32, h: u32, nodata: Option<u8>, f: impl Fn(u32, u32) -> u8) -> DecodedBand {
-    let mut data = Vec::with_capacity((w * h) as usize);
-    for r in 0..h {
-        for c in 0..w {
-            data.push(f(c, r));
-        }
-    }
     DecodedBand {
         width: w,
         height: h,
         data: BandData::U8 {
-            data: data.into_boxed_slice(),
+            data: row_major(w, h, f),
             nodata,
         },
         stats: if nodata.is_none() {
@@ -123,16 +118,10 @@ fn u8_band(w: u32, h: u32, nodata: Option<u8>, f: impl Fn(u32, u32) -> u8) -> De
 }
 
 fn f64_band(w: u32, h: u32, no_nodata: bool, f: impl Fn(u32, u32) -> f64) -> DecodedBand {
-    let mut data = Vec::with_capacity((w * h) as usize);
-    for r in 0..h {
-        for c in 0..w {
-            data.push(f(c, r));
-        }
-    }
     DecodedBand {
         width: w,
         height: h,
-        data: BandData::F64(data.into_boxed_slice()),
+        data: BandData::F64(row_major(w, h, f)),
         stats: if no_nodata {
             clean_stats(0.0, 1000.0)
         } else {
@@ -148,18 +137,12 @@ fn i64_band(
     valid: Option<Box<[u8]>>,
     f: impl Fn(u32, u32) -> i64,
 ) -> DecodedBand {
-    let mut data = Vec::with_capacity((w * h) as usize);
-    for r in 0..h {
-        for c in 0..w {
-            data.push(f(c, r));
-        }
-    }
     let clean = nodata.is_none() && valid.is_none();
     DecodedBand {
         width: w,
         height: h,
         data: BandData::I64 {
-            data: data.into_boxed_slice(),
+            data: row_major(w, h, f),
             nodata,
             valid,
         },
@@ -172,17 +155,11 @@ fn i64_band(
 }
 
 fn u64_band(w: u32, h: u32, nodata: Option<u64>, f: impl Fn(u32, u32) -> u64) -> DecodedBand {
-    let mut data = Vec::with_capacity((w * h) as usize);
-    for r in 0..h {
-        for c in 0..w {
-            data.push(f(c, r));
-        }
-    }
     DecodedBand {
         width: w,
         height: h,
         data: BandData::U64 {
-            data: data.into_boxed_slice(),
+            data: row_major(w, h, f),
             nodata,
             valid: None,
         },

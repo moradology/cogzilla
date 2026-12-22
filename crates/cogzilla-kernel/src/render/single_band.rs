@@ -81,6 +81,24 @@ struct XRun {
     max_lx: u32,
 }
 
+/// Append pixel `px` to the last run when it stays in block column `gx`, else start a run.
+#[inline(always)]
+fn push_run(runs: &mut Vec<XRun>, px: usize, gx: u32, lx: u32) {
+    if let Some(last) = runs.last_mut()
+        && last.gx == gx
+    {
+        last.end = px + 1;
+        last.max_lx = last.max_lx.max(lx);
+    } else {
+        runs.push(XRun {
+            start: px,
+            end: px + 1,
+            gx,
+            max_lx: lx,
+        });
+    }
+}
+
 /// Precomputed X-axis block-run decomposition for `CoordPlan::Separable1D` + `Nearest`.
 /// Computed once per tile so every row dispatches directly onto typed block slices per run
 /// (typically 1–4 runs per row) instead of per-pixel shift/divide + block lookup.
@@ -118,21 +136,7 @@ impl<const N: usize> SeparableNearestPlan<N> {
                 }
             };
             lx_arr[px] = lx;
-            if let Some(last) = runs.last_mut()
-                && last.gx == gx
-            {
-                last.end = px + 1;
-                if lx > last.max_lx {
-                    last.max_lx = lx;
-                }
-            } else {
-                runs.push(XRun {
-                    start: px,
-                    end: px + 1,
-                    gx,
-                    max_lx: lx,
-                });
-            }
+            push_run(&mut runs, px, gx, lx);
         }
         Self { lx: lx_arr, runs }
     }
@@ -198,6 +202,15 @@ impl<const N: usize> SeparableNearestPlan<N> {
     }
 }
 
+/// `dst[i] = to_f32(row[lx[i]])`, where `row` was sliced to the largest index plus one.
+#[inline(always)]
+fn gather_run<T: Copy>(row: &[T], lx: &[u32], dst: &mut [f32], to_f32: impl Fn(&T) -> f32) {
+    for (o, &x) in dst.iter_mut().zip(lx.iter()) {
+        // SAFETY: The caller sliced `row` to `max_lx + 1` samples and every `x <= max_lx`.
+        *o = to_f32(unsafe { row.get_unchecked(x as usize) });
+    }
+}
+
 #[inline]
 fn sample_nearest_block_run(
     data: &BandData,
@@ -208,82 +221,41 @@ fn sample_nearest_block_run(
     sc_off: Option<(f64, f64)>,
     dst: &mut [f32],
 ) {
-    let row_end = row_off + max_lx + 1;
+    let row = row_off..row_off + max_lx + 1;
     match data {
-        BandData::F32(slab) => {
-            let row = &slab.as_slice()[row_off..row_end];
-            for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                // SAFETY: `x <= max_lx` so `x < row.len()`.
-                *o = unsafe { *row.get_unchecked(x as usize) };
-            }
-        }
-        BandData::U16 { data, nodata: None } => {
-            let row = &data[row_off..row_end];
-            for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                // SAFETY: Every x is at most max_lx and row includes that element.
-                *o = unsafe { *row.get_unchecked(x as usize) } as f32;
-            }
-        }
+        BandData::F32(slab) => gather_run(&slab.as_slice()[row], lx, dst, |&v| v),
+        BandData::U16 { data, nodata: None } => gather_run(&data[row], lx, dst, |&v| f32::from(v)),
         BandData::U16 {
             data,
             nodata: Some(nd),
-        } => {
-            let row = &data[row_off..row_end];
-            let nd = *nd;
-            for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                // SAFETY: Every x is at most max_lx and row includes that element.
-                let v = unsafe { *row.get_unchecked(x as usize) };
-                *o = if v == nd { f32::NAN } else { v as f32 };
-            }
-        }
-        BandData::U8 { data, nodata: None } => {
-            let row = &data[row_off..row_end];
-            for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                // SAFETY: Every x is at most max_lx and row includes that element.
-                *o = unsafe { *row.get_unchecked(x as usize) } as f32;
-            }
-        }
+        } => gather_run(&data[row], lx, dst, |&v| {
+            if v == *nd { f32::NAN } else { v as f32 }
+        }),
+        BandData::U8 { data, nodata: None } => gather_run(&data[row], lx, dst, |&v| f32::from(v)),
         BandData::U8 {
             data,
             nodata: Some(nd),
-        } => {
-            let row = &data[row_off..row_end];
-            let nd = *nd;
-            for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                // SAFETY: Every x is at most max_lx and row includes that element.
-                let v = unsafe { *row.get_unchecked(x as usize) };
-                *o = if v == nd { f32::NAN } else { v as f32 };
-            }
-        }
+        } => gather_run(&data[row], lx, dst, |&v| {
+            if v == *nd { f32::NAN } else { v as f32 }
+        }),
         BandData::F64(s) => {
-            let row = &s[row_off..row_end];
-            for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                // SAFETY: x <= max_lx, as for the F32 run.
-                *o = transform_wide(unsafe { *row.get_unchecked(x as usize) }, nd_ov, sc_off);
-            }
-            return;
+            return gather_run(&s[row], lx, dst, move |&v| transform_wide(v, nd_ov, sc_off));
         }
         BandData::RgbU8Channel {
             rgb,
             channel,
             nodata,
         } => {
-            let row = &rgb[row_off * 3..row_end * 3];
+            let row = &rgb.as_chunks::<3>().0[row];
             let ch = *channel as usize;
+            // SAFETY: `BandSource::try_new` rejects a channel of three or more.
+            let sample = |px: &[u8; 3]| unsafe { *px.get_unchecked(ch) };
             match *nodata {
-                None => {
-                    for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                        // SAFETY: The row contains max_lx + 1 triplets and the validated channel is below three.
-                        *o = unsafe { *row.get_unchecked((x as usize) * 3 + ch) } as f32;
-                    }
-                }
-                Some(nd) => {
-                    for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                        // SAFETY: The row contains max_lx + 1 triplets and the validated channel is below three.
-                        let v = unsafe { *row.get_unchecked((x as usize) * 3 + ch) };
-                        *o = if v == nd { f32::NAN } else { v as f32 };
-                    }
-                }
+                None => gather_run(row, lx, dst, |px| sample(px) as f32),
+                Some(nd) => gather_run(row, lx, dst, |px| {
+                    let v = sample(px);
+                    if v == nd { f32::NAN } else { v as f32 }
+                }),
             }
         }
         _ => {
@@ -365,21 +337,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
             };
             lx_arr[px] = lx;
             fx_arr[px] = fx;
-            if let Some(last) = runs.last_mut()
-                && last.gx == gx
-            {
-                last.end = px + 1;
-                if lx > last.max_lx {
-                    last.max_lx = lx;
-                }
-            } else {
-                runs.push(XRun {
-                    start: px,
-                    end: px + 1,
-                    gx,
-                    max_lx: lx,
-                });
-            }
+            push_run(&mut runs, px, gx, lx);
         }
         Self {
             lx: lx_arr,
@@ -527,7 +485,7 @@ fn bilinear_typed_loop<const CLEAN: bool, T: Copy>(
     row1: &[T],
     run: BilinearRunParams<'_>,
     dst: &mut [f32],
-    to_f32: impl Fn(T) -> f32,
+    to_f32: impl Fn(&T) -> f32,
 ) {
     let BilinearRunParams {
         lx,
@@ -540,13 +498,13 @@ fn bilinear_typed_loop<const CLEAN: bool, T: Copy>(
         for i in 0..dst.len() {
             let x = lx[i] as usize;
             // SAFETY: caller sliced `row0`/`row1` to `max_lx + 2` and `x <= max_lx`.
-            let v00 = to_f32(unsafe { *row0.get_unchecked(x) });
+            let v00 = to_f32(unsafe { row0.get_unchecked(x) });
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v10 = to_f32(unsafe { *row0.get_unchecked(x + 1) });
+            let v10 = to_f32(unsafe { row0.get_unchecked(x + 1) });
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v01 = to_f32(unsafe { *row1.get_unchecked(x) });
+            let v01 = to_f32(unsafe { row1.get_unchecked(x) });
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v11 = to_f32(unsafe { *row1.get_unchecked(x + 1) });
+            let v11 = to_f32(unsafe { row1.get_unchecked(x + 1) });
             dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);
         }
     } else {
@@ -554,21 +512,13 @@ fn bilinear_typed_loop<const CLEAN: bool, T: Copy>(
         for i in 0..dst.len() {
             let x = lx[i] as usize;
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v00 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x) }), nd_f64, sc_off);
+            let v00 = apply_nd_scale(to_f32(unsafe { row0.get_unchecked(x) }), nd_f64, sc_off);
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v10 = apply_nd_scale(
-                to_f32(unsafe { *row0.get_unchecked(x + 1) }),
-                nd_f64,
-                sc_off,
-            );
+            let v10 = apply_nd_scale(to_f32(unsafe { row0.get_unchecked(x + 1) }), nd_f64, sc_off);
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v01 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x) }), nd_f64, sc_off);
+            let v01 = apply_nd_scale(to_f32(unsafe { row1.get_unchecked(x) }), nd_f64, sc_off);
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v11 = apply_nd_scale(
-                to_f32(unsafe { *row1.get_unchecked(x + 1) }),
-                nd_f64,
-                sc_off,
-            );
+            let v11 = apply_nd_scale(to_f32(unsafe { row1.get_unchecked(x + 1) }), nd_f64, sc_off);
             dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);
         }
     }
@@ -599,7 +549,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
                 &sl[row1_off..row1_off + span],
                 run,
                 dst,
-                |v| v,
+                |&v| v,
             );
         }
         BandData::U16 { data, nodata: None } => {
@@ -608,7 +558,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
                 &data[row1_off..row1_off + span],
                 run,
                 dst,
-                |v| v as f32,
+                |&v| v as f32,
             );
         }
         BandData::U16 {
@@ -621,7 +571,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
                 &data[row1_off..row1_off + span],
                 run,
                 dst,
-                |v| if v == nd { f32::NAN } else { v as f32 },
+                |&v| if v == nd { f32::NAN } else { v as f32 },
             );
         }
         BandData::U8 { data, nodata: None } => {
@@ -630,7 +580,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
                 &data[row1_off..row1_off + span],
                 run,
                 dst,
-                |v| v as f32,
+                |&v| v as f32,
             );
         }
         BandData::U8 {
@@ -643,7 +593,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
                 &data[row1_off..row1_off + span],
                 run,
                 dst,
-                |v| if v == nd { f32::NAN } else { v as f32 },
+                |&v| if v == nd { f32::NAN } else { v as f32 },
             );
         }
         BandData::F64(s) => {
@@ -656,7 +606,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
                     ..run
                 },
                 dst,
-                |v| transform_wide(v, nd_ov, sc_off),
+                |&v| transform_wide(v, nd_ov, sc_off),
             );
         }
         BandData::RgbU8Channel {
@@ -664,8 +614,11 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             channel,
             nodata,
         } => {
-            let row0 = &rgb[row0_off * 3..(row0_off + span) * 3];
+            let (rgb, _) = rgb.as_chunks::<3>();
+            let row0 = &rgb[row0_off..row0_off + span];
             let ch = *channel as usize;
+            // SAFETY: `BandSource::try_new` rejects a channel of three or more.
+            let sample = |px: &[u8; 3]| unsafe { *px.get_unchecked(ch) };
             if CLEAN
                 && nodata.is_none()
                 && nd_ov.is_none()
@@ -673,41 +626,18 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
                 && fy == 0.0
                 && fx.iter().all(|&f| f == 0.0)
             {
-                for i in 0..dst.len() {
-                    let x3 = (lx[i] as usize) * 3 + ch;
-                    // SAFETY: `row0` has `(max_lx + 2) * 3` bytes, `lx[i] <= max_lx`, and `ch < 3`.
-                    dst[i] = unsafe { *row0.get_unchecked(x3) } as f32;
-                }
-                return;
+                return gather_run(row0, lx, dst, |px| sample(px) as f32);
             }
-            let row1 = &rgb[row1_off * 3..(row1_off + span) * 3];
-            let to_f32 = |v: u8| match *nodata {
-                Some(nd) if v == nd => f32::NAN,
-                _ => v as f32,
-            };
-            let nd_f64 = nd_ov.map(cogzilla_raster::ScalarValue::as_f64);
-            for i in 0..dst.len() {
-                let x3 = (lx[i] as usize) * 3 + ch;
-                // SAFETY: Both RGB rows include the next triplet and ch < 3.
-                let v00 =
-                    apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x3) }), nd_f64, sc_off);
-                let v10 = apply_nd_scale(
-                    // SAFETY: Both RGB rows include the next triplet and ch < 3.
-                    to_f32(unsafe { *row0.get_unchecked(x3 + 3) }),
-                    nd_f64,
-                    sc_off,
-                );
-                // SAFETY: Both RGB rows include the next triplet and ch < 3.
-                let v01 =
-                    apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x3) }), nd_f64, sc_off);
-                let v11 = apply_nd_scale(
-                    // SAFETY: Both RGB rows include the next triplet and ch < 3.
-                    to_f32(unsafe { *row1.get_unchecked(x3 + 3) }),
-                    nd_f64,
-                    sc_off,
-                );
-                dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);
-            }
+            bilinear_typed_loop::<CLEAN, [u8; 3]>(
+                row0,
+                &rgb[row1_off..row1_off + span],
+                run,
+                dst,
+                |px| match *nodata {
+                    Some(nd) if sample(px) == nd => f32::NAN,
+                    _ => sample(px) as f32,
+                },
+            );
         }
         _ => {
             for i in 0..dst.len() {

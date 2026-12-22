@@ -715,49 +715,26 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
     }
 
     // Fast path 1: all 3 bands live in a single clean block with matching native storage
-    if let (Some((r, bc, br, st)), Some((g, _, _, _)), Some((b, _, _, _))) = (
-        srcs[0].single_block_u8(),
-        srcs[1].single_block_u8(),
-        srcs[2].single_block_u8(),
-    ) && srcs[0].same_grid_as(&srcs[1])
-        && srcs[0].same_grid_as(&srcs[2])
-    {
-        let mut u_row = [0.0f32; N];
-        let mut v_row = [0.0f32; N];
-        fill_uv_row(plan, py, &mut u_row, &mut v_row);
-        bilinear_rgb_single_block_row(&u_row, &v_row, r, g, b, bc, br, st, ramps, row_rgb, |v| {
-            v as f32
-        });
-        return;
+    macro_rules! single_block_row {
+        ($view:ident, $to_f32:expr) => {
+            if let (Some((r, bc, br, st)), Some((g, _, _, _)), Some((b, _, _, _))) =
+                (srcs[0].$view(), srcs[1].$view(), srcs[2].$view())
+                && srcs[0].same_grid_as(&srcs[1])
+                && srcs[0].same_grid_as(&srcs[2])
+            {
+                let mut u_row = [0.0f32; N];
+                let mut v_row = [0.0f32; N];
+                fill_uv_row(plan, py, &mut u_row, &mut v_row);
+                bilinear_rgb_single_block_row(
+                    &u_row, &v_row, r, g, b, bc, br, st, ramps, row_rgb, $to_f32,
+                );
+                return;
+            }
+        };
     }
-    if let (Some((r, bc, br, st)), Some((g, _, _, _)), Some((b, _, _, _))) = (
-        srcs[0].single_block_u16(),
-        srcs[1].single_block_u16(),
-        srcs[2].single_block_u16(),
-    ) && srcs[0].same_grid_as(&srcs[1])
-        && srcs[0].same_grid_as(&srcs[2])
-    {
-        let mut u_row = [0.0f32; N];
-        let mut v_row = [0.0f32; N];
-        fill_uv_row(plan, py, &mut u_row, &mut v_row);
-        bilinear_rgb_single_block_row(&u_row, &v_row, r, g, b, bc, br, st, ramps, row_rgb, |v| {
-            v as f32
-        });
-        return;
-    }
-    if let (Some((r, bc, br, st)), Some((g, _, _, _)), Some((b, _, _, _))) = (
-        srcs[0].single_block_flat(),
-        srcs[1].single_block_flat(),
-        srcs[2].single_block_flat(),
-    ) && srcs[0].same_grid_as(&srcs[1])
-        && srcs[0].same_grid_as(&srcs[2])
-    {
-        let mut u_row = [0.0f32; N];
-        let mut v_row = [0.0f32; N];
-        fill_uv_row(plan, py, &mut u_row, &mut v_row);
-        bilinear_rgb_single_block_row(&u_row, &v_row, r, g, b, bc, br, st, ramps, row_rgb, |v| v);
-        return;
-    }
+    single_block_row!(single_block_u8, |v| v as f32);
+    single_block_row!(single_block_u16, |v| v as f32);
+    single_block_row!(single_block_flat, |v| v);
 
     // Fast path 2: multi-block aligned grid — compute floor/frac + (bidx, p00, p01) ONCE per pixel
     if srcs[0].same_grid_as(&srcs[1]) && srcs[0].same_grid_as(&srcs[2]) {

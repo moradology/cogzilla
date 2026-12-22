@@ -14,7 +14,10 @@ use crate::source::BandSource;
 
 use super::dem::sample_halo_plane_into;
 use super::expr::render_plane_single;
-use super::{OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, empty_tile_bytes};
+use super::{
+    MAX_TLS_F32_ELEMS, OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle,
+    empty_tile_bytes, trim_tls_vec,
+};
 
 #[inline(always)]
 fn eval_speckle_pixel(z: f64, s: f64, q: f64, n: u32, mu0: f64, alg: SpeckleAlgorithm) -> f64 {
@@ -73,18 +76,93 @@ fn eval_speckle_pixel(z: f64, s: f64, q: f64, n: u32, mu0: f64, alg: SpeckleAlgo
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn rect_stats(
-    sat_sum: &[f64],
-    sat_sq: &[f64],
-    sat_cnt: &[u32],
+/// Reusable prefix tables of value sum, squared sum and valid count.
+#[derive(Debug, Default)]
+pub(super) struct MomentTables {
+    sum: Vec<f64>,
+    sq: Vec<f64>,
+    cnt: Vec<u32>,
+}
+
+impl MomentTables {
+    /// Tables of `len` entries whose first row of `stride` entries is zero. Inlined so the three
+    /// slices are seen to share one length and one bounds check.
+    #[inline(always)]
+    fn prepare(&mut self, len: usize, stride: usize) -> MomentsMut<'_> {
+        #[inline(always)]
+        fn grow<T: Copy + Default>(v: &mut Vec<T>, len: usize, stride: usize) -> &mut [T] {
+            if v.len() < len {
+                v.resize(len, T::default());
+            }
+            v[..stride].fill(T::default());
+            &mut v[..len]
+        }
+        MomentsMut {
+            sum: grow(&mut self.sum, len, stride),
+            sq: grow(&mut self.sq, len, stride),
+            cnt: grow(&mut self.cnt, len, stride),
+            stride,
+        }
+    }
+
+    /// Release oversized storage so no table keeps more than 1 MiB per thread.
+    pub(super) fn trim_oversized(&mut self) {
+        trim_tls_vec(&mut self.sum, MAX_TLS_F32_ELEMS / 2);
+        trim_tls_vec(&mut self.sq, MAX_TLS_F32_ELEMS / 2);
+        trim_tls_vec(&mut self.cnt, MAX_TLS_F32_ELEMS);
+    }
+}
+
+struct MomentsMut<'a> {
+    sum: &'a mut [f64],
+    sq: &'a mut [f64],
+    cnt: &'a mut [u32],
     stride: usize,
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
-) -> (f64, f64, u32) {
+}
+
+impl<'a> MomentsMut<'a> {
+    #[inline(always)]
+    fn zero(&mut self, at: usize) {
+        self.sum[at] = 0.0;
+        self.sq[at] = 0.0;
+        self.cnt[at] = 0;
+    }
+
+    /// Entry `at` is entry `from` plus the running row moments.
+    #[inline(always)]
+    fn extend(&mut self, at: usize, from: usize, (s, q, n): (f64, f64, u32)) {
+        self.sum[at] = self.sum[from] + s;
+        self.sq[at] = self.sq[from] + q;
+        self.cnt[at] = self.cnt[from] + n;
+    }
+
+    fn finish(self) -> Moments<'a> {
+        Moments {
+            sum: self.sum,
+            sq: self.sq,
+            cnt: self.cnt,
+            stride: self.stride,
+        }
+    }
+}
+
+/// Finished prefix tables: summed-area sums, or sums along one diagonal direction.
+#[derive(Debug, Clone, Copy)]
+struct Moments<'a> {
+    sum: &'a [f64],
+    sq: &'a [f64],
+    cnt: &'a [u32],
+    stride: usize,
+}
+
+#[inline(always)]
+fn rect_stats(sat: Moments<'_>, x0: usize, y0: usize, x1: usize, y1: usize) -> (f64, f64, u32) {
+    let Moments {
+        sum,
+        sq,
+        cnt,
+        stride,
+    } = sat;
     if x0 > x1 || y0 > y1 {
         return (0.0, 0.0, 0);
     }
@@ -92,25 +170,10 @@ fn rect_stats(
     let r1 = (y1 + 1) * stride;
     let c0 = x0;
     let c1 = x1 + 1;
-    let n = sat_cnt[r1 + c1] + sat_cnt[r0 + c0] - sat_cnt[r1 + c0] - sat_cnt[r0 + c1];
-    let s = sat_sum[r1 + c1] + sat_sum[r0 + c0] - sat_sum[r1 + c0] - sat_sum[r0 + c1];
-    let q = sat_sq[r1 + c1] + sat_sq[r0 + c0] - sat_sq[r1 + c0] - sat_sq[r0 + c1];
+    let n = cnt[r1 + c1] + cnt[r0 + c0] - cnt[r1 + c0] - cnt[r0 + c1];
+    let s = sum[r1 + c1] + sum[r0 + c0] - sum[r1 + c0] - sum[r0 + c1];
+    let q = sq[r1 + c1] + sq[r0 + c0] - sq[r1 + c0] - sq[r0 + c1];
     (s, q, n)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SatTables<'a> {
-    sum: &'a [f64],
-    sq: &'a [f64],
-    cnt: &'a [u32],
-    stride: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DiagTables<'a> {
-    sum: &'a [f64],
-    sq: &'a [f64],
-    cnt: &'a [u32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,140 +191,84 @@ struct RefinedLeeCtx<'a> {
     max_sy: usize,
     mu0: f64,
     alg: SpeckleAlgorithm,
-    sat: SatTables<'a>,
-    diag_sw: DiagTables<'a>,
-    diag_nw: DiagTables<'a>,
+    sat: Moments<'a>,
+    diag_sw: Moments<'a>,
+    diag_nw: Moments<'a>,
+}
+
+#[inline(always)]
+fn add_moments(acc: &mut (f64, f64, u32), (s, q, n): (f64, f64, u32)) {
+    acc.0 += s;
+    acc.1 += q;
+    acc.2 += n;
+}
+
+/// Add rows `y_a..y_b` from column `x0` to the diagonal whose table entries for those two rows
+/// are `idx_top` and `idx_bot`.
+#[inline(always)]
+fn add_diagonal_rows(
+    acc: &mut (f64, f64, u32),
+    sat: Moments<'_>,
+    diag: Moments<'_>,
+    (idx_top, idx_bot): (usize, usize),
+    x0: usize,
+    (y_a, y_b): (isize, isize),
+) {
+    acc.0 += diag.sum[idx_bot] - diag.sum[idx_top];
+    acc.1 += diag.sq[idx_bot] - diag.sq[idx_top];
+    acc.2 += diag.cnt[idx_bot] - diag.cnt[idx_top];
+    if x0 > 0 {
+        let (ls, lq, ln) = rect_stats(sat, 0, y_a as usize, x0 - 1, (y_b - 1) as usize);
+        acc.0 -= ls;
+        acc.1 -= lq;
+        acc.2 -= ln;
+    }
 }
 
 #[inline(always)]
 fn sw_tri_stats(
-    sat: SatTables<'_>,
-    diag_sw: DiagTables<'_>,
+    sat: Moments<'_>,
+    diag_sw: Moments<'_>,
     rect: PixelRect,
     c: isize,
 ) -> (f64, f64, u32) {
-    let SatTables {
-        sum: sat_sum,
-        sq: sat_sq,
-        cnt: sat_cnt,
-        stride,
-    } = sat;
-    let DiagTables {
-        sum: diag_sw_sum,
-        sq: diag_sw_sq,
-        cnt: diag_sw_cnt,
-    } = diag_sw;
     let PixelRect { x0, y0, x1, y1 } = rect;
-    let x0i = x0 as isize;
-    let x1i = x1 as isize;
-    let y0i = y0 as isize;
-    let y1i = y1 as isize;
-    let y_a = (x0i - c).clamp(y0i, y1i + 1);
-    let y_b = (x1i - c + 1).clamp(y_a, y1i + 1);
+    let (y0i, y1i) = (y0 as isize, y1 as isize);
+    let y_a = (x0 as isize - c).clamp(y0i, y1i + 1);
+    let y_b = (x1 as isize - c + 1).clamp(y_a, y1i + 1);
 
-    let mut s = 0.0f64;
-    let mut q = 0.0f64;
-    let mut n = 0u32;
-
+    let mut acc = (0.0f64, 0.0f64, 0u32);
     if y_a < y_b {
-        let idx_bot = (y_b as usize) * stride + ((y_b + c) as usize);
-        let idx_top = (y_a as usize) * stride + ((y_a + c) as usize);
-        s += diag_sw_sum[idx_bot] - diag_sw_sum[idx_top];
-        q += diag_sw_sq[idx_bot] - diag_sw_sq[idx_top];
-        n += diag_sw_cnt[idx_bot] - diag_sw_cnt[idx_top];
-        if x0 > 0 {
-            let (ls, lq, ln) = rect_stats(
-                sat_sum,
-                sat_sq,
-                sat_cnt,
-                stride,
-                0,
-                y_a as usize,
-                x0 - 1,
-                (y_b - 1) as usize,
-            );
-            s -= ls;
-            q -= lq;
-            n -= ln;
-        }
+        let at = |y: isize| (y as usize) * sat.stride + ((y + c) as usize);
+        add_diagonal_rows(&mut acc, sat, diag_sw, (at(y_a), at(y_b)), x0, (y_a, y_b));
     }
     if y_b <= y1i {
-        let (bs, bq, bn) = rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, y_b as usize, x1, y1);
-        s += bs;
-        q += bq;
-        n += bn;
+        add_moments(&mut acc, rect_stats(sat, x0, y_b as usize, x1, y1));
     }
-    (s, q, n)
+    acc
 }
 
 #[inline(always)]
 fn nw_tri_stats(
-    sat: SatTables<'_>,
-    diag_nw: DiagTables<'_>,
+    sat: Moments<'_>,
+    diag_nw: Moments<'_>,
     rect: PixelRect,
     c2: isize,
 ) -> (f64, f64, u32) {
-    let SatTables {
-        sum: sat_sum,
-        sq: sat_sq,
-        cnt: sat_cnt,
-        stride,
-    } = sat;
-    let DiagTables {
-        sum: diag_nw_sum,
-        sq: diag_nw_sq,
-        cnt: diag_nw_cnt,
-    } = diag_nw;
     let PixelRect { x0, y0, x1, y1 } = rect;
-    let x0i = x0 as isize;
-    let x1i = x1 as isize;
-    let y0i = y0 as isize;
-    let y1i = y1 as isize;
-    let y_a = (c2 - x1i + 1).clamp(y0i, y1i + 1);
-    let y_b = (c2 - x0i + 1).clamp(y_a, y1i + 1);
+    let (y0i, y1i) = (y0 as isize, y1 as isize);
+    let y_a = (c2 - x1 as isize + 1).clamp(y0i, y1i + 1);
+    let y_b = (c2 - x0 as isize + 1).clamp(y_a, y1i + 1);
 
-    let mut s = 0.0f64;
-    let mut q = 0.0f64;
-    let mut n = 0u32;
-
+    let mut acc = (0.0f64, 0.0f64, 0u32);
     if y0i < y_a {
-        let (ts, tq, tn) = rect_stats(
-            sat_sum,
-            sat_sq,
-            sat_cnt,
-            stride,
-            x0,
-            y0,
-            x1,
-            (y_a - 1) as usize,
-        );
-        s += ts;
-        q += tq;
-        n += tn;
+        add_moments(&mut acc, rect_stats(sat, x0, y0, x1, (y_a - 1) as usize));
     }
     if y_a < y_b {
-        let idx_bot = (y_b as usize) * stride + ((c2 - y_b + 2) as usize);
-        let idx_top = (y_a as usize) * stride + ((c2 - y_a + 2) as usize);
-        s += diag_nw_sum[idx_bot] - diag_nw_sum[idx_top];
-        q += diag_nw_sq[idx_bot] - diag_nw_sq[idx_top];
-        n += diag_nw_cnt[idx_bot] - diag_nw_cnt[idx_top];
-        if x0 > 0 {
-            let (ls, lq, ln) = rect_stats(
-                sat_sum,
-                sat_sq,
-                sat_cnt,
-                stride,
-                0,
-                y_a as usize,
-                x0 - 1,
-                (y_b - 1) as usize,
-            );
-            s -= ls;
-            q -= lq;
-            n -= ln;
-        }
+        let at = |y: isize| (y as usize) * sat.stride + ((c2 - y + 2) as usize);
+        add_diagonal_rows(&mut acc, sat, diag_nw, (at(y_a), at(y_b)), x0, (y_a, y_b));
     }
-    (s, q, n)
+    acc
 }
 
 #[inline(always)]
@@ -276,12 +283,6 @@ fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>)
         diag_sw,
         diag_nw,
     } = *ctx;
-    let SatTables {
-        sum: sat_sum,
-        sq: sat_sq,
-        cnt: sat_cnt,
-        stride,
-    } = sat;
     if !z.is_finite() {
         return f64::NAN;
     }
@@ -303,7 +304,7 @@ fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>)
     let max_xi = max_sx as isize;
     let max_yi = max_sy as isize;
 
-    let (full_s, full_q, full_n) = rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, y0, x1, y1);
+    let (full_s, full_q, full_n) = rect_stats(sat, x0, y0, x1, y1);
     let fallback_mean = if full_n > 0 {
         full_s / (full_n as f64)
     } else {
@@ -319,7 +320,7 @@ fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>)
             let cx = sxi + dc * sub_s;
             let bx0 = (cx - sub_k).clamp(0, max_xi) as usize;
             let bx1 = (cx + sub_k).clamp(0, max_xi) as usize;
-            let (bs, _, bn) = rect_stats(sat_sum, sat_sq, sat_cnt, stride, bx0, by0, bx1, by1);
+            let (bs, _, bn) = rect_stats(sat, bx0, by0, bx1, by1);
             if bn > 0 {
                 m[ri][ci] = bs / (bn as f64);
             }
@@ -368,9 +369,9 @@ fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>)
     let (hs, hq, hn) = match best_dir {
         0 => {
             if (center_m - m[1][0]).abs() <= (center_m - m[1][2]).abs() {
-                rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, y0, sx, y1)
+                rect_stats(sat, x0, y0, sx, y1)
             } else {
-                rect_stats(sat_sum, sat_sq, sat_cnt, stride, sx, y0, x1, y1)
+                rect_stats(sat, sx, y0, x1, y1)
             }
         }
         1 => {
@@ -385,9 +386,9 @@ fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>)
         }
         2 => {
             if (center_m - m[0][1]).abs() <= (center_m - m[2][1]).abs() {
-                rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, y0, x1, sy)
+                rect_stats(sat, x0, y0, x1, sy)
             } else {
-                rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, sy, x1, y1)
+                rect_stats(sat, x0, sy, x1, y1)
             }
         }
         _ => {
@@ -433,39 +434,6 @@ fn filter_sat_into<T: Copy>(
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let sc = &mut *guard;
-        if sc.sat_sum.len() < sat_len {
-            sc.sat_sum.resize(sat_len, 0.0);
-        }
-        if sc.sat_sq.len() < sat_len {
-            sc.sat_sq.resize(sat_len, 0.0);
-        }
-        if sc.sat_cnt.len() < sat_len {
-            sc.sat_cnt.resize(sat_len, 0);
-        }
-        if is_refined {
-            if sc.diag_sw_sum.len() < sat_len {
-                sc.diag_sw_sum.resize(sat_len, 0.0);
-            }
-            if sc.diag_sw_sq.len() < sat_len {
-                sc.diag_sw_sq.resize(sat_len, 0.0);
-            }
-            if sc.diag_sw_cnt.len() < sat_len {
-                sc.diag_sw_cnt.resize(sat_len, 0);
-            }
-            if sc.diag_nw_sum.len() < sat_len {
-                sc.diag_nw_sum.resize(sat_len, 0.0);
-            }
-            if sc.diag_nw_sq.len() < sat_len {
-                sc.diag_nw_sq.resize(sat_len, 0.0);
-            }
-            if sc.diag_nw_cnt.len() < sat_len {
-                sc.diag_nw_cnt.resize(sat_len, 0);
-            }
-        }
-        let sat_sum = &mut sc.sat_sum[..sat_len];
-        let sat_sq = &mut sc.sat_sq[..sat_len];
-        let sat_cnt = &mut sc.sat_cnt[..sat_len];
-
         let mut sum0 = 0.0f64;
         let mut cnt0 = 0usize;
         for &px in &padded[..pad_w * pad_h] {
@@ -477,91 +445,53 @@ fn filter_sat_into<T: Copy>(
         }
         let mu0 = if cnt0 > 0 { sum0 / (cnt0 as f64) } else { 0.0 };
 
-        sat_sum[..stride].fill(0.0);
-        sat_sq[..stride].fill(0.0);
-        sat_cnt[..stride].fill(0);
-        if is_refined {
-            sc.diag_sw_sum[..stride].fill(0.0);
-            sc.diag_sw_sq[..stride].fill(0.0);
-            sc.diag_sw_cnt[..stride].fill(0);
-            sc.diag_nw_sum[..stride].fill(0.0);
-            sc.diag_nw_sq[..stride].fill(0.0);
-            sc.diag_nw_cnt[..stride].fill(0);
-        }
+        let mut sat = sc.sat.prepare(sat_len, stride);
+        let (diag_len, diag_stride) = if is_refined {
+            (sat_len, stride)
+        } else {
+            (0, 0)
+        };
+        let mut sw = sc.diag_sw.prepare(diag_len, diag_stride);
+        let mut nw = sc.diag_nw.prepare(diag_len, diag_stride);
 
         for sy in 0..pad_h {
-            let mut row_s = 0.0f64;
-            let mut row_q = 0.0f64;
-            let mut row_c = 0u32;
+            let mut row = (0.0f64, 0.0f64, 0u32);
             let src_row = sy * pad_w;
             let prev_row = sy * stride;
             let cur_row = (sy + 1) * stride;
-            sat_sum[cur_row] = 0.0;
-            sat_sq[cur_row] = 0.0;
-            sat_cnt[cur_row] = 0;
+            sat.zero(cur_row);
             if is_refined {
-                sc.diag_sw_sum[cur_row] = 0.0;
-                sc.diag_sw_sq[cur_row] = 0.0;
-                sc.diag_sw_cnt[cur_row] = 0;
-                sc.diag_nw_sum[cur_row] = 0.0;
-                sc.diag_nw_sq[cur_row] = 0.0;
-                sc.diag_nw_cnt[cur_row] = 0;
+                sw.zero(cur_row);
+                nw.zero(cur_row);
             }
             for sx in 0..pad_w {
                 let v = to_f64(padded[src_row + sx]);
                 if v.is_finite() {
                     let d = v - mu0;
-                    row_s += d;
-                    row_q += d * d;
-                    row_c += 1;
+                    add_moments(&mut row, (d, d * d, 1));
                 }
                 let col = sx + 1;
-                sat_sum[cur_row + col] = sat_sum[prev_row + col] + row_s;
-                sat_sq[cur_row + col] = sat_sq[prev_row + col] + row_q;
-                sat_cnt[cur_row + col] = sat_cnt[prev_row + col] + row_c;
+                sat.extend(cur_row + col, prev_row + col, row);
                 if is_refined {
-                    sc.diag_sw_sum[cur_row + col] = sc.diag_sw_sum[prev_row + col - 1] + row_s;
-                    sc.diag_sw_sq[cur_row + col] = sc.diag_sw_sq[prev_row + col - 1] + row_q;
-                    sc.diag_sw_cnt[cur_row + col] = sc.diag_sw_cnt[prev_row + col - 1] + row_c;
-                    let nw_prev_col = (col + 1).min(pad_w);
-                    sc.diag_nw_sum[cur_row + col] = sc.diag_nw_sum[prev_row + nw_prev_col] + row_s;
-                    sc.diag_nw_sq[cur_row + col] = sc.diag_nw_sq[prev_row + nw_prev_col] + row_q;
-                    sc.diag_nw_cnt[cur_row + col] = sc.diag_nw_cnt[prev_row + nw_prev_col] + row_c;
+                    sw.extend(cur_row + col, prev_row + col - 1, row);
+                    nw.extend(cur_row + col, prev_row + (col + 1).min(pad_w), row);
                 }
             }
         }
+        let sat = sat.finish();
 
         let max_sx = pad_w - 1;
         let max_sy = pad_h - 1;
         if is_refined {
-            let dsw_s = &sc.diag_sw_sum[..sat_len];
-            let dsw_q = &sc.diag_sw_sq[..sat_len];
-            let dsw_c = &sc.diag_sw_cnt[..sat_len];
-            let dnw_s = &sc.diag_nw_sum[..sat_len];
-            let dnw_q = &sc.diag_nw_sq[..sat_len];
-            let dnw_c = &sc.diag_nw_cnt[..sat_len];
             let lee_ctx = RefinedLeeCtx {
                 h,
                 max_sx,
                 max_sy,
                 mu0,
                 alg,
-                sat: SatTables {
-                    sum: sat_sum,
-                    sq: sat_sq,
-                    cnt: sat_cnt,
-                    stride,
-                },
-                diag_sw: DiagTables {
-                    sum: dsw_s,
-                    sq: dsw_q,
-                    cnt: dsw_c,
-                },
-                diag_nw: DiagTables {
-                    sum: dnw_s,
-                    sq: dnw_q,
-                    cnt: dnw_c,
-                },
+                sat,
+                diag_sw: sw.finish(),
+                diag_nw: nw.finish(),
             };
             for py in 0..out_h {
                 let sy = (offset_y + py).min(max_sy);
@@ -585,12 +515,11 @@ fn filter_sat_into<T: Copy>(
                     let sx = (offset_x + px).min(max_sx);
                     let x0 = sx.saturating_sub(h);
                     let x1 = (sx + h).min(max_sx);
-                    let (mut s, mut q, n) =
-                        rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, y0, x1, y1);
+                    let (mut s, mut q, n) = rect_stats(sat, x0, y0, x1, y1);
                     let z = to_f64(padded[src_row + sx]);
                     let mut anchor = mu0;
                     // Bound cancellation in both SAT differencing and the centered second moment.
-                    let sq_prefix = sat_sq[(y1 + 1) * stride + x1 + 1];
+                    let sq_prefix = sat.sq[(y1 + 1) * stride + x1 + 1];
                     if n > 1
                         && z.is_finite()
                         && sq_prefix > 0.0
@@ -687,29 +616,7 @@ pub fn speckle_filter_unpadded(
     h: usize,
     alg: SpeckleAlgorithm,
 ) -> Vec<f32> {
-    let Some(nout) = w.checked_mul(h) else {
-        return Vec::new();
-    };
-    if nout == 0 {
-        return Vec::new();
-    }
-    let mut out = vec![f32::NAN; nout];
-    if plane.len() < nout {
-        return out;
-    }
-    filter_sat_into(
-        plane,
-        w,
-        h,
-        0,
-        0,
-        w,
-        h,
-        alg,
-        |v| v as f64,
-        |idx, v| out[idx] = v as f32,
-    );
-    out
+    filter_cropped(plane, w, h, 0, alg, f32::NAN, f64::from, |v| v as f32)
 }
 
 /// Apply O(1)/px speckle filtering on a `pad_w x pad_h` `f64` plane, cropping `buffer` pixels
@@ -721,34 +628,44 @@ pub fn speckle_filter_plane_f64_cropped(
     buffer: usize,
     alg: SpeckleAlgorithm,
 ) -> Vec<f64> {
+    filter_cropped(padded, pad_w, pad_h, buffer, alg, f64::NAN, |v| v, |v| v)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_cropped<T: Copy>(
+    padded: &[T],
+    pad_w: usize,
+    pad_h: usize,
+    buffer: usize,
+    alg: SpeckleAlgorithm,
+    nan: T,
+    to_f64: impl Fn(T) -> f64,
+    from_f64: impl Fn(f64) -> T,
+) -> Vec<T> {
     let b2 = buffer.saturating_mul(2);
     let out_w = pad_w.saturating_sub(b2);
     let out_h = pad_h.saturating_sub(b2);
     let Some(nout) = out_w.checked_mul(out_h) else {
         return Vec::new();
     };
-    if nout == 0 {
-        return Vec::new();
+    let mut out = vec![nan; nout];
+    if pad_w
+        .checked_mul(pad_h)
+        .is_some_and(|npad| padded.len() >= npad)
+    {
+        filter_sat_into(
+            padded,
+            pad_w,
+            pad_h,
+            buffer,
+            buffer,
+            out_w,
+            out_h,
+            alg,
+            to_f64,
+            |idx, v| out[idx] = from_f64(v),
+        );
     }
-    let mut out = vec![f64::NAN; nout];
-    let Some(npad) = pad_w.checked_mul(pad_h) else {
-        return out;
-    };
-    if padded.len() < npad {
-        return out;
-    }
-    filter_sat_into(
-        padded,
-        pad_w,
-        pad_h,
-        buffer,
-        buffer,
-        out_w,
-        out_h,
-        alg,
-        |v| v,
-        |idx, v| out[idx] = v,
-    );
     out
 }
 
