@@ -1413,12 +1413,12 @@ impl InMemoryCatalog {
             .is_some_and(|iv| range.intersects(iv))
     }
 
-    /// Scenes matching `q` in priority (or newest-first) order, up to its scan limit.
-    /// `project` returns `None` to skip a scene that lacks a requested asset.
+    /// Run `collect` over the scenes hit by `q` in priority (or newest-first) order, with
+    /// the parsed datetime filter and the scan limit.
     fn scan_hits<T>(
         &self,
         q: &CatalogQuery,
-        project: impl Fn(usize) -> Option<T>,
+        collect: impl FnOnce(&[u32], Option<DatetimeRange>, usize) -> Vec<T>,
     ) -> Result<Vec<T>, crate::CatalogError> {
         if q.filter.is_some() || !q.collections.is_empty() {
             return Err(unsupported_filter_error());
@@ -1444,46 +1444,46 @@ impl InMemoryCatalog {
             sorted = v;
             hit_slice = &sorted;
         }
-        let mut out = Vec::with_capacity(hit_slice.len().min(limit));
-        for &idx in hit_slice {
-            let i = idx as usize;
-            if let Some(ref range) = dt_range
-                && !self.in_datetime(i, range)
-            {
-                continue;
-            }
-            if let Some(item) = project(i) {
-                out.push(item);
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-        Ok(out)
+        Ok(collect(hit_slice, dt_range, limit))
     }
 
     fn query_scenes_3857_sync(
         &self,
         q: &CatalogQuery,
     ) -> Result<Vec<CatalogScene>, crate::CatalogError> {
-        self.scan_hits(q, |i| {
-            let named = self.named_assets.get(i).and_then(|a| a.as_ref());
-            let Some(assets) = named.filter(|_| !q.assets.is_empty()) else {
-                return Some(CatalogScene::from_single_uri(
-                    self.uris[i].as_ref().to_owned(),
-                ));
-            };
-            let mut selected = BTreeMap::new();
-            for name in &q.assets {
-                let href = assets.get(name.as_str())?;
-                selected.insert(name.clone(), href.as_ref().to_owned());
+        self.scan_hits(q, |hits, dt_range, limit| {
+            let mut out = Vec::with_capacity(hits.len().min(limit));
+            'scenes: for &idx in hits {
+                let i = idx as usize;
+                if let Some(ref range) = dt_range
+                    && !self.in_datetime(i, range)
+                {
+                    continue;
+                }
+                let named = self.named_assets.get(i).and_then(|a| a.as_ref());
+                if let Some(assets) = named.filter(|_| !q.assets.is_empty()) {
+                    let mut selected = BTreeMap::new();
+                    for name in &q.assets {
+                        let Some(href) = assets.get(name.as_str()) else {
+                            continue 'scenes;
+                        };
+                        selected.insert(name.clone(), href.as_ref().to_owned());
+                    }
+                    out.push(CatalogScene {
+                        id: None,
+                        collection: None,
+                        bbox_wgs84: None,
+                        assets: selected,
+                    });
+                } else {
+                    let uri = self.uris[i].as_ref().to_owned();
+                    out.push(CatalogScene::from_single_uri(uri));
+                }
+                if out.len() >= limit {
+                    break;
+                }
             }
-            Some(CatalogScene {
-                id: None,
-                collection: None,
-                bbox_wgs84: None,
-                assets: selected,
-            })
+            out
         })
     }
 
@@ -1491,23 +1491,54 @@ impl InMemoryCatalog {
         &self,
         q: &CatalogQuery,
     ) -> Result<Vec<SceneUris>, crate::CatalogError> {
-        let single = |i: usize| Some(SceneUris::Single(Arc::clone(&self.uris[i])));
-        // Hot fast path: no named assets requested or flat catalog.
-        if q.assets.is_empty() || self.named_assets.is_empty() {
-            return self.scan_hits(q, single);
-        }
-        self.scan_hits(q, |i| {
-            let Some(assets) = self.named_assets.get(i).and_then(|a| a.as_ref()) else {
-                return single(i);
-            };
-            if let [name] = q.assets.as_slice() {
-                return Some(SceneUris::Single(Arc::clone(assets.get(name.as_str())?)));
+        self.scan_hits(q, |hits, dt_range, limit| {
+            let take = hits.len().min(limit);
+            let mut out = Vec::with_capacity(take);
+            // Hot fast path: no named assets requested or flat catalog.
+            if q.assets.is_empty() || self.named_assets.is_empty() {
+                let single = |&idx: &u32| SceneUris::Single(Arc::clone(&self.uris[idx as usize]));
+                match dt_range {
+                    None => out.extend(hits[..take].iter().map(single)),
+                    Some(range) => {
+                        let dated = hits
+                            .iter()
+                            .filter(|&&i| self.in_datetime(i as usize, &range));
+                        out.extend(dated.take(limit).map(single));
+                    }
+                }
+                return out;
             }
-            let mut selected = Vec::with_capacity(q.assets.len());
-            for name in &q.assets {
-                selected.push(Arc::clone(assets.get(name.as_str())?));
+            'scenes: for &idx in hits {
+                let i = idx as usize;
+                if let Some(ref range) = dt_range
+                    && !self.in_datetime(i, range)
+                {
+                    continue;
+                }
+                let named = self.named_assets.get(i).and_then(|a| a.as_ref());
+                let uris = match (named, q.assets.as_slice()) {
+                    (None, _) => SceneUris::Single(Arc::clone(&self.uris[i])),
+                    (Some(assets), [name]) => match assets.get(name.as_str()) {
+                        Some(href) => SceneUris::Single(Arc::clone(href)),
+                        None => continue,
+                    },
+                    (Some(assets), names) => {
+                        let mut selected = Vec::with_capacity(names.len());
+                        for name in names {
+                            let Some(href) = assets.get(name.as_str()) else {
+                                continue 'scenes;
+                            };
+                            selected.push(Arc::clone(href));
+                        }
+                        SceneUris::Multi(selected)
+                    }
+                };
+                out.push(uris);
+                if out.len() >= limit {
+                    break;
+                }
             }
-            Some(SceneUris::Multi(selected))
+            out
         })
     }
 
