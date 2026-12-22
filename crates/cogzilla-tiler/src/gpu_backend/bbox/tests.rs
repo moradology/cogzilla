@@ -1,39 +1,12 @@
+use super::super::test_support::*;
 use super::*;
-use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
+use cogzilla_codec::DecodedBand;
 use cogzilla_gpu::{GpuColormapMode, OwnedCoordPlan};
 use cogzilla_kernel::{ColormapName, DemAlgorithm, LuptonParams, RgbStyle, SingleBandStyle};
 
-fn make_f32_band(w: u32, h: u32, fill: impl Fn(u32, u32) -> f32) -> DecodedBand {
-    let mut slab = AlignedF32Slab::filled((w * h) as usize, 0.0);
-    let dst = slab.as_mut_slice();
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    let mut any_nodata = false;
-    let mut any_valid = false;
-    for y in 0..h {
-        for x in 0..w {
-            let v = fill(x, y);
-            if v.is_nan() {
-                any_nodata = true;
-            } else {
-                any_valid = true;
-                min = min.min(v);
-                max = max.max(v);
-            }
-            dst[(y * w + x) as usize] = v;
-        }
-    }
-    DecodedBand {
-        data: BandData::F32(slab),
-        width: w,
-        height: h,
-        stats: BlockStats {
-            all_nodata: !any_valid,
-            no_nodata: !any_nodata,
-            min: if any_valid { min } else { 0.0 },
-            max: if any_valid { max } else { 0.0 },
-        },
-    }
+fn grid_band(w: u32, h: u32, fill: impl Fn(u32, u32) -> f32) -> DecodedBand {
+    let vals: Vec<f32> = (0..w * h).map(|i| fill(i % w, i / w)).collect();
+    make_f32_band(w, h, &vals)
 }
 
 fn default_single_style(format: OutputFormat, resample: ResampleMode) -> SingleBandStyle {
@@ -59,14 +32,8 @@ fn default_rgb_style(format: OutputFormat, resample: ResampleMode) -> RgbStyle {
 fn bbox_coord_source_dims_and_upload_bytes_exact() {
     let u = [0.5f32, 1.5, 2.5, 3.5, 4.5];
     let v = [0.5f32, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5];
-    assert_eq!(
-        BboxCoordSource::Separable { u: &u, v: &v }.dims_and_upload_bytes(),
-        Some((5, 7, 0))
-    );
-    assert_eq!(
-        BboxCoordSource::Separable { u: &[], v: &v }.dims_and_upload_bytes(),
-        Some((0, 7, 0))
-    );
+    assert_eq!(separable(&u, &v).dims_and_upload_bytes(), Some((5, 7, 0)));
+    assert_eq!(separable(&[], &v).dims_and_upload_bytes(), Some((0, 7, 0)));
 
     let grid = [0.0f32; 289];
     assert_eq!(
@@ -168,9 +135,9 @@ fn gpu_eligibility_guards_modes_scales_bands_scenes_formula_and_expr() {
     let u_2x: Vec<f32> = (0..16).map(|i| i as f32 * 2.0 + 0.5).collect();
     let u_5x: Vec<f32> = (0..16).map(|i| i as f32 * 5.0 + 0.5).collect();
 
-    let coords_1x = BboxCoordSource::Separable { u: &u_1x, v: &u_1x };
-    let coords_2x = BboxCoordSource::Separable { u: &u_2x, v: &u_2x };
-    let coords_5x = BboxCoordSource::Separable { u: &u_5x, v: &u_5x };
+    let coords_1x = separable(&u_1x, &u_1x);
+    let coords_2x = separable(&u_2x, &u_2x);
+    let coords_5x = separable(&u_5x, &u_5x);
 
     assert_eq!(coords_1x.scale(), (1.0, 1.0));
     assert_eq!(coords_2x.scale(), (2.0, 2.0));
@@ -349,7 +316,7 @@ fn styled_pixel_output_for_lut_routes_indexed_rgba_and_unsupported_formats() {
 fn to_owned_plan_shifts_all_variants_by_slab_base_offset() {
     let u = [256.5f32, 257.5, 258.5];
     let v = [512.25f32, 513.25];
-    match to_owned_plan(BboxCoordSource::Separable { u: &u, v: &v }, 256.0, 512.0) {
+    match to_owned_plan(separable(&u, &v), 256.0, 512.0) {
         OwnedCoordPlan::Separable1D { u: ou, v: ov } => {
             assert_eq!(ou, vec![0.5, 1.5, 2.5]);
             assert_eq!(ov, vec![0.25, 1.25]);
@@ -440,7 +407,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
         return;
     };
 
-    let band = make_f32_band(32, 32, |x, y| (x + y * 2) as f32);
+    let band = grid_band(32, 32, |x, y| (x + y * 2) as f32);
     let refs = [Some(&band)];
     let src = BandSource::new(64, 64, 32, 32, 1, 1, 1, 1, &refs);
     let u: Vec<f32> = (0..16).map(|i| 32.5 + i as f32).collect();
@@ -456,34 +423,16 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
         return_mask: true,
     };
     assert!(
-        gpu.prepare_bbox_single_band(
-            None,
-            BboxCoordSource::Separable { u: &[], v: &v },
-            &src,
-            out_rgba,
-            1,
-        )
-        .is_none()
+        gpu.prepare_bbox_single_band(None, separable(&[], &v), &src, out_rgba, 1,)
+            .is_none()
     );
     assert!(
-        gpu.prepare_bbox_single_band(
-            None,
-            BboxCoordSource::Separable { u: &u, v: &[] },
-            &src,
-            out_rgba,
-            1,
-        )
-        .is_none()
+        gpu.prepare_bbox_single_band(None, separable(&u, &[]), &src, out_rgba, 1,)
+            .is_none()
     );
     assert!(
-        gpu.prepare_bbox_single_band_f32(
-            None,
-            BboxCoordSource::Separable { u: &[], v: &v },
-            &src,
-            ResampleMode::Nearest,
-            1,
-        )
-        .is_none()
+        gpu.prepare_bbox_single_band_f32(None, separable(&[], &v), &src, ResampleMode::Nearest, 1,)
+            .is_none()
     );
 
     // 2. Unsupported resample mode -> None.
@@ -491,7 +440,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
     assert!(
         gpu.prepare_bbox_single_band(
             None,
-            BboxCoordSource::Separable { u: &u, v: &v },
+            separable(&u, &v),
             &src,
             StyledOutput {
                 style: &style_avg,
@@ -503,21 +452,15 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
         .is_none()
     );
     assert!(
-        gpu.prepare_bbox_single_band_f32(
-            None,
-            BboxCoordSource::Separable { u: &u, v: &v },
-            &src,
-            ResampleMode::Average,
-            1,
-        )
-        .is_none()
+        gpu.prepare_bbox_single_band_f32(None, separable(&u, &v), &src, ResampleMode::Average, 1,)
+            .is_none()
     );
 
     // 3. Shrink > MAX_GPU_WIDEN_SCALE with Bilinear -> None; Nearest succeeds.
     assert!(
         gpu.prepare_bbox_single_band_f32(
             None,
-            BboxCoordSource::Separable { u: &u_5x, v: &u_5x },
+            separable(&u_5x, &u_5x),
             &src,
             ResampleMode::Bilinear,
             1,
@@ -527,7 +470,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
     assert!(
         gpu.prepare_bbox_single_band_f32(
             None,
-            BboxCoordSource::Separable { u: &u_5x, v: &u_5x },
+            separable(&u_5x, &u_5x),
             &src,
             ResampleMode::Nearest,
             1,
@@ -540,7 +483,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
     assert!(
         gpu.prepare_bbox_single_band(
             None,
-            BboxCoordSource::Separable { u: &u, v: &v },
+            separable(&u, &v),
             &src,
             StyledOutput {
                 style: &style_npy,
@@ -572,13 +515,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
 
     // 6. Valid styled RawRgba -> Rgba8 with exact shifted plan coords and packed LUT.
     let (job, out_kind, dst_w, dst_h) = gpu
-        .prepare_bbox_single_band(
-            None,
-            BboxCoordSource::Separable { u: &u, v: &v },
-            &src,
-            out_rgba,
-            1,
-        )
+        .prepare_bbox_single_band(None, separable(&u, &v), &src, out_rgba, 1)
         .expect("expected valid RawRgba job");
     assert_eq!(out_kind, GpuPixelOutput::Rgba8);
     assert_eq!((dst_w, dst_h), (16, 12));
@@ -613,7 +550,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
     let (_, png_kind, _, _) = gpu
         .prepare_bbox_single_band(
             None,
-            BboxCoordSource::Separable { u: &u, v: &v },
+            separable(&u, &v),
             &src,
             StyledOutput {
                 style: &style_png,
@@ -627,13 +564,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
 
     // 8. Valid single-band f32 job -> CoalescedOutput::RawF32.
     let f32_job = gpu
-        .prepare_bbox_single_band_f32(
-            None,
-            BboxCoordSource::Separable { u: &u, v: &v },
-            &src,
-            ResampleMode::Cubic,
-            1,
-        )
+        .prepare_bbox_single_band_f32(None, separable(&u, &v), &src, ResampleMode::Cubic, 1)
         .expect("expected valid RawF32 job");
     match f32_job {
         CoalescedJob::Colormap { mode, output, .. } => {
@@ -651,7 +582,7 @@ fn render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
         return;
     };
 
-    let band = make_f32_band(16, 16, |x, y| (x * 8 + y * 4) as f32);
+    let band = grid_band(16, 16, |x, y| (x * 8 + y * 4) as f32);
     let refs = [Some(&band)];
     let src = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &refs);
     let rgb_srcs = [
@@ -661,7 +592,7 @@ fn render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
     ];
     let u: Vec<f32> = (0..8).map(|i| i as f32 + 0.5).collect();
     let v: Vec<f32> = (0..8).map(|i| i as f32 + 0.5).collect();
-    let coords = BboxCoordSource::Separable { u: &u, v: &v };
+    let coords = separable(&u, &v);
 
     let style_rgba = default_single_style(OutputFormat::RawRgba, ResampleMode::Nearest);
     let style_png = default_single_style(OutputFormat::Png, ResampleMode::Nearest);
@@ -671,10 +602,7 @@ fn render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
     let lupton = LuptonParams::default();
 
     // Unfilled (bands, out) cells must return None cleanly.
-    let single_bands = GpuBboxBands::Single {
-        cache_key: None,
-        src: &src,
-    };
+    let single_bands = single_band(None, &src);
     let rgb_bands = GpuBboxBands::Rgb {
         cache_key: None,
         srcs: &rgb_srcs,
@@ -727,60 +655,26 @@ fn render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
         .is_none()
     );
     assert!(
-        gpu.render_bbox(
-            coords,
-            &rgb_bands,
-            &GpuBboxOutput::StyledLut {
-                style: &style_rgba,
-                rgb_lut: lut,
-                return_mask: true,
-            },
-        )
-        .is_none()
+        gpu.render_bbox(coords, &rgb_bands, &styled_lut(&style_rgba, lut),)
+            .is_none()
     );
     assert!(
-        gpu.render_bbox(
-            coords,
-            &rgb_bands,
-            &GpuBboxOutput::F32 {
-                resample: ResampleMode::Nearest,
-            },
-        )
-        .is_none()
+        gpu.render_bbox(coords, &rgb_bands, &f32_out(ResampleMode::Nearest),)
+            .is_none()
     );
     assert!(
-        gpu.render_bbox(
-            coords,
-            &multi_bands,
-            &GpuBboxOutput::StyledLut {
-                style: &style_rgba,
-                rgb_lut: lut,
-                return_mask: true,
-            },
-        )
-        .is_none()
+        gpu.render_bbox(coords, &multi_bands, &styled_lut(&style_rgba, lut),)
+            .is_none()
     );
 
     // prepare_bbox_job: verify all 4 supported arms + post variants + unsupported fallback.
     let prep_f32 = gpu
-        .prepare_bbox_job(
-            coords,
-            &single_bands,
-            &GpuBboxOutput::F32 {
-                resample: ResampleMode::Nearest,
-            },
-        )
+        .prepare_bbox_job(coords, &single_bands, &f32_out(ResampleMode::Nearest))
         .expect("Single+F32 should prepare");
     assert!(matches!(prep_f32.post, PreparedGpuBboxPost::RawF32));
 
     let prep_multi = gpu
-        .prepare_bbox_job(
-            coords,
-            &multi_bands,
-            &GpuBboxOutput::F32 {
-                resample: ResampleMode::Nearest,
-            },
-        )
+        .prepare_bbox_job(coords, &multi_bands, &f32_out(ResampleMode::Nearest))
         .expect("MultiBand+F32 should prepare");
     assert!(matches!(prep_multi.post, PreparedGpuBboxPost::RawF32));
 
@@ -788,11 +682,7 @@ fn render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
         .prepare_bbox_job(
             coords,
             &single_bands,
-            &GpuBboxOutput::StyledLut {
-                style: &style_png,
-                rgb_lut: ColormapName::Accent.lut().rgb_table(),
-                return_mask: true,
-            },
+            &styled_lut(&style_png, ColormapName::Accent.lut().rgb_table()),
         )
         .expect("Single+StyledLut(Png,Accent) should prepare");
     assert!(matches!(
@@ -805,15 +695,7 @@ fn render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
     ));
 
     let prep_gray_png = gpu
-        .prepare_bbox_job(
-            coords,
-            &single_bands,
-            &GpuBboxOutput::StyledLut {
-                style: &style_png,
-                rgb_lut: &gray_lut,
-                return_mask: true,
-            },
-        )
+        .prepare_bbox_job(coords, &single_bands, &styled_lut(&style_png, &gray_lut))
         .expect("Single+StyledLut(Png,Gray) should prepare as Rgba");
     assert!(matches!(
         prep_gray_png.post,
@@ -878,7 +760,7 @@ fn render_bbox_single_band_f32_matches_cpu_with_nodata_and_mask() {
 
     // 32x32 linear plane v(x, y) = 10 + 2*x + 5*y, placed at block offset (tx0=1, ty0=2)
     // so base_col = 32, base_row = 64. Diagonal pixels (x == y) are nodata (NaN).
-    let band = make_f32_band(32, 32, |x, y| {
+    let band = grid_band(32, 32, |x, y| {
         if x == y {
             f32::NAN
         } else {
@@ -892,20 +774,11 @@ fn render_bbox_single_band_f32_matches_cpu_with_nodata_and_mask() {
     let dst_h = 16usize;
     let u: Vec<f32> = (0..dst_w).map(|i| 32.0 + i as f32).collect();
     let v: Vec<f32> = (0..dst_h).map(|i| 64.0 + i as f32).collect();
-    let bands = GpuBboxBands::Single {
-        cache_key: None,
-        src: &src,
-    };
+    let bands = single_band(None, &src);
 
     // 1. Nearest raw f32 via the unified bbox path.
     let raw = gpu
-        .render_bbox(
-            BboxCoordSource::Separable { u: &u, v: &v },
-            &bands,
-            &GpuBboxOutput::F32 {
-                resample: ResampleMode::Nearest,
-            },
-        )
+        .render_bbox(separable(&u, &v), &bands, &f32_out(ResampleMode::Nearest))
         .expect("GPU single-band f32 render should succeed");
     assert_eq!(raw.len(), dst_w * dst_h * 4);
 
@@ -946,9 +819,7 @@ fn render_bbox_single_band_f32_matches_cpu_with_nodata_and_mask() {
                 mask_bits: &mask_bits,
             },
             &bands,
-            &GpuBboxOutput::F32 {
-                resample: ResampleMode::Nearest,
-            },
+            &f32_out(ResampleMode::Nearest),
         )
         .expect("GPU masked single-band f32 render should succeed");
     assert_eq!(masked_raw.len(), dst_w * dst_h * 4);
@@ -981,7 +852,7 @@ fn render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
         return;
     };
 
-    let band = make_f32_band(16, 16, |x, y| {
+    let band = grid_band(16, 16, |x, y| {
         if x == 0 && y == 0 || x == 15 && y == 15 {
             f32::NAN
         } else {
@@ -992,25 +863,14 @@ fn render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
     let src = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &refs);
     let u: Vec<f32> = (0..16).map(|i| i as f32).collect();
     let v: Vec<f32> = (0..16).map(|i| i as f32).collect();
-    let coords = BboxCoordSource::Separable { u: &u, v: &v };
-    let bands = GpuBboxBands::Single {
-        cache_key: None,
-        src: &src,
-    };
+    let coords = separable(&u, &v);
+    let bands = single_band(None, &src);
 
     // 1. Styled RawRgba parity against CPU Viridis LUT + nodata alpha=0.
     let style = default_single_style(OutputFormat::RawRgba, ResampleMode::Nearest);
     let lut = ColormapName::Viridis.lut().rgb_table();
     let rgba = gpu
-        .render_bbox(
-            coords,
-            &bands,
-            &GpuBboxOutput::StyledLut {
-                style: &style,
-                rgb_lut: lut,
-                return_mask: true,
-            },
-        )
+        .render_bbox(coords, &bands, &styled_lut(&style, lut))
         .expect("GPU styled RawRgba render should succeed");
     assert_eq!(rgba.len(), 16 * 16 * 4);
 
@@ -1046,15 +906,7 @@ fn render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
     // 2. Styled PNG emits valid PNG signature via IndexedU8 path.
     let style_png = default_single_style(OutputFormat::Png, ResampleMode::Nearest);
     let png = gpu
-        .render_bbox(
-            coords,
-            &bands,
-            &GpuBboxOutput::StyledLut {
-                style: &style_png,
-                rgb_lut: lut,
-                return_mask: true,
-            },
-        )
+        .render_bbox(coords, &bands, &styled_lut(&style_png, lut))
         .expect("GPU styled PNG render should succeed");
     assert!(
         png.starts_with(b"\x89PNG\r\n\x1a\n"),
@@ -1077,7 +929,7 @@ fn render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
 
 #[test]
 fn large_slab_rebases_different_plan_origins_before_narrowing() {
-    let band = make_f32_band(255, 2, |x, _| x as f32);
+    let band = grid_band(255, 2, |x, _| x as f32);
     let blocks = [Some(&band)];
     let tx = 263_173;
     let base = tx * 255;
@@ -1103,7 +955,7 @@ fn large_slab_rebases_different_plan_origins_before_narrowing() {
         let u = [-1.0, 0.0, 1.0];
         let v = [-1.0, 0.0];
         let plan = to_owned_plan(
-            BboxCoordSource::Separable { u: &u, v: &v },
+            separable(&u, &v),
             local_base(col, origin.col),
             local_base(row, origin.row),
         );
@@ -1118,7 +970,7 @@ fn large_slab_rebases_different_plan_origins_before_narrowing() {
 
 #[test]
 fn unscale_cancellation_requires_gpu_fallback() {
-    let band = make_f32_band(2, 2, |x, y| if (x, y) == (1, 0) { 7. } else { 1. });
+    let band = grid_band(2, 2, |x, y| if (x, y) == (1, 0) { 7. } else { 1. });
     let blocks = [Some(&band)];
     let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks)
         .with_nodata_override(Some(7.))

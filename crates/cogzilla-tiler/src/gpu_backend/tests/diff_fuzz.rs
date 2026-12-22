@@ -8,10 +8,10 @@
 //! - `COGZILLA_GPU_FUZZ_SEED`  — u64 PRNG seed (default `0xC062_1741`)
 //! - `COGZILLA_GPU_FUZZ_CASES` — total randomized cases across the 6 pipelines (default `180`)
 
-use super::super::test_support::dem_bands;
+use super::super::test_support::*;
 use super::super::*;
 use crate::ExprProgram;
-use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
+use cogzilla_codec::{BandData, DecodedBand};
 use cogzilla_gpu::GpuPixelSelection;
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_kernel::{
@@ -76,91 +76,32 @@ fn fuzz_cases() -> usize {
         .max(6)
 }
 
-pub(super) fn make_f32_band(w: u32, h: u32, vals: &[f32]) -> DecodedBand {
-    let mut slab = AlignedF32Slab::new_uninit((w * h) as usize);
-    slab.as_mut_slice().copy_from_slice(vals);
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    let mut any_valid = false;
-    let mut all_valid = true;
-    for &v in vals {
-        if v.is_finite() {
-            any_valid = true;
-            min = min.min(v);
-            max = max.max(v);
-        } else {
-            all_valid = false;
-        }
-    }
-    DecodedBand {
-        width: w,
-        height: h,
-        data: BandData::F32(slab),
-        stats: BlockStats {
-            all_nodata: !any_valid,
-            no_nodata: all_valid,
-            min: if any_valid { min } else { 0.0 },
-            max: if any_valid { max } else { 0.0 },
-        },
-    }
-}
-
 fn make_u8_band(w: u32, h: u32, vals: Vec<u8>, nodata: Option<u8>) -> DecodedBand {
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    let mut any_valid = false;
-    let mut all_valid = true;
-    for &v in &vals {
-        if nodata == Some(v) {
-            all_valid = false;
-        } else {
-            any_valid = true;
-            min = min.min(f32::from(v));
-            max = max.max(f32::from(v));
-        }
-    }
     DecodedBand {
         width: w,
         height: h,
+        stats: valid_stats(
+            vals.iter()
+                .map(|&v| (nodata != Some(v)).then_some(v.into())),
+        ),
         data: BandData::U8 {
             data: vals.into_boxed_slice(),
             nodata,
-        },
-        stats: BlockStats {
-            all_nodata: !any_valid,
-            no_nodata: all_valid,
-            min: if any_valid { min } else { 0.0 },
-            max: if any_valid { max } else { 0.0 },
         },
     }
 }
 
 fn make_u16_band(w: u32, h: u32, vals: Vec<u16>, nodata: Option<u16>) -> DecodedBand {
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    let mut any_valid = false;
-    let mut all_valid = true;
-    for &v in &vals {
-        if nodata == Some(v) {
-            all_valid = false;
-        } else {
-            any_valid = true;
-            min = min.min(f32::from(v));
-            max = max.max(f32::from(v));
-        }
-    }
     DecodedBand {
         width: w,
         height: h,
+        stats: valid_stats(
+            vals.iter()
+                .map(|&v| (nodata != Some(v)).then_some(v.into())),
+        ),
         data: BandData::U16 {
             data: vals.into_boxed_slice(),
             nodata,
-        },
-        stats: BlockStats {
-            all_nodata: !any_valid,
-            no_nodata: all_valid,
-            min: if any_valid { min } else { 0.0 },
-            max: if any_valid { max } else { 0.0 },
         },
     }
 }
@@ -193,13 +134,6 @@ fn sep_coords(
         })
         .collect();
     (u, v)
-}
-
-pub(super) fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
 }
 
 fn assert_rgba_parity(gpu: &[u8], cpu: &[u8], w: usize, h: usize, max_rgb_tol: i32, ctx: &str) {
@@ -351,16 +285,9 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
         );
         let png_bytes = gpu
             .render_bbox(
-                BboxCoordSource::Separable { u: &u, v: &v },
-                &GpuBboxBands::Single {
-                    cache_key: None,
-                    src: &src,
-                },
-                &GpuBboxOutput::StyledLut {
-                    style: &style,
-                    rgb_lut: &lut,
-                    return_mask: true,
-                },
+                separable(&u, &v),
+                &single_band(None, &src),
+                &styled_lut(&style, &lut),
             )
             .expect("pin1: GPU must dispatch Accent IndexedU8 PNG");
         // Verify PNG color_type == 3 (indexed-color PLTE, proving IndexedU8 shader path ran!)
@@ -419,16 +346,9 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
         };
         let gpu_rgba = gpu
             .render_bbox(
-                BboxCoordSource::Separable { u: &u, v: &v },
-                &GpuBboxBands::Single {
-                    cache_key: None,
-                    src: &src,
-                },
-                &GpuBboxOutput::StyledLut {
-                    style: &style,
-                    rgb_lut: &lut,
-                    return_mask: true,
-                },
+                separable(&u, &v),
+                &single_band(None, &src),
+                &styled_lut(&style, &lut),
             )
             .expect("pin2: GPU must dispatch viridis + Gamma RGB 2.0");
         let viridis = *ColormapName::Viridis.lut().rgb_table();
@@ -546,16 +466,9 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
             let lut = *style.colormap.lut().rgb_table();
             let gpu_rgba = gpu
                 .render_bbox(
-                    BboxCoordSource::Separable { u: &u, v: &v },
-                    &GpuBboxBands::Single {
-                        cache_key: None,
-                        src: &src,
-                    },
-                    &GpuBboxOutput::StyledLut {
-                        style: &style,
-                        rgb_lut: &lut,
-                        return_mask: true,
-                    },
+                    separable(&u, &v),
+                    &single_band(None, &src),
+                    &styled_lut(&style, &lut),
                 )
                 .unwrap_or_else(|| panic!("pin4 ({label}): GPU must dispatch"));
             let mut cpu_rgba = vec![0u8; 256 * 4];
@@ -594,7 +507,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
         let v: Vec<f32> = (0..h).map(|i| i as f32).collect();
         let gpu_rgba = gpu
             .render_bbox(
-                BboxCoordSource::Separable { u: &u, v: &v },
+                separable(&u, &v),
                 &GpuBboxBands::Terrain {
                     cache_key: None,
                     src: &src,
@@ -653,7 +566,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
         let cf = "Saturation 2".parse::<ColorFormula>().unwrap();
         let gpu_rgba = gpu
             .render_bbox(
-                BboxCoordSource::Separable { u: &u, v: &v },
+                separable(&u, &v),
                 &GpuBboxBands::Rgb {
                     cache_key: None,
                     srcs: &srcs,
@@ -780,11 +693,8 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         );
         let gpu_rgba = gpu
             .render_bbox(
-                BboxCoordSource::Separable { u: &u, v: &v },
-                &GpuBboxBands::Single {
-                    cache_key: None,
-                    src: &src,
-                },
+                separable(&u, &v),
+                &single_band(None, &src),
                 &GpuBboxOutput::StyledLut {
                     style: &style,
                     rgb_lut: &lut,
@@ -898,7 +808,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         );
         let gpu_rgba = gpu
             .render_bbox(
-                BboxCoordSource::Separable { u: &u, v: &v },
+                separable(&u, &v),
                 &GpuBboxBands::Rgb {
                     cache_key: None,
                     srcs: &srcs,
@@ -998,13 +908,13 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         );
         let gpu_raw = gpu
             .render_bbox(
-                BboxCoordSource::Separable { u: &u, v: &v },
+                separable(&u, &v),
                 &GpuBboxBands::Expr {
                     cache_key: None,
                     srcs: &srcs,
                     prog: &prog,
                 },
-                &GpuBboxOutput::F32 { resample },
+                &f32_out(resample),
             )
             .unwrap_or_else(|| panic!("{ctx}: GPU failed to dispatch"));
         let gpu_vals = decode_f32_le(&gpu_raw);
@@ -1095,10 +1005,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         ) {
             let gpu_rgba = gpu
                 .render_bbox(
-                    BboxCoordSource::Separable {
-                        u: &u_vec,
-                        v: &v_vec,
-                    },
+                    separable(&u_vec, &v_vec),
                     &GpuBboxBands::Terrain {
                         cache_key: None,
                         src: &src,
@@ -1129,16 +1036,9 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             };
             let gpu_rgba = gpu
                 .render_bbox(
-                    BboxCoordSource::Separable {
-                        u: &u_vec,
-                        v: &v_vec,
-                    },
+                    separable(&u_vec, &v_vec),
                     &dem_bands(None, &src, dem_params),
-                    &GpuBboxOutput::StyledLut {
-                        style: &style,
-                        rgb_lut: style.colormap.lut().rgb_table(),
-                        return_mask: true,
-                    },
+                    &styled_lut(&style, style.colormap.lut().rgb_table()),
                 )
                 .unwrap_or_else(|| panic!("{ctx}: GPU failed to dispatch"));
             let cpu_rgba = render_dem_algorithm::<DEM_N>(&plan, &src, alg, 30.0, &style);
@@ -1153,14 +1053,9 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             };
             let gpu_raw = gpu
                 .render_bbox(
-                    BboxCoordSource::Separable {
-                        u: &u_vec,
-                        v: &v_vec,
-                    },
+                    separable(&u_vec, &v_vec),
                     &dem_bands(None, &src, dem_params),
-                    &GpuBboxOutput::F32 {
-                        resample: ResampleMode::Bilinear,
-                    },
+                    &f32_out(ResampleMode::Bilinear),
                 )
                 .unwrap_or_else(|| panic!("{ctx}: GPU failed to dispatch"));
             let cpu_raw = render_dem_algorithm::<DEM_N>(&plan, &src, alg, 30.0, &style);
@@ -1248,19 +1143,14 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         let ctx = format!("seed={seed} pipe=speckle case={case} alg={alg:?}");
         let gpu_raw = gpu
             .render_bbox(
-                BboxCoordSource::Separable {
-                    u: &u_vec,
-                    v: &v_vec,
-                },
+                separable(&u_vec, &v_vec),
                 &GpuBboxBands::Speckle {
                     cache_key: None,
                     srcs: &[src],
                     algorithm: alg,
                     post: None,
                 },
-                &GpuBboxOutput::F32 {
-                    resample: ResampleMode::Nearest,
-                },
+                &f32_out(ResampleMode::Nearest),
             )
             .unwrap_or_else(|| panic!("{ctx}: GPU failed to dispatch"));
         let src_cpu = BandSource::new(sw, sh, sw, sh, 0, 0, 1, 1, &grid);
