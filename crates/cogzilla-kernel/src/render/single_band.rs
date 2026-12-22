@@ -892,13 +892,8 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                     for px in 0..width {
                         let val = row_f32[px];
                         let off = px * 2;
-                        if val.is_nan() {
-                            row_ga[off] = 0;
-                            row_ga[off + 1] = 0;
-                        } else {
-                            row_ga[off] = ramp.apply_u8(val);
-                            row_ga[off + 1] = 255;
-                        }
+                        let ga = ramp.apply_finite_u8(val).map_or([0, 0], |grey| [grey, 255]);
+                        row_ga[off..off + 2].copy_from_slice(&ga);
                     }
                     filter_sub_ga_row(row_ga, &mut img_buf[py * ga_stride..(py + 1) * ga_stride]);
                 }
@@ -916,11 +911,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                     let row_idx = &mut row_buf[..width];
                     for px in 0..width {
                         let val = row_f32[px];
-                        row_idx[px] = if val.is_nan() {
-                            0
-                        } else {
-                            pal.index(ramp.apply_u8(val))
-                        };
+                        row_idx[px] = ramp.apply_finite_u8(val).map_or(0, |byte| pal.index(byte));
                     }
                     filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
                 }
@@ -949,11 +940,9 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                 let row_off = py * width * 4;
                 for px in 0..width {
                     let val = row_f32[px];
-                    let px_u32 = if val.is_nan() {
-                        0
-                    } else {
-                        lut.rgba_u32()[usize::from(ramp.apply_u8(val))]
-                    };
+                    let px_u32 = ramp
+                        .apply_finite_u8(val)
+                        .map_or(0, |byte| lut.rgba_u32()[usize::from(byte)]);
                     let off = row_off + px * 4;
                     buf[off..off + 4].copy_from_slice(&px_u32.to_le_bytes());
                 }
@@ -1088,14 +1077,17 @@ fn write_single_rows_into<const N: usize>(
 }
 
 #[inline(always)]
-fn finish_single_rows<const N: usize, const CLEAN: bool>(
+fn finish_single_rows<const N: usize>(
     sink: SingleBandSink<'_>,
+    opaque: bool,
     sample_row: impl FnMut(usize, &mut [f32; N]),
 ) -> Option<Bytes> {
     match sink {
-        SingleBandSink::Bytes(style) => {
-            Some(render_single_from_rows::<N, CLEAN>(style, sample_row))
-        }
+        SingleBandSink::Bytes(style) => Some(if opaque {
+            render_single_from_rows::<N, true>(style, sample_row)
+        } else {
+            render_single_from_rows::<N, false>(style, sample_row)
+        }),
         SingleBandSink::Slice(dst) => {
             write_single_rows_into::<N>(dst, sample_row);
             None
@@ -1123,6 +1115,9 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
     src: &BandSource<'_>,
     sink: SingleBandSink<'_>,
 ) -> Option<Bytes> {
+    // `CLEAN` picks the sampling arithmetic; an infinity leaves that alone but needs transparency.
+    let opaque = CLEAN && src.all_finite();
+
     // Ultra-hot Nearest path: Separable1D + Nearest + CleanFastPath + Single-Block (F32/U16/U8)!
     // Hoists `[usize; N]` X-indices once outside `for py in 0..N` for direct flat slice indexing.
     if !BILINEAR
@@ -1131,6 +1126,11 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
             (plan, SingleBlockRef::from_source(src))
     {
         let x_idx = blk.precompute_nearest_x(u);
+        if !opaque {
+            return finish_single_rows::<N>(sink, false, |py, row_f32| {
+                blk.sample_nearest_row_f32(&x_idx, v[py], row_f32);
+            });
+        }
         match sink {
             SingleBandSink::Slice(dst) => {
                 write_single_rows_into::<N>(dst, |py, row_f32| {
@@ -1220,7 +1220,7 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
         && let (CoordPlan::Separable1D { u, v, .. }, Some(blk)) =
             (plan, SingleBlockRef::from_source(src))
     {
-        return finish_single_rows::<N, true>(sink, |py, row_f32| {
+        return finish_single_rows::<N>(sink, opaque, |py, row_f32| {
             blk.sample_bilinear_row_f32(u, v[py], row_f32);
         });
     }
@@ -1230,18 +1230,18 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
     if let CoordPlan::Separable1D { u, v, .. } = plan {
         if !BILINEAR {
             let x_plan = SeparableNearestPlan::<N>::build::<CLEAN>(u, src);
-            return finish_single_rows::<N, CLEAN>(sink, |py, row_f32| {
+            return finish_single_rows::<N>(sink, opaque, |py, row_f32| {
                 x_plan.sample_row::<CLEAN>(src, v[py], row_f32);
             });
         } else {
             let x_plan = SeparableBilinearPlan::<N>::build(u, src);
-            return finish_single_rows::<N, CLEAN>(sink, |py, row_f32| {
+            return finish_single_rows::<N>(sink, opaque, |py, row_f32| {
                 x_plan.sample_row::<CLEAN>(src, u, v[py], row_f32);
             });
         }
     }
 
-    finish_single_rows::<N, CLEAN>(sink, |py, row_f32| {
+    finish_single_rows::<N>(sink, opaque, |py, row_f32| {
         for_each_pixel_in_row(plan, py, |px, u, v| {
             row_f32[px] = sample_val::<BILINEAR, CLEAN>(src, u, v);
         });
@@ -1343,7 +1343,7 @@ pub fn sample_single_band_into<const N: usize>(
             );
         }
         (ResampleMode::Cubic, _) => {
-            let _ = finish_single_rows::<N, false>(SingleBandSink::Slice(dst), |py, row_f32| {
+            let _ = finish_single_rows::<N>(SingleBandSink::Slice(dst), false, |py, row_f32| {
                 for_each_pixel_in_row(plan, py, |px, u, v| {
                     row_f32[px] = sample_cubic(src, u, v);
                 });
@@ -1351,7 +1351,7 @@ pub fn sample_single_band_into<const N: usize>(
         }
         (other, _) => {
             let (sx, sy) = coord_plan_scale(plan);
-            let _ = finish_single_rows::<N, false>(SingleBandSink::Slice(dst), |py, row_f32| {
+            let _ = finish_single_rows::<N>(SingleBandSink::Slice(dst), false, |py, row_f32| {
                 for_each_pixel_in_row(plan, py, |px, u, v| {
                     row_f32[px] = sample_general_unwidened(src, u, v, sx, sy, other);
                 });

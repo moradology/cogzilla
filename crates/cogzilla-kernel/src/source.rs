@@ -12,6 +12,14 @@ fn is_wide(data: &BandData) -> bool {
     )
 }
 
+/// Every sample is present and finite, going by the block's stats: `no_nodata` alone still allows
+/// infinities. Decoders clamp float64 extremes to `±f32::MAX`, so there that bound may stand for one.
+fn block_all_finite(b: &DecodedBand) -> bool {
+    let clamped = matches!(b.data, BandData::F64(_));
+    let finite = |v: f32| v.is_finite() && !(clamped && v.abs() == f32::MAX);
+    b.stats.no_nodata && finite(b.stats.min) && finite(b.stats.max)
+}
+
 // Test integer overrides before even converting to f64. Without scaling, cast
 // directly to the destination to avoid double rounding at f32 midpoints.
 // Outline on wasm32 to avoid duplicating the wide-dtype branches at every caller.
@@ -174,6 +182,8 @@ pub struct BandSource<'a> {
     all_nodata: bool,
     /// Every block is present and nodata-free, with no runtime nodata override.
     no_nodata: bool,
+    /// Every block is present and holds only finite samples.
+    all_finite: bool,
     /// Clean taps with enough f32 headroom to interpolate before applying the affine.
     clean_interpolation: bool,
     is_complex: bool,
@@ -242,6 +252,7 @@ impl<'a> BandSource<'a> {
         }
         let mut all_nodata = true;
         let mut no_nodata = true;
+        let mut all_finite = true;
         let mut is_complex = false;
         for (index, blk) in blocks.iter().enumerate() {
             match blk {
@@ -331,12 +342,16 @@ impl<'a> BandSource<'a> {
                     if !b.stats.no_nodata {
                         no_nodata = false;
                     }
+                    if !block_all_finite(b) {
+                        all_finite = false;
+                    }
                     if b.data.is_complex() {
                         is_complex = true;
                     }
                 }
                 None => {
                     no_nodata = false;
+                    all_finite = false;
                 }
             }
         }
@@ -359,6 +374,7 @@ impl<'a> BandSource<'a> {
             blocks,
             all_nodata,
             no_nodata,
+            all_finite,
             clean_interpolation: no_nodata,
             is_complex,
             nodata_override: None,
@@ -540,10 +556,17 @@ impl<'a> BandSource<'a> {
     }
 
     /// Every loaded block is present and reports no nodata, and there is no override.
-    /// Independent of scale and offset.
+    /// Independent of scale and offset. Infinities are allowed: this selects the sampling
+    /// arithmetic, and an opaque image needs [`Self::all_finite`] too.
     #[inline(always)]
     pub fn no_nodata(&self) -> bool {
         self.no_nodata
+    }
+
+    /// Every loaded block is present and holds only finite samples, before any nodata override.
+    #[inline(always)]
+    pub fn all_finite(&self) -> bool {
+        self.all_finite
     }
 
     #[inline(always)]

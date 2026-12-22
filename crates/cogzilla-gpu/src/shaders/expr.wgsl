@@ -160,7 +160,7 @@ fn expr_eval_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let val = eval_expr_vm(uv.x, uv.y);
-    if (is_nan_f32(val)) {
+    if (!is_finite_f32(val)) {
         dst_words[out_idx] = 0u;
     } else {
         let scaled = rescale_u8(val, params.rescale_min, params.rescale_max, params.inv_range_255);
@@ -202,7 +202,7 @@ fn expr_eval_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
             var idx: u32 = 0u;
             if (is_finite_f32(uv.x) && is_finite_f32(uv.y)) {
                 let val = eval_expr_vm(uv.x, uv.y);
-                if (!is_nan_f32(val)) {
+                if (is_finite_f32(val)) {
                     idx = quantize_nodata_indexed_u8(
                         val,
                         params.rescale_min,

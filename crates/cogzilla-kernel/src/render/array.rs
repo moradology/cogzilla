@@ -145,7 +145,7 @@ pub fn encode_f32_array(
 /// (`PNG`, `WebP`, `JPEG`, or `RawRgba`) without constructing a [`BandSource`] or
 /// [`cogzilla_proj::CoordPlan`].
 ///
-/// `NaN` values are treated as transparent nodata in PNG, WebP, and `RawRgba` outputs.
+/// Non-finite values (`NaN`, `±Inf`) are transparent nodata in PNG, WebP, and `RawRgba` outputs.
 /// For numeric array encodings (`RawF32`, `RawF64`, `NpyF32`, `NpyF64`), use [`encode_f32_array`].
 ///
 /// # Errors
@@ -171,14 +171,14 @@ pub fn render_f32_array(
 
     let w = width as usize;
     let h = height as usize;
-    let has_nan = data.iter().any(|v| v.is_nan());
+    let has_missing = data.iter().any(|v| !v.is_finite());
     let mut img_buf = Vec::new();
     let mut row_buf = Vec::new();
     let mut row_f32 = vec![0.0f32; w];
     let copy_row = |py: usize, dst: &mut [f32]| {
         dst.copy_from_slice(&data[py * w..(py + 1) * w]);
     };
-    let encoded = if has_nan {
+    let encoded = if has_missing {
         encode_single_band_f32_rows_wh::<false>(
             w,
             h,
