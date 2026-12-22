@@ -34,6 +34,31 @@ fn make_default_opts<'a>(expr_raw: &'a str) -> TemporalRasterOpts<'a> {
     }
 }
 
+/// Composite `windows` over a 4x4 WGS84 grid with nearest resampling.
+async fn composite_4x4(
+    ctx: &TilerContext<MemoryByteStore>,
+    opts: &TemporalRasterOpts<'_>,
+    windows: &[TemporalWindow],
+    window_urls: &[Vec<String>],
+    bbox: [f64; 4],
+) -> Result<TemporalComposite, TilerError> {
+    composite_temporal_windows_raster(
+        ctx,
+        opts,
+        windows,
+        window_urls,
+        bbox,
+        &CrsModel::WGS84,
+        4,
+        4,
+        None,
+        || TilerError::NotFound("empty".into()),
+        |_| ResampleMode::Nearest,
+        |_, _| {},
+    )
+    .await
+}
+
 fn square_mask(west: f64, south: f64, east: f64, north: f64) -> PolygonMask {
     let gj = json!({
         "type": "Polygon",
@@ -559,22 +584,9 @@ async fn composite_temporal_windows_raster_two_window_diff_and_multipart_expr() 
     let window_urls = vec![vec![u1.to_string()], vec![u2.to_string()]];
     let opts = make_default_opts("t2_b1 - t1_b1; t2_b1 + t1_b1");
 
-    let comp = composite_temporal_windows_raster(
-        &ctx,
-        &opts,
-        &windows,
-        &window_urls,
-        bbox,
-        &CrsModel::WGS84,
-        4,
-        4,
-        None,
-        || TilerError::NotFound("empty".into()),
-        |_| ResampleMode::Nearest,
-        |_, _| {},
-    )
-    .await
-    .expect("composite succeeds");
+    let comp = composite_4x4(&ctx, &opts, &windows, &window_urls, bbox)
+        .await
+        .expect("composite succeeds");
 
     assert_eq!(comp.selected.bands, 2);
     assert_eq!(comp.selected.values.len(), 2 * 16);
@@ -689,22 +701,9 @@ async fn composite_temporal_windows_raster_mean_and_quality_high_selection() {
     let mut opts = make_default_opts("t2_b1 - t1_b1");
     opts.quality_expr = Some("b2 - b1");
 
-    let comp = composite_temporal_windows_raster(
-        &ctx,
-        &opts,
-        &windows,
-        &window_urls,
-        bbox,
-        &CrsModel::WGS84,
-        4,
-        4,
-        None,
-        || TilerError::NotFound("empty".into()),
-        |_| ResampleMode::Nearest,
-        |_, _| {},
-    )
-    .await
-    .expect("mean + quality_high composite succeeds");
+    let comp = composite_4x4(&ctx, &opts, &windows, &window_urls, bbox)
+        .await
+        .expect("mean + quality_high composite succeeds");
 
     assert_eq!(comp.selected.bands, 1);
     for &v in &comp.selected.values {
@@ -728,22 +727,9 @@ async fn composite_temporal_windows_raster_union_mode_fills_empty_window_with_na
     let window_urls = vec![vec![u1.to_string()], vec![]];
     let opts = make_default_opts("where(isfinite(t2_b1), t2_b1, t1_b1)");
 
-    let comp = composite_temporal_windows_raster(
-        &ctx,
-        &opts,
-        &windows,
-        &window_urls,
-        bbox,
-        &CrsModel::WGS84,
-        4,
-        4,
-        None,
-        || TilerError::NotFound("empty".into()),
-        |_| ResampleMode::Nearest,
-        |_, _| {},
-    )
-    .await
-    .expect("union mode composite succeeds when one window is empty");
+    let comp = composite_4x4(&ctx, &opts, &windows, &window_urls, bbox)
+        .await
+        .expect("union mode composite succeeds when one window is empty");
 
     for &v in &comp.selected.values {
         assert!((v - 42.0).abs() < 1e-4, "expected fallback 42.0, got {v}");
@@ -769,43 +755,17 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
     // 1. quality_expr without QualityHigh/QualityLow -> BadRequest
     let mut opts_q = make_default_opts("t2_b1 - t1_b1");
     opts_q.quality_expr = Some("b1");
-    let err = composite_temporal_windows_raster(
-        &ctx,
-        &opts_q,
-        &windows_first,
-        &urls,
-        bbox,
-        &CrsModel::WGS84,
-        4,
-        4,
-        None,
-        || TilerError::NotFound("empty".into()),
-        |_| ResampleMode::Nearest,
-        |_, _| {},
-    )
-    .await
-    .unwrap_err();
+    let err = composite_4x4(&ctx, &opts_q, &windows_first, &urls, bbox)
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // 2. bidx out of range -> BadRequest
     let mut opts_bidx = make_default_opts("t2_b1 - t1_b1");
     opts_bidx.bidx = &[3];
-    let err = composite_temporal_windows_raster(
-        &ctx,
-        &opts_bidx,
-        &windows_first,
-        &urls,
-        bbox,
-        &CrsModel::WGS84,
-        4,
-        4,
-        None,
-        || TilerError::NotFound("empty".into()),
-        |_| ResampleMode::Nearest,
-        |_, _| {},
-    )
-    .await
-    .unwrap_err();
+    let err = composite_4x4(&ctx, &opts_bidx, &windows_first, &urls, bbox)
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // 3. LastBandHigh on 1-band dataset -> BadRequest
@@ -814,22 +774,9 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
         make_window("2024-07", Selection::First),
     ];
     let opts_plain = make_default_opts("t2_b1 - t1_b1");
-    let err = composite_temporal_windows_raster(
-        &ctx,
-        &opts_plain,
-        &windows_last,
-        &urls,
-        bbox,
-        &CrsModel::WGS84,
-        4,
-        4,
-        None,
-        || TilerError::NotFound("empty".into()),
-        |_| ResampleMode::Nearest,
-        |_, _| {},
-    )
-    .await
-    .unwrap_err();
+    let err = composite_4x4(&ctx, &opts_plain, &windows_last, &urls, bbox)
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // 4. Tiny median buffer budget -> BadRequest
@@ -839,22 +786,9 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
     ];
     let mut opts_tiny = make_default_opts("t2_b1 - t1_b1");
     opts_tiny.max_median_buffer_bytes = 8;
-    let err = composite_temporal_windows_raster(
-        &ctx,
-        &opts_tiny,
-        &windows_med,
-        &urls,
-        bbox,
-        &CrsModel::WGS84,
-        4,
-        4,
-        None,
-        || TilerError::NotFound("empty".into()),
-        |_| ResampleMode::Nearest,
-        |_, _| {},
-    )
-    .await
-    .unwrap_err();
+    let err = composite_4x4(&ctx, &opts_tiny, &windows_med, &urls, bbox)
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // 5. Missing scene skipped if another scene in the same window succeeds.
@@ -862,22 +796,9 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
         vec!["mem://bitemp/does_not_exist.tif".into(), u1.to_string()],
         vec![u2.to_string()],
     ];
-    let comp = composite_temporal_windows_raster(
-        &ctx,
-        &opts_plain,
-        &windows_first,
-        &urls_with_missing,
-        bbox,
-        &CrsModel::WGS84,
-        4,
-        4,
-        None,
-        || TilerError::NotFound("empty".into()),
-        |_| ResampleMode::Nearest,
-        |_, _| {},
-    )
-    .await
-    .expect("missing scene should be skipped when fallback succeeds");
+    let comp = composite_4x4(&ctx, &opts_plain, &windows_first, &urls_with_missing, bbox)
+        .await
+        .expect("missing scene should be skipped when fallback succeeds");
     assert!((comp.selected.values[0] - 10.0).abs() < 1e-4);
     assert_eq!(
         comp.failed_assets,
@@ -890,22 +811,9 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
         vec![u2.to_string()],
     ];
     assert!(
-        composite_temporal_windows_raster(
-            &ctx,
-            &opts_plain,
-            &windows_first,
-            &urls_all_missing,
-            bbox,
-            &CrsModel::WGS84,
-            4,
-            4,
-            None,
-            || TilerError::NotFound("empty".into()),
-            |_| ResampleMode::Nearest,
-            |_, _| {},
-        )
-        .await
-        .is_err()
+        composite_4x4(&ctx, &opts_plain, &windows_first, &urls_all_missing, bbox)
+            .await
+            .is_err()
     );
 }
 

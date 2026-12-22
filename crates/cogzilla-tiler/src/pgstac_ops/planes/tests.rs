@@ -1325,47 +1325,12 @@ async fn numeric_mosaic_keeps_a_wide_sample_after_scene_64() {
 
 #[tokio::test]
 async fn numeric_first_only_opens_scenes_needed_for_coverage() {
-    use crate::mosaic::loader::gated_store::{GateMode, GatedStore};
+    use crate::pgstac_ops::first_open::{FIRST_OPEN_CASES, first_open_store};
 
     let tile = TileCoord::new(4, 5, 6);
     let [west, south, east, north] = tile_bounds_3857(tile).to_array();
     let bbox = [west, south, east, north];
-    let mem = MemoryByteStore::new();
-    let full = "mem://first/full.tif";
-    let hole = "mem://first/hole.tif";
-    let wide = "mem://first/wide.tif";
-    let rear = "mem://first/rear.tif";
-    mem.insert(
-        full,
-        make_typed_cog(1, 4, 4, bbox, 3857, SampleType::Uint8, None, |_, _, _| 7.0),
-    );
-    mem.insert(
-        hole,
-        make_typed_cog(
-            1,
-            4,
-            4,
-            bbox,
-            3857,
-            SampleType::Uint8,
-            Some(0.0),
-            |_, x, _| {
-                if x < 2 { 7.0 } else { 0.0 }
-            },
-        ),
-    );
-    mem.insert(
-        wide,
-        make_typed_cog(1, 4, 4, bbox, 3857, SampleType::Int32, None, |_, _, _| {
-            16_777_217.0
-        }),
-    );
-    mem.insert(
-        rear,
-        make_typed_cog(1, 4, 4, bbox, 3857, SampleType::Float64, None, |_, _, _| {
-            1.25
-        }),
-    );
+    let mem = first_open_store(bbox, 3857, 4);
 
     let mut pt = make_planes_tile(
         vec![AssetSpec {
@@ -1380,39 +1345,12 @@ async fn numeric_first_only_opens_scenes_needed_for_coverage() {
     look.asked = Some((OutputFormat::Npy, "application/x-binary"));
     look.return_mask = false;
 
-    for (front, descr, filled_right, expected_opens) in [
-        (full, "|u1", 7, vec![full]),
-        (hole, "<i4", 16_777_217, vec![hole, wide]),
-    ] {
-        let scenes: Vec<_> = [front, wide, rear].map(|href| vec![href.to_owned()]).into();
-        let store = GatedStore::new(mem.clone(), GateMode::Exact(front.into()), None);
+    for case in &FIRST_OPEN_CASES {
+        let scenes = case.scenes();
+        let store = case.gated(&mem);
         let tiler = TilerContext::new(store.clone(), 0);
         let render = pt.picture(&tiler, &scenes, 4, 4, &look, |st, _| st);
-        tokio::pin!(render);
-        tokio::select! {
-            biased;
-            _ = &mut render => panic!("front scene must wait for release"),
-            _ = std::future::ready(()) => {}
-        }
-        assert_eq!(*store.opened.lock().unwrap(), [front]);
-        store.release();
-
-        let (npy, _) = render.await.unwrap();
-        let start = 10 + usize::from(u16::from_le_bytes(npy[8..10].try_into().unwrap()));
-        let header = std::str::from_utf8(&npy[10..start]).unwrap();
-        assert!(header.contains(descr), "{header}");
-        let sample = |i| {
-            if descr == "|u1" {
-                i32::from(npy[start + i])
-            } else {
-                let offset = start + i * 4;
-                i32::from_le_bytes(npy[offset..offset + 4].try_into().unwrap())
-            }
-        };
-        assert_eq!((sample(0), sample(2)), (7, filled_right));
-        let mut opened = store.opened.lock().unwrap().clone();
-        opened.dedup();
-        assert_eq!(opened, expected_opens);
+        case.check(render, &store, 2).await;
     }
 }
 

@@ -134,6 +134,14 @@ fn native_zarr_rectilinear_profile_caps_off_raster_steps() {
     );
 }
 
+fn profile_4x1(
+    lines: &[Vec<(f64, f64)>],
+    crs: &CrsModel,
+    p2c: &Affine2D,
+) -> Result<DiscretizedProfile, TilerError> {
+    discretize_native_profile(lines, false, crs, p2c, 4, 1, MAX_PROFILE_OUTPUT_SAMPLES)
+}
+
 fn four_by_one_grid() -> (CrsModel, Affine2D, [u8; 4]) {
     // 4 x 1 EPSG:4326 raster covering [0, 0, 4, 1] with cell values [10, 20, 30, 40].
     let p2c = Affine2D {
@@ -248,16 +256,7 @@ fn native_profile_merges_collinear_vertices_inside_cell_1242() {
     let (crs, mut p2c, raster) = four_by_one_grid();
     p2c.f = 0.5; // Collinear geodesic segments on the equator.
 
-    let base = discretize_native_profile(
-        &[vec![(0.2, 0.0), (2.8, 0.0)]],
-        false,
-        &crs,
-        &p2c,
-        4,
-        1,
-        MAX_PROFILE_OUTPUT_SAMPLES,
-    )
-    .unwrap();
+    let base = profile_4x1(&[vec![(0.2, 0.0), (2.8, 0.0)]], &crs, &p2c).unwrap();
     assert_eq!(
         sample_nearest_4x1(&p2c, &raster, &base.lonlat_pts),
         vec![10, 20, 30]
@@ -267,16 +266,7 @@ fn native_profile_merges_collinear_vertices_inside_cell_1242() {
     assert!((base.lonlat_pts[2].0 - 2.4).abs() < 1e-9);
 
     // Single intermediate collinear vertex inside cell 0.
-    let with_one = discretize_native_profile(
-        &[vec![(0.2, 0.0), (0.6, 0.0), (2.8, 0.0)]],
-        false,
-        &crs,
-        &p2c,
-        4,
-        1,
-        MAX_PROFILE_OUTPUT_SAMPLES,
-    )
-    .unwrap();
+    let with_one = profile_4x1(&[vec![(0.2, 0.0), (0.6, 0.0), (2.8, 0.0)]], &crs, &p2c).unwrap();
     assert_eq!(
         sample_nearest_4x1(&p2c, &raster, &with_one.lonlat_pts),
         vec![10, 20, 30]
@@ -334,16 +324,7 @@ fn native_profile_merges_collinear_vertices_inside_cell_1242() {
     }
 
     // Vertex landing exactly on the cell 0 / cell 1 boundary.
-    let on_boundary = discretize_native_profile(
-        &[vec![(0.2, 0.0), (1.0, 0.0), (2.8, 0.0)]],
-        false,
-        &crs,
-        &p2c,
-        4,
-        1,
-        MAX_PROFILE_OUTPUT_SAMPLES,
-    )
-    .unwrap();
+    let on_boundary = profile_4x1(&[vec![(0.2, 0.0), (1.0, 0.0), (2.8, 0.0)]], &crs, &p2c).unwrap();
     assert_eq!(
         sample_nearest_4x1(&p2c, &raster, &on_boundary.lonlat_pts),
         vec![10, 20, 30]
@@ -365,16 +346,7 @@ fn native_profile_preserves_cell_reentry_and_multilinestring_parts_1242() {
     let (crs, p2c, raster) = four_by_one_grid();
 
     // 1. Path leaves cell 0 -> enters cell 1 -> returns to cell 0: must emit [10, 20, 10].
-    let uturn = discretize_native_profile(
-        &[vec![(0.2, 0.5), (1.5, 0.5), (0.2, 0.5)]],
-        false,
-        &crs,
-        &p2c,
-        4,
-        1,
-        MAX_PROFILE_OUTPUT_SAMPLES,
-    )
-    .unwrap();
+    let uturn = profile_4x1(&[vec![(0.2, 0.5), (1.5, 0.5), (0.2, 0.5)]], &crs, &p2c).unwrap();
     assert_eq!(
         sample_nearest_4x1(&p2c, &raster, &uturn.lonlat_pts),
         vec![10, 20, 10]
@@ -383,16 +355,7 @@ fn native_profile_preserves_cell_reentry_and_multilinestring_parts_1242() {
     assert!(uturn.distances_m[1] < uturn.distances_m[2]);
     assert!(uturn.distances_m[2] < uturn.length_m);
 
-    let touch = discretize_native_profile(
-        &[vec![(0.2, 0.5), (1.0, 0.5), (0.2, 0.5)]],
-        false,
-        &crs,
-        &p2c,
-        4,
-        1,
-        MAX_PROFILE_OUTPUT_SAMPLES,
-    )
-    .unwrap();
+    let touch = profile_4x1(&[vec![(0.2, 0.5), (1.0, 0.5), (0.2, 0.5)]], &crs, &p2c).unwrap();
     assert_eq!(
         sample_nearest_4x1(&p2c, &raster, &touch.lonlat_pts),
         vec![10]
@@ -418,16 +381,8 @@ fn native_profile_preserves_cell_reentry_and_multilinestring_parts_1242() {
     assert!(multi.distances_m[1] < multi.distances_m[2]);
 
     // 3. Path leaves raster bounds from cell 0 and re-enters cell 0: must emit [10, 10].
-    let leave_and_reenter = discretize_native_profile(
-        &[vec![(0.2, 0.5), (-0.5, 0.5), (0.2, 0.5)]],
-        false,
-        &crs,
-        &p2c,
-        4,
-        1,
-        MAX_PROFILE_OUTPUT_SAMPLES,
-    )
-    .unwrap();
+    let leave_and_reenter =
+        profile_4x1(&[vec![(0.2, 0.5), (-0.5, 0.5), (0.2, 0.5)]], &crs, &p2c).unwrap();
     assert_eq!(
         sample_nearest_4x1(&p2c, &raster, &leave_and_reenter.lonlat_pts),
         vec![10, 10]

@@ -4,6 +4,9 @@
 
 #![cfg(feature = "native-io")]
 
+#[cfg(feature = "zarr")]
+mod common;
+
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +23,8 @@ use cogzilla_tiler::{
     ByteStoreBlockAdapter, CogReader, DatasetReader, PointOpts, ReadOpts, TilerContext,
 };
 use cogzilla_tms::GeoBox;
+#[cfg(feature = "zarr")]
+use common::zarr_v2::lat_lon_zarr_v2;
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -228,56 +233,10 @@ async fn zarr_reader_runs_over_composed_custom_bytestore() {
 
     let custom = CustomUserStore::new();
     let prefix = "custom://zarr-bucket/climate.zarr";
-    let arr = serde_json::json!({
-        "chunks": [4, 4],
-        "compressor": null,
-        "dtype": "<f4",
-        "fill_value": null,
-        "filters": null,
-        "order": "C",
-        "shape": [4, 4],
-        "zarr_format": 2
-    });
-    let coord = serde_json::json!({
-        "chunks": [4],
-        "compressor": null,
-        "dtype": "<f8",
-        "fill_value": null,
-        "filters": null,
-        "order": "C",
-        "shape": [4],
-        "zarr_format": 2
-    });
-    let zmetadata = serde_json::json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "var/.zarray": arr,
-            "var/.zattrs": { "_ARRAY_DIMENSIONS": ["lat", "lon"] },
-            "lat/.zarray": coord,
-            "lat/.zattrs": { "_ARRAY_DIMENSIONS": ["lat"] },
-            "lon/.zarray": coord,
-            "lon/.zattrs": { "_ARRAY_DIMENSIONS": ["lon"] }
-        }
-    });
-    custom.insert(
-        format!("{prefix}/.zmetadata"),
-        zmetadata.to_string().into_bytes(),
-    );
     let values: [f32; 16] = std::array::from_fn(|i| 10.0 + (i as f32) * 2.0);
-    let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    custom.insert(format!("{prefix}/var/0.0"), data);
-    let lats: Vec<u8> = [40.875f64, 40.625, 40.375, 40.125]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    custom.insert(format!("{prefix}/lat/0"), lats);
-    let lons: Vec<u8> = [-9.875f64, -9.625, -9.375, -9.125]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    custom.insert(format!("{prefix}/lon/0"), lons);
+    for (key, bytes) in lat_lon_zarr_v2(prefix, &values) {
+        custom.insert(key, bytes);
+    }
 
     let stacked = custom
         .clone()

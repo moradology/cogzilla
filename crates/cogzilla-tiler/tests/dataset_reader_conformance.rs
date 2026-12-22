@@ -33,6 +33,8 @@ use common::{band_style, scene_entry};
 
 #[cfg(feature = "zonal")]
 use common::stat_count_to_f64;
+#[cfg(feature = "zarr")]
+use common::zarr_v2::lat_lon_zarr_v2;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const BOUNDS: [f64; 4] = [-10.0, 40.0, -9.0, 41.0];
@@ -58,61 +60,6 @@ fn make_constant_wgs84_cog(w: u32, h: u32, bounds: [f64; 4], value: f32) -> Vec<
     cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
         .bounds(bounds)
         .build_f32_const(&[value])
-}
-
-/// Populate a tiny consolidated Zarr v2 Float32 grid in `MemoryByteStore`.
-#[cfg(feature = "zarr")]
-fn insert_zarr_v2_fixture(store: &MemoryByteStore, prefix: &str, values: &[f32; 16]) {
-    let arr = serde_json::json!({
-        "chunks": [4, 4],
-        "compressor": null,
-        "dtype": "<f4",
-        "fill_value": null,
-        "filters": null,
-        "order": "C",
-        "shape": [4, 4],
-        "zarr_format": 2
-    });
-    let coord = serde_json::json!({
-        "chunks": [4],
-        "compressor": null,
-        "dtype": "<f8",
-        "fill_value": null,
-        "filters": null,
-        "order": "C",
-        "shape": [4],
-        "zarr_format": 2
-    });
-    let zmetadata = serde_json::json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "var/.zarray": arr,
-            "var/.zattrs": { "_ARRAY_DIMENSIONS": ["lat", "lon"] },
-            "lat/.zarray": coord,
-            "lat/.zattrs": { "_ARRAY_DIMENSIONS": ["lat"] },
-            "lon/.zarray": coord,
-            "lon/.zattrs": { "_ARRAY_DIMENSIONS": ["lon"] }
-        }
-    });
-    store.insert(
-        format!("{prefix}/.zmetadata"),
-        zmetadata.to_string().into_bytes(),
-    );
-    let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    store.insert(format!("{prefix}/var/0.0"), data);
-    // Pixel centers spanning BOUNDS = [-10.0, 40.0, -9.0, 41.0]
-    let lats: Vec<u8> = [40.875f64, 40.625, 40.375, 40.125]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    store.insert(format!("{prefix}/lat/0"), lats);
-    let lons: Vec<u8> = [-9.875f64, -9.625, -9.375, -9.125]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    store.insert(format!("{prefix}/lon/0"), lons);
 }
 
 /// Shared [`DatasetReader`] conformance contract.
@@ -589,7 +536,9 @@ async fn dataset_reader_conformance_zarr_reader() {
 
     let store = MemoryByteStore::new();
     let vals: [f32; 16] = std::array::from_fn(|i| 20.0 + (i as f32) * 1.5);
-    insert_zarr_v2_fixture(&store, "mem://conformance/climate.zarr", &vals);
+    for (key, bytes) in lat_lon_zarr_v2("mem://conformance/climate.zarr", &vals) {
+        store.insert(key, bytes);
+    }
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let reader = ctx
         .open_zarr(
@@ -622,7 +571,9 @@ async fn dataset_reader_cross_backend_numerical_agreement() {
         "mem://conformance/const.tif",
         make_constant_wgs84_cog(16, 16, BOUNDS, EXPECTED_VAL),
     );
-    insert_zarr_v2_fixture(&store, "mem://conformance/const.zarr", &[EXPECTED_VAL; 16]);
+    for (key, bytes) in lat_lon_zarr_v2("mem://conformance/const.zarr", &[EXPECTED_VAL; 16]) {
+        store.insert(key, bytes);
+    }
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
 
     let cog = CogReader::open(Arc::clone(&ctx), "mem://conformance/const.tif")
@@ -708,7 +659,9 @@ async fn cog_zarr_wave2_reader_parity() {
             .bounds(BOUNDS)
             .build_f32_fn(1, |_, x, y| values[(4 * y + x) as usize]),
     );
-    insert_zarr_v2_fixture(&store, "mem://grid.zarr", &values);
+    for (key, bytes) in lat_lon_zarr_v2("mem://grid.zarr", &values) {
+        store.insert(key, bytes);
+    }
     let ctx = Arc::new(TilerContext::new(store, 4 << 20));
     let cog = CogReader::open(ctx.clone(), "mem://grid.tif")
         .await
