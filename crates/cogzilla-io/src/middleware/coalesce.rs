@@ -116,6 +116,8 @@ impl CoalesceConfig {
 ///   invariants (`total_size` known vs. unknown).
 /// - Active-flight attachment: late arrivals covered by an already-dispatched span attach without
 ///   issuing a duplicate inner request.
+/// - [`ByteStore::invalidate_source`] detaches the URI's pending batches and active spans: their
+///   callers still get an answer, but later reads never join them.
 /// - 100% cancel-safe: prunes cancelled callers before dispatch and aborts the in-flight inner
 ///   fetch if and only if every waiter on that span cancels.
 /// - Cooperates with `BatchingBudget` and charges coalesced receiver waits to
@@ -342,6 +344,18 @@ impl<S: ByteStore> ByteStore for CoalescedStore<S> {
         get_suffix, get_size, get_bytes_capped, list_prefix, head_validator, head_validator_probe,
         get_object_conditional, is_unchanged, properties,
     );
+
+    fn invalidate_source(&self, uri: &str) {
+        self.inner.invalidate_source(uri);
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        self.batcher.objects.remove(uri);
+    }
+
+    fn invalidate_all_sources(&self) {
+        self.inner.invalidate_all_sources();
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        self.batcher.objects.clear();
+    }
 
     fn store_id(&self) -> u64 {
         self.store_id

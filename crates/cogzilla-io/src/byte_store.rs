@@ -18,8 +18,9 @@ use crate::backend::{
 };
 
 /// Expands to the listed [`ByteStore`] methods, each forwarding to `self.$inner()`. `properties`
-/// covers the synchronous getters except `store_id`. `unpinned` instead routes the range methods
-/// that take no validator to this store's own validated ones.
+/// covers the synchronous getters except `store_id`, and `invalidation` both invalidation methods.
+/// `unpinned` instead routes the range methods that take no validator to this store's own
+/// validated ones.
 macro_rules! forward_byte_store {
     ($inner:ident; $($method:ident),+ $(,)?) => {
         $(forward_byte_store!(@ $method $inner);)+
@@ -121,6 +122,14 @@ macro_rules! forward_byte_store {
         ) -> impl std::future::Future<Output = Result<Vec<crate::Bytes>, crate::IoError>>
         + crate::MaybeSend {
             self.get_ranges_validated(uri, reqs, max_concurrency, None)
+        }
+    };
+    (@ invalidation $inner:ident) => {
+        fn invalidate_source(&self, uri: &str) {
+            self.$inner().invalidate_source(uri);
+        }
+        fn invalidate_all_sources(&self) {
+            self.$inner().invalidate_all_sources();
         }
     };
     (@ properties $inner:ident) => {
@@ -590,6 +599,17 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         false
     }
 
+    /// Forget what this store holds in memory for `uri`, after the object was replaced: a read that
+    /// starts once this returns must not join a fetch that started before it.
+    ///
+    /// Wrappers must forward this to the inner store *before* retiring their own state. In the other
+    /// order, a read could start in the wrapper's new generation and still join an old inner fetch.
+    /// The default does nothing, for stores that neither cache nor share fetches.
+    fn invalidate_source(&self, _uri: &str) {}
+
+    /// [`ByteStore::invalidate_source`] for every URI.
+    fn invalidate_all_sources(&self) {}
+
     /// Process-unique identifier for cache isolation (preserved across `Clone`).
     ///
     /// Downstream caches (such as PMTiles archive/tile caches) key entries by `store_id()` so
@@ -666,7 +686,7 @@ impl<T: ByteStore> ByteStore for Arc<T> {
         as_ref;
         get_range, get_byte_range, get_range_validated, get_byte_range_validated, get_suffix,
         get_size, get_ranges, get_ranges_validated, get_bytes_capped, list_prefix, head_validator,
-        head_validator_probe, get_object_conditional, is_unchanged, properties,
+        head_validator_probe, get_object_conditional, is_unchanged, properties, invalidation,
     );
 
     fn store_id(&self) -> u64 {
@@ -1879,6 +1899,16 @@ impl FetchByteStore {
 
 #[cfg(target_arch = "wasm32")]
 impl ByteStore for FetchByteStore {
+    fn invalidate_source(&self, uri: &str) {
+        self.invalidate_known_size(uri);
+    }
+
+    fn invalidate_all_sources(&self) {
+        let floor = self.next_size_epoch();
+        self.min_size_epoch.set(floor);
+        self.known_sizes.borrow_mut().clear();
+    }
+
     fn get_range(
         &self,
         uri: &str,

@@ -13,11 +13,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use cogzilla_io::test_store::{Gate, HookByteStore, Op, Peak};
 use cogzilla_io::{
-    BatchingBudget, ByteStore, ByteStoreExt, CoalesceConfig, ConditionalBytes, DiskBlockCache,
-    FreshnessPolicy, IoError, MaybeSend, MemoryByteStore, OriginLimiterPool, RangeResponse,
-    RemoteValidator, TileByteReq, UpstreamWaitTracker, UrlAllowlist, scope_upstream_wait,
-    with_batching_budget,
+    BatchingBudget, ByteStore, ByteStoreExt, CachedStore, CoalesceConfig, ConditionalBytes,
+    DiskBlockCache, DynByteStore, FreshnessPolicy, IoError, MaybeSend, MemoryByteStore,
+    OriginLimiterPool, RangeResponse, RemoteValidator, TileByteReq, UpstreamWaitTracker,
+    UrlAllowlist, scope_upstream_wait, with_batching_budget,
 };
+use futures_util::FutureExt;
 use tokio::sync::oneshot;
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -701,6 +702,8 @@ struct RevisionStore {
     reads: Arc<AtomicUsize>,
     probes: Arc<AtomicUsize>,
     anonymous: bool,
+    /// Reads of version `n` park on `holds[n]`, if present, after capturing that version's bytes.
+    holds: Vec<Arc<Gate>>,
 }
 
 impl RevisionStore {
@@ -714,17 +717,32 @@ impl RevisionStore {
     fn advance(&self) {
         self.version.fetch_add(1, Ordering::SeqCst);
     }
+
+    async fn wait_for_reads(&self, n: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.reads.load(Ordering::SeqCst) < n {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("origin never saw GET {n}"));
+    }
 }
 
 impl ByteStore for RevisionStore {
     async fn get_range(&self, _: &str, _: u64, len: u64) -> Result<RangeResponse, IoError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        Ok(RangeResponse {
-            bytes: vec![self.version.load(Ordering::SeqCst) as u8; len as usize].into(),
+        let version = self.version.load(Ordering::SeqCst);
+        let resp = RangeResponse {
+            bytes: vec![version as u8; len as usize].into(),
             etag: self.revision().etag,
             last_modified: None,
             total_size: Some(16),
-        })
+        };
+        if let Some(gate) = self.holds.get(version) {
+            gate.pass().await;
+        }
+        Ok(resp)
     }
 
     async fn is_unchanged(&self, _: &str, validator: &RemoteValidator) -> bool {
@@ -1209,4 +1227,124 @@ async fn coalesced_and_limited_stores_track_upstream_wait() {
         "CoalescedStore must charge upstream wait, recorded {:?}",
         tracker_coal.elapsed()
     );
+}
+
+// ============================================================================
+// 6. Invalidation reaches every layer below the one it is called on (#3483)
+// ============================================================================
+
+/// Replaces the object while a GET is in flight, retires it through the outer cache, then reads
+/// again before the old GET completes.
+async fn check_retired_get_is_not_joined<S: ByteStore>(
+    label: &str,
+    wrap: impl Fn(RevisionStore) -> CachedStore<S>,
+) {
+    const OTHER: &str = "mem://other";
+    for clear in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let origin = RevisionStore {
+            holds: vec![Arc::clone(&gate)],
+            ..Default::default()
+        };
+        let store = wrap(origin.clone());
+        let read = |uri: &'static str, len| {
+            let store = store.clone();
+            tokio::spawn(async move { store.get_range(uri, 0, len).await.unwrap().bytes })
+        };
+        let (old, other) = (read(OBJ, 4), read(OTHER, 4));
+        origin.wait_for_reads(2).await;
+
+        origin.advance();
+        if clear {
+            store.clear();
+        } else {
+            store.invalidate_uri(OBJ);
+        }
+        let ctx = format!("{label}, clear={clear}");
+        // The old GET stays parked, so only a read that did not join it can finish here.
+        let fresh = tokio::time::timeout(Duration::from_secs(5), read(OBJ, 4))
+            .await
+            .unwrap_or_else(|_| panic!("joined the old GET: {ctx}"));
+        assert_eq!(fresh.unwrap(), vec![1; 4], "{ctx}");
+        // The shorter range of `OTHER` misses the cache and can only share the active span. One
+        // poll is enough to attach it, so the release below cannot overtake it.
+        let mut other_late = std::pin::pin!(store.get_range(OTHER, 0, 2));
+        assert!(other_late.as_mut().now_or_never().is_none(), "{ctx}");
+        gate.release.notify_waiters();
+
+        assert_eq!(old.await.unwrap(), vec![0; 4], "{ctx}");
+        assert_eq!(other.await.unwrap(), vec![0; 4], "{ctx}");
+        assert_eq!(
+            other_late.await.unwrap().bytes,
+            vec![clear as u8; 2],
+            "{ctx}"
+        );
+        let reads = origin.reads.load(Ordering::SeqCst);
+        assert_eq!(reads, 3 + clear as usize, "unrelated URI: {ctx}");
+        let cached = store.get_range(OBJ, 0, 4).await.unwrap().bytes;
+        assert_eq!(cached, vec![1; 4], "old GET poisoned the cache: {ctx}");
+        assert_eq!(origin.reads.load(Ordering::SeqCst), reads, "{ctx}");
+    }
+}
+
+#[tokio::test]
+async fn invalidation_retires_coalesced_gets_through_the_middleware_stack() {
+    let config = CoalesceConfig::fixed(Duration::from_millis(1));
+    check_retired_get_is_not_joined("direct", |origin| {
+        origin.with_coalescing(config).with_cache(1 << 20)
+    })
+    .await;
+
+    let tmp = TempDir::new("invalidate");
+    let next = AtomicUsize::new(0);
+    check_retired_get_is_not_joined("layered", |origin| {
+        let dir = tmp
+            .path
+            .join(next.fetch_add(1, Ordering::Relaxed).to_string());
+        let layered = origin
+            .with_coalescing(config)
+            .with_limiter(OriginLimiterPool::new(4, 8))
+            .with_disk_cache(DiskBlockCache::open(dir, 1 << 20).unwrap())
+            .with_allowlist(UrlAllowlist::new(vec!["mem://".into()], false));
+        DynByteStore::new(Arc::new(layered)).with_cache(1 << 20)
+    })
+    .await;
+}
+
+/// A retired generation that finishes late must not unregister its successor.
+#[tokio::test]
+async fn retired_generation_drop_keeps_its_successor_joinable() {
+    let holds = vec![Arc::new(Gate::default()), Arc::new(Gate::default())];
+    let origin = RevisionStore {
+        holds: holds.clone(),
+        ..Default::default()
+    };
+    let store = origin
+        .clone()
+        .with_coalescing(CoalesceConfig::fixed(Duration::from_millis(1)));
+    let spawn_read = || {
+        let store = store.clone();
+        tokio::spawn(async move { store.get_range(OBJ, 0, 4).await.unwrap().bytes })
+    };
+
+    let a = spawn_read();
+    origin.wait_for_reads(1).await;
+    origin.advance();
+    store.invalidate_source(OBJ);
+    let b = spawn_read();
+    origin.wait_for_reads(2).await;
+
+    // On this single-threaded runtime, A's batch task drops its registry handle in the same poll
+    // that answers A.
+    holds[0].release.notify_waiters();
+    assert_eq!(a.await.unwrap(), vec![0; 4]);
+
+    // A read that missed B's span would now see version 2.
+    origin.advance();
+    let mut c = std::pin::pin!(store.get_range(OBJ, 0, 2));
+    assert!(c.as_mut().now_or_never().is_none());
+    holds[1].release.notify_waiters();
+    assert_eq!(c.await.unwrap().bytes, vec![1; 2], "C did not join B");
+    assert_eq!(b.await.unwrap(), vec![1; 4]);
+    assert_eq!(origin.reads.load(Ordering::SeqCst), 2);
 }

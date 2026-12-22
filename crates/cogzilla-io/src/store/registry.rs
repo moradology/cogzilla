@@ -751,15 +751,21 @@ impl CogStore {
     /// Existing in-flight waiters still wake when their flight completes, while post-clear
     /// callers immediately start fresh opens.
     pub fn clear_open_uris(&self) {
+        self.clear_open_uris_in_memory();
+        if let Some(ref dc) = self.disk_cache {
+            dc.clear();
+        }
+    }
+
+    /// [`Self::clear_open_uris`] without wiping the persistent disk cache, which other stores may
+    /// share.
+    pub(super) fn clear_open_uris_in_memory(&self) {
         self.inner.uri_flights.clear(false, || {
             self.inner.datasets_by_uri.clear();
             self.record_invalidation(None);
         });
         self.inner.nodata_views.clear();
         self.inner.rpc_views.clear();
-        if let Some(ref dc) = self.disk_cache {
-            dc.clear();
-        }
     }
 
     /// Validate a cached `OpenedCog` against its backing source.

@@ -171,6 +171,9 @@ fn decode_disk_range(raw: Bytes) -> Option<DecodedDiskRange> {
 ///   the missing ranges to the inner store.
 /// - Validator-aware: pinned [`RemoteValidator`] reads verify cached metadata and refresh stale
 ///   entries cleanly.
+/// - [`ByteStore::invalidate_source`] and [`ByteStore::invalidate_all_sources`] only reach the
+///   inner store. Entries on disk stay governed by the [`FreshnessPolicy`]; use
+///   [`DiskBlockCache::clear`] to drop them.
 #[derive(Debug, Clone)]
 pub struct DiskCachedStore<S> {
     inner: S,
@@ -286,7 +289,7 @@ impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
     forward_byte_store!(
         inner;
         unpinned, get_suffix, get_size, get_bytes_capped, list_prefix, head_validator,
-        head_validator_probe, get_object_conditional, is_unchanged, properties,
+        head_validator_probe, get_object_conditional, is_unchanged, properties, invalidation,
     );
 
     async fn get_range_validated(

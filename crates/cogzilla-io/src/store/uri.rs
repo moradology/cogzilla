@@ -213,6 +213,14 @@ impl ByteStore for CogStore {
         self.custom_scheme_store(uri).is_some()
     }
 
+    fn invalidate_source(&self, uri: &str) {
+        self.invalidate_uri(uri, None);
+    }
+
+    fn invalidate_all_sources(&self) {
+        self.clear_open_uris_in_memory();
+    }
+
     fn store_id(&self) -> u64 {
         self.inner.store_id
     }

@@ -213,6 +213,14 @@ impl ByteStore for PyByteStore {
         dispatch_store!(self, s => s.handles_custom_uri(uri))
     }
 
+    fn invalidate_source(&self, uri: &str) {
+        dispatch_store!(self, s => s.invalidate_source(uri))
+    }
+
+    fn invalidate_all_sources(&self) {
+        dispatch_store!(self, s => s.invalidate_all_sources())
+    }
+
     fn store_id(&self) -> u64 {
         dispatch_store!(self, s => s.store_id())
     }

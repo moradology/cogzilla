@@ -125,9 +125,15 @@ impl Backend {
     }
 
     pub(super) fn invalidate_uri(&self, uri: &str) {
-        self.coalescer.invalidate_uri(uri);
         self.inner.invalidate_known_size(uri);
+        self.coalescer.invalidate_uri(uri);
         self.in_flight.borrow_mut().detach_uri(uri);
+    }
+
+    pub(super) fn invalidate_all(&self) {
+        self.inner.invalidate_all_sources();
+        self.coalescer.clear();
+        *self.in_flight.borrow_mut() = InFlight::default();
     }
 
     pub(super) fn remove_local_blob(&self, uri: &str) {
@@ -461,6 +467,14 @@ impl WasmByteStore {
 }
 
 impl ByteStore for WasmByteStore {
+    fn invalidate_source(&self, uri: &str) {
+        self.invalidate_uri(uri);
+    }
+
+    fn invalidate_all_sources(&self) {
+        self.backend.invalidate_all();
+    }
+
     fn get_range(
         &self,
         uri: &str,
