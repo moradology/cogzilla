@@ -382,11 +382,8 @@ pub fn sample_channel_from_preloaded(
     preloaded: &[CoarseBlockSample],
     unscale: bool,
 ) -> Result<Vec<f64>, TilerError> {
-    if let AutoChannel::Band {
-        stack_band_1based, ..
-    } = ch
-    {
-        let (slot, actual_band) = resolve_stack_slot(*stack_band_1based, cogs, slot_bands)?;
+    let resolve = |stack_band: u16| -> Result<(usize, u16, &CoarseBlockSample), TilerError> {
+        let (slot, band) = resolve_stack_slot(stack_band, cogs, slot_bands)?;
         let Some(sample) = preloaded.get(slot) else {
             return Err(TilerError::BadRequest(format!(
                 "preloaded sample slot {slot} out of range (have {} preloaded samples)",
@@ -400,6 +397,13 @@ pub fn sample_channel_from_preloaded(
                 cogs[slot].index.ifds.len()
             )));
         }
+        Ok((slot, band, sample))
+    };
+    if let AutoChannel::Band {
+        stack_band_1based, ..
+    } = ch
+    {
+        let (slot, actual_band, sample) = resolve(*stack_band_1based)?;
         return Ok(sample_single_cog_band_values(
             &cogs[slot],
             sample,
@@ -415,20 +419,7 @@ pub fn sample_channel_from_preloaded(
     let needed = ch.needed_stack_bands();
     let mut band_map: Vec<(u16, usize, u16)> = Vec::with_capacity(needed.len());
     for b in needed {
-        let (slot, actual_b) = resolve_stack_slot(b, cogs, slot_bands)?;
-        let Some(sample) = preloaded.get(slot) else {
-            return Err(TilerError::BadRequest(format!(
-                "preloaded sample slot {slot} out of range (have {} preloaded samples)",
-                preloaded.len()
-            )));
-        };
-        if sample.ifd_idx >= cogs[slot].index.ifds.len() {
-            return Err(TilerError::BadRequest(format!(
-                "preloaded sample IFD index {} out of range (COG has {} IFDs)",
-                sample.ifd_idx,
-                cogs[slot].index.ifds.len()
-            )));
-        }
+        let (slot, actual_b, _) = resolve(b)?;
         band_map.push((b, slot, actual_b));
     }
 
