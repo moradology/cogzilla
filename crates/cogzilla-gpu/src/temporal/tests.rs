@@ -353,13 +353,7 @@ fn temporal_welford_wgsl_parses_with_three_compute_entry_points() {
 
 #[test]
 fn temporal_bind_group_layout_entries_match_wgsl_bindings() {
-    let entries = [
-        bgl_uniform(0),
-        bgl_storage_ro(1),
-        bgl_storage_ro(2),
-        bgl_storage_rw(3),
-        bgl_storage_rw(4),
-    ];
+    let entries = crate::wgpu_util::uniform_and_storage_entries(2, 2);
     for (idx, entry) in entries.iter().enumerate() {
         assert_eq!(entry.binding, idx as u32);
         assert_eq!(entry.visibility, wgpu::ShaderStages::COMPUTE);

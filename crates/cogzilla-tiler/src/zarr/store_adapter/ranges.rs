@@ -93,8 +93,7 @@ pub(super) async fn fetch_ranges_or_invalidate<S: ByteStore>(
         Ok(out) => Ok(out),
         Err(err @ ZarrError::SourceChanged { .. }) => {
             caches.shard_indexes.remove_uri(uri);
-            let full_scope = revision.map(ZarrSourceRevision::cache_scope_key);
-            let size_key = scoped_cache_key(uri, full_scope.as_deref());
+            let size_key = revision_cache_key(uri, revision);
             caches.remote_chunks.remove_size(&size_key);
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             {
@@ -346,8 +345,7 @@ pub(super) async fn store_get_object<S: ByteStore>(
     revision: Option<&ZarrSourceRevision>,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, ZarrError> {
-    let scope = revision.map(ZarrSourceRevision::cache_scope_key);
-    let cache_key = scoped_cache_key(uri, scope.as_deref());
+    let cache_key = revision_cache_key(uri, revision);
     caches
         .remote_chunks
         .get_or_fetch(&cache_key, || async {

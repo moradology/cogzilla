@@ -231,17 +231,6 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    #[allow(dead_code)]
-    pub(crate) fn try_render_bbox(
-        &self,
-        _coords: BboxCoordSource<'_>,
-        _bands: &GpuBboxBands<'_>,
-        _out: &GpuBboxOutput<'_>,
-    ) -> Option<GpuBboxResult> {
-        None
-    }
-
-    #[inline(always)]
     pub fn try_composite_mosaic(
         &self,
         _req: &MosaicCompositeRequest<'_>,
@@ -374,11 +363,6 @@ impl GpuBackend {
         _prog: &ExprProgram,
         _terrain: TerrainOutputParams,
     ) -> Option<Bytes> {
-        None
-    }
-
-    #[inline(always)]
-    pub fn try_eval_lupton_rgb_planes(&self, _req: &LuptonPlanesRequest<'_>) -> Option<Bytes> {
         None
     }
 

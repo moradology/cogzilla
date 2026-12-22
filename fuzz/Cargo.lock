@@ -461,7 +461,6 @@ dependencies = [
  "pnjet",
  "rastermath",
  "ravif",
- "serde_json",
  "thiserror",
 ]
 

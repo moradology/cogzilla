@@ -4,6 +4,30 @@ use crate::{ChunkKeyEncoding, Endianness, MemoryStore, ZarrVersion};
 use serde_json::json;
 use std::collections::HashMap;
 
+/// Decoded-chunk cache methods backed by the store's `decoded` map.
+macro_rules! decoded_map_cache {
+    () => {
+        fn has_decoded_chunk_cache(&self) -> bool {
+            true
+        }
+        fn get_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
+            self.decoded.lock().unwrap().get(key).cloned()
+        }
+        fn put_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+            entry: Arc<crate::ValidatedChunkEntry>,
+        ) {
+            self.decoded.lock().unwrap().insert(key.to_string(), entry);
+        }
+    };
+}
+
 fn make_2d_meta(
     h: u64,
     w: u64,
@@ -2130,26 +2154,7 @@ async fn decoded_chunk_cache_reuses_decoded_5d_chunk_across_distinct_slices() {
             self.inner.get_suffix_with_size(key, suffix_bytes)
         }
 
-        fn has_decoded_chunk_cache(&self) -> bool {
-            true
-        }
-
-        fn get_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-            self.decoded.lock().unwrap().get(key).cloned()
-        }
-
-        fn put_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-            entry: Arc<crate::ValidatedChunkEntry>,
-        ) {
-            self.decoded.lock().unwrap().insert(key.to_string(), entry);
-        }
+        decoded_map_cache!();
     }
 
     // 5D cube: (ensemble=2, time=3, level=2, y=4, x=4) in a single chunk [2, 3, 2, 4, 4]
@@ -2691,123 +2696,71 @@ async fn consolidated_only_v2_and_v3_exact_int64_storage_fill_1628() {
     );
 }
 
-#[tokio::test]
-async fn window_read_does_not_mix_warm_and_cold_siblings_across_shard_replacement_1703() {
-    use std::sync::Mutex;
+fn four_f32_le(v: f32) -> Vec<u8> {
+    [v; 4].iter().flat_map(|v| v.to_le_bytes()).collect()
+}
 
-    fn build_two_chunk_shard(c0: &[u8], c1: &[u8]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let off0 = 0u64;
-        let len0 = c0.len() as u64;
-        buf.extend_from_slice(c0);
-        let off1 = buf.len() as u64;
-        let len1 = c1.len() as u64;
-        buf.extend_from_slice(c1);
-        let mut idx = Vec::new();
-        for v in [off0, len0, off1, len1] {
-            idx.extend_from_slice(&v.to_le_bytes());
-        }
-        let crc = crc32c::crc32c(&idx);
-        buf.extend_from_slice(&idx);
-        buf.extend_from_slice(&crc.to_le_bytes());
-        buf
+/// Two inner chunks followed by a checksummed shard index.
+fn build_two_chunk_shard(c0: &[u8], c1: &[u8]) -> Vec<u8> {
+    let mut buf = crate::fixture::shard_bytes(&[Some(c0), Some(c1)]);
+    let crc = crc32c::crc32c(&buf[buf.len() - 32..]);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+struct DecodedCachingShardStore {
+    shard: std::sync::Mutex<(String, Vec<u8>)>,
+    decoded: std::sync::Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
+}
+
+impl ZarrStore for DecodedCachingShardStore {
+    decoded_map_cache!();
+
+    fn get<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async { Ok(None) })
     }
 
-    struct DecodedCachingShardStore {
-        shard: Mutex<(String, Vec<u8>)>,
-        decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
+    fn get_suffix_with_size_and_validator<'a>(
+        &'a self,
+        _key: &'a str,
+        suffix_bytes: u64,
+    ) -> crate::BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>>
+    {
+        Box::pin(async move {
+            let (rev, bytes) = self.shard.lock().unwrap().clone();
+            let total = bytes.len() as u64;
+            let start = total.saturating_sub(suffix_bytes) as usize;
+            Ok(Some((bytes[start..].to_vec(), total, Some(rev))))
+        })
     }
 
-    impl ZarrStore for DecodedCachingShardStore {
-        fn has_decoded_chunk_cache(&self) -> bool {
-            true
-        }
-
-        fn get_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-            self.decoded.lock().unwrap().get(key).cloned()
-        }
-
-        fn put_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-            entry: Arc<crate::ValidatedChunkEntry>,
-        ) {
-            self.decoded.lock().unwrap().insert(key.to_string(), entry);
-        }
-
-        fn get<'a>(
-            &'a self,
-            _key: &'a str,
-        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-            Box::pin(async { Ok(None) })
-        }
-
-        fn get_suffix_with_size_and_validator<'a>(
-            &'a self,
-            _key: &'a str,
-            suffix_bytes: u64,
-        ) -> crate::BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>>
-        {
-            Box::pin(async move {
-                let (rev, bytes) = self.shard.lock().unwrap().clone();
-                let total = bytes.len() as u64;
-                let start = total.saturating_sub(suffix_bytes) as usize;
-                Ok(Some((bytes[start..].to_vec(), total, Some(rev))))
-            })
-        }
-
-        fn get_shard_index_tail<'a>(
-            &'a self,
-            key: &'a str,
-            index_bytes: u64,
-            _demanded_chunks: usize,
-            _total_inner_chunks: usize,
-            _uncompressed_shard_bytes: u64,
-        ) -> crate::BoxFuture<'a, Result<Option<crate::ShardIndexTail>, ZarrError>> {
-            Box::pin(async move {
-                let Some((raw, total_size, validator)) = self
-                    .get_suffix_with_size_and_validator(key, index_bytes)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                let start = total_size.saturating_sub(raw.len() as u64);
-                Ok(Some(crate::ShardIndexTail {
-                    raw,
-                    start,
-                    total_size,
-                    validator,
-                }))
-            })
-        }
-
-        fn get_range_validated<'a>(
-            &'a self,
-            key: &'a str,
-            start: u64,
-            end: u64,
-            validator: Option<&'a str>,
-        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-            let key = key.to_string();
-            let expected = validator.map(str::to_string);
-            Box::pin(async move {
-                let (rev, bytes) = self.shard.lock().unwrap().clone();
-                if let Some(ref exp) = expected
-                    && *exp != rev
-                {
-                    return Err(ZarrError::SourceChanged { key });
-                }
-                Ok(Some(bytes[start as usize..end as usize].to_vec()))
-            })
-        }
+    fn get_range_validated<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+        validator: Option<&'a str>,
+    ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        let key = key.to_string();
+        let expected = validator.map(str::to_string);
+        Box::pin(async move {
+            let (rev, bytes) = self.shard.lock().unwrap().clone();
+            if let Some(ref exp) = expected
+                && *exp != rev
+            {
+                return Err(ZarrError::SourceChanged { key });
+            }
+            Ok(Some(bytes[start as usize..end as usize].to_vec()))
+        })
     }
+}
 
-    // 2x4 float32 array with 1 shard of shape [2, 4] and 2 inner chunks of shape [2, 2].
+/// 2x4 float32 array with 1 shard of shape [2, 4] and 2 inner chunks of shape [2, 2], stored at
+/// revision `rev-A` as all 1.0 and all 2.0.
+fn two_chunk_shard_fixture() -> (ArrayMeta, DecodedCachingShardStore) {
     let meta = ArrayMeta::from_v3(
         br#"{
                 "zarr_format": 3,
@@ -2834,16 +2787,18 @@ async fn window_read_does_not_mix_warm_and_cold_siblings_across_shard_replacemen
             }"#,
     )
     .unwrap();
-
-    let a0: Vec<u8> = [1.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let a1: Vec<u8> = [2.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let b0: Vec<u8> = [10.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let b1: Vec<u8> = [20.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-
+    let shard = build_two_chunk_shard(&four_f32_le(1.0), &four_f32_le(2.0));
     let store = DecodedCachingShardStore {
-        shard: Mutex::new(("rev-A".to_string(), build_two_chunk_shard(&a0, &a1))),
-        decoded: Mutex::new(HashMap::new()),
+        shard: std::sync::Mutex::new(("rev-A".to_string(), shard)),
+        decoded: std::sync::Mutex::new(HashMap::new()),
     };
+    (meta, store)
+}
+
+#[tokio::test]
+async fn window_read_does_not_mix_warm_and_cold_siblings_across_shard_replacement_1703() {
+    let (meta, store) = two_chunk_shard_fixture();
+    let [b0, b1] = [10.0f32, 20.0].map(four_f32_le);
 
     let dims = arrange_dims(&meta).unwrap();
     let grid = ChunkGridDims {
@@ -2915,156 +2870,8 @@ async fn window_read_does_not_mix_warm_and_cold_siblings_across_shard_replacemen
 
 #[tokio::test]
 async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisions() {
-    use std::sync::Mutex;
-
-    fn build_two_chunk_shard(c0: &[u8], c1: &[u8]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let off0 = 0u64;
-        let len0 = c0.len() as u64;
-        buf.extend_from_slice(c0);
-        let off1 = buf.len() as u64;
-        let len1 = c1.len() as u64;
-        buf.extend_from_slice(c1);
-        let mut idx = Vec::new();
-        for v in [off0, len0, off1, len1] {
-            idx.extend_from_slice(&v.to_le_bytes());
-        }
-        let crc = crc32c::crc32c(&idx);
-        buf.extend_from_slice(&idx);
-        buf.extend_from_slice(&crc.to_le_bytes());
-        buf
-    }
-
-    struct DecodedCachingShardStore {
-        shard: Mutex<(String, Vec<u8>)>,
-        decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
-    }
-
-    impl ZarrStore for DecodedCachingShardStore {
-        fn has_decoded_chunk_cache(&self) -> bool {
-            true
-        }
-
-        fn get_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-            self.decoded.lock().unwrap().get(key).cloned()
-        }
-
-        fn put_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-            entry: Arc<crate::ValidatedChunkEntry>,
-        ) {
-            self.decoded.lock().unwrap().insert(key.to_string(), entry);
-        }
-
-        fn get<'a>(
-            &'a self,
-            _key: &'a str,
-        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-            Box::pin(async { Ok(None) })
-        }
-
-        fn get_suffix_with_size_and_validator<'a>(
-            &'a self,
-            _key: &'a str,
-            suffix_bytes: u64,
-        ) -> crate::BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>>
-        {
-            Box::pin(async move {
-                let (rev, bytes) = self.shard.lock().unwrap().clone();
-                let total = bytes.len() as u64;
-                let start = total.saturating_sub(suffix_bytes) as usize;
-                Ok(Some((bytes[start..].to_vec(), total, Some(rev))))
-            })
-        }
-
-        fn get_shard_index_tail<'a>(
-            &'a self,
-            key: &'a str,
-            index_bytes: u64,
-            _demanded_chunks: usize,
-            _total_inner_chunks: usize,
-            _uncompressed_shard_bytes: u64,
-        ) -> crate::BoxFuture<'a, Result<Option<crate::ShardIndexTail>, ZarrError>> {
-            Box::pin(async move {
-                let Some((raw, total_size, validator)) = self
-                    .get_suffix_with_size_and_validator(key, index_bytes)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                let start = total_size.saturating_sub(raw.len() as u64);
-                Ok(Some(crate::ShardIndexTail {
-                    raw,
-                    start,
-                    total_size,
-                    validator,
-                }))
-            })
-        }
-
-        fn get_range_validated<'a>(
-            &'a self,
-            key: &'a str,
-            start: u64,
-            end: u64,
-            validator: Option<&'a str>,
-        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-            let key = key.to_string();
-            let expected = validator.map(str::to_string);
-            Box::pin(async move {
-                let (rev, bytes) = self.shard.lock().unwrap().clone();
-                if let Some(ref exp) = expected
-                    && *exp != rev
-                {
-                    return Err(ZarrError::SourceChanged { key });
-                }
-                Ok(Some(bytes[start as usize..end as usize].to_vec()))
-            })
-        }
-    }
-
-    let meta = ArrayMeta::from_v3(
-        br#"{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [2, 4],
-                "data_type": "float32",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4]}},
-                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                "fill_value": "NaN",
-                "codecs": [{
-                    "name": "sharding_indexed",
-                    "configuration": {
-                        "chunk_shape": [2, 2],
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "index_codecs": [
-                            {"name": "bytes", "configuration": {"endian": "little"}},
-                            {"name": "crc32c"}
-                        ],
-                        "index_location": "end"
-                    }
-                }],
-                "dimension_names": ["y", "x"],
-                "attributes": {}
-            }"#,
-    )
-    .unwrap();
-
-    let a0: Vec<u8> = [1.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let a1: Vec<u8> = [2.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let b0: Vec<u8> = [10.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let b1: Vec<u8> = [20.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-
-    let store = DecodedCachingShardStore {
-        shard: Mutex::new(("rev-A".to_string(), build_two_chunk_shard(&a0, &a1))),
-        decoded: Mutex::new(HashMap::new()),
-    };
+    let (meta, store) = two_chunk_shard_fixture();
+    let [b0, b1] = [10.0f32, 20.0].map(four_f32_le);
 
     let dims = arrange_dims(&meta).unwrap();
     let grid = ChunkGridDims {
@@ -3250,27 +3057,6 @@ async fn valid_range_handles_exact_int64_cf_unsigned_f32_endpoint_and_cap_1857()
 async fn zarr_v3_unwritten_chunk_materializes_valid_storage_fill_1878() {
     let u16_bytes =
         |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
-    let build_shard = |inner_chunks: &[Option<&[u8]>]| -> Vec<u8> {
-        let mut shard = Vec::new();
-        let mut index = Vec::new();
-        for chunk in inner_chunks {
-            match chunk {
-                Some(raw) => {
-                    let off = shard.len() as u64;
-                    let len = raw.len() as u64;
-                    index.extend_from_slice(&off.to_le_bytes());
-                    index.extend_from_slice(&len.to_le_bytes());
-                    shard.extend_from_slice(raw);
-                }
-                None => {
-                    index.extend_from_slice(&u64::MAX.to_le_bytes());
-                    index.extend_from_slice(&u64::MAX.to_le_bytes());
-                }
-            }
-        }
-        shard.extend_from_slice(&index);
-        shard
-    };
 
     let left = u16_bytes(&[1, 3, 2, 4]);
     let fill_chunk = u16_bytes(&[7, 7, 7, 7]);
@@ -3323,9 +3109,15 @@ async fn zarr_v3_unwritten_chunk_materializes_valid_storage_fill_1878() {
     explicit_unsharded.insert("elev/c/0/1", fill_chunk.clone());
 
     let mut sparse_sharded = MemoryStore::new();
-    sparse_sharded.insert("elev/c/0/0", build_shard(&[Some(&left), None]));
+    sparse_sharded.insert(
+        "elev/c/0/0",
+        crate::fixture::shard_bytes(&[Some(&left), None]),
+    );
     let mut explicit_sharded = MemoryStore::new();
-    explicit_sharded.insert("elev/c/0/0", build_shard(&[Some(&left), Some(&fill_chunk)]));
+    explicit_sharded.insert(
+        "elev/c/0/0",
+        crate::fixture::shard_bytes(&[Some(&left), Some(&fill_chunk)]),
+    );
 
     let expected_valid = [1.0, 3.0, 7.0, 7.0, 2.0, 4.0, 7.0, 7.0];
     for (meta_no_cf, meta_cf_fill, sparse, explicit, label) in [
@@ -3710,24 +3502,7 @@ impl ZarrStore for DecodedMapStore {
     fn get<'a>(&'a self, key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         self.inner.get(key)
     }
-    fn has_decoded_chunk_cache(&self) -> bool {
-        true
-    }
-    fn get_decoded_chunk_at(
-        &self,
-        key: &str,
-        _token: crate::DecodedChunkToken,
-    ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-        self.decoded.lock().unwrap().get(key).cloned()
-    }
-    fn put_decoded_chunk_at(
-        &self,
-        key: &str,
-        _token: crate::DecodedChunkToken,
-        entry: Arc<crate::ValidatedChunkEntry>,
-    ) {
-        self.decoded.lock().unwrap().insert(key.to_string(), entry);
-    }
+    decoded_map_cache!();
 }
 
 fn render_store() -> DecodedMapStore {
@@ -3863,24 +3638,7 @@ async fn large_nd_zstd_chunk_caches_plane_only_and_separates_slices() {
             self.gets.fetch_add(1, Ordering::Relaxed);
             self.inner.get(key)
         }
-        fn has_decoded_chunk_cache(&self) -> bool {
-            true
-        }
-        fn get_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-            self.decoded.lock().unwrap().get(key).cloned()
-        }
-        fn put_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-            entry: Arc<crate::ValidatedChunkEntry>,
-        ) {
-            self.decoded.lock().unwrap().insert(key.to_string(), entry);
-        }
+        decoded_map_cache!();
     }
 
     // 4-D chunk [1, 16, 256, 128] int8 = 512 KiB decoded; 2-D plane = 32 KiB (1/16th).
@@ -4050,24 +3808,7 @@ async fn sharded_zstd_prefix_populates_plane_cache_and_saves_range_bytes() {
             }
             Box::pin(async move { Ok(out) })
         }
-        fn has_decoded_chunk_cache(&self) -> bool {
-            true
-        }
-        fn get_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-            self.decoded.lock().unwrap().get(key).cloned()
-        }
-        fn put_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-            entry: Arc<crate::ValidatedChunkEntry>,
-        ) {
-            self.decoded.lock().unwrap().insert(key.to_string(), entry);
-        }
+        decoded_map_cache!();
     }
 
     let meta = ArrayMeta::from_v3_value(&serde_json::json!({

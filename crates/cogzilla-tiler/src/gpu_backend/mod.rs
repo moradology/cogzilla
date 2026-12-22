@@ -94,6 +94,17 @@ struct StyledOutput<'a> {
     return_mask: bool,
 }
 
+impl<'a> StyledOutput<'a> {
+    /// XYZ tile output: the style's own colormap plus an alpha mask.
+    fn for_tile(style: &'a SingleBandStyle) -> Self {
+        Self {
+            style,
+            rgb_lut: style.colormap.lut().rgb_table(),
+            return_mask: true,
+        }
+    }
+}
+
 /// Styled DEM output configuration adding an optional post-OKLab `ColorFormula`.
 #[derive(Debug, Clone, Copy)]
 struct StyledDemOutput<'a> {
@@ -118,15 +129,6 @@ struct ExprRgbBands<'a> {
     progs: &'a [ExprProgram; 3],
 }
 
-/// Resampling, histogram, and percentile parameters for fused GPU bbox statistics.
-#[derive(Debug, Clone, Copy)]
-struct BboxStatsSpec<'a> {
-    resample: ResampleMode,
-    num_bins: usize,
-    hist_range: Option<(f64, f64)>,
-    percentiles: &'a [f64],
-}
-
 /// Speckle filter algorithm and optional post-filter spectral expression.
 #[derive(Debug, Clone, Copy)]
 struct SpeckleFilterSpec {
@@ -142,14 +144,18 @@ struct RgbRenderOpts<'a> {
     color_formula: Option<&'a ColorFormula>,
 }
 
-/// Lupton `asinh` RGB bbox output parameters.
-#[derive(Debug, Clone, Copy)]
-struct LuptonRenderOpts<'a> {
-    params: &'a LuptonParams,
+/// Style carrier for a Lupton stretch: `minimum` is the black point and `rescale_max` is unused.
+fn lupton_rgb_style(
+    params: &LuptonParams,
     resample: ResampleMode,
     format: OutputFormat,
-    color_formula: Option<&'a ColorFormula>,
-    return_mask: bool,
+) -> RgbStyle {
+    RgbStyle {
+        rescale_min: params.minimum,
+        rescale_max: [0.0; 3],
+        resample,
+        format,
+    }
 }
 
 /// Reason [`DispatchPolicy::decide`] declined GPU offload in favor of CPU.
@@ -742,20 +748,10 @@ fn lut_supports_indexed_u8(rgb: &[[u8; 3]; 256]) -> bool {
     !rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2])
 }
 
-fn styled_pixel_output(
-    format: OutputFormat,
-    return_mask: bool,
-    force_rgba: bool,
-) -> Option<GpuPixelOutput> {
-    match format {
-        OutputFormat::Png if return_mask && !force_rgba => Some(GpuPixelOutput::IndexedU8),
-        OutputFormat::Png
-        | OutputFormat::Webp { .. }
-        | OutputFormat::Avif { .. }
-        | OutputFormat::Jxl { .. }
-        | OutputFormat::Jpeg { .. }
-        | OutputFormat::RawRgba => Some(GpuPixelOutput::Rgba8),
-        _ => None,
+const fn bytes_per_pixel(output: GpuPixelOutput) -> usize {
+    match output {
+        GpuPixelOutput::IndexedU8 => 1,
+        GpuPixelOutput::Rgba8 => 4,
     }
 }
 
@@ -765,11 +761,10 @@ fn styled_pixel_output_for_lut(
     force_rgba: bool,
     rgb: &[[u8; 3]; 256],
 ) -> Option<GpuPixelOutput> {
-    styled_pixel_output(
-        format,
-        return_mask,
-        force_rgba || !lut_supports_indexed_u8(rgb),
-    )
+    if format == OutputFormat::Png && return_mask && !force_rgba && lut_supports_indexed_u8(rgb) {
+        return Some(GpuPixelOutput::IndexedU8);
+    }
+    is_rgba_format(format).then_some(GpuPixelOutput::Rgba8)
 }
 
 /// GPU JPEG supports `1..=65535` pixels per side.
@@ -795,7 +790,7 @@ fn encode_indexed_u8_png(idx_bytes: &[u8], width: u32, height: u32, rgb: &[[u8; 
     let w = width as usize;
     let h = height as usize;
     let plte = build_plte_nodata(rgb);
-    if rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2]) {
+    if !lut_supports_indexed_u8(rgb) {
         // Grayscale LUT: emit PNG L (color_type=0) when opaque or LA (color_type=4) when any
         // nodata pixel is present, matching CPU/TiTiler's L/LA PNG mode instead of palette `P`.
         let all_opaque = !idx_bytes.contains(&0);
@@ -842,6 +837,21 @@ fn encode_indexed_u8_png(idx_bytes: &[u8], width: u32, height: u32, rgb: &[[u8; 
 
 fn local_base(base: u32, org: i32) -> f32 {
     (i64::from(base) - i64::from(org)) as f32
+}
+
+/// `coords` (relative to `src`'s plan origin) rebased onto a slab starting at `(base_col, base_row)`.
+fn slab_local_plan(
+    coords: BboxCoordSource<'_>,
+    base_col: u32,
+    base_row: u32,
+    src: &BandSource<'_>,
+) -> OwnedCoordPlan {
+    let origin = src.origin();
+    to_owned_plan(
+        coords,
+        local_base(base_col, origin.col),
+        local_base(base_row, origin.row),
+    )
 }
 
 fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPlan {
@@ -972,21 +982,30 @@ fn canonical_f64_bits(v: f64) -> u64 {
     }
 }
 
-fn hash_band_overrides(h: &mut impl std::hash::Hasher, src: &BandSource<'_>) {
-    if let Some(nd) = src.nodata_override_scalar() {
+/// Presence byte, then the payload `write` appends for `Some`.
+fn hash_opt<H: std::hash::Hasher, T>(h: &mut H, value: Option<T>, write: impl FnOnce(&mut H, T)) {
+    h.write_u8(u8::from(value.is_some()));
+    if let Some(value) = value {
+        write(h, value);
+    }
+}
+
+fn hash_nodata(h: &mut impl std::hash::Hasher, nodata: Option<cogzilla_raster::ScalarValue>) {
+    if let Some(nd) = nodata {
         let (tag, bits) = nd.cache_key_bits();
         h.write_u8(tag);
         h.write_u64(bits);
     } else {
         h.write_u8(0);
     }
-    if let Some((sc, off)) = src.scale_offset_f64() {
-        h.write_u8(1);
-        h.write_u64(canonical_f64_bits(sc));
-        h.write_u64(canonical_f64_bits(off));
-    } else {
-        h.write_u8(0);
-    }
+}
+
+fn hash_band_overrides(h: &mut impl std::hash::Hasher, src: &BandSource<'_>) {
+    hash_nodata(h, src.nodata_override_scalar());
+    hash_opt(h, src.scale_offset_f64(), |h, (scale, offset)| {
+        h.write_u64(canonical_f64_bits(scale));
+        h.write_u64(canonical_f64_bits(offset));
+    });
 }
 
 fn fold_cog_overrides(cog_id: u64, srcs: &[&BandSource<'_>]) -> u64 {
@@ -1017,48 +1036,25 @@ fn zarr_dataset_id(zarr: &ZarrGpuSourceKey<'_>, srcs: &[&BandSource<'_>]) -> u64
     h.write_usize(zarr.array_path.len());
     h.write(zarr.array_path.as_bytes());
     h.write_u32(zarr.lon_wrap_shift);
-    if let Some(nd) = zarr.nodata_override {
-        let (tag, bits) = nd.cache_key_bits();
-        h.write_u8(tag);
-        h.write_u64(bits);
-    } else {
-        h.write_u8(0);
-    }
+    hash_nodata(&mut h, zarr.nodata_override);
     h.write_usize(zarr.pinned_slices.len());
     for &(axis, idx) in zarr.pinned_slices {
         h.write_usize(axis);
         h.write_u64(idx);
     }
-    if let Some(axis) = zarr.temporal_axis {
-        h.write_u8(1);
-        h.write_usize(axis);
-    } else {
-        h.write_u8(0);
-    }
-    if let Some(op) = zarr.temporal_op {
-        h.write_u8(1);
+    hash_opt(&mut h, zarr.temporal_axis, |h, axis| h.write_usize(axis));
+    hash_opt(&mut h, zarr.temporal_op, |h, op| {
         h.write(op.as_str().as_bytes());
-    } else {
-        h.write_u8(0);
-    }
-    if let Some(params) = zarr.temporal_params {
-        h.write_u8(1);
-        if let Some(t) = params.threshold {
-            h.write_u8(1);
+    });
+    hash_opt(&mut h, zarr.temporal_params, |h, params| {
+        hash_opt(h, params.threshold, |h, t| {
             h.write_u64(canonical_f64_bits(t));
-        } else {
-            h.write_u8(0);
-        }
+        });
         h.write_usize(params.max_theil_sen_slices);
-        if let Some(omega) = params.harmonic_omega {
-            h.write_u8(1);
+        hash_opt(h, params.harmonic_omega, |h, omega| {
             h.write_u64(canonical_f64_bits(omega));
-        } else {
-            h.write_u8(0);
-        }
-    } else {
-        h.write_u8(0);
-    }
+        });
+    });
     h.write_u8(u8::from(zarr.unscale));
     h.write_usize(zarr.temporal_slices.len());
     for sl in zarr.temporal_slices {
@@ -1071,16 +1067,6 @@ fn zarr_dataset_id(zarr: &ZarrGpuSourceKey<'_>, srcs: &[&BandSource<'_>]) -> u64
         hash_band_overrides(&mut h, s);
     }
     h.finish()
-}
-
-fn source_slab_key(
-    cog_id: u64,
-    ifd_idx: usize,
-    decode_mask: DecodeMask,
-    band0: u16,
-    src: &BandSource<'_>,
-) -> Option<SlabCacheKey> {
-    GpuBackend::cog_slab_key(cog_id, ifd_idx, decode_mask, band0, src)
 }
 
 /// Longest a caller that needs a GPU answer now waits for initialization before using CPU.
@@ -1382,12 +1368,14 @@ impl GpuBackend {
         )
     }
 
+    /// Cost-gate one band, then resolve its slab and the slab-local owned plan for `coords`.
     fn gate_and_resolve_single_band(
         &self,
         cache_key: Option<SlabCacheKey>,
+        coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         gate: PolicyGate,
-    ) -> Option<(Arc<GpuSlab>, u32, u32)> {
+    ) -> Option<(Arc<GpuSlab>, OwnedCoordPlan)> {
         self.healthy()?;
         self.require(GpuEligibility::sources(std::slice::from_ref(src), gate.op))?;
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k.raw));
@@ -1395,15 +1383,17 @@ impl GpuBackend {
         if !self.decide_gate(gate, upload_bytes) {
             return None;
         }
-        self.resolve_source_slab(cache_key, warm_slab, src)
+        let (slab, base_col, base_row) = self.resolve_source_slab(cache_key, warm_slab, src)?;
+        Some((slab, slab_local_plan(coords, base_col, base_row, src)))
     }
 
     fn gate_and_resolve_multiband(
         &self,
         cache_key: Option<MultiBandCacheKey>,
+        coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         gate: PolicyGate,
-    ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
+    ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, OwnedCoordPlan)> {
         self.healthy()?;
         // Hard shader cap (`1..=8` bands) enforced BEFORE `decide_gpu` so even
         // `PolicyOverride::Always` cannot dispatch unsupported band counts.
@@ -1423,16 +1413,8 @@ impl GpuBackend {
         if !self.decide_gate(gate, band_upload_bytes) {
             return None;
         }
-        self.resolve_multiband_slab(cache_key, warm_slab, srcs)
-    }
-
-    fn submit_coalesced_sync(
-        &self,
-        job: impl Into<cogzilla_gpu::CoalescedSubmission>,
-        work_class: cogzilla_gpu::WorkClass,
-    ) -> Option<Vec<u8>> {
-        self.healthy()?;
-        self.map_gpu_result(self.coalescer.submit_with_class(job, work_class))
+        let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
+        Some((slab, slab_local_plan(coords, base_col, base_row, &srcs[0])))
     }
 
     pub(crate) async fn await_prepared_bbox_job(
@@ -1443,60 +1425,43 @@ impl GpuBackend {
         admission_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Option<CompletedGpuBboxJob> {
         let _ticket = self.admit()?;
-        let gpu_work_class = work_class.into_gpu();
-        match prepared.post {
+        let (job, post): (cogzilla_gpu::CoalescedSubmission, _) = match prepared.post {
             PreparedGpuBboxPost::Rgba {
                 dst_w,
                 dst_h,
                 format,
                 return_mask,
-            } => {
-                if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
-                    let coeffs = self
-                        .submit_coalesced_async_with_class(
-                            prepared.job.with_jpeg(quality),
-                            gpu_work_class,
-                        )
-                        .await?;
-                    return Some(CompletedGpuBboxJob {
-                        raw: coeffs,
-                        post: CompletedGpuBboxPost::JpegCoeffs {
-                            dst_w,
-                            dst_h,
-                            quality,
-                        },
-                    });
-                }
-                let raw = self
-                    .submit_coalesced_async_with_class(prepared.job, gpu_work_class)
-                    .await?;
-                Some(CompletedGpuBboxJob {
-                    raw,
-                    post: CompletedGpuBboxPost::Rgba {
+            } => match self.fused_jpeg_quality(dst_w, dst_h, format) {
+                Some(quality) => (
+                    prepared.job.with_jpeg(quality),
+                    CompletedGpuBboxPost::JpegCoeffs {
+                        dst_w,
+                        dst_h,
+                        quality,
+                    },
+                ),
+                None => (
+                    prepared.job.into(),
+                    CompletedGpuBboxPost::Rgba {
                         dst_w,
                         dst_h,
                         format,
                         return_mask,
                     },
-                })
-            }
+                ),
+            },
             PreparedGpuBboxPost::StyledIndexed {
                 dst_w,
                 dst_h,
                 rgb_lut,
-            } => {
-                let raw = self
-                    .submit_coalesced_async_with_class(prepared.job, gpu_work_class)
-                    .await?;
-                Some(CompletedGpuBboxJob {
-                    raw,
-                    post: CompletedGpuBboxPost::StyledIndexed {
-                        dst_w,
-                        dst_h,
-                        rgb_lut,
-                    },
-                })
-            }
+            } => (
+                prepared.job.into(),
+                CompletedGpuBboxPost::StyledIndexed {
+                    dst_w,
+                    dst_h,
+                    rgb_lut,
+                },
+            ),
             PreparedGpuBboxPost::RawF32 => match prepared.job {
                 CoalescedJob::MultiBandF32 { slab, plan, mode } => {
                     let (dst_w, dst_h) = plan.dst_dims();
@@ -1604,16 +1569,10 @@ impl GpuBackend {
                             },
                         });
                     }
-                    let raw = self
-                        .submit_coalesced_async_with_class(
-                            CoalescedJob::MultiBandF32 { slab, plan, mode },
-                            gpu_work_class,
-                        )
-                        .await?;
-                    Some(CompletedGpuBboxJob {
-                        raw,
-                        post: CompletedGpuBboxPost::RawF32,
-                    })
+                    (
+                        CoalescedJob::MultiBandF32 { slab, plan, mode }.into(),
+                        CompletedGpuBboxPost::RawF32,
+                    )
                 }
                 CoalescedJob::Colormap {
                     slab,
@@ -1655,25 +1614,15 @@ impl GpuBackend {
                             post: CompletedGpuBboxPost::RawF32,
                         });
                     }
-                    let raw = self
-                        .submit_coalesced_async_with_class(job(plan), gpu_work_class)
-                        .await?;
-                    Some(CompletedGpuBboxJob {
-                        raw,
-                        post: CompletedGpuBboxPost::RawF32,
-                    })
+                    (job(plan).into(), CompletedGpuBboxPost::RawF32)
                 }
-                other => {
-                    let raw = self
-                        .submit_coalesced_async_with_class(other, gpu_work_class)
-                        .await?;
-                    Some(CompletedGpuBboxJob {
-                        raw,
-                        post: CompletedGpuBboxPost::RawF32,
-                    })
-                }
+                other => (other.into(), CompletedGpuBboxPost::RawF32),
             },
-        }
+        };
+        let raw = self
+            .submit_coalesced_async_with_class(job, work_class.into_gpu())
+            .await?;
+        Some(CompletedGpuBboxJob { raw, post })
     }
 
     pub(crate) fn finish_prepared_bbox_job(
@@ -1863,39 +1812,6 @@ impl GpuBackend {
         }
     }
 
-    /// Raw RGBA bytes as-is for `RawRgba`, otherwise encoded to `format`.
-    fn finish_rgba(
-        &self,
-        raw: Vec<u8>,
-        dst_w: usize,
-        dst_h: usize,
-        format: OutputFormat,
-        return_mask: bool,
-    ) -> Bytes {
-        if format == OutputFormat::RawRgba {
-            Bytes::from(raw)
-        } else {
-            self.encode_rgba_output(dst_w, dst_h, &raw, format, return_mask)
-        }
-    }
-
-    fn submit_rgba(
-        &self,
-        job: CoalescedJob,
-        dst_w: usize,
-        dst_h: usize,
-        format: OutputFormat,
-        return_mask: bool,
-    ) -> Option<Bytes> {
-        if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
-            let coeffs =
-                self.submit_coalesced_sync(job.with_jpeg(quality), cogzilla_gpu::WorkClass::Auto)?;
-            return Some(jpeg_from_coeffs(&coeffs, dst_w, dst_h, quality));
-        }
-        let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
-        Some(self.finish_rgba(raw, dst_w, dst_h, format, return_mask))
-    }
-
     async fn submit_rgba_async(
         &self,
         job: CoalescedJob,
@@ -1909,27 +1825,11 @@ impl GpuBackend {
             return Some(jpeg_from_coeffs(&coeffs, dst_w, dst_h, quality));
         }
         let raw = self.submit_coalesced_async(job).await?;
-        Some(self.finish_rgba(raw, dst_w, dst_h, format, return_mask))
-    }
-
-    fn submit_styled(
-        &self,
-        job: CoalescedJob,
-        out_kind: GpuPixelOutput,
-        dst_dims: (usize, usize),
-        out: StyledOutput<'_>,
-    ) -> Option<Bytes> {
-        if out_kind == GpuPixelOutput::Rgba8 {
-            return self.submit_rgba(
-                job,
-                dst_dims.0,
-                dst_dims.1,
-                out.style.format,
-                out.return_mask,
-            );
-        }
-        let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
-        Some(self.finish_styled_output(raw, out_kind, dst_dims, out))
+        Some(if format == OutputFormat::RawRgba {
+            Bytes::from(raw)
+        } else {
+            self.encode_rgba_output(dst_w, dst_h, &raw, format, return_mask)
+        })
     }
 
     async fn submit_styled_async(
@@ -1951,24 +1851,12 @@ impl GpuBackend {
                 .await;
         }
         let raw = self.submit_coalesced_async(job).await?;
-        Some(self.finish_styled_output(raw, out_kind, dst_dims, out))
-    }
-
-    fn finish_styled_output(
-        &self,
-        raw: Vec<u8>,
-        out_kind: GpuPixelOutput,
-        (dst_w, dst_h): (usize, usize),
-        out: StyledOutput<'_>,
-    ) -> Bytes {
-        match out_kind {
-            GpuPixelOutput::IndexedU8 => {
-                encode_indexed_u8_png(&raw, dst_w as u32, dst_h as u32, out.rgb_lut)
-            }
-            GpuPixelOutput::Rgba8 => {
-                self.finish_rgba(raw, dst_w, dst_h, out.style.format, out.return_mask)
-            }
-        }
+        Some(encode_indexed_u8_png(
+            &raw,
+            dst_dims.0 as u32,
+            dst_dims.1 as u32,
+            out.rgb_lut,
+        ))
     }
 
     /// Build a cache key for a single-COG multi-band `GpuMultiBandSlab` when all band sources
@@ -2011,8 +1899,6 @@ impl GpuBackend {
         )
     }
 
-    /// Attempt GPU-accelerated built-in `SpectralExpr` tile rendering across all `CoordPlan`
-    /// variants (`Separable1D`, `Grid2D` 17×17 UTM/Albers/LCC, and `Exact2D`).
     /// Resolve `(Arc<GpuMultiBandSlab>, base_col, base_row)` from `multi_slab_cache` (lock-free on
     /// warm hit) or stitch + upload via `self.expr` on a cold miss.
     fn resolve_multiband_slab(

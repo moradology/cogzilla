@@ -225,39 +225,15 @@ impl crate::budget::EvictTarget for CogStore {
     }
 
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
-        let mut evicted_view: Option<Arc<OpenedCog>> = None;
-        self.inner.uri_flights.exclusive(|| {
-            if let Some((uri, evicted)) = self.inner.datasets_by_uri.remove_if(key, |_, e| {
+        self.evict_open_uri(|| {
+            self.inner.datasets_by_uri.remove_if(key, |_, e| {
                 e.stamp.load(Ordering::Relaxed) == expected_stamp
-            }) {
-                self.record_invalidation(Some(InvalidatedSource {
-                    uri,
-                    dataset_id: evicted.view.id,
-                    source_id: evicted.view.source_id,
-                }));
-                evicted_view = Some(evicted.view);
-            }
-        });
-        let view = evicted_view?;
-        self.evict_source_blocks(&view);
-        Some(1)
+            })
+        })
     }
 
     fn remove_now(&self, key: &Self::Key) -> Option<u64> {
-        let mut evicted_view: Option<Arc<OpenedCog>> = None;
-        self.inner.uri_flights.exclusive(|| {
-            if let Some((uri, evicted)) = self.inner.datasets_by_uri.remove(key) {
-                self.record_invalidation(Some(InvalidatedSource {
-                    uri,
-                    dataset_id: evicted.view.id,
-                    source_id: evicted.view.source_id,
-                }));
-                evicted_view = Some(evicted.view);
-            }
-        });
-        let view = evicted_view?;
-        self.evict_source_blocks(&view);
-        Some(1)
+        self.evict_open_uri(|| self.inner.datasets_by_uri.remove(key))
     }
 }
 
@@ -624,6 +600,27 @@ impl CogStore {
             self.record_invalidation(None);
         });
         self.evict_source_blocks(cog);
+    }
+
+    /// Drop the entry `remove` takes out of `datasets_by_uri`, with every block and view of it.
+    fn evict_open_uri(
+        &self,
+        remove: impl FnOnce() -> Option<(String, ViewCacheEntry)>,
+    ) -> Option<u64> {
+        let mut evicted_view: Option<Arc<OpenedCog>> = None;
+        self.inner.uri_flights.exclusive(|| {
+            if let Some((uri, evicted)) = remove() {
+                self.record_invalidation(Some(InvalidatedSource {
+                    uri,
+                    dataset_id: evicted.view.id,
+                    source_id: evicted.view.source_id,
+                }));
+                evicted_view = Some(evicted.view);
+            }
+        });
+        let view = evicted_view?;
+        self.evict_source_blocks(&view);
+        Some(1)
     }
 
     fn evict_source_blocks(&self, cog: &OpenedCog) {

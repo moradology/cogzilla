@@ -555,6 +555,48 @@ pub async fn open_store_and_hierarchy_url<S: ByteStore>(
     open_store_and_hierarchy_with_ref(store, caches, url, &IcechunkRef::Default).await
 }
 
+/// Renew the cached entry for `url` when it was opened from the same mount and `root` revision.
+async fn renew_cached_entry<S: ByteStore>(
+    caches: &ZarrCaches,
+    url: &str,
+    mount_id: Option<u64>,
+    root: &ZarrRootRevision,
+    adapter: &ByteStoreZarrAdapter<S>,
+) -> Option<(
+    ByteStoreZarrAdapter<S>,
+    Arc<ZarrHierarchy>,
+    ZarrSourceRevision,
+)> {
+    let parq_reval = caches.hierarchies.get_if(url, |entry| {
+        if entry.mount_id != mount_id || entry.root() != Some(root) {
+            return None;
+        }
+        entry.parquet_revalidator().cloned()
+    });
+    if let Some(reval) = parq_reval {
+        reval.revalidate_refs().await;
+        return caches
+            .hierarchies
+            .commit_revalidated_refs(url, root, &reval, |entry| {
+                entry.fetched_at = Timestamp::now();
+                entry.hit(adapter)
+            });
+    }
+    caches.hierarchies.get_mut_if(url, |entry| {
+        if entry.mount_id != mount_id || entry.root() != Some(root) {
+            return None;
+        }
+        caches.hierarchies.touch(entry);
+        // On ordinary mutable Zarr stores, root metadata ETag validates the
+        // hierarchy but does NOT freeze individual chunks, shards, or coordinate
+        // arrays (#1703): advance the data generation and rotate the coordinate
+        // cache while still reusing the parsed hierarchy. The adapter keeps an
+        // object's cached bytes once the origin confirms its `ETag`.
+        entry.on_ttl_expiry();
+        Some(entry.hit(adapter))
+    })
+}
+
 /// Open a Zarr store with an optional [`IcechunkRef`], caching hierarchies & virtual manifests.
 pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
     store: &S,
@@ -834,36 +876,12 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                     // If the warm HEAD matched the cached entry, renew it immediately; otherwise
                     // clear the uncoupled HEAD validator and fall through to the response-bound
                     // cold GET path so `bytes` and `validator` always come from one response (#3400).
-                    if !warm_probe_ambiguous && let Some(ref rr) = remote_root {
-                        let parq_reval = caches.hierarchies.get_if(url, |entry| {
-                            if entry.mount_id != mount_id || entry.root() != Some(rr) {
-                                return None;
-                            }
-                            entry.parquet_revalidator().cloned()
-                        });
-                        if let Some(reval) = parq_reval {
-                            reval.revalidate_refs().await;
-                            if let Some(hit) = caches.hierarchies.commit_revalidated_refs(
-                                url,
-                                rr,
-                                &reval,
-                                |entry| {
-                                    entry.fetched_at = Timestamp::now();
-                                    entry.hit(&adapter)
-                                },
-                            ) {
-                                return Ok(hit);
-                            }
-                        } else if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
-                            if entry.mount_id != mount_id || entry.root() != Some(rr) {
-                                return None;
-                            }
-                            caches.hierarchies.touch(entry);
-                            entry.on_ttl_expiry();
-                            Some(entry.hit(&adapter))
-                        }) {
-                            return Ok(hit);
-                        }
+                    if !warm_probe_ambiguous
+                        && let Some(ref root) = remote_root
+                        && let Some(hit) =
+                            renew_cached_entry(caches, url, mount_id, root, &adapter).await
+                    {
+                        return Ok(hit);
                     }
                     remote_root = None;
                 }
@@ -916,41 +934,10 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                 }
             }
 
-            if let Some(ref remote_root) = remote_root {
-                let parq_reval = caches.hierarchies.get_if(url, |entry| {
-                    if entry.mount_id != mount_id || entry.root() != Some(remote_root) {
-                        return None;
-                    }
-                    entry.parquet_revalidator().cloned()
-                });
-                if let Some(reval) = parq_reval {
-                    reval.revalidate_refs().await;
-                    if let Some(hit) = caches.hierarchies.commit_revalidated_refs(
-                        url,
-                        remote_root,
-                        &reval,
-                        |entry| {
-                            entry.fetched_at = Timestamp::now();
-                            entry.hit(&adapter)
-                        },
-                    ) {
-                        return Ok(hit);
-                    }
-                } else if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
-                    if entry.mount_id != mount_id || entry.root() != Some(remote_root) {
-                        return None;
-                    }
-                    caches.hierarchies.touch(entry);
-                    // On ordinary mutable Zarr stores, root metadata ETag validates the
-                    // hierarchy but does NOT freeze individual chunks, shards, or coordinate
-                    // arrays (#1703): advance the data generation and rotate the coordinate
-                    // cache while still reusing the parsed hierarchy. The adapter keeps an
-                    // object's cached bytes once the origin confirms its `ETag`.
-                    entry.on_ttl_expiry();
-                    Some(entry.hit(&adapter))
-                }) {
-                    return Ok(hit);
-                }
+            if let Some(ref root) = remote_root
+                && let Some(hit) = renew_cached_entry(caches, url, mount_id, root, &adapter).await
+            {
+                return Ok(hit);
             }
 
             let base_root = if let Some(rr) = remote_root {

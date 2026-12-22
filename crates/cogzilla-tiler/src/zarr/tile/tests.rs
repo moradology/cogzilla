@@ -118,28 +118,11 @@ fn compute_contour_grid_dims_validates_and_scales_properly() {
 mod async_tests {
     use super::*;
     use crate::zarr::cache::ZarrCaches;
+    use crate::zarr::tests::{f32_le_bytes, f64_le_bytes, insert_fixture};
     use crate::zarr::{OpenedZarrAsset, ZarrAssetOpenOpts, open_zarr_asset};
     use cogzilla_io::MemoryByteStore;
     use serde_json::json;
     use std::sync::Arc;
-
-    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
-    fn f64_bytes(vals: &[f64]) -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
-    fn insert_fixture(
-        mem: &MemoryByteStore,
-        base: &str,
-        builder: cogzilla_zarr::fixture::ZarrFixtureBuilder,
-    ) {
-        for (k, v) in builder.build_files() {
-            mem.insert(format!("{base}/{k}"), v);
-        }
-    }
 
     fn insert_v2_2d_f32_store(mem: &MemoryByteStore, base: &str, scaled: bool) {
         let temp_attrs = if scaled {
@@ -160,7 +143,7 @@ mod async_tests {
                 json!("NaN"),
                 temp_attrs,
             )
-            .chunk("temp", &[0, 0], f32_bytes(&grid));
+            .chunk("temp", &[0, 0], f32_le_bytes(&grid));
         insert_fixture(mem, base, b);
     }
 
@@ -178,7 +161,7 @@ mod async_tests {
                 json!("NaN"),
                 json!({}),
             )
-            .chunk("elev", &[0, 0], f64_bytes(&grid));
+            .chunk("elev", &[0, 0], f64_le_bytes(&grid));
         insert_fixture(mem, base, b);
     }
 
@@ -223,7 +206,7 @@ mod async_tests {
                 json!("NaN"),
                 json!({}),
             )
-            .chunk("temp", &[0, 0, 0], f32_bytes(&data));
+            .chunk("temp", &[0, 0, 0], f32_le_bytes(&data));
         insert_fixture(mem, base, b);
     }
 
@@ -928,8 +911,8 @@ mod async_tests {
                 json!("NaN"),
                 json!({}),
             )
-            .chunk("elev", &[0, 0, 0], f64_bytes(&[slice0_val; 8]))
-            .chunk("elev", &[1, 0, 0], f64_bytes(&[slice1_val; 8]));
+            .chunk("elev", &[0, 0, 0], f64_le_bytes(&[slice0_val; 8]))
+            .chunk("elev", &[1, 0, 0], f64_le_bytes(&[slice1_val; 8]));
         insert_fixture(mem, base, b);
     }
 

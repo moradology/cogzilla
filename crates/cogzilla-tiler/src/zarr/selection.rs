@@ -346,6 +346,10 @@ impl ZarrBandSelection {
     }
 }
 
+fn min_max(vals: impl Iterator<Item = i128> + Clone) -> Option<(i128, i128)> {
+    Some((vals.clone().min()?, vals.max()?))
+}
+
 pub async fn coord_range_hint<Z: ZarrStore>(
     store: &Z,
     group: &GroupView<'_>,
@@ -364,11 +368,12 @@ pub async fn coord_range_hint<Z: ZarrStore>(
         } else {
             None
         };
-        match &vals {
+        let int_range = match &vals {
             CoordValues::String(strs) => {
                 if let (Some(first), Some(last)) = (strs.first(), strs.last()) {
                     return format!("[{first:?}..{last:?}] (len={len})");
                 }
+                None
             }
             CoordValues::Numeric(nums) if !nums.is_empty() => {
                 let min = nums.iter().copied().fold(f64::INFINITY, f64::min);
@@ -380,47 +385,19 @@ pub async fn coord_range_hint<Z: ZarrStore>(
                 }
                 return format!("[{min}..{max}] (len={len})");
             }
-            CoordValues::Int64(nums) if !nums.is_empty() => {
-                let min = nums.iter().copied().min().unwrap_or(0);
-                let max = nums.iter().copied().max().unwrap_or(0);
-                if let Some(ref cf) = cf
-                    && let (Some(lo), Some(hi)) = (
-                        cf.decode_i128_to_iso(i128::from(min)),
-                        cf.decode_i128_to_iso(i128::from(max)),
-                    )
-                {
-                    return format!("[{lo}..{hi}] (len={len})");
-                }
-                return format!("[{min}..{max}] (len={len})");
+            CoordValues::Numeric(_) => None,
+            CoordValues::Int64(nums) => min_max(nums.iter().map(|&v| i128::from(v))),
+            CoordValues::Uint64(nums) => min_max(nums.iter().map(|&v| i128::from(v))),
+            CoordValues::MaskedInteger(nums) => min_max(nums.iter().copied().flatten()),
+        };
+        if let Some((min, max)) = int_range {
+            if let Some(ref cf) = cf
+                && let (Some(lo), Some(hi)) =
+                    (cf.decode_i128_to_iso(min), cf.decode_i128_to_iso(max))
+            {
+                return format!("[{lo}..{hi}] (len={len})");
             }
-            CoordValues::Uint64(nums) if !nums.is_empty() => {
-                let min = nums.iter().copied().min().unwrap_or(0);
-                let max = nums.iter().copied().max().unwrap_or(0);
-                if let Some(ref cf) = cf
-                    && let (Some(lo), Some(hi)) = (
-                        cf.decode_i128_to_iso(i128::from(min)),
-                        cf.decode_i128_to_iso(i128::from(max)),
-                    )
-                {
-                    return format!("[{lo}..{hi}] (len={len})");
-                }
-                return format!("[{min}..{max}] (len={len})");
-            }
-            CoordValues::MaskedInteger(nums) => {
-                if let (Some(min), Some(max)) = (
-                    nums.iter().copied().flatten().min(),
-                    nums.iter().copied().flatten().max(),
-                ) {
-                    if let Some(ref cf) = cf
-                        && let (Some(lo), Some(hi)) =
-                            (cf.decode_i128_to_iso(min), cf.decode_i128_to_iso(max))
-                    {
-                        return format!("[{lo}..{hi}] (len={len})");
-                    }
-                    return format!("[{min}..{max}] (len={len})");
-                }
-            }
-            _ => {}
+            return format!("[{min}..{max}] (len={len})");
         }
     }
     format!("indices [0..{}] (len={len})", len.saturating_sub(1))

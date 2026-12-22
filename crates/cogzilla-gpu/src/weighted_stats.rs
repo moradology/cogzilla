@@ -253,31 +253,17 @@ impl GpuWeightedStatsReducer {
         let health = ctx.health_handle();
         let poller = ctx.poller();
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cogzilla-weighted-stats-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::WEIGHTED_STATS_WGSL.into()),
-        });
-
-        use crate::wgpu_util::{bgl_storage_ro, bgl_storage_rw, bgl_uniform};
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("weighted-stats-bgl"),
-            entries: &[
-                bgl_uniform(0),
-                bgl_storage_ro(1),
-                bgl_storage_ro(2),
-                bgl_storage_ro(3),
-                bgl_storage_rw(4),
-                bgl_storage_rw(5),
-                bgl_storage_rw(6),
-                bgl_storage_rw(7),
+        let (shader, bgl, layout) = crate::wgpu_util::create_shader_and_layouts(
+            &device,
+            [
+                "cogzilla-weighted-stats-wgsl",
+                "weighted-stats-bgl",
+                "weighted-stats-pl",
             ],
-        });
-
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("weighted-stats-pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
+            crate::shaders::WEIGHTED_STATS_WGSL,
+            3,
+            4,
+        );
 
         let mk = |entry: &str| create_compute_pipeline(&device, entry, &layout, &shader, entry);
 
@@ -285,33 +271,19 @@ impl GpuWeightedStatsReducer {
         let pipe_finalize1 = mk("wstats_finalize_pass1");
         let pipe_pass2 = mk("wstats_hist_pass2");
 
-        let expr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cogzilla-weighted-expr-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::WEIGHTED_EXPR_WGSL.as_str().into()),
-        });
-        let expr_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("weighted-expr-bgl"),
-            entries: &[
-                bgl_uniform(0),
-                bgl_storage_ro(1),
-                bgl_storage_ro(2),
-                bgl_storage_ro(3),
-                bgl_storage_rw(4),
+        let (expr_shader, expr_bgl, expr_pl) = crate::wgpu_util::create_shader_and_layouts(
+            &device,
+            [
+                "cogzilla-weighted-expr-wgsl",
+                "weighted-expr-bgl",
+                "weighted-expr-pl",
             ],
-        });
-        let expr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("weighted-expr-pl"),
-            bind_group_layouts: &[Some(&expr_bgl)],
-            immediate_size: 0,
-        });
-        let pipe_expr_eval = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("weighted_expr_eval"),
-            layout: Some(&expr_pl),
-            module: &expr_shader,
-            entry_point: Some("weighted_expr_eval"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+            crate::shaders::WEIGHTED_EXPR_WGSL.as_str(),
+            3,
+            1,
+        );
+        let entry = "weighted_expr_eval";
+        let pipe_expr_eval = create_compute_pipeline(&device, entry, &expr_pl, &expr_shader, entry);
 
         let params_buf = create_uniform_buf::<WeightedStatsParams>(&device, "wstats-params");
         let init_cap = 1024usize;

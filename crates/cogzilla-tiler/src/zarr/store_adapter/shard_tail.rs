@@ -142,8 +142,7 @@ pub(super) async fn fetch_suffix_with_size_retry<S: ByteStore>(
             if let Some(total_size) = rr.total_size {
                 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                 let start = total_size.saturating_sub(rr.bytes.len() as u64);
-                let validator =
-                    encode_remote_validator(rr.etag.as_deref(), rr.last_modified.as_deref());
+                let validator = range_validator(&rr);
                 return Ok(Some(SuffixFetch {
                     bytes: rr.bytes,
                     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -186,7 +185,7 @@ pub(super) async fn fetch_suffix_with_size_retry<S: ByteStore>(
                 url: uri.to_string(),
             });
         }
-        let validator = encode_remote_validator(rr.etag.as_deref(), rr.last_modified.as_deref());
+        let validator = range_validator(&rr);
         return Ok(Some(SuffixFetch {
             bytes: rr.bytes,
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

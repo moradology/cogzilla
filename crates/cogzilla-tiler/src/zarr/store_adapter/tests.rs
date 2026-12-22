@@ -1,6 +1,50 @@
 use super::*;
 use cogzilla_io::{ConditionalBytes, MemoryByteStore};
 
+/// Fail a test when the store under test issues any of the named reads.
+macro_rules! unreachable_reads {
+    ($($name:ident),+) => { $(unreachable_reads!(@ $name);)+ };
+    (@ get_range) => {
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<cogzilla_io::RangeResponse, IoError> {
+            unreachable!()
+        }
+    };
+    (@ get_suffix) => {
+        async fn get_suffix(
+            &self,
+            _uri: &str,
+            _suffix_len: u64,
+        ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+            unreachable!()
+        }
+    };
+    (@ get_size) => {
+        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+            unreachable!()
+        }
+    };
+    (@ get_ranges) => {
+        async fn get_ranges(
+            &self,
+            _uri: &str,
+            _reqs: &[TileByteReq],
+            _max_concurrency: usize,
+        ) -> Result<Vec<Bytes>, IoError> {
+            unreachable!()
+        }
+    };
+    (@ get_bytes_capped) => {
+        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+            unreachable!()
+        }
+    };
+}
+
 #[tokio::test]
 async fn get_ranges_rejects_range_exceeding_u32_max() {
     let store = MemoryByteStore::new();
@@ -698,24 +742,7 @@ async fn store_get_ranges_does_not_pin_parent_span_allocation() {
         dropped: Arc<AtomicBool>,
     }
     impl ByteStore for SlicedSpanStore {
-        async fn get_range(
-            &self,
-            _uri: &str,
-            _offset: u64,
-            _len: u64,
-        ) -> Result<cogzilla_io::RangeResponse, IoError> {
-            unreachable!()
-        }
-        async fn get_suffix(
-            &self,
-            _uri: &str,
-            _suffix_len: u64,
-        ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
-            unreachable!()
-        }
-        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
-            unreachable!()
-        }
+        unreachable_reads!(get_range, get_suffix, get_size, get_bytes_capped);
         async fn get_ranges(
             &self,
             _uri: &str,
@@ -735,9 +762,6 @@ async fn store_get_ranges_does_not_pin_parent_span_allocation() {
                 .iter()
                 .map(|r| parent.slice(r.offset as usize..(r.offset as usize + r.len as usize)))
                 .collect())
-        }
-        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
-            unreachable!()
         }
     }
 
@@ -780,24 +804,7 @@ async fn store_get_ranges_singleflight_deduplicates_and_recovers_on_cancel() {
         release: Arc<Notify>,
     }
     impl ByteStore for GatedStore {
-        async fn get_range(
-            &self,
-            _uri: &str,
-            _offset: u64,
-            _len: u64,
-        ) -> Result<cogzilla_io::RangeResponse, IoError> {
-            unreachable!()
-        }
-        async fn get_suffix(
-            &self,
-            _uri: &str,
-            _suffix_len: u64,
-        ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
-            unreachable!()
-        }
-        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
-            unreachable!()
-        }
+        unreachable_reads!(get_range, get_suffix, get_size, get_bytes_capped);
         async fn get_ranges(
             &self,
             _uri: &str,
@@ -813,9 +820,6 @@ async fn store_get_ranges_singleflight_deduplicates_and_recovers_on_cancel() {
                 .iter()
                 .map(|r| Bytes::from(vec![(r.offset as u8).wrapping_add(1); r.len as usize]))
                 .collect())
-        }
-        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
-            unreachable!()
         }
     }
 
@@ -896,24 +900,7 @@ async fn range_flight_owner_cancellation_is_not_published_to_live_followers() {
         release: Arc<Notify>,
     }
     impl ByteStore for CancelFirstStore {
-        async fn get_range(
-            &self,
-            _uri: &str,
-            _offset: u64,
-            _len: u64,
-        ) -> Result<cogzilla_io::RangeResponse, IoError> {
-            unreachable!()
-        }
-        async fn get_suffix(
-            &self,
-            _uri: &str,
-            _suffix_len: u64,
-        ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
-            unreachable!()
-        }
-        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
-            unreachable!()
-        }
+        unreachable_reads!(get_range, get_suffix, get_size, get_bytes_capped);
         async fn get_ranges(
             &self,
             _uri: &str,
@@ -930,9 +917,6 @@ async fn range_flight_owner_cancellation_is_not_published_to_live_followers() {
                 .iter()
                 .map(|r| Bytes::from(vec![7u8; r.len as usize]))
                 .collect())
-        }
-        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
-            unreachable!()
         }
     }
 
@@ -986,14 +970,7 @@ async fn speculative_tail_clear_epoch_does_not_pair_stale_tail_with_fresh_valida
         release_a: Arc<Notify>,
     }
     impl ByteStore for TwoRevTailStore {
-        async fn get_range(
-            &self,
-            _uri: &str,
-            _offset: u64,
-            _len: u64,
-        ) -> Result<cogzilla_io::RangeResponse, IoError> {
-            unreachable!()
-        }
+        unreachable_reads!(get_range, get_ranges, get_bytes_capped);
         async fn get_suffix(
             &self,
             _uri: &str,
@@ -1022,17 +999,6 @@ async fn speculative_tail_clear_epoch_does_not_pair_stale_tail_with_fresh_valida
         }
         async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
             Ok(Some(16))
-        }
-        async fn get_ranges(
-            &self,
-            _uri: &str,
-            _reqs: &[TileByteReq],
-            _max_concurrency: usize,
-        ) -> Result<Vec<Bytes>, IoError> {
-            unreachable!()
-        }
-        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
-            unreachable!()
         }
     }
 
@@ -1100,14 +1066,7 @@ async fn clear_epoch_gates_full_object_get_size_and_decoded_writes_1703() {
         release_a: Arc<Notify>,
     }
     impl ByteStore for PausedFullObjStore {
-        async fn get_range(
-            &self,
-            _uri: &str,
-            _offset: u64,
-            _len: u64,
-        ) -> Result<cogzilla_io::RangeResponse, IoError> {
-            unreachable!()
-        }
+        unreachable_reads!(get_range, get_ranges);
         async fn get_suffix(
             &self,
             _uri: &str,
@@ -1117,14 +1076,6 @@ async fn clear_epoch_gates_full_object_get_size_and_decoded_writes_1703() {
         }
         async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
             Ok(Some(8))
-        }
-        async fn get_ranges(
-            &self,
-            _uri: &str,
-            _reqs: &[TileByteReq],
-            _max_concurrency: usize,
-        ) -> Result<Vec<Bytes>, IoError> {
-            unreachable!()
         }
         async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -1208,6 +1159,7 @@ async fn size_plus_range_fallback_retries_on_total_size_or_length_disagreement_1
         range_calls: Arc<AtomicUsize>,
     }
     impl ByteStore for FallbackResizeStore {
+        unreachable_reads!(get_ranges, get_bytes_capped);
         async fn get_range(
             &self,
             _uri: &str,
@@ -1244,17 +1196,6 @@ async fn size_plus_range_fallback_retries_on_total_size_or_length_disagreement_1
         async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
             let n = self.size_calls.fetch_add(1, Ordering::SeqCst);
             Ok(Some(if n == 0 { 16 } else { 20 }))
-        }
-        async fn get_ranges(
-            &self,
-            _uri: &str,
-            _reqs: &[TileByteReq],
-            _max_concurrency: usize,
-        ) -> Result<Vec<Bytes>, IoError> {
-            unreachable!()
-        }
-        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
-            unreachable!()
         }
     }
 

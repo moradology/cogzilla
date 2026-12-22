@@ -640,20 +640,7 @@ impl ArrayMeta {
         let grid = v.get("chunk_grid").ok_or(ZarrError::MissingField {
             field: "chunk_grid",
         })?;
-        let chunk_grid_name = match grid.get("name") {
-            None => {
-                return Err(ZarrError::MissingField {
-                    field: "chunk_grid.name",
-                });
-            }
-            Some(Value::String(s)) => s.as_str(),
-            Some(other) => {
-                return Err(ZarrError::BadField {
-                    field: "chunk_grid.name",
-                    detail: format!("expected chunk_grid.name string, got {other}"),
-                });
-            }
-        };
+        let chunk_grid_name = v3_extension_name(grid, "chunk_grid.name")?;
         let chunk_shape = if chunk_grid_name == "regular" {
             let cs = grid
                 .get("configuration")
@@ -688,57 +675,33 @@ impl ArrayMeta {
         // v3 states byte order in the `bytes` codec rather than in the dtype.
         let endianness = v3_endianness(&codecs)?;
 
-        let chunk_key = match v.get("chunk_key_encoding") {
-            None | Some(Value::Null) => ChunkKeyEncoding::Default { separator: '/' },
-            Some(Value::String(name)) => match name.as_str() {
-                "v2" => ChunkKeyEncoding::V2 { separator: '.' },
-                "default" => ChunkKeyEncoding::Default { separator: '/' },
-                other => {
-                    note_unreadable(&mut unreadable, || {
-                        UnreadableArray::unsupported_operation(
-                            "chunk_key_encoding.name",
-                            format!(
-                                "unsupported chunk_key_encoding {other:?} (supported: \"default\", \"v2\")"
-                            ),
-                        )
-                    });
-                    ChunkKeyEncoding::Default { separator: '/' }
-                }
+        let (encoding_name, encoding) = match v.get("chunk_key_encoding") {
+            None | Some(Value::Null) => ("default", None),
+            Some(Value::String(name)) => (name.as_str(), None),
+            Some(enc) => (
+                v3_extension_name(enc, "chunk_key_encoding.name")?,
+                Some(enc),
+            ),
+        };
+        let separator =
+            |default| encoding.map_or(Ok(default), |enc| parse_v3_separator(enc, default));
+        let chunk_key = match encoding_name {
+            "v2" => ChunkKeyEncoding::V2 {
+                separator: separator('.')?,
             },
-            Some(enc) => {
-                let name = match enc.get("name") {
-                    None => {
-                        return Err(ZarrError::MissingField {
-                            field: "chunk_key_encoding.name",
-                        });
-                    }
-                    Some(Value::String(s)) => s.as_str(),
-                    Some(other) => {
-                        return Err(ZarrError::BadField {
-                            field: "chunk_key_encoding.name",
-                            detail: format!("expected chunk_key_encoding.name string, got {other}"),
-                        });
-                    }
-                };
-                match name {
-                    "v2" => ChunkKeyEncoding::V2 {
-                        separator: parse_v3_separator(enc, '.')?,
-                    },
-                    "default" => ChunkKeyEncoding::Default {
-                        separator: parse_v3_separator(enc, '/')?,
-                    },
-                    other => {
-                        note_unreadable(&mut unreadable, || {
-                            UnreadableArray::unsupported_operation(
-                                "chunk_key_encoding.name",
-                                format!(
-                                    "unsupported chunk_key_encoding {other:?} (supported: \"default\", \"v2\")"
-                                ),
-                            )
-                        });
-                        ChunkKeyEncoding::Default { separator: '/' }
-                    }
-                }
+            "default" => ChunkKeyEncoding::Default {
+                separator: separator('/')?,
+            },
+            other => {
+                note_unreadable(&mut unreadable, || {
+                    UnreadableArray::unsupported_operation(
+                        "chunk_key_encoding.name",
+                        format!(
+                            "unsupported chunk_key_encoding {other:?} (supported: \"default\", \"v2\")"
+                        ),
+                    )
+                });
+                ChunkKeyEncoding::Default { separator: '/' }
             }
         };
 
@@ -1426,6 +1389,18 @@ fn map_v3_validation_error(err: zarr_virtual::Error) -> ZarrError {
         };
     }
     ZarrError::from(err)
+}
+
+/// Read the `name` of a Zarr v3 extension object such as `chunk_grid`.
+fn v3_extension_name<'a>(ext: &'a Value, field: &'static str) -> Result<&'a str, ZarrError> {
+    match ext.get("name") {
+        None => Err(ZarrError::MissingField { field }),
+        Some(Value::String(s)) => Ok(s),
+        Some(other) => Err(ZarrError::BadField {
+            field,
+            detail: format!("expected {field} string, got {other}"),
+        }),
+    }
 }
 
 /// Parse and validate `chunk_key_encoding.configuration.separator` for Zarr v3 `"default"` and

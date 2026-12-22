@@ -182,9 +182,7 @@ impl OpenedPmTiles {
             Ok(resp) => Ok(resp.bytes),
             Err(e) => {
                 if matches!(e.root(), IoError::SourceChanged { .. }) {
-                    pmtiles
-                        .archive_cache
-                        .remove_if_same(self.store_id, &self.url, self);
+                    pmtiles.archive_cache.remove_if_same(self);
                 }
                 Err(e)
             }
@@ -305,13 +303,14 @@ impl PmTilesArchiveCache {
         self.map.remove(&key);
     }
 
-    /// Remove the cached entry for `(store_id, url)` only if it is the exact same
-    /// [`OpenedPmTiles`] instance as `expected` (by pointer identity).
+    /// Remove `expected` from the cache only if the entry under its key is still that exact
+    /// [`OpenedPmTiles`] instance (by pointer identity). The key comes from the archive itself,
+    /// so it includes any scheme or fallback mount suffix.
     ///
     /// Prevents a late `SourceChanged` or stale freshness eviction for an older archive
     /// instance `A` from removing a newer instance `B` that another request already installed.
-    pub fn remove_if_same(&self, store_id: u64, url: &str, expected: &OpenedPmTiles) -> bool {
-        let key = archive_cache_key(store_id, url);
+    pub fn remove_if_same(&self, expected: &OpenedPmTiles) -> bool {
+        let key = archive_cache_key(expected.store_id, &expected.cache_url);
         let expected_ptr: *const OpenedPmTiles = expected;
         self.map
             .remove_if(&key, |_, v| std::ptr::eq(Arc::as_ptr(v), expected_ptr))
@@ -523,9 +522,7 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             let meta = match std::fs::metadata(path) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    pmtiles
-                        .archive_cache
-                        .remove_if_same(entry.store_id, &entry.url, entry);
+                    pmtiles.archive_cache.remove_if_same(entry);
                     return Err(TilerError::NotFound(entry.url.clone()));
                 }
                 Err(e) => return Err(TilerError::Io(IoError::Fs(e))),
@@ -533,9 +530,7 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             let unchanged =
                 meta.len() == *len && meta.modified().ok() == *mtime && file_inode(&meta) == *inode;
             if !unchanged {
-                pmtiles
-                    .archive_cache
-                    .remove_if_same(entry.store_id, &entry.url, entry);
+                pmtiles.archive_cache.remove_if_same(entry);
             }
             Ok(unchanged)
         }
@@ -562,9 +557,7 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
                 return Ok(true);
             }
             if validator.etag.is_none() && validator.last_modified.is_none() {
-                pmtiles
-                    .archive_cache
-                    .remove_if_same(entry.store_id, &entry.url, entry);
+                pmtiles.archive_cache.remove_if_same(entry);
                 return Ok(false);
             }
             match entry.backend.revalidate_remote(validator).await {
@@ -574,15 +567,11 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
                     Ok(true)
                 }
                 Ok(false) => {
-                    pmtiles
-                        .archive_cache
-                        .remove_if_same(entry.store_id, &entry.url, entry);
+                    pmtiles.archive_cache.remove_if_same(entry);
                     Ok(false)
                 }
                 Err(e) => {
-                    pmtiles
-                        .archive_cache
-                        .remove_if_same(entry.store_id, &entry.url, entry);
+                    pmtiles.archive_cache.remove_if_same(entry);
                     Err(TilerError::Io(e))
                 }
             }
@@ -592,9 +581,7 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             if ttl > Duration::ZERO && opened_at.elapsed() < ttl {
                 return Ok(true);
             }
-            pmtiles
-                .archive_cache
-                .remove_if_same(entry.store_id, &entry.url, entry);
+            pmtiles.archive_cache.remove_if_same(entry);
             Ok(false)
         }
         PmTilesFreshness::Immutable => Ok(true),

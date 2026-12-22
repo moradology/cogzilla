@@ -1,48 +1,8 @@
-use cogzilla_raster::{Affine2D, AlignedF32Slab, BandData, BlockStats, DecodedBand};
-use cogzilla_zarr::{ChunkWindow, ExactInt64Block, ExactInt64BlockData, ZarrCrs, ZarrGrid};
+use cogzilla_raster::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
+use cogzilla_zarr::{ChunkWindow, ExactInt64Block, ExactInt64BlockData, ZarrGrid};
 
 use super::*;
-
-fn regular_geo_wgs84(
-    width: u32,
-    height: u32,
-    origin_x: f64,
-    origin_y: f64,
-    dx: f64,
-    dy: f64,
-    lon_0_360: bool,
-) -> ZarrGeo {
-    let aff = Affine2D {
-        a: dx,
-        b: 0.0,
-        c: origin_x,
-        d: 0.0,
-        e: dy,
-        f: origin_y,
-    };
-    let x1 = origin_x + dx * (width as f64);
-    let y1 = origin_y + dy * (height as f64);
-    ZarrGeo {
-        crs: ZarrCrs {
-            model: CrsModel::WGS84,
-            epsg: Some(4326),
-            description: "EPSG:4326".to_string(),
-        },
-        grid: ZarrGrid::Regular(aff),
-        width,
-        height,
-        bounds: [
-            origin_x.min(x1),
-            origin_y.min(y1),
-            origin_x.max(x1),
-            origin_y.max(y1),
-        ],
-        x_dim: "lon".to_string(),
-        y_dim: "lat".to_string(),
-        lon_0_360,
-        lon_wrap_shift: 0,
-    }
-}
+use crate::zarr::grid::tests::regular_geo_wgs84;
 
 fn make_f32_band(width: u32, height: u32, vals: &[f32]) -> DecodedBand {
     let mut slab = AlignedF32Slab::new_uninit(vals.len());
@@ -365,7 +325,7 @@ fn irregular_axis_max_uses_mapped_cell_edges() {
     let xs: Vec<f64> = std::iter::once(0.0)
         .chain((10..=20).map(|v| f64::from(v) / 10.0))
         .collect();
-    let mut geo = regular_geo_wgs84(12, 2, -0.5, 1.5, 1.0, -1.0, false);
+    let mut geo = regular_geo_wgs84(12, 2, -0.5, 1.5, 1.0, -1.0);
     geo.grid = ZarrGrid::Rectilinear1D(cogzilla_zarr::RectilinearGrid {
         x: cogzilla_zarr::RectilinearAxis::from_centers("x", &xs).unwrap(),
         y: cogzilla_zarr::RectilinearAxis::from_centers("y", &[1.0, 0.0]).unwrap(),
@@ -401,7 +361,10 @@ fn irregular_axis_max_uses_mapped_cell_edges() {
 
 #[test]
 fn build_zarr_rect_coords_estimates_1x1_fallback_scale_and_expands_window() {
-    let geo = regular_geo_wgs84(16, 16, 0.0, 16.0, 1.0, -1.0, true);
+    let geo = ZarrGeo {
+        lon_0_360: true,
+        ..regular_geo_wgs84(16, 16, 0.0, 16.0, 1.0, -1.0)
+    };
 
     // Disjoint bounds return Ok(None).
     let disjoint = build_zarr_rect_coords(&ZarrRectCoordsParams {
@@ -519,7 +482,7 @@ fn window_layout_validates_dimensions_slices_halos_and_overflow() {
     );
 
     // BuiltZarrRectCoords carries the checked WindowLayout matching grid_w/grid_h.
-    let geo = regular_geo_wgs84(10, 5, 0.0, 5.0, 1.0, -1.0, false);
+    let geo = regular_geo_wgs84(10, 5, 0.0, 5.0, 1.0, -1.0);
     let built = build_zarr_rect_coords(&ZarrRectCoordsParams {
         dst_crs: &CrsModel::WGS84,
         dst_bounds: [1.0, 1.0, 5.0, 4.0],
@@ -559,14 +522,17 @@ fn periodic_stencils_and_bounded_longitude_controls() {
         axis_steps_1d(&[1.375, -0.375], 2, 2, 1., topo),
         [0.25, 0.25]
     );
-    let clamped = regular_geo_wgs84(1440, 2, -180.125, 1., 0.25, -1., false);
+    let clamped = regular_geo_wgs84(1440, 2, -180.125, 1., 0.25, -1.);
     let (col, _) = clamped.crs_to_pixel(179.96, 0.).unwrap();
     assert_eq!(col.floor(), 1439.);
     assert_eq!(clamped.x_topology(), AxisTopology::Bounded);
-    let shifted = regular_geo_wgs84(360, 2, -360., 1., 1., -1., false);
+    let shifted = regular_geo_wgs84(360, 2, -360., 1., 1., -1.);
     assert_eq!(shifted.crs_to_pixel(-270., 0.), Some((90., 1.)));
     assert_eq!(shifted.crs_to_pixel(90., 0.), Some((90., 1.)));
-    let regional = regular_geo_wgs84(20, 2, 170., 1., 1., -1., true);
+    let regional = ZarrGeo {
+        lon_0_360: true,
+        ..regular_geo_wgs84(20, 2, 170., 1., 1., -1.)
+    };
     assert_eq!(regional.x_topology(), AxisTopology::Bounded);
     assert_eq!(regional.crs_to_pixel(-175., 0.), Some((15., 1.)));
 }

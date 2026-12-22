@@ -42,24 +42,11 @@ fn temporal_raster_cube_dimension_accessors() {
 #[cfg(not(target_arch = "wasm32"))]
 mod async_tests {
     use super::*;
+    use crate::zarr::tests::{f32_le_bytes, insert_fixture};
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::ResampleMode;
     #[cfg(feature = "zonal")]
     use cogzilla_zonal::StatCount;
-
-    fn f32_le(vals: &[f32]) -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
-    fn insert_fixture(
-        mem: &MemoryByteStore,
-        base: &str,
-        builder: cogzilla_zarr::fixture::ZarrFixtureBuilder,
-    ) {
-        for (k, v) in builder.build_files() {
-            mem.insert(format!("{base}/{k}"), v);
-        }
-    }
 
     fn insert_2d_multi_var_store(mem: &MemoryByteStore, base: &str) {
         let grid: Vec<f32> = (0..16).map(|i| 10.0 + (i as f32) * 10.0).collect();
@@ -75,7 +62,7 @@ mod async_tests {
                 json!("NaN"),
                 json!({"valid_min": 0.0, "valid_max": 200.0}),
             )
-            .chunk("temp", &[0, 0], f32_le(&grid))
+            .chunk("temp", &[0, 0], f32_le_bytes(&grid))
             .array_meta(
                 "scaled",
                 &[4, 4],
@@ -85,7 +72,7 @@ mod async_tests {
                 json!(null),
                 json!({"scale_factor": 0.5, "add_offset": 100.0}),
             )
-            .chunk("scaled", &[0, 0], f32_le(&grid));
+            .chunk("scaled", &[0, 0], f32_le_bytes(&grid));
         insert_fixture(mem, base, b);
     }
 
@@ -111,7 +98,7 @@ mod async_tests {
                 json!("NaN"),
                 json!({}),
             )
-            .chunk("temp", &[0, 0, 0], f32_le(&vals));
+            .chunk("temp", &[0, 0, 0], f32_le_bytes(&vals));
         insert_fixture(mem, base, b);
     }
 
