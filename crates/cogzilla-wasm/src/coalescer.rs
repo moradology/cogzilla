@@ -279,6 +279,18 @@ pub(crate) mod wasm_impl {
         }
     }
 
+    /// Fail every waiter of a span with `err`, moving it into the last one.
+    fn fail_waiters(waiters: Vec<(TileByteReq, Rc<RefCell<WaiterState>>)>, err: IoError) {
+        let mut waiters = waiters.into_iter();
+        let last = waiters.next_back();
+        for (_req, w) in waiters {
+            complete_waiter(&w, Err(clone_io_error(&err)));
+        }
+        if let Some((_req, w)) = last {
+            complete_waiter(&w, Err(err));
+        }
+    }
+
     fn complete_waiter(waiter: &Rc<RefCell<WaiterState>>, res: Result<RangeResponse, IoError>) {
         let Some((waker, flight)) = waiter.borrow_mut().finish_pending(WaiterState::Ready(res))
         else {
@@ -1536,20 +1548,7 @@ pub(crate) mod wasm_impl {
                                 if let Some(extra) = extra_waiters.borrow_mut().take() {
                                     span_waiters.extend(extra);
                                 }
-                                let last_idx = span_waiters.len().saturating_sub(1);
-                                let mut err_opt = Some(err);
-                                for (idx, (_req, w)) in span_waiters.into_iter().enumerate() {
-                                    let e = if idx == last_idx {
-                                        err_opt.take().unwrap_or_else(|| {
-                                            IoError::Transport("coalesced span fetch failed".into())
-                                        })
-                                    } else if let Some(ref orig) = err_opt {
-                                        clone_io_error(orig)
-                                    } else {
-                                        IoError::Transport("coalesced span fetch failed".into())
-                                    };
-                                    complete_waiter(&w, Err(e));
-                                }
+                                fail_waiters(span_waiters, err);
                                 return;
                             }
                         }
@@ -1587,20 +1586,7 @@ pub(crate) mod wasm_impl {
                             );
                         }
                         Err(err) => {
-                            let last_idx = span_waiters.len().saturating_sub(1);
-                            let mut err_opt = Some(err);
-                            for (idx, (_req, w)) in span_waiters.into_iter().enumerate() {
-                                let e = if idx == last_idx {
-                                    err_opt.take().unwrap_or_else(|| {
-                                        IoError::Transport("coalesced span fetch failed".into())
-                                    })
-                                } else if let Some(ref orig) = err_opt {
-                                    clone_io_error(orig)
-                                } else {
-                                    IoError::Transport("coalesced span fetch failed".into())
-                                };
-                                complete_waiter(&w, Err(e));
-                            }
+                            fail_waiters(span_waiters, err);
                         }
                     }
                 });
