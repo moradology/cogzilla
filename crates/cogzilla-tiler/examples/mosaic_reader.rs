@@ -7,8 +7,8 @@ use std::sync::Arc;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiler::{
     ColormapName, DatasetReader, GeoBox, InMemoryCatalog, MemoryByteStore, MosaicQuery,
-    MosaicReader, OutputFormat, PointOpts, RenderPlan, RenderStyle, Selection,
-    TilerContext, TilerOutputFormat, lookup_tms_or_err,
+    MosaicReader, OutputFormat, PointOpts, RenderPlan, RenderStyle, Selection, TilerContext,
+    TilerOutputFormat, lookup_tms_or_err,
 };
 
 fn make_const_cog(bounds: [f64; 4], val: f32) -> Vec<u8> {

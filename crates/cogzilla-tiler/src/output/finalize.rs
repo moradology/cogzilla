@@ -640,9 +640,7 @@ fn try_encode_scientific_jxl_from_staged(
                 .map(|&c| f32::from_le_bytes(c))
                 .collect();
             match kind {
-                ScientificJxlKind::Float32 => {
-                    encode_f32(&vals[..n_bands * n_px], AlphaMode::None)
-                }
+                ScientificJxlKind::Float32 => encode_f32(&vals[..n_bands * n_px], AlphaMode::None),
                 ScientificJxlKind::Uint16 => integer(&vals, None),
             }
         }

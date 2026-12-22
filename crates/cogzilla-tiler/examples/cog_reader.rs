@@ -7,8 +7,8 @@ use std::sync::Arc;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiler::{
     CogReader, ColormapName, CrsModel, DatasetReader, DatasetStatsOpts, GeoBox, MemoryByteStore,
-    OutputFormat, PointOpts, ReadOpts, RenderPlan, RenderStyle, TilerContext,
-    TilerOutputFormat, lookup_tms_or_err,
+    OutputFormat, PointOpts, ReadOpts, RenderPlan, RenderStyle, TilerContext, TilerOutputFormat,
+    lookup_tms_or_err,
 };
 
 fn synthesize_dem_cog(bounds: [f64; 4]) -> Vec<u8> {
