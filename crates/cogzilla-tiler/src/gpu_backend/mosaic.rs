@@ -41,13 +41,6 @@ impl GpuBackend {
         &self,
         req: &MosaicCompositeRequest<'_>,
     ) -> Option<MosaicCompositeResult> {
-        self.try_composite_mosaic_inner(req)
-    }
-
-    fn try_composite_mosaic_inner(
-        &self,
-        req: &MosaicCompositeRequest<'_>,
-    ) -> Option<MosaicCompositeResult> {
         // CPU-only methods (`LastBand*`, `Quality*`) have no GPU shader mode.
         let method = self.supported(GpuPixelSelection::from_selection(req.method))?;
         // Admission: health + `in_flight` accounting held for the whole composite.
@@ -171,15 +164,7 @@ impl GpuBackend {
                 ) if GpuEligibility::mosaic_scenes(rgb_planes[0].len()).is_ok()
                     && rgb_planes[1].len() == rgb_planes[0].len()
                     && rgb_planes[2].len() == rgb_planes[0].len()
-                    && matches!(
-                        format,
-                        OutputFormat::Png
-                            | OutputFormat::Webp { .. }
-                            | OutputFormat::Avif { .. }
-                            | OutputFormat::Jxl { .. }
-                            | OutputFormat::Jpeg { .. }
-                            | OutputFormat::RawRgba
-                    ) =>
+                    && is_rgba_format(*format) =>
                 {
                     let ns = rgb_planes[0].len();
                     let rb = match format {
@@ -239,34 +224,31 @@ impl GpuBackend {
             }
         };
 
+        let composite_f32 = |upload, output| {
+            let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
+            self.map_gpu_result(mosaic_guard.composite(upload, method, output))
+        };
+
         // 2. Dispatch exhaustively through `GpuMosaicCompositor::composite`.
         match plan {
             MosaicDispatchPlan::SingleF32(planes) => {
-                let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
-                match self.map_gpu_result(mosaic_guard.composite(
-                    MosaicUpload::Direct {
-                        planes,
-                        width,
-                        height,
-                    },
-                    method,
-                    MosaicOutput::F32,
-                ))? {
+                let upload = MosaicUpload::Direct {
+                    planes,
+                    width,
+                    height,
+                };
+                match composite_f32(upload, MosaicOutput::F32)? {
                     GpuMosaicResult::F32(v) => Some(MosaicCompositeResult::F32(v)),
                     _ => None,
                 }
             }
             MosaicDispatchPlan::BandsF32(bands) => {
-                let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
-                match self.map_gpu_result(mosaic_guard.composite(
-                    MosaicUpload::DirectBands {
-                        bands,
-                        width,
-                        height,
-                    },
-                    method,
-                    MosaicOutput::F32Bands,
-                ))? {
+                let upload = MosaicUpload::DirectBands {
+                    bands,
+                    width,
+                    height,
+                };
+                match composite_f32(upload, MosaicOutput::F32Bands)? {
                     GpuMosaicResult::F32Bands(v) => Some(MosaicCompositeResult::F32Bands(v)),
                     _ => None,
                 }
@@ -303,11 +285,7 @@ impl GpuBackend {
                     return Some(MosaicCompositeResult::Bytes(Bytes::from(jpg)));
                 }
                 let GpuMosaicResult::Bytes(raw) = self.map_gpu_result(mosaic_guard.composite(
-                    MosaicUpload::Direct {
-                        planes,
-                        width,
-                        height,
-                    },
+                    upload,
                     method,
                     MosaicOutput::Styled {
                         lut: &lut_u32,
@@ -335,14 +313,15 @@ impl GpuBackend {
                 return_mask,
             ) => {
                 let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
+                let upload = MosaicUpload::DirectRgb {
+                    planes,
+                    width,
+                    height,
+                };
                 if let OutputFormat::Jpeg { quality } = format
                     && let Ok(mut jpeg_guard) = self.jpeg.lock()
                     && let Ok(GpuMosaicResult::Bytes(jpg)) = mosaic_guard.composite(
-                        MosaicUpload::DirectRgb {
-                            planes,
-                            width,
-                            height,
-                        },
+                        upload,
                         method,
                         MosaicOutput::RgbStyledJpeg {
                             jpeg: &mut jpeg_guard,
@@ -355,11 +334,7 @@ impl GpuBackend {
                     return Some(MosaicCompositeResult::Bytes(Bytes::from(jpg)));
                 }
                 let GpuMosaicResult::Bytes(rgba) = self.map_gpu_result(mosaic_guard.composite(
-                    MosaicUpload::DirectRgb {
-                        planes,
-                        width,
-                        height,
-                    },
+                    upload,
                     method,
                     MosaicOutput::RgbStyled {
                         rescale_min,

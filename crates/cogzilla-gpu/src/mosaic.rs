@@ -111,7 +111,7 @@ struct SceneStackLayout {
 }
 
 /// Scene upload mode for [`GpuMosaicCompositor::composite`].
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum MosaicUpload<'a> {
     /// Single-band scene planes uploaded directly into the persistent `scene_buf`.
     Direct {
@@ -320,27 +320,18 @@ impl GpuMosaicCompositor {
         let health = ctx.health_handle();
         let poller = ctx.poller();
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cogzilla-mosaic-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::MOSAIC_WGSL.into()),
-        });
-
-        use crate::wgpu_util::{bgl_storage_ro, bgl_storage_rw, bgl_uniform};
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cogzilla-mosaic-bgl"),
-            entries: &[
-                bgl_uniform(0),
-                bgl_storage_ro(1),
-                bgl_storage_ro(2),
-                bgl_storage_rw(3),
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cogzilla-mosaic-pl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
+        let (shader, bind_group_layout, pipeline_layout) =
+            crate::wgpu_util::create_shader_and_layouts(
+                &device,
+                [
+                    "cogzilla-mosaic-wgsl",
+                    "cogzilla-mosaic-bgl",
+                    "cogzilla-mosaic-pl",
+                ],
+                crate::shaders::MOSAIC_WGSL,
+                2,
+                1,
+            );
 
         let mk_pipe = |label, entry| {
             create_compute_pipeline(&device, label, &pipeline_layout, &shader, entry)

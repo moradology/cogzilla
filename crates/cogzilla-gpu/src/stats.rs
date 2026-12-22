@@ -213,28 +213,17 @@ impl std::fmt::Debug for StatsPipeline {
 impl StatsPipeline {
     /// Compile `stats.wgsl` and its 3 reduction/histogram pipelines on `device`.
     pub fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cogzilla-stats-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::STATS_WGSL.into()),
-        });
-
-        use crate::wgpu_util::{bgl_storage_ro, bgl_storage_rw, bgl_uniform};
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cogzilla-stats-bgl"),
-            entries: &[
-                bgl_uniform(0),
-                bgl_storage_ro(1),
-                bgl_storage_rw(2),
-                bgl_storage_rw(3),
-                bgl_storage_rw(4),
-                bgl_storage_rw(5),
+        let (shader, bgl, pl) = crate::wgpu_util::create_shader_and_layouts(
+            device,
+            [
+                "cogzilla-stats-wgsl",
+                "cogzilla-stats-bgl",
+                "cogzilla-stats-pl",
             ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cogzilla-stats-pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
+            crate::shaders::STATS_WGSL,
+            1,
+            4,
+        );
         let mk_pipe =
             |label: &str, entry: &str| create_compute_pipeline(device, label, &pl, &shader, entry);
         let pipe_pass1 = mk_pipe("cogzilla-stats-pass1", "stats_reduce_pass1");
