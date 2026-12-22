@@ -653,18 +653,18 @@ pub fn extract_vector_geojson(
     }
     let empty_fc = || br#"{"type":"FeatureCollection","features":[]}"#.to_vec();
     let is_dst_geo = dst_crs.is_wgs84_degrees();
-    // `None` when reprojection leaves no polygon.
-    let feature = |polygons: Vec<_>, properties: serde_json::Value| {
+    // Adds one feature unless reprojection leaves no polygon.
+    let push_feature = |features: &mut Vec<_>, polygons: Vec<_>, properties: &dyn Fn() -> _| {
         let polygons = polygons.into_iter().map(polygon_rings).collect();
         let coords = reproject_polygons_geojson(polygons, grid_crs, dst_crs, is_dst_geo);
-        (!coords.is_empty()).then(|| {
+        if !coords.is_empty() {
             let mut feature = serde_json::json!({
                 "type": "Feature",
                 "geometry": { "type": "MultiPolygon", "coordinates": coords },
             });
-            feature["properties"] = properties;
-            feature
-        })
+            feature["properties"] = properties();
+            features.push(feature);
+        }
     };
 
     match mode {
@@ -678,22 +678,28 @@ pub fn extract_vector_geojson(
                 return Ok(empty_fc());
             }
             let bands = grid.try_isobands(&breaks, MAX_CONTOUR_VERTICES)?;
-            let features = bands.into_iter().filter_map(|band| {
-                let properties = serde_json::json!({
-                    "min_elevation": band.lower,
-                    "max_elevation": band.upper,
+            let mut features = Vec::with_capacity(bands.len());
+            for band in bands {
+                push_feature(&mut features, band.polygons, &|| {
+                    serde_json::json!({
+                        "min_elevation": band.lower,
+                        "max_elevation": band.upper,
+                    })
                 });
-                feature(band.polygons, properties)
-            });
-            serialize_geojson_fc(features.collect())
+            }
+            serialize_geojson_fc(features)
         }
         VectorExtractMode::Polygonize => {
             let classes = grid.try_polygonize(MAX_CONTOUR_VERTICES)?;
-            let features = classes.into_iter().filter_map(|cls| {
-                let properties = serde_json::json!({ "value": cls.class, "class": cls.class });
-                feature(cls.polygons, properties)
-            });
-            serialize_geojson_fc(features.collect())
+            let mut features = Vec::with_capacity(classes.len());
+            for cls in classes {
+                push_feature(
+                    &mut features,
+                    cls.polygons,
+                    &|| serde_json::json!({ "value": cls.class, "class": cls.class }),
+                );
+            }
+            serialize_geojson_fc(features)
         }
     }
 }
