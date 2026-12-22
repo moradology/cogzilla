@@ -262,13 +262,30 @@ pub fn src_window_all_in_bounds(
     .is_some()
 }
 
+/// Local coordinates of one output axis with their absolute minimum, maximum and origin.
+type Axis<const N: usize> = (Box<[f32; N]>, f64, f64, i32);
+
+/// Both axes of an axis-aligned mapping from output pixels to source pixels.
+#[inline(always)]
+fn fill_axes<const N: usize>(
+    dims: (u32, u32),
+    crs_to_pixel: &Affine2D,
+    crs_x: impl Fn(usize) -> f64,
+    crs_y: impl Fn(usize) -> f64,
+) -> (Axis<N>, Axis<N>) {
+    (
+        fill_axis(dims.0, crs_x, crs_to_pixel.a, crs_to_pixel.c),
+        fill_axis(dims.1, crs_y, crs_to_pixel.e, crs_to_pixel.f),
+    )
+}
+
 #[inline(always)]
 fn fill_axis<const N: usize>(
     dim: u32,
     eval: impl Fn(usize) -> f64,
     scale: f64,
     offset: f64,
-) -> (Box<[f32; N]>, f64, f64, i32) {
+) -> Axis<N> {
     let at = |i| scale * eval(i) + offset - 0.5;
     let org = if N == 0 {
         0
@@ -898,85 +915,31 @@ impl<const N: usize> CoordPlan<N> {
         {
             let mx_at = |px: usize| min_x + (px as f64 + 0.5) * step_x;
             let my_at = |py: usize| max_y - (py as f64 + 0.5) * step_y;
-            let (u, min_u, max_u, v, min_v, max_v, col, row) = match crs.projection() {
-                Projection::WebMercator => {
-                    let (u, lo_u, hi_u, col) =
-                        fill_axis::<N>(ifd_w, mx_at, crs_to_pixel.a, crs_to_pixel.c);
-                    let (v, lo_v, hi_v, row) =
-                        fill_axis::<N>(ifd_h, my_at, crs_to_pixel.e, crs_to_pixel.f);
-                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
-                }
-                Projection::WorldMercator => {
-                    let (u, lo_u, hi_u, col) =
-                        fill_axis::<N>(ifd_w, mx_at, crs_to_pixel.a, crs_to_pixel.c);
-                    let (v, lo_v, hi_v, row) = fill_axis::<N>(
-                        ifd_h,
-                        |py| from_3857(crs, 0.0, my_at(py)).1,
-                        crs_to_pixel.e,
-                        crs_to_pixel.f,
-                    );
-                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
-                }
+            macro_rules! axes {
+                ($crs_x:expr, $crs_y:expr) => {
+                    fill_axes::<N>((ifd_w, ifd_h), crs_to_pixel, $crs_x, $crs_y)
+                };
+            }
+            let lon = |px| mercator_to_lonlat_rad(mx_at(px), 0.0).0;
+            let lat = |py| mercator_to_lonlat_rad(0.0, my_at(py)).1;
+            let ((u, min_u, max_u, col), (v, min_v, max_v, row)) = match crs.projection() {
+                Projection::WebMercator => axes!(mx_at, my_at),
+                Projection::WorldMercator => axes!(mx_at, |py| from_3857(crs, 0.0, my_at(py)).1),
                 Projection::Geographic => {
                     let lon_domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
-                    let (u, lo_u, hi_u, col) = fill_axis::<N>(
-                        ifd_w,
+                    axes!(
                         |px| lon_domain.wrap(mercator_to_lonlat_deg(mx_at(px), 0.0).0),
-                        crs_to_pixel.a,
-                        crs_to_pixel.c,
-                    );
-                    let (v, lo_v, hi_v, row) = fill_axis::<N>(
-                        ifd_h,
-                        |py| mercator_to_lonlat_deg(0.0, my_at(py)).1,
-                        crs_to_pixel.e,
-                        crs_to_pixel.f,
-                    );
-                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
+                        |py| mercator_to_lonlat_deg(0.0, my_at(py)).1
+                    )
                 }
-                Projection::CylindricalEqualArea(cea) => {
-                    let (u, lo_u, hi_u, col) = fill_axis::<N>(
-                        ifd_w,
-                        |px| cea.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
-                        crs_to_pixel.a,
-                        crs_to_pixel.c,
-                    );
-                    let (v, lo_v, hi_v, row) = fill_axis::<N>(
-                        ifd_h,
-                        |py| cea.forward_y(mercator_to_lonlat_rad(0.0, my_at(py)).1),
-                        crs_to_pixel.e,
-                        crs_to_pixel.f,
-                    );
-                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
+                Projection::CylindricalEqualArea(p) => {
+                    axes!(|px| p.forward_x(lon(px)), |py| p.forward_y(lat(py)))
                 }
-                Projection::Equirectangular(eqc) => {
-                    let (u, lo_u, hi_u, col) = fill_axis::<N>(
-                        ifd_w,
-                        |px| eqc.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
-                        crs_to_pixel.a,
-                        crs_to_pixel.c,
-                    );
-                    let (v, lo_v, hi_v, row) = fill_axis::<N>(
-                        ifd_h,
-                        |py| eqc.forward_y(mercator_to_lonlat_rad(0.0, my_at(py)).1),
-                        crs_to_pixel.e,
-                        crs_to_pixel.f,
-                    );
-                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
+                Projection::Equirectangular(p) => {
+                    axes!(|px| p.forward_x(lon(px)), |py| p.forward_y(lat(py)))
                 }
-                Projection::Mercator(merc) => {
-                    let (u, lo_u, hi_u, col) = fill_axis::<N>(
-                        ifd_w,
-                        |px| merc.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
-                        crs_to_pixel.a,
-                        crs_to_pixel.c,
-                    );
-                    let (v, lo_v, hi_v, row) = fill_axis::<N>(
-                        ifd_h,
-                        |py| merc.forward_y(mercator_to_lonlat_rad(0.0, my_at(py)).1),
-                        crs_to_pixel.e,
-                        crs_to_pixel.f,
-                    );
-                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
+                Projection::Mercator(p) => {
+                    axes!(|px| p.forward_x(lon(px)), |py| p.forward_y(lat(py)))
                 }
                 _ => unreachable!(),
             };
