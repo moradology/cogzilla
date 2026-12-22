@@ -93,6 +93,31 @@ impl PgStacSearchCatalog {
         }
         hits
     }
+
+    fn query_mapped<T>(
+        &self,
+        q: &CatalogQuery,
+        map_uri: impl FnMut(Arc<str>) -> T,
+    ) -> Result<Vec<T>, cogzilla_catalog::CatalogError> {
+        if q.filter.is_some() || !q.collections.is_empty() {
+            return Err(cogzilla_catalog::CatalogError::BadRequest(
+                "catalog backend does not support CQL2 / collection filtering".into(),
+            ));
+        }
+        if let Some(ref dt) = q.datetime {
+            cogzilla_catalog::DatetimeRange::parse(dt)?;
+            return Err(cogzilla_catalog::CatalogError::BadRequest(
+                "temporal datetime filtering (datetime_a / datetime_b) is not supported by this catalog (use STAC FeatureCollection, GeoParquet, or pgSTAC)"
+                    .into(),
+            ));
+        }
+        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+        let mut uris = self.query_dedup_uris(min_x, min_y, max_x, max_y);
+        if let Some(limit) = q.scan_limit {
+            uris.truncate(limit);
+        }
+        Ok(uris.into_iter().map(map_uri).collect())
+    }
 }
 
 impl SceneCatalog for PgStacSearchCatalog {
@@ -128,29 +153,8 @@ impl SceneCatalog for PgStacSearchCatalog {
         &'a self,
         q: &'a CatalogQuery,
     ) -> CatalogLookup<'a, Vec<CatalogScene>> {
-        if q.filter.is_some() || !q.collections.is_empty() {
-            return CatalogLookup::err(cogzilla_catalog::CatalogError::BadRequest(
-                "catalog backend does not support CQL2 / collection filtering".into(),
-            ));
-        }
-        if let Some(ref dt) = q.datetime {
-            if let Err(e) = cogzilla_catalog::DatetimeRange::parse(dt) {
-                return CatalogLookup::err(e);
-            }
-            return CatalogLookup::err(cogzilla_catalog::CatalogError::BadRequest(
-                "temporal datetime filtering (datetime_a / datetime_b) is not supported by this catalog (use STAC FeatureCollection, GeoParquet, or pgSTAC)"
-                    .into(),
-            ));
-        }
-        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
-        let mut uris = self.query_dedup_uris(min_x, min_y, max_x, max_y);
-        if let Some(limit) = q.scan_limit {
-            uris.truncate(limit);
-        }
-        CatalogLookup::ok(
-            uris.into_iter()
-                .map(|u| CatalogScene::from_single_uri(u.as_ref().to_owned()))
-                .collect(),
+        CatalogLookup::ready(
+            self.query_mapped(q, |u| CatalogScene::from_single_uri(u.as_ref().to_owned())),
         )
     }
 
@@ -158,26 +162,7 @@ impl SceneCatalog for PgStacSearchCatalog {
         &'a self,
         q: &'a CatalogQuery,
     ) -> CatalogLookup<'a, Vec<SceneUris>> {
-        if q.filter.is_some() || !q.collections.is_empty() {
-            return CatalogLookup::err(cogzilla_catalog::CatalogError::BadRequest(
-                "catalog backend does not support CQL2 / collection filtering".into(),
-            ));
-        }
-        if let Some(ref dt) = q.datetime {
-            if let Err(e) = cogzilla_catalog::DatetimeRange::parse(dt) {
-                return CatalogLookup::err(e);
-            }
-            return CatalogLookup::err(cogzilla_catalog::CatalogError::BadRequest(
-                "temporal datetime filtering (datetime_a / datetime_b) is not supported by this catalog (use STAC FeatureCollection, GeoParquet, or pgSTAC)"
-                    .into(),
-            ));
-        }
-        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
-        let mut uris = self.query_dedup_uris(min_x, min_y, max_x, max_y);
-        if let Some(limit) = q.scan_limit {
-            uris.truncate(limit);
-        }
-        CatalogLookup::ok(uris.into_iter().map(SceneUris::Single).collect())
+        CatalogLookup::ready(self.query_mapped(q, SceneUris::Single))
     }
 
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {

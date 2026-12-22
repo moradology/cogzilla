@@ -1404,10 +1404,22 @@ impl InMemoryCatalog {
         Some(v)
     }
 
-    fn query_scenes_3857_sync(
+    /// Whether scene `i` has a datetime that intersects `range`.
+    fn in_datetime(&self, i: usize, range: &DatetimeRange) -> bool {
+        self.datetimes_ns
+            .get(i)
+            .copied()
+            .flatten()
+            .is_some_and(|iv| range.intersects(iv))
+    }
+
+    /// Scenes matching `q` in priority (or newest-first) order, up to its scan limit.
+    /// `project` returns `None` to skip a scene that lacks a requested asset.
+    fn scan_hits<T>(
         &self,
         q: &CatalogQuery,
-    ) -> Result<Vec<CatalogScene>, crate::CatalogError> {
+        project: impl Fn(usize) -> Option<T>,
+    ) -> Result<Vec<T>, crate::CatalogError> {
         if q.filter.is_some() || !q.collections.is_empty() {
             return Err(unsupported_filter_error());
         }
@@ -1436,43 +1448,12 @@ impl InMemoryCatalog {
         for &idx in hit_slice {
             let i = idx as usize;
             if let Some(ref range) = dt_range
-                && !self
-                    .datetimes_ns
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|iv| range.intersects(iv))
+                && !self.in_datetime(i, range)
             {
                 continue;
             }
-            let scene = if q.assets.is_empty() {
-                Some(CatalogScene::from_single_uri(
-                    self.uris[i].as_ref().to_owned(),
-                ))
-            } else if let Some(assets) = self.named_assets.get(i).and_then(|a| a.as_ref()) {
-                let mut selected = BTreeMap::new();
-                let mut all_found = true;
-                for name in &q.assets {
-                    if let Some(href) = assets.get(name.as_str()) {
-                        selected.insert(name.clone(), href.as_ref().to_owned());
-                    } else {
-                        all_found = false;
-                        break;
-                    }
-                }
-                all_found.then_some(CatalogScene {
-                    id: None,
-                    collection: None,
-                    bbox_wgs84: None,
-                    assets: selected,
-                })
-            } else {
-                Some(CatalogScene::from_single_uri(
-                    self.uris[i].as_ref().to_owned(),
-                ))
-            };
-            if let Some(sc) = scene {
-                out.push(sc);
+            if let Some(item) = project(i) {
+                out.push(item);
                 if out.len() >= limit {
                     break;
                 }
@@ -1481,87 +1462,53 @@ impl InMemoryCatalog {
         Ok(out)
     }
 
+    fn query_scenes_3857_sync(
+        &self,
+        q: &CatalogQuery,
+    ) -> Result<Vec<CatalogScene>, crate::CatalogError> {
+        self.scan_hits(q, |i| {
+            let named = self.named_assets.get(i).and_then(|a| a.as_ref());
+            let Some(assets) = named.filter(|_| !q.assets.is_empty()) else {
+                return Some(CatalogScene::from_single_uri(
+                    self.uris[i].as_ref().to_owned(),
+                ));
+            };
+            let mut selected = BTreeMap::new();
+            for name in &q.assets {
+                let href = assets.get(name.as_str())?;
+                selected.insert(name.clone(), href.as_ref().to_owned());
+            }
+            Some(CatalogScene {
+                id: None,
+                collection: None,
+                bbox_wgs84: None,
+                assets: selected,
+            })
+        })
+    }
+
     fn query_scene_uris_3857_sync(
         &self,
         q: &CatalogQuery,
     ) -> Result<Vec<SceneUris>, crate::CatalogError> {
-        if q.filter.is_some() || !q.collections.is_empty() {
-            return Err(unsupported_filter_error());
+        let single = |i: usize| Some(SceneUris::Single(Arc::clone(&self.uris[i])));
+        // Hot fast path: no named assets requested or flat catalog.
+        if q.assets.is_empty() || self.named_assets.is_empty() {
+            return self.scan_hits(q, single);
         }
-        let dt_range = match q.datetime.as_deref() {
-            Some(dt) => Some(DatetimeRange::parse(dt)?),
-            None => None,
-        };
-        if dt_range.is_some() && !self.has_datetimes {
-            return Ok(Vec::new());
-        }
-        let limit = q.scan_limit.unwrap_or(usize::MAX);
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let mut hits = self.query_hits_for(q);
-        let mut hit_slice = hits.finish();
-        if hit_slice.is_empty() {
-            return Ok(Vec::new());
-        }
-        let sorted;
-        if let Some(v) = self.datetime_order(hit_slice, q) {
-            sorted = v;
-            hit_slice = &sorted;
-        }
-        // Hot fast path: no datetime filter and either no named assets requested or flat catalog.
-        if dt_range.is_none() && (q.assets.is_empty() || self.named_assets.is_empty()) {
-            let take = hit_slice.len().min(limit);
-            let mut out = Vec::with_capacity(take);
-            for &idx in &hit_slice[..take] {
-                out.push(SceneUris::Single(Arc::clone(&self.uris[idx as usize])));
-            }
-            return Ok(out);
-        }
-        let mut out = Vec::with_capacity(hit_slice.len().min(limit));
-        for &idx in hit_slice {
-            let i = idx as usize;
-            if let Some(ref range) = dt_range
-                && !self
-                    .datetimes_ns
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|iv| range.intersects(iv))
-            {
-                continue;
-            }
-            let uris = if q.assets.is_empty() {
-                Some(SceneUris::Single(Arc::clone(&self.uris[i])))
-            } else if let Some(assets) = self.named_assets.get(i).and_then(|a| a.as_ref()) {
-                if q.assets.len() == 1 {
-                    assets
-                        .get(q.assets[0].as_str())
-                        .map(|href| SceneUris::Single(Arc::clone(href)))
-                } else {
-                    let mut selected = Vec::with_capacity(q.assets.len());
-                    let mut all_found = true;
-                    for name in &q.assets {
-                        if let Some(href) = assets.get(name.as_str()) {
-                            selected.push(Arc::clone(href));
-                        } else {
-                            all_found = false;
-                            break;
-                        }
-                    }
-                    all_found.then_some(SceneUris::Multi(selected))
-                }
-            } else {
-                Some(SceneUris::Single(Arc::clone(&self.uris[i])))
+        self.scan_hits(q, |i| {
+            let Some(assets) = self.named_assets.get(i).and_then(|a| a.as_ref()) else {
+                return single(i);
             };
-            if let Some(u) = uris {
-                out.push(u);
-                if out.len() >= limit {
-                    break;
-                }
+            if let [name] = q.assets.as_slice() {
+                return Some(SceneUris::Single(Arc::clone(assets.get(name.as_str())?)));
             }
-        }
-        Ok(out)
+            let mut selected = Vec::with_capacity(q.assets.len());
+            for name in &q.assets {
+                selected.push(Arc::clone(assets.get(name.as_str())?));
+            }
+            Some(SceneUris::Multi(selected))
+        })
     }
 
     /// Load a catalog from either:
@@ -1774,13 +1721,7 @@ impl SceneCatalog for InMemoryCatalog {
         let slice = hits.finish();
         let mut out = Vec::new();
         for &idx in slice {
-            if self
-                .datetimes_ns
-                .get(idx as usize)
-                .copied()
-                .flatten()
-                .is_some_and(|iv| range.intersects(iv))
-            {
+            if self.in_datetime(idx as usize, range) {
                 out.push(Arc::clone(&self.uris[idx as usize]));
             }
         }
@@ -1817,13 +1758,7 @@ impl SceneCatalog for InMemoryCatalog {
             hits.finish()
                 .iter()
                 .copied()
-                .filter(|&idx| {
-                    self.datetimes_ns
-                        .get(idx as usize)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|iv| range.intersects(iv))
-                })
+                .filter(|&idx| self.in_datetime(idx as usize, range))
                 .map(|idx| self.uris[idx as usize].as_ref().to_owned())
                 .collect()
         };
@@ -2166,39 +2101,26 @@ impl MosaicJsonCatalog {
             .get("asset_prefix")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let minzoom_u64 = match val.get("minzoom") {
-            Some(v) => v.as_u64().ok_or_else(|| {
-                crate::CatalogError::InvalidJson(
-                    "MosaicJSON 'minzoom' must be a non-negative integer".to_string(),
-                )
-            })?,
-            None => {
-                return Err(crate::CatalogError::InvalidJson(
-                    "missing required 'minzoom' field in MosaicJSON".to_string(),
-                ));
-            }
+        let zoom_u64 = |key: &str| {
+            let zoom = val.get(key).ok_or_else(|| {
+                crate::CatalogError::InvalidJson(format!(
+                    "missing required '{key}' field in MosaicJSON"
+                ))
+            })?;
+            zoom.as_u64().ok_or_else(|| {
+                crate::CatalogError::InvalidJson(format!(
+                    "MosaicJSON '{key}' must be a non-negative integer"
+                ))
+            })
         };
-        let maxzoom_u64 = match val.get("maxzoom") {
-            Some(v) => v.as_u64().ok_or_else(|| {
-                crate::CatalogError::InvalidJson(
-                    "MosaicJSON 'maxzoom' must be a non-negative integer".to_string(),
-                )
-            })?,
-            None => {
-                return Err(crate::CatalogError::InvalidJson(
-                    "missing required 'maxzoom' field in MosaicJSON".to_string(),
-                ));
+        let minzoom_u64 = zoom_u64("minzoom")?;
+        let maxzoom_u64 = zoom_u64("maxzoom")?;
+        for (key, zoom) in [("minzoom", minzoom_u64), ("maxzoom", maxzoom_u64)] {
+            if zoom > 30 {
+                return Err(crate::CatalogError::InvalidJson(format!(
+                    "MosaicJSON {key} {zoom} exceeds maximum supported zoom 30"
+                )));
             }
-        };
-        if minzoom_u64 > 30 {
-            return Err(crate::CatalogError::InvalidJson(format!(
-                "MosaicJSON minzoom {minzoom_u64} exceeds maximum supported zoom 30"
-            )));
-        }
-        if maxzoom_u64 > 30 {
-            return Err(crate::CatalogError::InvalidJson(format!(
-                "MosaicJSON maxzoom {maxzoom_u64} exceeds maximum supported zoom 30"
-            )));
         }
         if minzoom_u64 > maxzoom_u64 {
             return Err(crate::CatalogError::InvalidJson(format!(
@@ -2537,6 +2459,21 @@ impl MosaicJsonCatalog {
         }
         Ok(())
     }
+
+    fn query_mapped<T>(
+        &self,
+        q: &CatalogQuery,
+        map_uri: impl Fn(&Arc<str>) -> T,
+    ) -> Result<Vec<T>, crate::CatalogError> {
+        self.validate_query(q)?;
+        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+        let limit = q.scan_limit.unwrap_or(usize::MAX);
+        Ok(self.query_uris_into(min_x, min_y, max_x, max_y, limit, map_uri))
+    }
+
+    fn query_scenes(&self, q: &CatalogQuery) -> Result<Vec<CatalogScene>, crate::CatalogError> {
+        self.query_mapped(q, |u| CatalogScene::from_single_uri(u.as_ref().to_owned()))
+    }
 }
 
 impl SceneCatalog for MosaicJsonCatalog {
@@ -2583,48 +2520,21 @@ impl SceneCatalog for MosaicJsonCatalog {
         &'a self,
         q: &'a CatalogQuery,
     ) -> CatalogLookup<'a, Vec<CatalogScene>> {
-        if let Err(e) = self.validate_query(q) {
-            return CatalogLookup::err(e);
-        }
-        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
-        let limit = q.scan_limit.unwrap_or(usize::MAX);
-        let scenes = self.query_uris_into(min_x, min_y, max_x, max_y, limit, |u| {
-            CatalogScene::from_single_uri(u.as_ref().to_owned())
-        });
-        CatalogLookup::ok(scenes)
+        CatalogLookup::ready(self.query_scenes(q))
     }
 
     fn lookup_scene_uris_3857<'a>(
         &'a self,
         q: &'a CatalogQuery,
     ) -> CatalogLookup<'a, Vec<SceneUris>> {
-        if let Err(e) = self.validate_query(q) {
-            return CatalogLookup::err(e);
-        }
-        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
-        let limit = q.scan_limit.unwrap_or(usize::MAX);
-        let uris = self.query_uris_into(min_x, min_y, max_x, max_y, limit, |u| {
-            SceneUris::Single(Arc::clone(u))
-        });
-        CatalogLookup::ok(uris)
+        CatalogLookup::ready(self.query_mapped(q, |u| SceneUris::Single(Arc::clone(u))))
     }
 
     fn query_scenes_3857_async<'a>(
         &'a self,
         q: &'a CatalogQuery,
     ) -> CatalogFuture<'a, Vec<CatalogScene>> {
-        let res = match self.validate_query(q) {
-            Ok(()) => {
-                let [min_x, min_y, max_x, max_y] = q.bbox_3857;
-                let limit = q.scan_limit.unwrap_or(usize::MAX);
-                Ok(
-                    self.query_uris_into(min_x, min_y, max_x, max_y, limit, |u| {
-                        CatalogScene::from_single_uri(u.as_ref().to_owned())
-                    }),
-                )
-            }
-            Err(e) => Err(e),
-        };
+        let res = self.query_scenes(q);
         Box::pin(async move { res })
     }
 

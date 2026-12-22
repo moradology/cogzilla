@@ -154,9 +154,7 @@ fn is_fgb_uri(uri: &str) -> bool {
     base.to_ascii_lowercase().ends_with(".fgb")
 }
 
-fn is_geoparquet_uri(uri: &str) -> bool {
-    cogzilla_rt::uri::is_geoparquet_path(uri)
-}
+use cogzilla_rt::uri::is_geoparquet_path as is_geoparquet_uri;
 
 use cogzilla_raster::bboxes_intersect;
 
