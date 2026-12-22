@@ -14,7 +14,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq};
-use crate::byte_store::{ByteStore, MaybeSend, MaybeSync};
+use crate::byte_store::{ByteStore, MaybeSend, MaybeSync, forward_byte_store};
 use crate::store::ConditionalBytes;
 
 /// Target-portable boxed future (`+ Send` on native, single-threaded on `wasm32`).
@@ -299,9 +299,7 @@ impl std::fmt::Debug for DynByteStore {
 }
 
 impl ByteStore for DynByteStore {
-    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
-        self.0.decode_working_memory()
-    }
+    forward_byte_store!(as_erased; properties);
 
     fn get_range(
         &self,
@@ -415,10 +413,6 @@ impl ByteStore for DynByteStore {
         async move { store.head_validator_probe(&uri).await }
     }
 
-    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
-        self.0.provider_mount_id(uri)
-    }
-
     fn get_object_conditional(
         &self,
         uri: &str,
@@ -444,22 +438,6 @@ impl ByteStore for DynByteStore {
         let uri = uri.to_string();
         let validator = validator.clone();
         async move { store.is_unchanged(&uri, &validator).await }
-    }
-
-    fn remote_cache_ttl(&self) -> Duration {
-        self.0.remote_cache_ttl()
-    }
-
-    fn max_open_uris(&self) -> usize {
-        self.0.max_open_uris()
-    }
-
-    fn is_local_fs(&self) -> bool {
-        self.0.is_local_fs()
-    }
-
-    fn handles_custom_uri(&self, uri: &str) -> bool {
-        self.0.handles_custom_uri(uri)
     }
 
     fn store_id(&self) -> u64 {

@@ -10,11 +10,193 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
+use futures_util::future::Either;
 use futures_util::stream::{self, StreamExt};
 
 use crate::backend::{
     CoalescedSpan, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
 };
+
+/// Expands to the listed [`ByteStore`] methods, each forwarding to `self.$inner()`. `properties`
+/// covers the synchronous getters except `store_id`. `unpinned` instead routes the range methods
+/// that take no validator to this store's own validated ones.
+macro_rules! forward_byte_store {
+    ($inner:ident; $($method:ident),+ $(,)?) => {
+        $($crate::byte_store::forward_byte_store!(@ $inner $method);)+
+    };
+    (@ $inner:ident get_range) => {
+        fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+        ) -> impl std::future::Future<Output = Result<$crate::RangeResponse, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().get_range(uri, offset, len)
+        }
+    };
+    (@ $inner:ident get_range_validated) => {
+        fn get_range_validated(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+            validator: Option<&$crate::RemoteValidator>,
+        ) -> impl std::future::Future<Output = Result<$crate::RangeResponse, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().get_range_validated(uri, offset, len, validator)
+        }
+    };
+    (@ $inner:ident get_byte_range) => {
+        fn get_byte_range(
+            &self,
+            uri: &str,
+            range: $crate::ByteRange,
+        ) -> impl std::future::Future<Output = Result<$crate::RangeResponse, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().get_byte_range(uri, range)
+        }
+    };
+    (@ $inner:ident get_byte_range_validated) => {
+        fn get_byte_range_validated(
+            &self,
+            uri: &str,
+            range: $crate::ByteRange,
+            validator: Option<&$crate::RemoteValidator>,
+        ) -> impl std::future::Future<Output = Result<$crate::RangeResponse, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().get_byte_range_validated(uri, range, validator)
+        }
+    };
+    (@ $inner:ident get_suffix) => {
+        fn get_suffix(
+            &self,
+            uri: &str,
+            suffix_len: u64,
+        ) -> impl std::future::Future<Output = Result<Option<$crate::RangeResponse>, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().get_suffix(uri, suffix_len)
+        }
+    };
+    (@ $inner:ident get_size) => {
+        fn get_size(
+            &self,
+            uri: &str,
+        ) -> impl std::future::Future<Output = Result<Option<u64>, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().get_size(uri)
+        }
+    };
+    (@ $inner:ident get_ranges) => {
+        fn get_ranges(
+            &self,
+            uri: &str,
+            reqs: &[$crate::TileByteReq],
+            max_concurrency: usize,
+        ) -> impl std::future::Future<Output = Result<Vec<$crate::Bytes>, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().get_ranges(uri, reqs, max_concurrency)
+        }
+    };
+    (@ $inner:ident get_ranges_validated) => {
+        fn get_ranges_validated(
+            &self,
+            uri: &str,
+            reqs: &[$crate::TileByteReq],
+            max_concurrency: usize,
+            validator: Option<&$crate::RemoteValidator>,
+        ) -> impl std::future::Future<Output = Result<Vec<$crate::Bytes>, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().get_ranges_validated(uri, reqs, max_concurrency, validator)
+        }
+    };
+    (@ $inner:ident get_bytes_capped) => {
+        fn get_bytes_capped(
+            &self,
+            uri: &str,
+            max_bytes: usize,
+        ) -> impl std::future::Future<Output = Result<$crate::Bytes, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().get_bytes_capped(uri, max_bytes)
+        }
+    };
+    (@ $inner:ident list_prefix) => {
+        fn list_prefix(
+            &self,
+            uri_prefix: &str,
+            max_keys: usize,
+        ) -> impl std::future::Future<Output = Result<Vec<String>, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().list_prefix(uri_prefix, max_keys)
+        }
+    };
+    (@ $inner:ident head_validator) => {
+        fn head_validator(
+            &self,
+            uri: &str,
+        ) -> impl std::future::Future<Output = Option<String>> + $crate::byte_store::MaybeSend {
+            self.$inner().head_validator(uri)
+        }
+    };
+    (@ $inner:ident head_validator_probe) => {
+        fn head_validator_probe(
+            &self,
+            uri: &str,
+        ) -> impl std::future::Future<Output = Result<$crate::HeadProbe, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().head_validator_probe(uri)
+        }
+    };
+    (@ $inner:ident get_object_conditional) => {
+        fn get_object_conditional(
+            &self,
+            uri: &str,
+            max_bytes: usize,
+            validator: Option<&$crate::RemoteValidator>,
+        ) -> impl std::future::Future<Output = Result<$crate::ConditionalBytes, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.$inner().get_object_conditional(uri, max_bytes, validator)
+        }
+    };
+    (@ $inner:ident is_unchanged) => {
+        fn is_unchanged(
+            &self,
+            uri: &str,
+            validator: &$crate::RemoteValidator,
+        ) -> impl std::future::Future<Output = bool> + $crate::byte_store::MaybeSend {
+            self.$inner().is_unchanged(uri, validator)
+        }
+    };
+    (@ $inner:ident unpinned) => {
+        fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+        ) -> impl std::future::Future<Output = Result<$crate::RangeResponse, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.get_range_validated(uri, offset, len, None)
+        }
+        fn get_ranges(
+            &self,
+            uri: &str,
+            reqs: &[$crate::TileByteReq],
+            max_concurrency: usize,
+        ) -> impl std::future::Future<Output = Result<Vec<$crate::Bytes>, $crate::IoError>> + $crate::byte_store::MaybeSend {
+            self.get_ranges_validated(uri, reqs, max_concurrency, None)
+        }
+    };
+    (@ $inner:ident properties) => {
+        fn decode_working_memory(
+            &self,
+        ) -> Option<&std::sync::Arc<cogzilla_rt::WorkingMemoryBudget>> {
+            self.$inner().decode_working_memory()
+        }
+        fn provider_mount_id(&self, uri: &str) -> Option<u64> {
+            self.$inner().provider_mount_id(uri)
+        }
+        fn remote_cache_ttl(&self) -> std::time::Duration {
+            self.$inner().remote_cache_ttl()
+        }
+        fn max_open_uris(&self) -> usize {
+            self.$inner().max_open_uris()
+        }
+        fn is_local_fs(&self) -> bool {
+            self.$inner().is_local_fs()
+        }
+        fn handles_custom_uri(&self, uri: &str) -> bool {
+            self.$inner().handles_custom_uri(uri)
+        }
+    };
+}
+pub(crate) use forward_byte_store;
 
 pub(crate) fn checked_range_end(offset: u64, len: u64) -> Result<u64, IoError> {
     offset
@@ -337,6 +519,7 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
             self.clone(),
             uri.to_string(),
             index_tile_reqs(reqs),
+            (DEFAULT_RANGE_GAP_BYTES, DEFAULT_RANGE_MAX_SPAN_BYTES),
             max_concurrency.max(1),
             None,
         )
@@ -367,7 +550,8 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
             if val_owned.as_ref().is_none_or(|v| !v.is_present()) {
                 return store.get_ranges(&uri_owned, &indexed, concurrency).await;
             }
-            fetch_coalesced_ranges(store, uri_owned, indexed, concurrency, val_owned).await
+            let limits = (DEFAULT_RANGE_GAP_BYTES, DEFAULT_RANGE_MAX_SPAN_BYTES);
+            fetch_coalesced_ranges(store, uri_owned, indexed, limits, concurrency, val_owned).await
         }
     }
 
@@ -477,7 +661,7 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
     }
 }
 
-fn index_tile_reqs(reqs: &[TileByteReq]) -> Vec<TileByteReq> {
+pub(crate) fn index_tile_reqs(reqs: &[TileByteReq]) -> Vec<TileByteReq> {
     reqs.iter()
         .enumerate()
         .map(|(idx, r)| TileByteReq {
@@ -488,10 +672,27 @@ fn index_tile_reqs(reqs: &[TileByteReq]) -> Vec<TileByteReq> {
         .collect()
 }
 
-async fn fetch_coalesced_ranges<S: ByteStore>(
+/// `get_range`, or `get_range_validated` when `validator` is set: a store may implement the two
+/// differently.
+pub(crate) fn get_range_pinned<'a, S: ByteStore>(
+    store: &'a S,
+    uri: &'a str,
+    offset: u64,
+    len: u64,
+    validator: Option<&'a RemoteValidator>,
+) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend + 'a {
+    match validator {
+        Some(_) => Either::Left(store.get_range_validated(uri, offset, len, validator)),
+        None => Either::Right(store.get_range(uri, offset, len)),
+    }
+}
+
+/// Fetch `indexed` (slots `0..n`) as spans merged under `(gap_threshold, max_span_bytes)`.
+pub(crate) async fn fetch_coalesced_ranges<S: ByteStore>(
     store: S,
     uri_owned: String,
     indexed: Vec<TileByteReq>,
+    (gap_threshold, max_span_bytes): (u64, u64),
     concurrency: usize,
     validator: Option<RemoteValidator>,
 ) -> Result<Vec<Bytes>, IoError> {
@@ -500,11 +701,7 @@ async fn fetch_coalesced_ranges<S: ByteStore>(
     if count == 0 {
         return Ok(Vec::new());
     }
-    let spans = coalesce_ranges(
-        indexed,
-        DEFAULT_RANGE_GAP_BYTES,
-        DEFAULT_RANGE_MAX_SPAN_BYTES,
-    );
+    let spans = coalesce_ranges(indexed, gap_threshold, max_span_bytes);
     let mut results: Vec<Bytes> = vec![Bytes::new(); count];
     let mut fetches = stream::iter(spans.into_iter().map(|span| {
         let s = store.clone();
@@ -512,13 +709,7 @@ async fn fetch_coalesced_ranges<S: ByteStore>(
         let v = validator.clone();
         async move {
             let len = span.end.saturating_sub(span.start);
-            let resp = match v.as_ref() {
-                Some(val) => {
-                    s.get_range_validated(&u, span.start, len, Some(val))
-                        .await?
-                }
-                None => s.get_range(&u, span.start, len).await?,
-            };
+            let resp = get_range_pinned(&s, &u, span.start, len, v.as_ref()).await?;
             Ok::<_, IoError>((span, resp))
         }
     }))
@@ -532,147 +723,15 @@ async fn fetch_coalesced_ranges<S: ByteStore>(
 }
 
 impl<T: ByteStore> ByteStore for Arc<T> {
-    /// Host budget for transient format decoding.
-    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
-        self.as_ref().decode_working_memory()
-    }
-
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        (**self).get_range(uri, offset, len)
-    }
-
-    fn get_byte_range(
-        &self,
-        uri: &str,
-        range: crate::ByteRange,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        (**self).get_byte_range(uri, range)
-    }
-
-    fn get_range_validated(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-        validator: Option<&RemoteValidator>,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        (**self).get_range_validated(uri, offset, len, validator)
-    }
-
-    fn get_byte_range_validated(
-        &self,
-        uri: &str,
-        range: crate::ByteRange,
-        validator: Option<&RemoteValidator>,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        (**self).get_byte_range_validated(uri, range, validator)
-    }
-
-    fn get_suffix(
-        &self,
-        uri: &str,
-        suffix_len: u64,
-    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
-        (**self).get_suffix(uri, suffix_len)
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        (**self).get_size(uri)
-    }
-
-    fn get_ranges(
-        &self,
-        uri: &str,
-        reqs: &[TileByteReq],
-        max_concurrency: usize,
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        (**self).get_ranges(uri, reqs, max_concurrency)
-    }
-
-    fn get_ranges_validated(
-        &self,
-        uri: &str,
-        reqs: &[TileByteReq],
-        max_concurrency: usize,
-        validator: Option<&RemoteValidator>,
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        (**self).get_ranges_validated(uri, reqs, max_concurrency, validator)
-    }
-
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        (**self).get_bytes_capped(uri, max_bytes)
-    }
-
-    fn list_prefix(
-        &self,
-        uri_prefix: &str,
-        max_keys: usize,
-    ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
-        (**self).list_prefix(uri_prefix, max_keys)
-    }
-
-    fn head_validator(&self, uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
-        (**self).head_validator(uri)
-    }
-
-    fn head_validator_probe(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<HeadProbe, IoError>> + MaybeSend {
-        (**self).head_validator_probe(uri)
-    }
-
-    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
-        (**self).provider_mount_id(uri)
-    }
-
-    fn get_object_conditional(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-        validator: Option<&RemoteValidator>,
-    ) -> impl Future<Output = Result<crate::ConditionalBytes, IoError>> + MaybeSend {
-        (**self).get_object_conditional(uri, max_bytes, validator)
-    }
-
-    fn is_unchanged(
-        &self,
-        uri: &str,
-        validator: &RemoteValidator,
-    ) -> impl Future<Output = bool> + MaybeSend {
-        (**self).is_unchanged(uri, validator)
-    }
-
-    fn remote_cache_ttl(&self) -> std::time::Duration {
-        (**self).remote_cache_ttl()
-    }
-
-    fn max_open_uris(&self) -> usize {
-        (**self).max_open_uris()
-    }
-
-    fn is_local_fs(&self) -> bool {
-        (**self).is_local_fs()
-    }
-
-    fn handles_custom_uri(&self, uri: &str) -> bool {
-        (**self).handles_custom_uri(uri)
-    }
+    forward_byte_store!(
+        as_ref;
+        get_range, get_byte_range, get_range_validated, get_byte_range_validated, get_suffix,
+        get_size, get_ranges, get_ranges_validated, get_bytes_capped, list_prefix, head_validator,
+        head_validator_probe, get_object_conditional, is_unchanged, properties,
+    );
 
     fn store_id(&self) -> u64 {
-        (**self).store_id()
+        self.as_ref().store_id()
     }
 }
 
