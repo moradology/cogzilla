@@ -1492,50 +1492,51 @@ impl InMemoryCatalog {
         q: &CatalogQuery,
     ) -> Result<Vec<SceneUris>, crate::CatalogError> {
         self.scan_hits(q, |hits, dt_range, limit| {
-            let take = hits.len().min(limit);
-            let mut out = Vec::with_capacity(take);
-            // Hot fast path: no named assets requested or flat catalog.
-            if q.assets.is_empty() || self.named_assets.is_empty() {
-                let single = |&idx: &u32| SceneUris::Single(Arc::clone(&self.uris[idx as usize]));
-                match dt_range {
-                    None => out.extend(hits[..take].iter().map(single)),
-                    Some(range) => {
-                        let dated = hits
-                            .iter()
-                            .filter(|&&i| self.in_datetime(i as usize, &range));
-                        out.extend(dated.take(limit).map(single));
-                    }
+            // Hot fast path: no datetime filter and either no named assets requested or flat catalog.
+            if dt_range.is_none() && (q.assets.is_empty() || self.named_assets.is_empty()) {
+                let take = hits.len().min(limit);
+                let mut out = Vec::with_capacity(take);
+                for &idx in &hits[..take] {
+                    out.push(SceneUris::Single(Arc::clone(&self.uris[idx as usize])));
                 }
                 return out;
             }
-            'scenes: for &idx in hits {
+            let mut out = Vec::with_capacity(hits.len().min(limit));
+            for &idx in hits {
                 let i = idx as usize;
                 if let Some(ref range) = dt_range
                     && !self.in_datetime(i, range)
                 {
                     continue;
                 }
-                let named = self.named_assets.get(i).and_then(|a| a.as_ref());
-                let uris = match (named, q.assets.as_slice()) {
-                    (None, _) => SceneUris::Single(Arc::clone(&self.uris[i])),
-                    (Some(assets), [name]) => match assets.get(name.as_str()) {
-                        Some(href) => SceneUris::Single(Arc::clone(href)),
-                        None => continue,
-                    },
-                    (Some(assets), names) => {
-                        let mut selected = Vec::with_capacity(names.len());
-                        for name in names {
-                            let Some(href) = assets.get(name.as_str()) else {
-                                continue 'scenes;
-                            };
-                            selected.push(Arc::clone(href));
+                let uris = if q.assets.is_empty() {
+                    Some(SceneUris::Single(Arc::clone(&self.uris[i])))
+                } else if let Some(assets) = self.named_assets.get(i).and_then(|a| a.as_ref()) {
+                    if q.assets.len() == 1 {
+                        assets
+                            .get(q.assets[0].as_str())
+                            .map(|href| SceneUris::Single(Arc::clone(href)))
+                    } else {
+                        let mut selected = Vec::with_capacity(q.assets.len());
+                        let mut all_found = true;
+                        for name in &q.assets {
+                            if let Some(href) = assets.get(name.as_str()) {
+                                selected.push(Arc::clone(href));
+                            } else {
+                                all_found = false;
+                                break;
+                            }
                         }
-                        SceneUris::Multi(selected)
+                        all_found.then_some(SceneUris::Multi(selected))
                     }
+                } else {
+                    Some(SceneUris::Single(Arc::clone(&self.uris[i])))
                 };
-                out.push(uris);
-                if out.len() >= limit {
-                    break;
+                if let Some(u) = uris {
+                    out.push(u);
+                    if out.len() >= limit {
+                        break;
+                    }
                 }
             }
             out
