@@ -775,7 +775,7 @@ where
     F: Fn(&mut Vec<u8>, T),
 {
     let checked_bytes = |elems: usize| {
-        let bytes = elems.checked_mul(elem_bytes).unwrap_or(usize::MAX);
+        let bytes = elems.saturating_mul(elem_bytes);
         if bytes > MAX_DECODED_CHUNK_BYTES {
             return Err(ZarrError::ChunkTooLarge {
                 chunk_key: chunk_key.to_string(),

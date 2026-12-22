@@ -4,6 +4,30 @@ use crate::{ChunkKeyEncoding, Endianness, MemoryStore, ZarrVersion};
 use serde_json::json;
 use std::collections::HashMap;
 
+/// Decoded-chunk cache methods backed by the store's `decoded` map.
+macro_rules! decoded_map_cache {
+    () => {
+        fn has_decoded_chunk_cache(&self) -> bool {
+            true
+        }
+        fn get_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
+            self.decoded.lock().unwrap().get(key).cloned()
+        }
+        fn put_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+            entry: Arc<crate::ValidatedChunkEntry>,
+        ) {
+            self.decoded.lock().unwrap().insert(key.to_string(), entry);
+        }
+    };
+}
+
 fn make_2d_meta(
     h: u64,
     w: u64,
@@ -2130,26 +2154,7 @@ async fn decoded_chunk_cache_reuses_decoded_5d_chunk_across_distinct_slices() {
             self.inner.get_suffix_with_size(key, suffix_bytes)
         }
 
-        fn has_decoded_chunk_cache(&self) -> bool {
-            true
-        }
-
-        fn get_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-            self.decoded.lock().unwrap().get(key).cloned()
-        }
-
-        fn put_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-            entry: Arc<crate::ValidatedChunkEntry>,
-        ) {
-            self.decoded.lock().unwrap().insert(key.to_string(), entry);
-        }
+        decoded_map_cache!();
     }
 
     // 5D cube: (ensemble=2, time=3, level=2, y=4, x=4) in a single chunk [2, 3, 2, 4, 4]
@@ -2709,26 +2714,7 @@ struct DecodedCachingShardStore {
 }
 
 impl ZarrStore for DecodedCachingShardStore {
-    fn has_decoded_chunk_cache(&self) -> bool {
-        true
-    }
-
-    fn get_decoded_chunk_at(
-        &self,
-        key: &str,
-        _token: crate::DecodedChunkToken,
-    ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-        self.decoded.lock().unwrap().get(key).cloned()
-    }
-
-    fn put_decoded_chunk_at(
-        &self,
-        key: &str,
-        _token: crate::DecodedChunkToken,
-        entry: Arc<crate::ValidatedChunkEntry>,
-    ) {
-        self.decoded.lock().unwrap().insert(key.to_string(), entry);
-    }
+    decoded_map_cache!();
 
     fn get<'a>(
         &'a self,
@@ -3516,24 +3502,7 @@ impl ZarrStore for DecodedMapStore {
     fn get<'a>(&'a self, key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         self.inner.get(key)
     }
-    fn has_decoded_chunk_cache(&self) -> bool {
-        true
-    }
-    fn get_decoded_chunk_at(
-        &self,
-        key: &str,
-        _token: crate::DecodedChunkToken,
-    ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-        self.decoded.lock().unwrap().get(key).cloned()
-    }
-    fn put_decoded_chunk_at(
-        &self,
-        key: &str,
-        _token: crate::DecodedChunkToken,
-        entry: Arc<crate::ValidatedChunkEntry>,
-    ) {
-        self.decoded.lock().unwrap().insert(key.to_string(), entry);
-    }
+    decoded_map_cache!();
 }
 
 fn render_store() -> DecodedMapStore {
@@ -3669,24 +3638,7 @@ async fn large_nd_zstd_chunk_caches_plane_only_and_separates_slices() {
             self.gets.fetch_add(1, Ordering::Relaxed);
             self.inner.get(key)
         }
-        fn has_decoded_chunk_cache(&self) -> bool {
-            true
-        }
-        fn get_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-            self.decoded.lock().unwrap().get(key).cloned()
-        }
-        fn put_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-            entry: Arc<crate::ValidatedChunkEntry>,
-        ) {
-            self.decoded.lock().unwrap().insert(key.to_string(), entry);
-        }
+        decoded_map_cache!();
     }
 
     // 4-D chunk [1, 16, 256, 128] int8 = 512 KiB decoded; 2-D plane = 32 KiB (1/16th).
@@ -3856,24 +3808,7 @@ async fn sharded_zstd_prefix_populates_plane_cache_and_saves_range_bytes() {
             }
             Box::pin(async move { Ok(out) })
         }
-        fn has_decoded_chunk_cache(&self) -> bool {
-            true
-        }
-        fn get_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-            self.decoded.lock().unwrap().get(key).cloned()
-        }
-        fn put_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-            entry: Arc<crate::ValidatedChunkEntry>,
-        ) {
-            self.decoded.lock().unwrap().insert(key.to_string(), entry);
-        }
+        decoded_map_cache!();
     }
 
     let meta = ArrayMeta::from_v3_value(&serde_json::json!({

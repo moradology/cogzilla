@@ -482,27 +482,7 @@ fn virtual_wrappers_route_mid_object_shards_ignore_decoys_and_preserve_native_va
     };
     let vstore = VirtualZarrStore::new(backing, MapResolver { map }, true);
 
-    let meta_bytes = serde_json::to_vec(&serde_json::json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [1, 12],
-        "data_type": "float32",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": "NaN",
-        "codecs": [{
-            "name": "sharding_indexed",
-            "configuration": {
-                "chunk_shape": [1, 2],
-                "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                "index_codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                "index_location": "end"
-            }
-        }],
-        "dimension_names": ["y", "x"]
-    }))
-    .unwrap();
-    let meta = ArrayMeta::from_v3(&meta_bytes).unwrap();
+    let meta = crate::fixture::sharded_row_meta(12, "end");
     let scfg = ShardingConfig::from_meta(&meta).unwrap().unwrap();
 
     // 1. Virtual mid-object shard: slice-relative size & logical tail coordinates, None validator.
@@ -847,7 +827,7 @@ fn kerchunk_whole_object_shard_fetches_once_and_reuses_cached_object() {
     use std::sync::Mutex;
 
     use crate::sharding::read_sharded_inner_chunk;
-    use crate::{ArrayMeta, ShardIndexCache, ShardingConfig, read_chunk_window};
+    use crate::{ShardIndexCache, ShardingConfig, read_chunk_window};
 
     struct CachingWholeObjectStore {
         inner: MemoryStore,
@@ -933,27 +913,7 @@ fn kerchunk_whole_object_shard_fetches_once_and_reuses_cached_object() {
     )
     .unwrap();
 
-    let meta_bytes = serde_json::to_vec(&serde_json::json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [1, 4],
-        "data_type": "float32",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": "NaN",
-        "codecs": [{
-            "name": "sharding_indexed",
-            "configuration": {
-                "chunk_shape": [1, 2],
-                "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                "index_codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                "index_location": "end"
-            }
-        }],
-        "dimension_names": ["y", "x"]
-    }))
-    .unwrap();
-    let meta = ArrayMeta::from_v3(&meta_bytes).unwrap();
+    let meta = crate::fixture::sharded_row_meta(4, "end");
     let scfg = ShardingConfig::from_meta(&meta).unwrap().unwrap();
 
     let idx_cache = ShardIndexCache::new();

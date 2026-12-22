@@ -357,6 +357,33 @@ impl IcechunkArraySpec {
     }
 }
 
+/// Metadata of a `[1, cols]` float32 array in `[1, 4]` shards of two `[1, 2]` inner chunks, whose
+/// index has no checksum.
+#[cfg(test)]
+pub(crate) fn sharded_row_meta(cols: u64, index_location: &str) -> crate::ArrayMeta {
+    let bytes_codec = json!([{ "name": "bytes", "configuration": { "endian": "little" } }]);
+    crate::ArrayMeta::from_v3_value(&json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [1, cols],
+        "data_type": "float32",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
+        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+        "fill_value": "NaN",
+        "codecs": [{
+            "name": "sharding_indexed",
+            "configuration": {
+                "chunk_shape": [1, 2],
+                "codecs": bytes_codec,
+                "index_codecs": bytes_codec,
+                "index_location": index_location
+            }
+        }],
+        "dimension_names": ["y", "x"]
+    }))
+    .unwrap()
+}
+
 /// Concatenate inner chunks and append a little-endian `(offset, nbytes)` index without a
 /// checksum, marking `None` entries as unwritten.
 #[must_use]
