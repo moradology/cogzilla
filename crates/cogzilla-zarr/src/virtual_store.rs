@@ -536,9 +536,11 @@ pub async fn fetch_target_size(
             check_virtual_range(logical_key, offset, length)?;
             Ok(Some(length))
         }
-        ChunkTarget::ExternalWholeObject { .. } => fetch_target_get(outer, inner, logical_key, target)
-            .await
-            .map(|opt| opt.map(|b| b.len() as u64)),
+        ChunkTarget::ExternalWholeObject { .. } => {
+            fetch_target_get(outer, inner, logical_key, target)
+                .await
+                .map(|opt| opt.map(|b| b.len() as u64))
+        }
     }
 }
 

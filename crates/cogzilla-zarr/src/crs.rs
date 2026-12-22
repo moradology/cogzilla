@@ -302,8 +302,7 @@ fn crs_from_cf_grid_mapping(
         1.0
     } else {
         let gm_units = attrs.get("units").and_then(Value::as_str);
-        resolve_linear_unit(&format!("CF:{name}"), None, x_units, y_units, gm_units)?
-            .unwrap_or(1.0)
+        resolve_linear_unit(&format!("CF:{name}"), None, x_units, y_units, gm_units)?.unwrap_or(1.0)
     };
 
     let method = match name {

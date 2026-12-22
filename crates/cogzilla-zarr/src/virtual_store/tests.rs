@@ -905,22 +905,8 @@ fn kerchunk_whole_object_shard_fetches_once_and_reuses_cached_object() {
         }
     }
 
-    let build_shard = |a: [f32; 2], b: [f32; 2]| -> Vec<u8> {
-        let mut s = Vec::new();
-        for v in a {
-            s.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in b {
-            s.extend_from_slice(&v.to_le_bytes());
-        }
-        s.extend_from_slice(&0u64.to_le_bytes());
-        s.extend_from_slice(&8u64.to_le_bytes());
-        s.extend_from_slice(&8u64.to_le_bytes());
-        s.extend_from_slice(&8u64.to_le_bytes());
-        s
-    };
-
-    let shard_bytes = build_shard([11.0, 12.0], [21.0, 22.0]);
+    let [c0, c1] = [[11.0f32, 12.0], [21.0, 22.0]].map(|c| c.map(f32::to_le_bytes).concat());
+    let shard_bytes = crate::fixture::shard_bytes(&[Some(&c0), Some(&c1)]);
     let shard_uri = "https://data.example/shards/c_0_0.bin";
     let mut mem = MemoryStore::new();
     mem.insert(shard_uri, shard_bytes);

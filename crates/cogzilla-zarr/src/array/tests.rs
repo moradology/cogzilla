@@ -486,27 +486,29 @@ async fn root_v2_array_read_cf_window_treats_storage_fill_value_as_nodata() {
     assert_eq!(cf.validity(), Some(&[true, false, false, true][..]));
 }
 
+/// Single-chunk 2x4 `elev` array holding `row` twice.
+fn elev_store<const N: usize>(
+    dtype: &str,
+    attrs: serde_json::Value,
+    row: [[u8; N]; 4],
+) -> crate::MemoryStore {
+    crate::fixture::ZarrFixtureBuilder::v3()
+        .array_meta(
+            "elev",
+            &[2, 4],
+            &[2, 4],
+            dtype,
+            &["y", "x"],
+            serde_json::json!(0),
+            attrs,
+        )
+        .chunk("elev", &[0, 0], [row, row].concat().concat())
+        .build_memory()
+}
+
 #[tokio::test]
 async fn read_cf_window_float32_packed_precision_bounds_and_sentinels_1882() {
-    let make_store = |attrs: serde_json::Value, row: [f32; 4]| {
-        let chunk: Vec<u8> = row
-            .into_iter()
-            .chain(row)
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        crate::fixture::ZarrFixtureBuilder::v3()
-            .array_meta(
-                "elev",
-                &[2, 4],
-                &[2, 4],
-                "float32",
-                &["y", "x"],
-                serde_json::json!(0),
-                attrs,
-            )
-            .chunk("elev", &[0, 0], chunk)
-            .build_memory()
-    };
+    let make_store = |attrs, row: [f32; 4]| elev_store("float32", attrs, row.map(f32::to_le_bytes));
 
     let row = [0.1_f32, 0.1_f32.next_up(), 0.05_f32, 0.09_f32];
     let win = PixelWindow::new(0..4, 0..2).unwrap();
@@ -596,25 +598,8 @@ async fn read_cf_window_float32_packed_precision_bounds_and_sentinels_1882() {
 
 #[tokio::test]
 async fn read_cf_window_float16_packed_precision_bounds_and_sentinels_1882() {
-    let make_store = |attrs: serde_json::Value, row: [half::f16; 4]| {
-        let chunk: Vec<u8> = row
-            .into_iter()
-            .chain(row)
-            .flat_map(half::f16::to_le_bytes)
-            .collect();
-        crate::fixture::ZarrFixtureBuilder::v3()
-            .array_meta(
-                "elev",
-                &[2, 4],
-                &[2, 4],
-                "float16",
-                &["y", "x"],
-                serde_json::json!(0),
-                attrs,
-            )
-            .chunk("elev", &[0, 0], chunk)
-            .build_memory()
-    };
+    let make_store =
+        |attrs, row: [half::f16; 4]| elev_store("float16", attrs, row.map(half::f16::to_le_bytes));
 
     let win = PixelWindow::new(0..4, 0..2).unwrap();
 

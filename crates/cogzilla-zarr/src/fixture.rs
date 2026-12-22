@@ -357,6 +357,21 @@ impl IcechunkArraySpec {
     }
 }
 
+/// Concatenate inner chunks and append a little-endian `(offset, nbytes)` index without a
+/// checksum, marking `None` entries as unwritten.
+#[must_use]
+pub fn shard_bytes(inner_chunks: &[Option<&[u8]>]) -> Vec<u8> {
+    let mut shard = Vec::new();
+    let mut index = Vec::new();
+    for chunk in inner_chunks {
+        let entry = chunk.map_or([u64::MAX; 2], |raw| [shard.len() as u64, raw.len() as u64]);
+        index.extend(entry.into_iter().flat_map(u64::to_le_bytes));
+        shard.extend_from_slice(chunk.unwrap_or_default());
+    }
+    shard.extend_from_slice(&index);
+    shard
+}
+
 const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes();
 const IMPL_NAME_LEN: usize = 24;
 const HEADER_LEN: usize = ICECHUNK_MAGIC.len() + IMPL_NAME_LEN + 3;

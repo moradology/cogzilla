@@ -189,31 +189,6 @@ async fn shard_replacement_between_index_and_payload_detects_mismatch_and_return
             })
         }
 
-        fn get_shard_index_tail<'a>(
-            &'a self,
-            key: &'a str,
-            index_bytes: u64,
-            _demanded_chunks: usize,
-            _total_inner_chunks: usize,
-            _uncompressed_shard_bytes: u64,
-        ) -> BoxFuture<'a, Result<Option<crate::store::ShardIndexTail>, ZarrError>> {
-            Box::pin(async move {
-                let Some((raw, total_size, validator)) = self
-                    .get_suffix_with_size_and_validator(key, index_bytes)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                let start = total_size.saturating_sub(raw.len() as u64);
-                Ok(Some(crate::store::ShardIndexTail {
-                    raw,
-                    start,
-                    total_size,
-                    validator,
-                }))
-            })
-        }
-
         fn get_range_validated<'a>(
             &'a self,
             key: &'a str,
