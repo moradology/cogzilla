@@ -500,9 +500,7 @@ pub async fn fetch_passthrough_tile_with_retry<S: CogBlockStore>(
     match fetch_passthrough_tile(pmtiles, archive, z, x, y).await {
         Ok(bytes) => Ok(bytes),
         Err(e) if is_source_changed(&e) => {
-            pmtiles
-                .archive_cache
-                .remove_if_same(io.store_id(), &archive.cache_url, archive);
+            pmtiles.archive_cache.remove_if_same(archive);
             let fresh = open_pmtiles(io, pmtiles, url).await?;
             fetch_passthrough_tile(pmtiles, &fresh, z, x, y).await
         }
@@ -722,11 +720,7 @@ async fn sample_pmtiles_point_inner<S: CogBlockStore>(
                 match $expr {
                     Ok(v) => v,
                     Err(e) if attempt == 0 && is_source_changed(&e) => {
-                        pmtiles.archive_cache.remove_if_same(
-                            io.store_id(),
-                            &archive.cache_url,
-                            &archive,
-                        );
+                        pmtiles.archive_cache.remove_if_same(&archive);
                         continue;
                     }
                     Err(e) => return Err(e),
