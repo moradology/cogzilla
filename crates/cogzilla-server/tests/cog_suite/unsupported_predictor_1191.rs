@@ -1,9 +1,9 @@
 //! End-to-end regression tests for #1191:
 //! - Patching tag 317 (Predictor) to Predictor 3 (floating-point) on integer COGs
-//!   (`uint8`, `uint16`, `int32`) must fail on open with HTTP 400 and an error message
+//!   (`uint8`, `uint16`, `int32`) must fail on open with HTTP 501 and an error message
 //!   naming both the predictor and the sample type.
 //! - Patching tag 317 (Predictor) to Predictor 2 (horizontal differencing) on 1-, 4-,
-//!   and 12-bit COGs must fail on open with HTTP 400 and an error message naming both
+//!   and 12-bit COGs must fail on open with HTTP 501 and an error message naming both
 //!   the predictor and the bit depth / sample type.
 //! - Valid Predictor 2 on `uint8`, `uint16`, `int32` and valid Predictor 3 on `float32`,
 //!   `float64` must continue to return HTTP 200 cleanly.
