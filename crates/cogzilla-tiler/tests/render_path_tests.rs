@@ -24,7 +24,6 @@ use cogzilla_tiler::{
 use cogzilla_tms::{GeoBox, lookup_tms};
 
 use common::catalog::TimedTestCatalog;
-use common::zarr_v2::insert_const_zarr_v2;
 use common::{band_style, rgb_style, scene_entry};
 
 fn make_aligned_jpeg_cog(
@@ -80,6 +79,49 @@ fn make_const_wgs84_cog(bounds: [f64; 4], val: f32) -> Vec<u8> {
     GeoTiffBuilder::new(16, 16)
         .bounds(bounds)
         .build_f32_const(&[val])
+}
+
+/// Unevenly spaced `lat`/`lon` axes, so reads take the rectilinear grid path.
+fn insert_minimal_zarr_v2(store: &MemoryByteStore, prefix: &str) {
+    let arr = serde_json::json!({
+        "chunks": [4, 4], "compressor": null, "dtype": "<f4", "fill_value": null,
+        "filters": null, "order": "C", "shape": [4, 4], "zarr_format": 2
+    });
+    let coord = serde_json::json!({
+        "chunks": [4], "compressor": null, "dtype": "<f8", "fill_value": null,
+        "filters": null, "order": "C", "shape": [4], "zarr_format": 2
+    });
+    let zmetadata = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": { "zarr_format": 2 },
+            ".zattrs": {},
+            "temp/.zarray": arr,
+            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["lat", "lon"] },
+            "lat/.zarray": coord,
+            "lat/.zattrs": { "_ARRAY_DIMENSIONS": ["lat"] },
+            "lon/.zarray": coord,
+            "lon/.zattrs": { "_ARRAY_DIMENSIONS": ["lon"] }
+        }
+    });
+    store.insert(
+        format!("{prefix}/.zmetadata"),
+        zmetadata.to_string().into_bytes(),
+    );
+    let data: Vec<u8> = (0..16)
+        .flat_map(|i| (20.0f32 + i as f32).to_le_bytes())
+        .collect();
+    store.insert(format!("{prefix}/temp/0.0"), data);
+    let lats: Vec<u8> = [41.0f64, 40.7, 40.3, 40.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    store.insert(format!("{prefix}/lat/0"), lats);
+    let lons: Vec<u8> = [-10.0f64, -9.7, -9.3, -9.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    store.insert(format!("{prefix}/lon/0"), lons);
 }
 
 #[tokio::test]
@@ -250,12 +292,7 @@ async fn multi_cog_reader_takes_fast_paths_and_passthrough_for_single_cog() {
 #[tokio::test]
 async fn zarr_reader_takes_fused_or_gpu_path_never_generic() {
     let store = MemoryByteStore::new();
-    insert_const_zarr_v2(
-        &store,
-        "mem://climate.zarr",
-        [-10.0, 40.0, -9.0, 41.0],
-        25.0,
-    );
+    insert_minimal_zarr_v2(&store, "mem://climate.zarr");
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let reader = ctx
         .open_zarr(

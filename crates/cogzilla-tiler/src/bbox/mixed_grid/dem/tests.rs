@@ -5,12 +5,19 @@ use crate::bbox::mixed_grid::{
     MixedPlanesEncodeParams, evaluate_and_encode_mixed_planes, le_bytes_to_f32_vec,
 };
 use crate::ortho::OrthoOptions;
-use crate::test_support::{band_style, make_f32_cog_planes, rgb_style};
+use crate::test_support::{band_style, make_f32_cog_fn, make_f32_cog_planes, rgb_style};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_raster::{CurvatureKind, OpennessKind};
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
+
+/// WGS84 COG with pixel-interleaved bands; [`make_f32_cog_planes`] writes them band by band.
+fn make_chunky_cog_8x8(bbox: [f64; 4], planes: &[Vec<f32>]) -> Vec<u8> {
+    make_f32_cog_fn(planes.len(), 8, 8, bbox, 4326, |b, x, y| {
+        planes[b][(y * 8 + x) as usize]
+    })
+}
 
 fn make_ramp_plane(w: usize, h: usize, x_slope: f32, y_slope: f32, offset: f32) -> Vec<f32> {
     let mut out = Vec::with_capacity(w * h);
@@ -172,7 +179,7 @@ async fn try_render_all_cog_dem_single_band_remapping_formats_nodata_and_poly_ma
     // 2-band COG: band 1 = flat, band 2 = east-sloping ramp
     store.insert(
         "mem://dem_2band.tif",
-        make_f32_cog_planes(&[flat, ramp8], 8, 8, bbox, 4326, None),
+        make_chunky_cog_8x8(bbox, &[flat, ramp8]),
     );
 
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
@@ -331,7 +338,7 @@ async fn try_render_all_cog_dem_band_math_single_asset_shared_grid_and_error_cas
 
     store.insert(
         "mem://math_multi.tif",
-        make_f32_cog_planes(&[flat, ramp_a.clone()], 8, 8, bbox, 4326, None),
+        make_chunky_cog_8x8(bbox, &[flat, ramp_a.clone()]),
     );
     store.insert(
         "mem://math_c1.tif",
