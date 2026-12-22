@@ -1119,9 +1119,7 @@ fn transform_between<'a>(
     }
 }
 
-/// Streaming variant of [`burn_zones_to_grid`] accepting GeoParquet / FlatGeobuf feature
-/// iterators without materializing `&[ZoneFeature]`.
-pub fn burn_zone_iter_to_grid<F>(
+fn burn_with<F>(
     target_crs: &CrsModel,
     target_affine: Affine2D,
     width: u32,
@@ -1169,12 +1167,34 @@ pub fn burn_zones_to_grid(
     source_crs: &CrsModel,
     mode: BurnMode<'_>,
 ) -> Result<BurnedLabels, ZonalError> {
-    burn_zone_iter_to_grid(
+    burn_with(
         target_crs,
         target_affine,
         width,
         height,
         features.iter().map(Ok),
+        source_crs,
+        mode,
+    )
+}
+
+/// Streaming variant of [`burn_zones_to_grid`] accepting GeoParquet / FlatGeobuf feature
+/// iterators without materializing `&[ZoneFeature]`.
+pub fn burn_zone_iter_to_grid(
+    target_crs: &CrsModel,
+    target_affine: Affine2D,
+    width: u32,
+    height: u32,
+    features: impl IntoIterator<Item = Result<ZoneFeature, ZonalError>>,
+    source_crs: &CrsModel,
+    mode: BurnMode<'_>,
+) -> Result<BurnedLabels, ZonalError> {
+    burn_with(
+        target_crs,
+        target_affine,
+        width,
+        height,
+        features,
         source_crs,
         mode,
     )
