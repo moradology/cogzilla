@@ -98,6 +98,13 @@ pub(super) fn with_local_block_bytes<T>(
     })
 }
 
+pub(super) fn decoded_block_bytes(ifd: &IfdMeta) -> usize {
+    (ifd.tile_width as usize)
+        .saturating_mul(ifd.tile_height as usize)
+        .saturating_mul(ifd.samples_per_pixel.max(1) as usize)
+        .saturating_mul(ifd.sample_type.bytes_per_sample().max(1))
+}
+
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(super) fn record_decode_join(
     res: Result<Result<(usize, Arc<DecodedTile>), IoError>, tokio::task::JoinError>,
@@ -787,10 +794,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
 
     if !owned.is_empty() {
         let sidecar = ifd.validity_sidecar(APPLY_MASK);
-        let decoded_block_bytes = (ifd.tile_width as usize)
-            .saturating_mul(ifd.tile_height as usize)
-            .saturating_mul(ifd.samples_per_pixel.max(1) as usize)
-            .saturating_mul(ifd.sample_type.bytes_per_sample().max(1));
+        let decoded_block_bytes = decoded_block_bytes(ifd);
 
         let mut primary_bytes: Vec<Option<bytes::Bytes>> = vec![None; owned.len()];
         let mut reqs: Vec<TileByteReq> = Vec::new();

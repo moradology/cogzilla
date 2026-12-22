@@ -1,21 +1,8 @@
 use super::*;
 use crate::plan::TilerOutputFormat;
+use crate::zarr::tests::{f32_le_bytes, insert_fixture};
 use cogzilla_io::MemoryByteStore;
 use serde_json::json;
-
-fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn insert_fixture(
-    mem: &MemoryByteStore,
-    base: &str,
-    builder: cogzilla_zarr::fixture::ZarrFixtureBuilder,
-) {
-    for (k, v) in builder.build_files() {
-        mem.insert(format!("{base}/{k}"), v);
-    }
-}
 
 fn insert_3d_time_store(mem: &MemoryByteStore, base: &str) {
     // Slice t=0 -> 10.0, t=1 -> 20.0, t=2 -> 30.0

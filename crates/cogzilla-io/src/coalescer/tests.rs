@@ -1,4 +1,6 @@
+use super::flight::{PendingItem, SpanFlight};
 use super::*;
+use crate::TileByteReq;
 use crate::test_http::{MockHttpServer, MockResponse};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -611,8 +613,8 @@ fn adaptive_defaults_and_disable() {
         32 * 1024,
         4 * 1024 * 1024,
     );
-    assert_eq!(clamped.window, MAX_BUILDER_WINDOW);
-    assert_eq!(clamped.max_window, MAX_BUILDER_WINDOW);
+    assert_eq!(clamped.batcher.window, MAX_BUILDER_WINDOW);
+    assert_eq!(clamped.batcher.max_window, MAX_BUILDER_WINDOW);
 }
 
 #[tokio::test]
@@ -892,7 +894,7 @@ async fn active_prefix_requires_matching_generation_validator_and_live_waiters()
         108,
         validator.clone(),
         vec![PendingItem {
-            mode: RangeSliceMode::Exact,
+            kind: BatchKind::Indexed(1),
             offset: 100,
             len: 8,
             tx,
@@ -965,13 +967,13 @@ async fn classified_partial_body_validates_before_publishing_and_checks_tail() {
             pin.clone(),
             vec![
                 PendingItem {
-                    mode: RangeSliceMode::EofAware,
+                    kind: BatchKind::Uri,
                     offset: 11,
                     len: 2,
                     tx,
                 },
                 PendingItem {
-                    mode: RangeSliceMode::EofAware,
+                    kind: BatchKind::Uri,
                     offset: 15,
                     len: 3,
                     tx: tail_tx,
@@ -1284,7 +1286,11 @@ async fn promotion_joins_new_coverage_and_sparse_bypass_checks_the_requested_ran
     )
     .unwrap();
     let object = coalescer.object_flights(&source);
-    let origin = coalescer.adaptive.origin_state(&source).unwrap();
+    let origin = coalescer
+        .batcher
+        .adaptive
+        .origin_state(|| origin_fingerprint(&source))
+        .unwrap();
     let mut waiters = coalescer.fetch_ranges_streaming(
         1,
         source.clone(),
@@ -1394,7 +1400,10 @@ fn builder_coalescing_sets_both_window_limits_and_last_setter_wins() {
     let windows = |builder: crate::CogStoreBuilder| {
         let store = builder.build();
         let c = store.coalescer_for_test();
-        (c.window.as_millis(), c.max_window.as_millis())
+        (
+            c.batcher.window.as_millis(),
+            c.batcher.max_window.as_millis(),
+        )
     };
     assert_eq!(windows(builder.clone().range_coalescing(true)), (3, 10));
     assert_eq!(

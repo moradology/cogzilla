@@ -128,6 +128,29 @@ pub(crate) fn bitround_wire_dtype(
     })
 }
 
+fn parse_filter_dtype(
+    cfg: &Value,
+    field: &str,
+    codec: &str,
+    chunk_key: &str,
+    require_float: bool,
+) -> Result<Option<(SampleType, Endianness)>, ZarrError> {
+    let Some((dt, endian)) = parse_optional_dtype_field(cfg, field, codec, chunk_key)? else {
+        return Ok(None);
+    };
+    if require_float && !is_float_dtype(dt) {
+        return Err(codec_err(
+            codec,
+            chunk_key,
+            format!(
+                "{codec} {field} must be floating-point, got {}",
+                dt.numpy_name()
+            ),
+        ));
+    }
+    Ok(Some((dt, endian.unwrap_or_else(native_endian))))
+}
+
 fn validate_stage_dtype_field(
     cfg: &Value,
     field: &str,
@@ -136,31 +159,18 @@ fn validate_stage_dtype_field(
     chunk_key: &str,
     require_float: bool,
 ) -> Result<Option<Endianness>, ZarrError> {
-    if let Some((dt, endian)) = parse_optional_dtype_field(cfg, field, codec, chunk_key)? {
-        if require_float && !is_float_dtype(dt) {
-            return Err(codec_err(
-                codec,
-                chunk_key,
-                format!(
-                    "{codec} {field} must be floating-point, got {}",
-                    dt.numpy_name()
-                ),
-            ));
-        }
-        if dt != logical_dtype {
-            return Err(codec_err(
-                codec,
-                chunk_key,
-                format!(
-                    "{codec} {field} {} does not match stage dtype {}",
-                    dt.numpy_name(),
-                    logical_dtype.numpy_name()
-                ),
-            ));
-        }
-        return Ok(Some(endian.unwrap_or_else(native_endian)));
+    match parse_filter_dtype(cfg, field, codec, chunk_key, require_float)? {
+        Some((dt, _)) if dt != logical_dtype => Err(codec_err(
+            codec,
+            chunk_key,
+            format!(
+                "{codec} {field} {} does not match stage dtype {}",
+                dt.numpy_name(),
+                logical_dtype.numpy_name()
+            ),
+        )),
+        found => Ok(found.map(|(_, endian)| endian)),
     }
-    Ok(None)
 }
 
 pub(crate) struct FilterDtypes {
@@ -168,28 +178,23 @@ pub(crate) struct FilterDtypes {
     pub decoded_endian: Option<Endianness>,
 }
 
-fn resolve_optional_wire_dtype(
+/// Resolve a filter's decoded `dtype` and its wire `astype`, which defaults to the decoded type.
+fn resolve_filter_dtypes(
     cfg: &Value,
     codec: &str,
     logical_dtype: SampleType,
     logical_endian: Endianness,
     chunk_key: &str,
     require_float: bool,
-) -> Result<(SampleType, Endianness), ZarrError> {
-    if let Some((ast, ast_end)) = parse_optional_dtype_field(cfg, "astype", codec, chunk_key)? {
-        if require_float && !is_float_dtype(ast) {
-            return Err(codec_err(
-                codec,
-                chunk_key,
-                format!(
-                    "{codec} astype must be floating-point, got {}",
-                    ast.numpy_name()
-                ),
-            ));
-        }
-        return Ok((ast, ast_end.unwrap_or_else(native_endian)));
-    }
-    Ok((logical_dtype, logical_endian))
+) -> Result<FilterDtypes, ZarrError> {
+    let decoded_endian =
+        validate_stage_dtype_field(cfg, "dtype", codec, logical_dtype, chunk_key, require_float)?;
+    let wire = parse_filter_dtype(cfg, "astype", codec, chunk_key, require_float)?
+        .unwrap_or((logical_dtype, decoded_endian.unwrap_or(logical_endian)));
+    Ok(FilterDtypes {
+        wire,
+        decoded_endian,
+    })
 }
 
 /// Validated configuration for `quantize` (returns wire `(dtype, endian)`).
@@ -219,20 +224,14 @@ pub(crate) fn parse_quantize_config(
             format!("digits must be an integer, got {digits_val}"),
         ));
     }
-    let decoded_endian =
-        validate_stage_dtype_field(cfg, "dtype", "quantize", logical_dtype, chunk_key, true)?;
-    let wire = resolve_optional_wire_dtype(
+    resolve_filter_dtypes(
         cfg,
         "quantize",
         logical_dtype,
-        decoded_endian.unwrap_or(logical_endian),
+        logical_endian,
         chunk_key,
         true,
-    )?;
-    Ok(FilterDtypes {
-        wire,
-        decoded_endian,
-    })
+    )
 }
 
 /// Validated `fixedscaleoffset` parameters and resolved wire `(dtype, endian)`.
@@ -273,19 +272,14 @@ pub(crate) fn parse_fixedscaleoffset_config(
             format!("offset must be finite, got {offset}"),
         ));
     }
-    let decoded_endian = validate_stage_dtype_field(
-        cfg,
-        "dtype",
-        "fixedscaleoffset",
-        logical_dtype,
-        chunk_key,
-        false,
-    )?;
-    let (wire_dtype, wire_endian) = resolve_optional_wire_dtype(
+    let FilterDtypes {
+        wire: (wire_dtype, wire_endian),
+        decoded_endian,
+    } = resolve_filter_dtypes(
         cfg,
         "fixedscaleoffset",
         logical_dtype,
-        decoded_endian.unwrap_or(logical_endian),
+        logical_endian,
         chunk_key,
         false,
     )?;
@@ -314,20 +308,14 @@ pub(crate) fn parse_delta_config(
             "delta does not support bool dtype",
         ));
     }
-    let decoded_endian =
-        validate_stage_dtype_field(cfg, "dtype", "delta", logical_dtype, chunk_key, false)?;
-    let wire = resolve_optional_wire_dtype(
+    resolve_filter_dtypes(
         cfg,
         "delta",
         logical_dtype,
-        decoded_endian.unwrap_or(logical_endian),
+        logical_endian,
         chunk_key,
         false,
-    )?;
-    Ok(FilterDtypes {
-        wire,
-        decoded_endian,
-    })
+    )
 }
 
 /// Validated `astype` wire `(dtype, endian)`.
@@ -786,21 +774,18 @@ where
     T: Number,
     F: Fn(&mut Vec<u8>, T),
 {
-    let max_bytes =
-        expected_elems
-            .checked_mul(elem_bytes)
-            .ok_or_else(|| ZarrError::ChunkTooLarge {
+    let checked_bytes = |elems: usize| {
+        let bytes = elems.saturating_mul(elem_bytes);
+        if bytes > MAX_DECODED_CHUNK_BYTES {
+            return Err(ZarrError::ChunkTooLarge {
                 chunk_key: chunk_key.to_string(),
-                bytes: usize::MAX,
+                bytes,
                 cap: MAX_DECODED_CHUNK_BYTES,
-            })?;
-    if max_bytes > MAX_DECODED_CHUNK_BYTES {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.to_string(),
-            bytes: max_bytes,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        });
-    }
+            });
+        }
+        Ok(bytes)
+    };
+    let max_bytes = checked_bytes(expected_elems)?;
 
     let (fd, mut cursor) =
         FileDecompressor::new(src).map_err(|e| codec_err("pcodec", chunk_key, e.to_string()))?;
@@ -840,21 +825,7 @@ where
                         ),
                     ));
                 }
-                let new_bytes =
-                    new_total
-                        .checked_mul(elem_bytes)
-                        .ok_or_else(|| ZarrError::ChunkTooLarge {
-                            chunk_key: chunk_key.to_string(),
-                            bytes: usize::MAX,
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        })?;
-                if new_bytes > MAX_DECODED_CHUNK_BYTES {
-                    return Err(ZarrError::ChunkTooLarge {
-                        chunk_key: chunk_key.to_string(),
-                        bytes: new_bytes,
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    });
-                }
+                checked_bytes(new_total)?;
 
                 chunk_buf.resize(n, T::default());
                 let progress = cd

@@ -2,7 +2,8 @@ use super::*;
 use crate::test_support::{make_complex_band, make_const_band, make_f32_band};
 use cogzilla_raster::{BandData, BlockStats, ComplexMode};
 
-fn default_params<'a>(
+/// Single-grid nearest-neighbour sampler over `ifd_w x ifd_h` one-tile sources.
+pub(in crate::bbox) fn sampler_params<'a>(
     w: usize,
     h: usize,
     ifd_w: u32,
@@ -128,7 +129,7 @@ fn band_refs_handles_chunky_planar_and_multi_cog_layouts_and_unscale() {
         bands: vec![make_const_band(2, 2, 5.0), make_const_band(2, 2, 9.0)],
     });
     let chunky_tiles = vec![vec![Some(chunky_tile)]];
-    let mut p = default_params(2, 2, 2, 2, &cmap, &chunky_tiles);
+    let mut p = sampler_params(2, 2, 2, 2, &cmap, &chunky_tiles);
     p.band_scale_offsets = &scale_offsets;
     p.apply_source_unscale = false;
     let sampler_no_unscale = BboxSampler::new(p);
@@ -138,7 +139,7 @@ fn band_refs_handles_chunky_planar_and_multi_cog_layouts_and_unscale() {
     let (r3, _) = sampler_no_unscale.band_refs(3);
     assert!(r3[0].is_none());
 
-    let mut p2 = default_params(2, 2, 2, 2, &cmap, &chunky_tiles);
+    let mut p2 = sampler_params(2, 2, 2, 2, &cmap, &chunky_tiles);
     p2.band_scale_offsets = &scale_offsets;
     p2.apply_source_unscale = true;
     let sampler_unscale = BboxSampler::new(p2);
@@ -164,7 +165,7 @@ fn band_refs_handles_chunky_planar_and_multi_cog_layouts_and_unscale() {
         })),
     ]];
     let planar_bands = [0u16, 2u16];
-    let mut pp = default_params(2, 2, 4, 2, &cmap, &planar_tiles);
+    let mut pp = sampler_params(2, 2, 4, 2, &cmap, &planar_tiles);
     pp.ifd_tile_width = 2;
     pp.ifd_tile_height = 2;
     pp.grid_w = 2;
@@ -193,7 +194,7 @@ fn band_refs_handles_chunky_planar_and_multi_cog_layouts_and_unscale() {
             bands: vec![make_const_band(2, 2, 200.0)],
         }))],
     ];
-    let mut mp = default_params(2, 2, 2, 2, &cmap, &multi_tiles);
+    let mut mp = sampler_params(2, 2, 2, 2, &cmap, &multi_tiles);
     mp.band_scale_offsets = &scale_offsets;
     mp.apply_source_unscale = true;
     let sampler_multi = BboxSampler::new(mp);
@@ -218,7 +219,7 @@ fn fixed_point_sampling_at_cell_and_raster_edges() {
     let tiles = vec![vec![Some(Arc::new(DecodedTile {
         bands: vec![make_f32_band(1, 1, &[7.0])],
     }))]];
-    let sampler = BboxSampler::new(default_params(1, 1, 1, 1, &map, &tiles));
+    let sampler = BboxSampler::new(sampler_params(1, 1, 1, 1, &map, &tiles));
     let refs = sampler.band_refs(1);
     let src = sampler.make_src(&refs);
     assert_eq!(
@@ -246,7 +247,7 @@ fn fixed_separable_cubic_falls_back_on_a_missing_tap() {
     };
     let band = make_f32_band(4, 1, &[f32::NAN, 0.0, 16.0, 0.0]);
     let tiles = vec![vec![Some(Arc::new(DecodedTile { bands: vec![band] }))]];
-    let mut params = default_params(1, 1, 4, 1, &map, &tiles);
+    let mut params = sampler_params(1, 1, 4, 1, &map, &tiles);
     params.resample = ResampleMode::Cubic;
     let sampler = BboxSampler::new(params);
     let refs = sampler.band_refs(1);
@@ -274,7 +275,7 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
     };
 
     // Unwidened Exact2D sampler
-    let mut p = default_params(2, 2, 4, 4, &exact_cmap, &tiles);
+    let mut p = sampler_params(2, 2, 4, 4, &exact_cmap, &tiles);
     p.resample = ResampleMode::Bilinear;
     let sampler = BboxSampler::new(p);
     let refs = sampler.band_refs(1);
@@ -297,7 +298,7 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
     );
 
     // Nearest with nodata_override
-    let mut p_nd = default_params(2, 2, 4, 4, &exact_cmap, &tiles);
+    let mut p_nd = sampler_params(2, 2, 4, 4, &exact_cmap, &tiles);
     p_nd.nodata_override = Some(21.0);
     let sampler_nd = BboxSampler::new(p_nd);
     let refs_nd = sampler_nd.band_refs(1);
@@ -340,7 +341,7 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
         u_cols: vec![0.5, 1.5],
         v_rows: vec![0.5, 1.5],
     };
-    let mut p_sep = default_params(2, 2, 4, 4, &sep_cmap, &tiles);
+    let mut p_sep = sampler_params(2, 2, 4, 4, &sep_cmap, &tiles);
     p_sep.resample = ResampleMode::Bilinear;
     let sampler_sep = BboxSampler::new(p_sep);
     let refs_sep = sampler_sep.band_refs(1);
@@ -353,7 +354,7 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
     assert!((sampler_sep.sample(&src_sep, 0.5, 0.5) - 5.5).abs() < 1e-4);
 
     // Exact2D + widen_kernel = true -> uncached WidenedSampler (plane_of is None, sample works)
-    let mut p_wide = default_params(2, 2, 4, 4, &exact_cmap, &tiles);
+    let mut p_wide = sampler_params(2, 2, 4, 4, &exact_cmap, &tiles);
     p_wide.resample = ResampleMode::Bilinear;
     p_wide.widen_kernel = true;
     p_wide.footprint_sx = 2.0;
@@ -369,7 +370,7 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
         bands: vec![make_complex_band(2, 2, &[3.0; 4], &[4.0; 4])],
     });
     let ctiles = vec![vec![Some(ctile)]];
-    let p_c = default_params(2, 2, 2, 2, &exact_cmap, &ctiles);
+    let p_c = sampler_params(2, 2, 2, 2, &exact_cmap, &ctiles);
     let sampler_c = BboxSampler::new(p_c);
     let refs_c = sampler_c.band_refs(1);
     let src_c = sampler_c.make_src(&refs_c);
@@ -388,7 +389,7 @@ fn dem_dxy_and_dem_math_refs_cache_and_scale_correctly() {
     });
     let tiles = vec![vec![Some(tile)]];
     let so = [(2.0f64, 1.0f64), (1.0f64, 0.0f64)];
-    let mut p = default_params(2, 2, 2, 2, &cmap, &tiles);
+    let mut p = sampler_params(2, 2, 2, 2, &cmap, &tiles);
     p.band_scale_offsets = &so;
     p.apply_source_unscale = true;
     p.dlx = -0.5;
@@ -410,7 +411,7 @@ fn dem_dxy_and_dem_math_refs_cache_and_scale_correctly() {
     assert!((dy_c - 50.0).abs() < 1e-5);
 
     // native_dem_dxy overrides dlx/dly
-    let mut p_nat = default_params(2, 2, 2, 2, &cmap, &tiles);
+    let mut p_nat = sampler_params(2, 2, 2, 2, &cmap, &tiles);
     p_nat.native_dem_dxy = Some((3.0, 4.0));
     p_nat.ground_meters_scale = Some((10.0, 10.0));
     let sampler_nat = BboxSampler::new(p_nat);
@@ -427,7 +428,7 @@ fn dem_dxy_and_dem_math_refs_cache_and_scale_correctly() {
     );
 
     // Geographic CRS ALWAYS scales by ground_meters_scale (even for Slope / Hillshade)
-    let mut p_geo = default_params(2, 2, 2, 2, &cmap, &tiles);
+    let mut p_geo = sampler_params(2, 2, 2, 2, &cmap, &tiles);
     p_geo.dlx = 0.01;
     p_geo.dly = 0.01;
     p_geo.ground_meters_scale = Some((55_800.0, 111_412.0));
@@ -438,7 +439,7 @@ fn dem_dxy_and_dem_math_refs_cache_and_scale_correctly() {
     assert!((dy_g - 1114.12).abs() < 1e-2);
 
     // native_dem_dxy on a geographic CRS also applies ground_meters_scale
-    let mut p_geo_nat = default_params(2, 2, 2, 2, &cmap, &tiles);
+    let mut p_geo_nat = sampler_params(2, 2, 2, 2, &cmap, &tiles);
     p_geo_nat.native_dem_dxy = Some((0.01, 0.01));
     p_geo_nat.ground_meters_scale = Some((55_800.0, 111_412.0));
     p_geo_nat.is_geographic_crs = true;
@@ -469,7 +470,7 @@ fn sample_continuous_alpha_detects_binary_vs_intermediate_alpha() {
         bands: vec![make_f32_band(2, 2, &[0.0, 255.0, 255.0, 0.0])],
     });
     let bin_tiles = vec![vec![Some(bin_tile)]];
-    let sampler_bin = BboxSampler::new(default_params(2, 2, 2, 2, &sep_cmap, &bin_tiles));
+    let sampler_bin = BboxSampler::new(sampler_params(2, 2, 2, 2, &sep_cmap, &bin_tiles));
     assert!(sampler_bin.sample_continuous_alpha(None).is_none());
     assert!(
         sampler_bin
@@ -486,7 +487,7 @@ fn sample_continuous_alpha_detects_binary_vs_intermediate_alpha() {
         u_map: vec![0.0, 1.0, 0.0, f32::NAN],
         v_map: vec![0.0, 0.0, 1.0, f32::NAN],
     };
-    let sampler_exact = BboxSampler::new(default_params(2, 2, 2, 2, &exact_cmap, &inter_tiles));
+    let sampler_exact = BboxSampler::new(sampler_params(2, 2, 2, 2, &exact_cmap, &inter_tiles));
     let alpha = sampler_exact
         .sample_continuous_alpha(Some((1, 255.0)))
         .expect("intermediate alpha");
@@ -497,7 +498,7 @@ fn sample_continuous_alpha_detects_binary_vs_intermediate_alpha() {
     assert!((alpha[3] - 0.0).abs() < 1e-4, "NaN coord should map to 0.0");
 
     // Intermediate alpha on Separable + Bilinear -> exercises plane_of fast path
-    let mut p_sep = default_params(2, 2, 2, 2, &sep_cmap, &inter_tiles);
+    let mut p_sep = sampler_params(2, 2, 2, 2, &sep_cmap, &inter_tiles);
     p_sep.resample = ResampleMode::Bilinear;
     let sampler_sep = BboxSampler::new(p_sep);
     let alpha_sep = sampler_sep
@@ -531,7 +532,7 @@ fn eval_expr_spectral_dem_complex_speckle_and_pansharpen_planes() {
         u_map: vec![3.0, 4.0, 3.0, f32::NAN],
         v_map: vec![3.0, 3.0, 4.0, f32::NAN],
     };
-    let sampler = BboxSampler::new(default_params(2, 2, 8, 8, &exact_cmap, &tiles));
+    let sampler = BboxSampler::new(sampler_params(2, 2, 8, 8, &exact_cmap, &tiles));
 
     // 1. Non-halo ExprProgram: b2 + b3 = 80, masked pixel stays NaN
     let prog = ExprProgram::compile("b2 + b3").unwrap();
@@ -558,7 +559,7 @@ fn eval_expr_spectral_dem_complex_speckle_and_pansharpen_planes() {
         u_cols: vec![3.0, 4.0],
         v_rows: vec![3.0, 4.0],
     };
-    let dem_sampler = BboxSampler::new(default_params(2, 2, 8, 8, &sep_cmap, &tiles));
+    let dem_sampler = BboxSampler::new(sampler_params(2, 2, 8, 8, &sep_cmap, &tiles));
     let dem_refs = dem_sampler.band_refs(1);
     let dem_src = dem_sampler.make_src(&dem_refs);
     let slope = dem_sampler.eval_dem_scalar_plane(&dem_src, DemAlgorithm::Slope { z_factor: 1.0 });
@@ -653,7 +654,7 @@ fn eval_expr_spectral_dem_complex_speckle_and_pansharpen_planes() {
         ],
     });
     let ctiles = vec![vec![Some(ctile)]];
-    let c_sampler = BboxSampler::new(default_params(2, 2, 8, 8, &sep_cmap, &ctiles));
+    let c_sampler = BboxSampler::new(sampler_params(2, 2, 8, 8, &sep_cmap, &ctiles));
     let amp = c_sampler.eval_complex_plane(1, ComplexMode::Amplitude);
     let inten = c_sampler.eval_complex_plane(1, ComplexMode::Intensity);
     assert!((amp[0] - 5.0).abs() < 1e-5);
@@ -760,7 +761,7 @@ fn nearest_grid_bit_identical_edges_nonmonotonic_payloads_and_row_dedup() {
         u_cols: u_cols.clone(),
         v_rows: v_rows.clone(),
     };
-    let mut p = default_params(u_cols.len(), v_rows.len(), 4, 4, &cmap, &tiles);
+    let mut p = sampler_params(u_cols.len(), v_rows.len(), 4, 4, &cmap, &tiles);
     p.resample = ResampleMode::Nearest;
     let sampler = BboxSampler::new(p);
     let refs = sampler.band_refs(1);
@@ -772,7 +773,7 @@ fn nearest_grid_bit_identical_edges_nonmonotonic_payloads_and_row_dedup() {
         u_cols: vec![f32::NAN, -1.0, 4.0],
         v_rows: vec![-0.6, 3.5],
     };
-    let mut p_empty = default_params(3, 2, 4, 4, &empty_cmap, &tiles);
+    let mut p_empty = sampler_params(3, 2, 4, 4, &empty_cmap, &tiles);
     p_empty.resample = ResampleMode::Nearest;
     let s_empty = BboxSampler::new(p_empty);
     let r_empty = s_empty.band_refs(1);
@@ -831,7 +832,7 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
                 v_rows: vs.clone(),
             };
             let so = [(2.5f64, -10.0f64)];
-            let mut p = default_params(us.len(), vs.len(), 8, 8, &cmap, &tiles_grid);
+            let mut p = sampler_params(us.len(), vs.len(), 8, 8, &cmap, &tiles_grid);
             p.ifd_tile_width = 4;
             p.ifd_tile_height = 4;
             p.grid_w = 2;
@@ -914,7 +915,7 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
         v_rows: vec![0.0, 0.2, 1.0, 1.6],
     };
     let so = [(0.5f64, 3.0f64); 6];
-    let mut p_dt = default_params(7, 4, 4, 2, &dtype_cmap, &dtype_tiles);
+    let mut p_dt = sampler_params(7, 4, 4, 2, &dtype_cmap, &dtype_tiles);
     p_dt.ifd_tile_width = 4;
     p_dt.ifd_tile_height = 2;
     p_dt.resample = ResampleMode::Nearest;
@@ -944,7 +945,7 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
         v_rows: vec![0.0, 1.0],
     };
     let c_so = [(2.0f64, 1.0f64)];
-    let mut p_c = default_params(2, 2, 2, 2, &c_cmap, &ctiles);
+    let mut p_c = sampler_params(2, 2, 2, 2, &c_cmap, &ctiles);
     p_c.resample = ResampleMode::Nearest;
     p_c.nodata_override = Some(9.0);
     p_c.band_scale_offsets = &c_so;
@@ -958,7 +959,7 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
     assert!((s_c.sample(&src_c, 0.0, 0.0) - 7.0f32.hypot(8.0)).abs() < 1e-5);
 
     // Bilinear on complex also declines plane_of so midpoint of (1+0i) and (-1+0i) is 0, not 1.
-    let mut p_cb = default_params(2, 2, 2, 2, &c_cmap, &ctiles);
+    let mut p_cb = sampler_params(2, 2, 2, 2, &c_cmap, &ctiles);
     p_cb.resample = ResampleMode::Bilinear;
     let s_cb = BboxSampler::new(p_cb);
     let r_cb = s_cb.band_refs(1);
@@ -972,7 +973,7 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
         v_rows: vec![0.0, 1.0],
         mask_bits: vec![0b0101],
     };
-    let mut p_m = default_params(2, 2, 4, 2, &masked_cmap, &dtype_tiles);
+    let mut p_m = sampler_params(2, 2, 4, 2, &masked_cmap, &dtype_tiles);
     p_m.ifd_tile_width = 4;
     p_m.ifd_tile_height = 2;
     p_m.resample = ResampleMode::Nearest;
@@ -1022,7 +1023,7 @@ fn widened_separable_matches_general_bbox_read_for_bilinear_and_cubic() {
         ResampleMode::Lanczos,
     ] {
         for (widen, sx, sy) in [(false, 1.0f32, 1.0f32), (true, 2.5f32, 2.25f32)] {
-            let mut p_sep = default_params(ow, oh, sw as u32, sh as u32, &sep_cmap, &tiles);
+            let mut p_sep = sampler_params(ow, oh, sw as u32, sh as u32, &sep_cmap, &tiles);
             p_sep.resample = mode;
             p_sep.widen_kernel = widen;
             p_sep.footprint_sx = sx;
@@ -1031,7 +1032,7 @@ fn widened_separable_matches_general_bbox_read_for_bilinear_and_cubic() {
             let r_sep = s_sep.band_refs(1);
             let src_sep = s_sep.make_src(&r_sep);
 
-            let mut p_gen = default_params(ow, oh, sw as u32, sh as u32, &exact_cmap, &tiles);
+            let mut p_gen = sampler_params(ow, oh, sw as u32, sh as u32, &exact_cmap, &tiles);
             p_gen.resample = mode;
             p_gen.widen_kernel = widen;
             p_gen.footprint_sx = sx;

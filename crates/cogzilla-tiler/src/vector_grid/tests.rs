@@ -27,8 +27,8 @@ fn isoline_bridge_preserves_variant_and_kind() {
 
 #[test]
 fn extraction_caps_survive_all_three_grid_operations() {
-    let grid =
-        ContourGrid::from_pixel_centers([0., 0., 2., 2.], 2, 2, vec![0., 1., 0., 1.]).unwrap();
+    let grid = ContourGrid::from_pixel_centers_values([0., 0., 2., 2.], 2, 2, vec![0., 1., 0., 1.])
+        .unwrap();
     for source in [
         grid.try_contours(&[0.5], 1).unwrap_err(),
         grid.try_isobands(&[0., 1.], 1).unwrap_err(),

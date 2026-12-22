@@ -687,16 +687,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             &self.ctx,
                             &cogs,
                             &crate::bbox::BboxRenderRequest {
-                                bbox: target_geobox.bounds(),
                                 dst_crs: &target_geobox.crs,
-                                native_preview: false,
-                                width: w as u32,
-                                height: h as u32,
-                                poly_mask: None,
-                                style: &scene_style,
                                 resample: plan.resample,
-                                format: scene_fmt,
-                                nodata_override: None,
                                 custom_lut: if is_f32_out {
                                     None
                                 } else {
@@ -710,6 +702,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                 return_mask: true,
                                 unscale: plan.unscale,
                                 ortho: &plan.ortho,
+                                ..crate::bbox::BboxRenderRequest::new(
+                                    target_geobox.bounds(),
+                                    w as u32,
+                                    h as u32,
+                                    &scene_style,
+                                    scene_fmt,
+                                )
                             },
                             None,
                         )

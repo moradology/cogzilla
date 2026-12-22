@@ -899,6 +899,16 @@ async fn walk_group_bounded(
         }
         Ok(())
     };
+    let check_node_cap = |len: usize| -> Result<(), ZarrError> {
+        if len >= max_nodes {
+            return Err(ZarrError::CapExceeded {
+                kind: "hierarchy nodes",
+                computed: len + 1,
+                cap: max_nodes,
+            });
+        }
+        Ok(())
+    };
 
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
@@ -913,13 +923,7 @@ async fn walk_group_bounded(
                     let Some(raw) = store.get(&meta_key).await? else {
                         continue;
                     };
-                    if nodes.len() >= max_nodes {
-                        return Err(ZarrError::CapExceeded {
-                            kind: "hierarchy nodes",
-                            computed: nodes.len() + 1,
-                            cap: max_nodes,
-                        });
-                    }
+                    check_node_cap(nodes.len())?;
                     charge_bytes(&mut meta_bytes, raw.len())?;
                     let val: Value = serde_json::from_slice(&raw)?;
                     let nt = val
@@ -950,51 +954,36 @@ async fn walk_group_bounded(
                     }
                 }
                 ZarrVersion::V2 => {
-                    let zarray_key = join_path(&child_path, ".zarray");
-                    if let Some(raw) = store.get(&zarray_key).await? {
-                        if nodes.len() >= max_nodes {
-                            return Err(ZarrError::CapExceeded {
-                                kind: "hierarchy nodes",
-                                computed: nodes.len() + 1,
-                                cap: max_nodes,
-                            });
-                        }
-                        let zattrs_key = join_path(&child_path, ".zattrs");
-                        let zattrs = store.get(&zattrs_key).await?;
-                        let added = raw
-                            .len()
-                            .saturating_add(zattrs.as_ref().map_or(0, Vec::len));
-                        charge_bytes(&mut meta_bytes, added)?;
+                    let zarray = store.get(&join_path(&child_path, ".zarray")).await?;
+                    let is_array = zarray.is_some();
+                    let raw = match zarray {
+                        Some(raw) => raw,
+                        None => match store.get(&join_path(&child_path, ".zgroup")).await? {
+                            Some(raw) => raw,
+                            None => continue,
+                        },
+                    };
+                    check_node_cap(nodes.len())?;
+                    let zattrs = store.get(&join_path(&child_path, ".zattrs")).await?;
+                    let added = raw
+                        .len()
+                        .saturating_add(zattrs.as_ref().map_or(0, Vec::len));
+                    charge_bytes(&mut meta_bytes, added)?;
+                    if is_array {
                         let meta = ArrayMeta::from_v2_listed(&raw, zattrs.as_deref())?;
                         nodes.insert(child_path, ZarrNode::Array(meta));
                         continue;
                     }
-                    let zgroup_key = join_path(&child_path, ".zgroup");
-                    if let Some(raw) = store.get(&zgroup_key).await? {
-                        if nodes.len() >= max_nodes {
-                            return Err(ZarrError::CapExceeded {
-                                kind: "hierarchy nodes",
-                                computed: nodes.len() + 1,
-                                cap: max_nodes,
-                            });
-                        }
-                        let zattrs_key = join_path(&child_path, ".zattrs");
-                        let zattrs = store.get(&zattrs_key).await?;
-                        let added = raw
-                            .len()
-                            .saturating_add(zattrs.as_ref().map_or(0, Vec::len));
-                        charge_bytes(&mut meta_bytes, added)?;
-                        validate_v2_group(&raw)?;
-                        let attrs = match zattrs {
-                            Some(bytes) => object_map(&serde_json::from_slice::<Value>(&bytes)?),
-                            None => BTreeMap::new(),
-                        };
-                        nodes.insert(
-                            child_path.clone(),
-                            ZarrNode::Group(GroupMeta { attributes: attrs }),
-                        );
-                        stack.push(child_path);
-                    }
+                    validate_v2_group(&raw)?;
+                    let attrs = match zattrs {
+                        Some(bytes) => object_map(&serde_json::from_slice::<Value>(&bytes)?),
+                        None => BTreeMap::new(),
+                    };
+                    nodes.insert(
+                        child_path.clone(),
+                        ZarrNode::Group(GroupMeta { attributes: attrs }),
+                    );
+                    stack.push(child_path);
                 }
             }
         }
@@ -1339,6 +1328,44 @@ fn read_fs_exact_at(
     Ok(buf)
 }
 
+fn read_fs_suffix(
+    path: &Path,
+    key: &str,
+    suffix_bytes: u64,
+) -> Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError> {
+    let Some(mut f) = open_fs_optional(path, key)? else {
+        return Ok(None);
+    };
+    let meta = f.metadata().map_err(|e| fs_io_err(key, e))?;
+    let total_size = meta.len();
+    let val = fs_meta_validator(&meta);
+    let n = suffix_bytes.min(total_size);
+    let len = validate_fs_len(key, n, MAX_DECODED_CHUNK_BYTES)?;
+    let buf = read_fs_exact_at(&mut f, key, total_size - n, len)?;
+    verify_fs_revision(&f, key, &val)?;
+    Ok(Some((buf, total_size, Some(val))))
+}
+
+/// Sorted names `pick` keeps from the entries of `dir`, empty when `dir` does not exist.
+fn fs_dir_names(
+    dir: &Path,
+    key: &str,
+    pick: impl Fn(&std::fs::DirEntry, &str) -> Option<String>,
+) -> Result<Vec<String>, ZarrError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(fs_io_err(key, e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| fs_io_err(key, e))?;
+        names.extend(entry.file_name().to_str().and_then(|n| pick(&entry, n)));
+    }
+    names.sort();
+    Ok(names)
+}
+
 fn read_fs_whole_capped(
     f: std::fs::File,
     key: &str,
@@ -1451,15 +1478,7 @@ impl ZarrStore for FsStore {
         Box::pin(async move {
             let (norm, path) = resolved?;
             run_fs_blocking(norm.clone(), move || {
-                let Some(mut f) = open_fs_optional(&path, &norm)? else {
-                    return Ok(None);
-                };
-                let meta = f.metadata().map_err(|e| fs_io_err(&norm, e))?;
-                let stamp = fs_meta_validator(&meta);
-                let len = validate_fs_len(&norm, meta.len(), MAX_DECODED_CHUNK_BYTES)?;
-                let bytes = read_fs_exact_at(&mut f, &norm, 0, len)?;
-                verify_fs_revision(&f, &norm, &stamp)?;
-                Ok(Some((bytes, Some(stamp))))
+                Ok(read_fs_suffix(&path, &norm, u64::MAX)?.map(|(bytes, _, stamp)| (bytes, stamp)))
             })
             .await
         })
@@ -1504,17 +1523,7 @@ impl ZarrStore for FsStore {
         Box::pin(async move {
             let (norm, path) = resolved?;
             run_fs_blocking(norm.clone(), move || {
-                let Some(mut f) = open_fs_optional(&path, &norm)? else {
-                    return Ok(None);
-                };
-                let meta = f.metadata().map_err(|e| fs_io_err(&norm, e))?;
-                let total_size = meta.len();
-                let val = fs_meta_validator(&meta);
-                let n = suffix_bytes.min(total_size);
-                let len = validate_fs_len(&norm, n, MAX_DECODED_CHUNK_BYTES)?;
-                let buf = read_fs_exact_at(&mut f, &norm, total_size - n, len)?;
-                verify_fs_revision(&f, &norm, &val)?;
-                Ok(Some((buf, total_size, Some(val))))
+                read_fs_suffix(&path, &norm, suffix_bytes)
             })
             .await
         })
@@ -1527,10 +1536,7 @@ impl ZarrStore for FsStore {
             run_fs_blocking(norm.clone(), move || match std::fs::metadata(&path) {
                 Ok(m) => Ok(Some(m.len())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(ZarrError::Io {
-                    key: norm,
-                    message: e.to_string(),
-                }),
+                Err(e) => Err(fs_io_err(&norm, e)),
             })
             .await
         })
@@ -1544,32 +1550,9 @@ impl ZarrStore for FsStore {
         Box::pin(async move {
             let (norm, dir) = resolved?;
             run_fs_blocking(norm.clone(), move || {
-                let entries = match std::fs::read_dir(&dir) {
-                    Ok(rd) => rd,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(Some(Vec::new()));
-                    }
-                    Err(e) => {
-                        return Err(ZarrError::Io {
-                            key: norm,
-                            message: e.to_string(),
-                        });
-                    }
-                };
-                let mut dirs = Vec::new();
-                for entry in entries {
-                    let entry = entry.map_err(|e| ZarrError::Io {
-                        key: norm.clone(),
-                        message: e.to_string(),
-                    })?;
-                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                        && let Some(name) = entry.file_name().to_str()
-                    {
-                        dirs.push(name.to_string());
-                    }
-                }
-                dirs.sort();
-                Ok(Some(dirs))
+                let is_dir = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir());
+                let pick = |e: &_, name: &str| is_dir(e).then(|| name.to_string());
+                fs_dir_names(&dir, &norm, pick).map(Some)
             })
             .await
         })
@@ -1598,34 +1581,10 @@ impl ZarrStore for FsStore {
                         .to_string();
                     (parent, stem)
                 };
-                let entries = match std::fs::read_dir(&search_dir) {
-                    Ok(r) => r,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(Some(Vec::new()));
-                    }
-                    Err(e) => {
-                        return Err(ZarrError::Io {
-                            key: norm,
-                            message: e.to_string(),
-                        });
-                    }
-                };
-                let mut out = Vec::new();
-                for entry in entries {
-                    let entry = entry.map_err(|e| ZarrError::Io {
-                        key: norm.clone(),
-                        message: e.to_string(),
-                    })?;
-                    if let Some(name) = entry.file_name().to_str()
-                        && (name_prefix.is_empty() || name.starts_with(&name_prefix))
-                    {
-                        let rel = name.strip_prefix(&name_prefix).unwrap_or(name);
-                        if !rel.is_empty() {
-                            out.push(rel.to_string());
-                        }
-                    }
-                }
-                out.sort();
+                let mut out = fs_dir_names(&search_dir, &norm, |_, name| {
+                    let rel = name.strip_prefix(&name_prefix)?;
+                    (!rel.is_empty()).then(|| rel.to_string())
+                })?;
                 out.dedup();
                 out.truncate(capped);
                 Ok(Some(out))

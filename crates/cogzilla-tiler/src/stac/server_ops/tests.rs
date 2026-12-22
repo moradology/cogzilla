@@ -6,7 +6,9 @@ use cogzilla_kernel::DemAlgorithm;
 use cogzilla_raster::SpeckleAlgorithm;
 
 use crate::stac::StacItem;
-use crate::test_support::{make_f32_cog_fn as make_f32_cog, rect_polygon};
+use crate::test_support::{
+    band_style, make_f32_cog_fn as make_f32_cog, open_mem_cog, rect_polygon, rgb_style,
+};
 
 fn make_stac_item(id: &str, bbox: Option<[f64; 4]>, asset_names: &[&str]) -> Arc<StacItem> {
     crate::test_support::make_stac_item(id, "stac_server_ops_item", bbox, None, asset_names)
@@ -14,11 +16,7 @@ fn make_stac_item(id: &str, bbox: Option<[f64; 4]>, asset_names: &[&str]) -> Arc
 
 #[test]
 fn is_single_band_fast_stats_classifies_styles() {
-    let single = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 1.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let single = band_style(1, (0.0, 1.0), ColormapName::Grayscale);
     assert!(is_single_band_fast_stats(&single));
 
     let dem = RenderStyle::Dem {
@@ -51,12 +49,7 @@ fn is_single_band_fast_stats_classifies_styles() {
     };
     assert!(is_single_band_fast_stats(&speckle));
 
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     assert!(!is_single_band_fast_stats(&rgb));
 }
 
@@ -290,13 +283,11 @@ async fn shared_grid_statistics_preserve_partial_asset_coverage() {
 
 #[tokio::test]
 async fn native_statistics_keep_empty_windows_masked_across_bands() {
-    let store = MemoryByteStore::new();
-    store.insert(
+    let (ctx, cog) = open_mem_cog(
         "mem://bottom.tif",
         make_f32_cog(2, 8, 8, [0., 0., 8., 8.], 3857, |b, _, _| 3. + b as f32),
-    );
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog("mem://bottom.tif").await.unwrap();
+    )
+    .await;
     let grid =
         cogzilla_tms::GeoBox::from_bbox([0., 0., 8., 4112.], CrsModel::WEB_MERCATOR, 8, 4112)
             .unwrap();

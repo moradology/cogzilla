@@ -2,9 +2,29 @@ use super::*;
 use crate::cog::TileRequest;
 use crate::mosaic::composite_ops::{MosaicBboxCompositeOpts, render_mosaic_scenes_bbox_composite};
 use crate::plan::RenderStyle;
+use crate::test_support::{band_style, rgb_style};
 use cogzilla_kernel::ColormapName;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiff::fixture::GeoTiffBuilder;
+
+/// [`MosaicTileRenderOpts`] with this suite's usual settings; override fields with struct update syntax.
+fn tile_opts<'a>(pixel_selection: Selection, look: MosaicLook<'a>) -> MosaicTileRenderOpts<'a> {
+    MosaicTileRenderOpts {
+        common_nodata: None,
+        headers: None,
+        output_dtype: None,
+        pixel_selection,
+        nodata: None,
+        buffer: 0.0,
+        unscale: false,
+        return_mask: true,
+        bidx_empty: false,
+        has_expr: false,
+        has_algorithm: false,
+        look,
+        quality_expr: None,
+    }
+}
 
 fn write_temp_cog(name: &str, tile: TileCoord, bands: usize, val: f32) -> std::path::PathBuf {
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
@@ -39,19 +59,11 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     // --- Case A: BadRequest (band 3 requested on a 1-band scene followed by a 3-band scene) ---
     // Every mosaic path must surface BadRequest (400) rather than silently skipping it.
     let bad_req_scenes = vec![vec![one_band_uri.clone()], vec![three_band_uri.clone()]];
-    let band3_style = RenderStyle::SingleBand {
-        band_1based: 3,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let band3_style = band_style(3, (0.0, 255.0), ColormapName::Grayscale);
     let band3_req = TileRequest {
         tile,
         tile_size: 256,
-        bands: RenderStyle::SingleBand {
-            band_1based: 3,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        },
+        bands: band_style(3, (0.0, 255.0), ColormapName::Grayscale),
         resample: ResampleMode::Nearest,
         format: OutputFormat::Png,
         unscale: false,
@@ -70,19 +82,8 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     // 2) render_ops.rs needs_bbox_mosaic RGBA path (buffer > 0)
     let mut failed = Vec::new();
     let opts_buf = MosaicTileRenderOpts {
-        common_nodata: None,
-        headers: None,
-        output_dtype: None,
-        pixel_selection: Selection::First,
-        nodata: None,
         buffer: 1.0,
-        unscale: false,
-        return_mask: true,
-        bidx_empty: false,
-        has_expr: false,
-        has_algorithm: false,
-        look: plain_look(true),
-        quality_expr: None,
+        ..tile_opts(Selection::First, plain_look(true))
     };
     let err_styled_rgba = render_mosaic_scenes_styled(
         &tiler,
@@ -203,19 +204,11 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     // --- Case B: Skippable missing scene followed by a valid scene ---
     // Every mosaic path must skip the unreadable scene and succeed with the valid scene.
     let skippable_scenes = vec![vec![missing_uri.clone()], vec![three_band_uri.clone()]];
-    let band1_style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let band1_style = band_style(1, (0.0, 255.0), ColormapName::Grayscale);
     let band1_req = TileRequest {
         tile,
         tile_size: 256,
-        bands: RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        },
+        bands: band_style(1, (0.0, 255.0), ColormapName::Grayscale),
         resample: ResampleMode::Nearest,
         format: OutputFormat::Png,
         unscale: false,
@@ -333,19 +326,8 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
     let tiler = TilerContext::new(store, 16 * 1024 * 1024);
 
     let opts = MosaicTileRenderOpts {
-        common_nodata: None,
-        headers: None,
-        output_dtype: None,
-        pixel_selection: Selection::First,
         nodata: Some(-9999.0),
-        buffer: 0.0,
-        unscale: false,
-        return_mask: true,
-        bidx_empty: false,
-        has_expr: false,
-        has_algorithm: false,
-        look: plain_look(false),
-        quality_expr: None,
+        ..tile_opts(Selection::First, plain_look(false))
     };
     let style_2b = RenderStyle::MultiBand {
         bands_1based: vec![1, 2],
@@ -668,32 +650,20 @@ async fn render_mosaic_scenes_pixel_selection_quality_expr_scores_raw_bands_with
         ),
         // Lowered `expression=b1&quality_expr=b2` -> SingleBand(1) must still score raw b2!
         (
-            RenderStyle::SingleBand {
-                band_1based: 1,
-                rescale: (0.0, 100.0),
-                colormap: ColormapName::Grayscale,
-            },
+            band_style(1, (0.0, 100.0), ColormapName::Grayscale),
             "b2",
             Selection::QualityHigh,
             20.0f32,
         ),
         (
-            RenderStyle::SingleBand {
-                band_1based: 1,
-                rescale: (0.0, 100.0),
-                colormap: ColormapName::Grayscale,
-            },
+            band_style(1, (0.0, 100.0), ColormapName::Grayscale),
             "b2",
             Selection::QualityLow,
             80.0f32,
         ),
         // Lowered `expression=b2&quality_expr=b1` -> SingleBand(2) must score raw b1 (Scene B: 80 > 20 -> b2=10)!
         (
-            RenderStyle::SingleBand {
-                band_1based: 2,
-                rescale: (0.0, 100.0),
-                colormap: ColormapName::Grayscale,
-            },
+            band_style(2, (0.0, 100.0), ColormapName::Grayscale),
             "b1",
             Selection::QualityHigh,
             10.0f32,
@@ -712,19 +682,9 @@ async fn render_mosaic_scenes_pixel_selection_quality_expr_scores_raw_bands_with
                 unscale: false,
             },
             &MosaicTileRenderOpts {
-                common_nodata: None,
-                headers: None,
-                output_dtype: None,
-                pixel_selection: method,
-                nodata: None,
-                buffer: 0.0,
-                unscale: false,
-                return_mask: true,
-                bidx_empty: false,
                 has_expr: true,
-                has_algorithm: false,
-                look: plain_look(false),
                 quality_expr: Some(quality_expr),
+                ..tile_opts(method, plain_look(false))
             },
             &mut failed,
         )
@@ -788,29 +748,14 @@ async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
         MosaicTileSpec {
             tile,
             tile_size,
-            style: RenderStyle::SingleBand {
-                band_1based: 2,
-                rescale: (0.0, 255.0),
-                colormap: ColormapName::Grayscale,
-            },
+            style: band_style(2, (0.0, 255.0), ColormapName::Grayscale),
             resample: ResampleMode::Nearest,
             format: OutputFormat::RawF32,
             unscale: false,
         },
         &MosaicTileRenderOpts {
-            common_nodata: None,
-            headers: None,
-            output_dtype: None,
-            pixel_selection: Selection::QualityHigh,
-            nodata: None,
-            buffer: 0.0,
-            unscale: false,
-            return_mask: true,
-            bidx_empty: false,
-            has_expr: false,
-            has_algorithm: false,
-            look: plain_look(false),
             quality_expr: Some("b1"),
+            ..tile_opts(Selection::QualityHigh, plain_look(false))
         },
         &mut failed,
     )
@@ -864,11 +809,7 @@ async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
     );
     store.insert("mem://r2059_c.tif", cog([|_| 200.0, |_| 19.0]));
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
-    let b2 = RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let b2 = band_style(2, (0.0, 255.0), ColormapName::Grayscale);
     let expr_b1 = RenderStyle::ExprVm {
         prog: ExprProgram::compile("b1").unwrap(),
         rescale: (0.0, 255.0),
@@ -904,22 +845,15 @@ async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
                     unscale: false,
                 },
                 &MosaicTileRenderOpts {
-                    common_nodata: None,
-                    headers: None,
-                    output_dtype: None,
-                    pixel_selection: method,
-                    nodata: None,
-                    buffer: 0.0,
-                    unscale: false,
-                    return_mask: true,
-                    bidx_empty: false,
                     has_expr: quality_expr.is_some(),
-                    has_algorithm: false,
-                    look: MosaicLook {
-                        resample: ResampleMode::Bilinear,
-                        ..plain_look(false)
-                    },
                     quality_expr,
+                    ..tile_opts(
+                        method,
+                        MosaicLook {
+                            resample: ResampleMode::Bilinear,
+                            ..plain_look(false)
+                        },
+                    )
                 },
                 &mut Vec::new(),
             )
@@ -1028,19 +962,9 @@ async fn render_mosaic_scenes_quality_expr_skips_nan_expression_output() {
                 unscale: false,
             },
             &MosaicTileRenderOpts {
-                common_nodata: None,
-                headers: None,
-                output_dtype: None,
-                pixel_selection: method,
-                nodata: None,
-                buffer: 0.0,
-                unscale: false,
-                return_mask: true,
-                bidx_empty: false,
                 has_expr: true,
-                has_algorithm: false,
-                look: plain_look(false),
                 quality_expr: Some(quality_expr),
+                ..tile_opts(method, plain_look(false))
             },
             &mut failed,
         )
@@ -1144,12 +1068,7 @@ async fn visual_rgb_folds_preserve_straight_alpha_3216() {
     use cogzilla_io::MemoryByteStore;
     let tile = TileCoord::new(4, 8, 5);
     let bbox = tile_bounds_3857(tile).to_array();
-    let style = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.; 3],
-        rescale_max: [255.; 3],
-    };
+    let style = rgb_style([1, 2, 3], [0.; 3], [255.; 3]);
     let look = MosaicLook {
         resample: ResampleMode::Average,
         reproject: ResampleMode::Average,
@@ -1296,19 +1215,10 @@ async fn visual_rgb_folds_preserve_straight_alpha_3216() {
                                     unscale: false,
                                 },
                                 &MosaicTileRenderOpts {
-                                    common_nodata: None,
-                                    headers: None,
-                                    output_dtype: None,
-                                    pixel_selection: method,
                                     nodata,
                                     buffer: 0.,
-                                    unscale: false,
                                     return_mask,
-                                    bidx_empty: false,
-                                    has_expr: false,
-                                    has_algorithm: false,
-                                    look,
-                                    quality_expr: None,
+                                    ..tile_opts(method, look)
                                 },
                                 &mut Vec::new(),
                             )

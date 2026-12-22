@@ -1,11 +1,10 @@
-use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq};
-use crate::byte_store::{ByteStore, MaybeSend};
+use crate::byte_store::{ByteStore, forward_byte_store};
 use crate::disk_cache::{DiskBlockCache, DiskCacheStats};
 
 /// A source revision expressed by the origin's ETag or Last-Modified validator.
@@ -284,18 +283,11 @@ impl<S: ByteStore> DiskCachedStore<S> {
 }
 
 impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
-    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
-        self.inner.decode_working_memory()
-    }
-
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        self.get_range_validated(uri, offset, len, None)
-    }
+    forward_byte_store!(
+        inner;
+        unpinned, get_suffix, get_size, get_bytes_capped, list_prefix, head_validator,
+        head_validator_probe, get_object_conditional, is_unchanged, properties,
+    );
 
     async fn get_range_validated(
         &self,
@@ -325,30 +317,6 @@ impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
             self.cache.put_async_by_key(key, encoded);
         }
         Ok(resp)
-    }
-
-    fn get_suffix(
-        &self,
-        uri: &str,
-        suffix_len: u64,
-    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
-        self.inner.get_suffix(uri, suffix_len)
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        self.inner.get_size(uri)
-    }
-
-    fn get_ranges(
-        &self,
-        uri: &str,
-        reqs: &[TileByteReq],
-        max_concurrency: usize,
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        self.get_ranges_validated(uri, reqs, max_concurrency, None)
     }
 
     async fn get_ranges_validated(
@@ -434,70 +402,6 @@ impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
             results[slot] = bytes;
         }
         Ok(results)
-    }
-
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        self.inner.get_bytes_capped(uri, max_bytes)
-    }
-
-    fn list_prefix(
-        &self,
-        uri_prefix: &str,
-        max_keys: usize,
-    ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
-        self.inner.list_prefix(uri_prefix, max_keys)
-    }
-
-    fn head_validator(&self, uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
-        self.inner.head_validator(uri)
-    }
-
-    fn head_validator_probe(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<crate::HeadProbe, IoError>> + MaybeSend {
-        self.inner.head_validator_probe(uri)
-    }
-
-    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
-        self.inner.provider_mount_id(uri)
-    }
-
-    fn get_object_conditional(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-        validator: Option<&RemoteValidator>,
-    ) -> impl Future<Output = Result<crate::ConditionalBytes, IoError>> + MaybeSend {
-        self.inner.get_object_conditional(uri, max_bytes, validator)
-    }
-
-    fn is_unchanged(
-        &self,
-        uri: &str,
-        validator: &RemoteValidator,
-    ) -> impl Future<Output = bool> + MaybeSend {
-        self.inner.is_unchanged(uri, validator)
-    }
-
-    fn remote_cache_ttl(&self) -> std::time::Duration {
-        self.inner.remote_cache_ttl()
-    }
-
-    fn max_open_uris(&self) -> usize {
-        self.inner.max_open_uris()
-    }
-
-    fn is_local_fs(&self) -> bool {
-        self.inner.is_local_fs()
-    }
-
-    fn handles_custom_uri(&self, uri: &str) -> bool {
-        self.inner.handles_custom_uri(uri)
     }
 
     fn store_id(&self) -> u64 {

@@ -681,6 +681,48 @@ impl ZarrWindowBlocks {
     }
 }
 
+/// Setters shared by the chunk-read request builders.
+macro_rules! chunk_read_setters {
+    () => {
+        /// Override maximum concurrent chunk fetches.
+        pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
+            self.max_concurrency = max_concurrency;
+            self
+        }
+
+        /// Override pre-fetch chunk-count and decoded-byte safety caps.
+        pub fn with_caps(mut self, caps: ZarrCaps) -> Self {
+            self.caps = caps;
+            self
+        }
+
+        /// Override the array's declared nodata sentinel(s) at the chunk decode boundary.
+        ///
+        /// When `Some(nd)`, `nd` is masked **in addition to** the metadata nodata sentinels
+        /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for physically written
+        /// samples. It never unmasks a chunk that is absent from the store.
+        pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
+            self.nodata_override = nodata_override;
+            self.nodata_scalar = nodata_override.map(ScalarValue::F64);
+            self
+        }
+
+        /// Override the array's declared nodata sentinel(s) using an exact [`ScalarValue`] (#3321),
+        /// preserving 64-bit integer precision above `2^53`.
+        pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
+            self.nodata_scalar = nodata_scalar;
+            self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
+            self
+        }
+
+        #[inline]
+        fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
+            self.nodata_scalar
+                .or_else(|| self.nodata_override.map(ScalarValue::F64))
+        }
+    };
+}
+
 /// Request parameters for reading a spatial pixel window `[x0..x1, y0..y1]` of a Zarr array.
 ///
 /// Replaces the positional parameter ladders of `read_chunk_window*` with a self-documenting
@@ -765,42 +807,7 @@ impl<'a> ChunkWindowRequest<'a> {
         self
     }
 
-    /// Override maximum concurrent chunk fetches.
-    pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
-        self.max_concurrency = max_concurrency;
-        self
-    }
-
-    /// Override pre-fetch chunk-count and decoded-byte safety caps.
-    pub fn with_caps(mut self, caps: ZarrCaps) -> Self {
-        self.caps = caps;
-        self
-    }
-
-    /// Override the array's declared nodata sentinel(s) at the chunk decode boundary.
-    ///
-    /// When `Some(nd)`, `nd` is masked **in addition to** the metadata nodata sentinels
-    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for physically written
-    /// samples. Unwritten/absent chunks remain masked regardless of this override.
-    pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
-        self.nodata_override = nodata_override;
-        self.nodata_scalar = nodata_override.map(ScalarValue::F64);
-        self
-    }
-
-    /// Override the array's declared nodata sentinel(s) using an exact [`ScalarValue`] (#3321),
-    /// preserving 64-bit integer precision above `2^53`.
-    pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
-        self.nodata_scalar = nodata_scalar;
-        self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
-        self
-    }
-
-    #[inline]
-    fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
-        self.nodata_scalar
-            .or_else(|| self.nodata_override.map(ScalarValue::F64))
-    }
+    chunk_read_setters!();
 
     fn resolve_dims_and_window<'s>(
         &'s self,
@@ -1307,37 +1314,7 @@ impl<'a> SparseChunksRequest<'a> {
         self
     }
 
-    /// Override maximum concurrent chunk fetches.
-    pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
-        self.max_concurrency = max_concurrency;
-        self
-    }
-
-    /// Override pre-fetch chunk-count and decoded-byte safety caps.
-    pub fn with_caps(mut self, caps: ZarrCaps) -> Self {
-        self.caps = caps;
-        self
-    }
-
-    /// Override the array's declared nodata sentinel(s) at the chunk decode boundary.
-    pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
-        self.nodata_override = nodata_override;
-        self.nodata_scalar = nodata_override.map(ScalarValue::F64);
-        self
-    }
-
-    /// Override the array's declared nodata sentinel(s) using an exact [`ScalarValue`] (#3321).
-    pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
-        self.nodata_scalar = nodata_scalar;
-        self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
-        self
-    }
-
-    #[inline]
-    fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
-        self.nodata_scalar
-            .or_else(|| self.nodata_override.map(ScalarValue::F64))
-    }
+    chunk_read_setters!();
 
     /// Attach a cooperative [`CancelProbe`] to abort between chunk batches and decodes.
     pub fn with_probe(mut self, probe: CancelProbe) -> Self {
@@ -2251,6 +2228,21 @@ where
             /// against the shard's observed revision (#1703).
             band: Option<T>,
         }
+        fn keep_warm<T>(
+            warm_by_shard: &mut FxHashMap<String, Vec<WarmShardedHit<T>>>,
+            job: ShardedJob,
+            validator: Option<String>,
+            band: Option<T>,
+        ) {
+            warm_by_shard
+                .entry(job.shard_key.clone())
+                .or_default()
+                .push(WarmShardedHit {
+                    job,
+                    validator,
+                    band,
+                });
+        }
 
         let mut pending: Vec<ShardedJob> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
@@ -2341,14 +2333,7 @@ where
                             if entry.payload.len() == expected_cached_bytes =>
                         {
                             let band = extract_warm_plane(job.tx, job.ty, &entry)?;
-                            warm_by_shard
-                                .entry(job.shard_key.clone())
-                                .or_default()
-                                .push(WarmShardedHit {
-                                    job,
-                                    validator: entry.validator.clone(),
-                                    band: Some(band),
-                                });
+                            keep_warm(&mut warm_by_shard, job, entry.validator.clone(), Some(band));
                         }
                         crate::DecodedChunkClaim::Hit(_) => {
                             misses.push((job, None));
@@ -2368,14 +2353,7 @@ where
                         && entry.payload.len() == expected_cached_bytes
                     {
                         let band = extract_warm_plane(job.tx, job.ty, &entry)?;
-                        warm_by_shard
-                            .entry(job.shard_key.clone())
-                            .or_default()
-                            .push(WarmShardedHit {
-                                job,
-                                validator: entry.validator.clone(),
-                                band: Some(band),
-                            });
+                        keep_warm(&mut warm_by_shard, job, entry.validator.clone(), Some(band));
                     } else {
                         misses.push((job, None));
                     }
@@ -2518,24 +2496,10 @@ where
                             if entry.payload.len() == expected_cached_bytes =>
                         {
                             let band = extract_warm_plane(job.tx, job.ty, &entry)?;
-                            warm_by_shard
-                                .entry(job.shard_key.clone())
-                                .or_default()
-                                .push(WarmShardedHit {
-                                    job,
-                                    validator: entry.validator.clone(),
-                                    band: Some(band),
-                                });
+                            keep_warm(&mut warm_by_shard, job, entry.validator.clone(), Some(band));
                         }
                         Some(crate::DecodedFlightResult::Missing { validator }) => {
-                            warm_by_shard
-                                .entry(job.shard_key.clone())
-                                .or_default()
-                                .push(WarmShardedHit {
-                                    job,
-                                    validator,
-                                    band: None,
-                                });
+                            keep_warm(&mut warm_by_shard, job, validator, None);
                         }
                         _ => retry_jobs.push(job),
                     }
@@ -3530,37 +3494,7 @@ impl<'a> TemporalWindowRequest<'a> {
         self
     }
 
-    /// Override maximum concurrent chunk fetches.
-    pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
-        self.max_concurrency = max_concurrency;
-        self
-    }
-
-    /// Override pre-fetch chunk-count and decoded-byte safety caps.
-    pub fn with_caps(mut self, caps: ZarrCaps) -> Self {
-        self.caps = caps;
-        self
-    }
-
-    /// Override the array's nodata/fill value during temporal reduction.
-    pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
-        self.nodata_override = nodata_override;
-        self.nodata_scalar = nodata_override.map(ScalarValue::F64);
-        self
-    }
-
-    /// Override the array's nodata/fill value during temporal reduction using an exact [`ScalarValue`] (#3321).
-    pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
-        self.nodata_scalar = nodata_scalar;
-        self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
-        self
-    }
-
-    #[inline]
-    fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
-        self.nodata_scalar
-            .or_else(|| self.nodata_override.map(ScalarValue::F64))
-    }
+    chunk_read_setters!();
 
     /// Apply CF `scale_factor` / `add_offset` unscaling before reduction when `true`.
     pub fn with_unscale(mut self, unscale: bool) -> Self {

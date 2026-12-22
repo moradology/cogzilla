@@ -1,35 +1,33 @@
 use std::sync::Arc;
 
 use crate::ExprProgram;
-use cogzilla_codec::{
-    AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig,
-};
+use cogzilla_codec::{DecodedTile, PlanarConfig};
 use cogzilla_raster::{GeoKeys, SampleType};
 
 use super::*;
+use crate::test_support::make_stats_band as make_f32_band;
 
-fn make_f32_band(w: u32, h: u32, vals: &[f32], all_nodata: bool) -> DecodedBand {
-    assert_eq!(vals.len(), (w * h) as usize);
-    let mut slab = AlignedF32Slab::new_uninit(vals.len());
-    slab.as_mut_slice().copy_from_slice(vals);
-    DecodedBand {
-        data: BandData::F32(slab),
-        width: w,
-        height: h,
-        stats: BlockStats {
-            all_nodata,
-            no_nodata: !all_nodata && vals.iter().all(|v| v.is_finite()),
-            min: vals
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite())
-                .fold(f32::INFINITY, f32::min),
-            max: vals
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite())
-                .fold(f32::NEG_INFINITY, f32::max),
-        },
+/// [`ExprStatsParams`] with this suite's usual settings; override fields with struct update syntax.
+fn expr_params<'a>(
+    cog: &'a OpenedCog,
+    ifd: &'a cogzilla_tiff::IfdMeta,
+    opts: &'a StatsOptions,
+    exprs: &'a [(String, ExprProgram)],
+) -> ExprStatsParams<'a> {
+    ExprStatsParams {
+        cog,
+        ifd_idx: 0,
+        ifd,
+        poly_mask: None,
+        unscale: false,
+        nodata_override: None,
+        step: 1,
+        tile_xs: &None,
+        tile_ys: &None,
+        denom_pixels: 4,
+        opts,
+        exprs,
+        gpu: None,
     }
 }
 
@@ -93,21 +91,7 @@ fn single_and_multi_expression_statistics_full_metrics() {
     // Empty expressions -> empty JSON object
     let opts_empty = StatsOptions::default();
     let empty_out = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 4,
-            opts: &opts_empty,
-            exprs: &[],
-            gpu: None,
-        },
+        &expr_params(&cog, &cog.index.ifds[0], &opts_empty, &[]),
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&tile))],
             tile_masks: None,
@@ -124,21 +108,7 @@ fn single_and_multi_expression_statistics_full_metrics() {
         ..StatsOptions::default()
     };
     let out = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 4,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
-        },
+        &expr_params(&cog, &cog.index.ifds[0], &opts, &exprs),
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
             tile_masks: None,
@@ -239,19 +209,9 @@ fn nodata_nan_inf_and_nonfinite_expr_results() {
     let opts = StatsOptions::default();
     let out = compute_expression_statistics_cpu(
         &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
             nodata_override: Some(-9999.0),
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
             denom_pixels: 8,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
+            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
@@ -309,19 +269,9 @@ fn where_expression_receives_nan_on_missing_nodata_and_empty_tiles() {
     let run = |exprs: &[(String, ExprProgram)]| {
         compute_expression_statistics_cpu(
             &ExprStatsParams {
-                cog: &cog,
-                ifd_idx: 0,
-                ifd: &cog.index.ifds[0],
-                poly_mask: None,
-                unscale: false,
                 nodata_override: Some(-999.0),
-                step: 1,
-                tile_xs: &None,
-                tile_ys: &None,
                 denom_pixels: 8,
-                opts: &opts,
-                exprs,
-                gpu: None,
+                ..expr_params(&cog, &cog.index.ifds[0], &opts, exprs)
             },
             StatsTiles::Chunky {
                 tiles: vec![Some(t0.clone()), None],
@@ -389,19 +339,8 @@ fn constant_expression_evaluates_on_empty_and_all_nodata_tiles() {
     let opts = StatsOptions::default();
     let out_chunky = compute_expression_statistics_cpu(
         &ExprStatsParams {
-            cog: &cog_chunky,
-            ifd_idx: 0,
-            ifd: &cog_chunky.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
             denom_pixels: 6,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
+            ..expr_params(&cog_chunky, &cog_chunky.index.ifds[0], &opts, &exprs)
         },
         StatsTiles::Chunky {
             tiles: vec![None, None],
@@ -430,21 +369,7 @@ fn constant_expression_evaluates_on_empty_and_all_nodata_tiles() {
         bands: vec![make_f32_band(2, 2, &[f32::NAN; 4], true)],
     });
     let out_planar = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            cog: &cog_planar,
-            ifd_idx: 0,
-            ifd: &cog_planar.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 4,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
-        },
+        &expr_params(&cog_planar, &cog_planar.index.ifds[0], &opts, &exprs),
         StatsTiles::Planar {
             band_tiles: vec![vec![Some(all_nd)]],
             tile_masks: None,
@@ -485,19 +410,8 @@ fn unscale_applies_per_band_scale_offset_after_raw_nodata_check() {
 
     let out_raw = compute_expression_statistics_cpu(
         &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
             nodata_override: Some(0.0),
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 4,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
+            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&tile))],
@@ -512,19 +426,9 @@ fn unscale_applies_per_band_scale_offset_after_raw_nodata_check() {
 
     let out_unscaled = compute_expression_statistics_cpu(
         &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
             unscale: true,
             nodata_override: Some(0.0),
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 4,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
+            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
@@ -593,19 +497,8 @@ fn planar_layout_clips_edge_tiles_and_handles_missing_band_tiles() {
     let opts = StatsOptions::default();
     let out = compute_expression_statistics_cpu(
         &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
             denom_pixels: 15,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
+            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
         StatsTiles::Planar {
             band_tiles,
@@ -671,19 +564,9 @@ fn sampling_modes_tile_xs_ys_and_step_gt_1_with_and_without_masks() {
     let tile_ys = Some(vec![vec![0], vec![3]]);
     let out_xy = compute_expression_statistics_cpu(
         &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
             tile_xs: &tile_xs,
             tile_ys: &tile_ys,
-            denom_pixels: 4,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
+            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
         StatsTiles::Chunky {
             tiles: tiles.clone(),
@@ -703,19 +586,9 @@ fn sampling_modes_tile_xs_ys_and_step_gt_1_with_and_without_masks() {
     //    (0,6)=60, (3,6)=63, (6,6)=66 -> sum = 297
     let out_step = compute_expression_statistics_cpu(
         &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
             step: 3,
-            tile_xs: &None,
-            tile_ys: &None,
             denom_pixels: 9,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
+            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
         StatsTiles::Chunky {
             tiles: tiles.clone(),
@@ -736,19 +609,9 @@ fn sampling_modes_tile_xs_ys_and_step_gt_1_with_and_without_masks() {
     let poly = dummy_poly_mask();
     let out_step_masked = compute_expression_statistics_cpu(
         &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
             poly_mask: Some(&poly),
-            unscale: false,
-            nodata_override: None,
             step: 2,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 4,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
+            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
         StatsTiles::Chunky {
             tiles,
@@ -795,19 +658,8 @@ fn step_1_with_tile_masks_and_poly_mask_denominator() {
     let opts = StatsOptions::default();
     let out = compute_expression_statistics_cpu(
         &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
             poly_mask: Some(&poly),
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 4,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
+            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
         StatsTiles::Chunky {
             tiles: vec![Some(t0), Some(t1)],
@@ -843,21 +695,7 @@ fn empty_and_all_masked_inputs_report_zero_valid_and_null_metrics() {
 
     // Case 1: All None tiles
     let out_none = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 4,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
-        },
+        &expr_params(&cog, &cog.index.ifds[0], &opts, &exprs),
         StatsTiles::Chunky {
             tiles: vec![None],
             tile_masks: None,
@@ -880,19 +718,9 @@ fn empty_and_all_masked_inputs_report_zero_valid_and_null_metrics() {
     let poly = dummy_poly_mask();
     let out_masked = compute_expression_statistics_cpu(
         &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
             poly_mask: Some(&poly),
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
             denom_pixels: 0,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
+            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
@@ -931,21 +759,7 @@ fn histogram_edges_range_and_categorical_options() {
         ..StatsOptions::default()
     };
     let out_edges = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 4,
-            opts: &opts_edges,
-            exprs: &exprs,
-            gpu: None,
-        },
+        &expr_params(&cog, &cog.index.ifds[0], &opts_edges, &exprs),
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&tile))],
             tile_masks: None,
@@ -978,21 +792,7 @@ fn histogram_edges_range_and_categorical_options() {
         ..StatsOptions::default()
     };
     let out_cat = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 4,
-            opts: &opts_cat,
-            exprs: &exprs,
-            gpu: None,
-        },
+        &expr_params(&cog, &cog.index.ifds[0], &opts_cat, &exprs),
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
             tile_masks: None,

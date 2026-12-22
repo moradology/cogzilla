@@ -298,11 +298,7 @@ async fn pmtiles_instance_scoped_eviction_preserves_newer_entry() {
     assert!(Arc::ptr_eq(&still_cached_after_freshness, &remote_b));
 
     // Evicting B itself succeeds.
-    assert!(
-        pmtiles
-            .archive_cache
-            .remove_if_same(store.store_id(), uri, &remote_b)
-    );
+    assert!(pmtiles.archive_cache.remove_if_same(&remote_b));
     assert!(
         pmtiles
             .archive_cache

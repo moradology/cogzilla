@@ -201,28 +201,7 @@ fn rectilinear_uneven_axes_diagonal_line_lengths_and_per_cell_weights() {
         "coordinates": [[0.0, 0.0], [0.001, 0.001]]
     });
     let (mask, _) = PolygonMask::from_geojson_in_crs(&line_json, None).unwrap();
-    let meta = ArrayMeta::from_v2_value(
-        &serde_json::json!({
-            "zarr_format": 2,
-            "shape": [3, 3],
-            "chunks": [3, 3],
-            "dtype": "<f4",
-            "compressor": null,
-            "fill_value": "NaN",
-            "order": "C",
-            "filters": null
-        }),
-        Some(&serde_json::json!({ "_ARRAY_DIMENSIONS": ["y", "x"] })),
-    )
-    .unwrap();
-    let dims = ArrangedDims {
-        rank: 2,
-        x_axis: 1,
-        y_axis: 0,
-        x_name: Some("x".to_string()),
-        y_name: Some("y".to_string()),
-        non_spatial: Vec::new(),
-    };
+    let (meta, dims) = zonal_meta(3, 3);
     let zone = PreparedZarrZone::prepare(&meta, &dims, &geo, &mask, false)
         .expect("prepare rectilinear line")
         .expect("in-bounds rectilinear line");
@@ -299,28 +278,7 @@ fn rectilinear_vertical_line_on_cell_edge_matches_coverage_column() {
         "coordinates": [[0.015, 0.01], [0.015, 0.03]]
     });
     let (mask, _) = PolygonMask::from_geojson_in_crs(&line_gj, None).unwrap();
-    let meta = ArrayMeta::from_v2_value(
-        &serde_json::json!({
-            "zarr_format": 2,
-            "shape": [3, 3],
-            "chunks": [3, 3],
-            "dtype": "<f4",
-            "compressor": null,
-            "fill_value": "NaN",
-            "order": "C",
-            "filters": null
-        }),
-        Some(&serde_json::json!({ "_ARRAY_DIMENSIONS": ["y", "x"] })),
-    )
-    .unwrap();
-    let dims = ArrangedDims {
-        rank: 2,
-        x_axis: 1,
-        y_axis: 0,
-        x_name: Some("x".to_string()),
-        y_name: Some("y".to_string()),
-        non_spatial: Vec::new(),
-    };
+    let (meta, dims) = zonal_meta(3, 3);
     let zone = PreparedZarrZone::prepare(&meta, &dims, &geo, &mask, false)
         .expect("prepare vertical boundary line")
         .expect("in-bounds vertical boundary line");
@@ -454,28 +412,7 @@ async fn compute_zarr_mask_stats_enforces_working_mem_via_tiler_context_1904() {
         .flat_map(f32::to_le_bytes)
         .collect();
     zstore.insert("var/0.0", raw_bytes);
-    let meta = ArrayMeta::from_v2_value(
-        &serde_json::json!({
-            "zarr_format": 2,
-            "shape": [h, w],
-            "chunks": [h, w],
-            "dtype": "<f4",
-            "compressor": null,
-            "fill_value": "NaN",
-            "order": "C",
-            "filters": null
-        }),
-        Some(&serde_json::json!({ "_ARRAY_DIMENSIONS": ["y", "x"] })),
-    )
-    .unwrap();
-    let dims = ArrangedDims {
-        rank: 2,
-        x_axis: 1,
-        y_axis: 0,
-        x_name: Some("x".to_string()),
-        y_name: Some("y".to_string()),
-        non_spatial: Vec::new(),
-    };
+    let (meta, dims) = zonal_meta(w as u32, h as u32);
     let geo = test_zarr_geo(
         CrsModel::WGS84,
         ZarrGrid::Regular(Affine2D {

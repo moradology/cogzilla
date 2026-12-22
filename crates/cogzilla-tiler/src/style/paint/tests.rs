@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{band_style, rgb_style};
 
 fn one(values: &[f32]) -> Selected {
     Selected {
@@ -228,12 +229,7 @@ fn a_range_upside_down_is_the_ramp_inverted() {
 
 #[test]
 fn a_request_names_its_own_paint() {
-    let gray = Paint::of(&RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    })
-    .unwrap();
+    let gray = Paint::of(&band_style(1, (0.0, 100.0), ColormapName::Grayscale)).unwrap();
     assert_eq!(
         gray,
         Paint::Gray {
@@ -242,13 +238,7 @@ fn a_request_names_its_own_paint() {
             colormap: ColormapName::Grayscale
         }
     );
-    let rgb = Paint::of(&RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0, 1.0, 2.0],
-        rescale_max: [255.0, 100.0, 10.0],
-    })
-    .unwrap();
+    let rgb = Paint::of(&rgb_style([1, 2, 3], [0.0, 1.0, 2.0], [255.0, 100.0, 10.0])).unwrap();
     assert_eq!(
         rgb,
         Paint::Rgb {

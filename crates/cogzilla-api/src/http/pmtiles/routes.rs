@@ -243,9 +243,7 @@ async fn open_archive_and_metadata(
         match archive.metadata(pmtiles).await {
             Ok(meta) => return Ok((archive, meta)),
             Err(e) if attempt == 0 && is_source_changed(&e) => {
-                pmtiles
-                    .archive_cache
-                    .remove_if_same(io.store_id(), url.trim(), &archive);
+                pmtiles.archive_cache.remove_if_same(&archive);
                 continue;
             }
             Err(e) => return Err(e),
@@ -733,11 +731,7 @@ async fn handle_tile(
                 None => match archive.metadata(pmtiles).await {
                     Ok(m) => m.terrain_encoding,
                     Err(ref e) if attempt == 0 && is_source_changed(e) => {
-                        pmtiles.archive_cache.remove_if_same(
-                            engine.store.store_id(),
-                            url.trim(),
-                            &archive,
-                        );
+                        pmtiles.archive_cache.remove_if_same(&archive);
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -867,9 +861,7 @@ async fn handle_tile(
             && attempt == 0
             && is_source_changed(e)
         {
-            pmtiles
-                .archive_cache
-                .remove_if_same(engine.store.store_id(), url.trim(), &archive);
+            pmtiles.archive_cache.remove_if_same(&archive);
             continue;
         }
 

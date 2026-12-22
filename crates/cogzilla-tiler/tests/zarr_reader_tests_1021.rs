@@ -12,6 +12,8 @@
 
 #![cfg(feature = "zarr")]
 
+mod common;
+
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, OutputFormat};
 use cogzilla_proj::CrsModel;
@@ -26,7 +28,8 @@ use cogzilla_tiler::{
 use cogzilla_tms::GeoBox;
 use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 #[cfg(feature = "zonal")]
-use cogzilla_zonal::{StatCount, StatScalar};
+use cogzilla_zonal::StatCount;
+use common::{band_style, rgb_style};
 use serde_json::json;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -39,11 +42,6 @@ fn insert_fixture(mem: &MemoryByteStore, base: &str, builder: ZarrFixtureBuilder
     for (rel, bytes) in builder.build_files() {
         mem.insert(format!("{base}/{rel}"), bytes);
     }
-}
-
-#[cfg(feature = "zonal")]
-fn stat_scalar_to_f64(s: StatScalar) -> f64 {
-    s.as_f64()
 }
 
 /// Insert a 2D `(y=4, x=4)` consolidated Zarr v2 Float32 store covering `[0, 0, 4, 4]` in EPSG:4326.
@@ -267,8 +265,8 @@ async fn zarr_v3_open_info_read_point_and_statistics() {
         .expect("v3 statistics");
     let b1 = stats.bands.get("b1").expect("b1 stats");
     assert!(matches!(b1.valid_pixels, StatCount::Int(16)));
-    assert!((stat_scalar_to_f64(b1.min.unwrap()) - 100.0).abs() < 1e-4);
-    assert!((stat_scalar_to_f64(b1.max.unwrap()) - 175.0).abs() < 1e-4);
+    assert!((b1.min.unwrap().as_f64() - 100.0).abs() < 1e-4);
+    assert!((b1.max.unwrap().as_f64() - 175.0).abs() < 1e-4);
     assert!((b1.mean.unwrap() - 137.5).abs() < 1e-4);
 }
 
@@ -292,11 +290,7 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
 
     // 1. Render PNG
     let png_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Viridis),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let png = reader.render(&geobox, &png_plan).await.expect("render png");
@@ -305,11 +299,7 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
 
     // 2. Render RawF32 (raw little-endian float32 bytes: 1 band * 4 * 4 * 4 = 64 bytes)
     let raw_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Viridis),
         TilerOutputFormat::Raster(OutputFormat::RawF32),
     );
     let raw = reader
@@ -338,11 +328,7 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
 
     // 2a. Render GeoTiff (actual GeoTIFF bytes with image/tiff content-type)
     let tif_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Viridis),
         TilerOutputFormat::GeoTiff(Default::default()),
     );
     let tif = reader
@@ -358,11 +344,7 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
 
     // 2b. Render Npy (raw unstyled float32 NumPy array)
     let npy_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Viridis),
         TilerOutputFormat::Raster(OutputFormat::Npy),
     );
     let npy = reader.render(&geobox, &npy_plan).await.expect("render npy");
@@ -372,11 +354,7 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
 
     // 3. Render Auto -> defaults to PNG
     let auto_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Viridis),
         TilerOutputFormat::Auto,
     );
     let auto = reader
@@ -388,11 +366,7 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
 
     // 4. Vector output format without RenderStyle::Vector is rejected as BadRequest
     let bad_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Viridis),
         TilerOutputFormat::Mvt,
     );
     let err = reader.render(&geobox, &bad_plan).await.unwrap_err();
@@ -456,8 +430,8 @@ async fn zarr_point_in_bounds_nodata_and_out_of_bounds_and_statistics_nodata() {
         .expect("nodata stats");
     let b1 = stats.bands.get("b1").expect("b1 stats");
     assert!(matches!(b1.valid_pixels, StatCount::Int(14)));
-    assert!((stat_scalar_to_f64(b1.min.unwrap()) - 10.0).abs() < 1e-4);
-    assert!((stat_scalar_to_f64(b1.max.unwrap()) - 150.0).abs() < 1e-4);
+    assert!((b1.min.unwrap().as_f64() - 10.0).abs() < 1e-4);
+    assert!((b1.max.unwrap().as_f64() - 150.0).abs() < 1e-4);
 
     // Explicit nodata_override excludes an additional pixel (value 10.0 -> 13 valid)
     let stats_override = reader
@@ -469,7 +443,7 @@ async fn zarr_point_in_bounds_nodata_and_out_of_bounds_and_statistics_nodata() {
         .expect("stats with nodata_override");
     let b1_ov = stats_override.bands.get("b1").expect("b1 override stats");
     assert!(matches!(b1_ov.valid_pixels, StatCount::Int(13)));
-    assert!((stat_scalar_to_f64(b1_ov.min.unwrap()) - 30.0).abs() < 1e-4);
+    assert!((b1_ov.min.unwrap().as_f64() - 30.0).abs() < 1e-4);
 }
 
 #[tokio::test]
@@ -666,11 +640,7 @@ async fn zarr_render_preserves_utm_epsg_geokey_and_rejects_unsupported_style_and
     let utm_box =
         GeoBox::from_bbox_epsg([minx, miny, maxx, maxy], 32631, 4, 4).expect("utm geobox");
     let tif_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Grayscale),
         TilerOutputFormat::GeoTiff(Default::default()),
     );
     let tif = reader
@@ -687,12 +657,7 @@ async fn zarr_render_preserves_utm_epsg_geokey_and_rejects_unsupported_style_and
 
     // 2. Unsupported RenderStyle (e.g. Rgb) returns explicit NotImplemented instead of silently falling back.
     let rgb_plan = RenderPlan::new(
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 1, 1],
-            rescale_min: [0.0; 3],
-            rescale_max: [255.0; 3],
-        },
+        rgb_style([1, 1, 1], [0.0; 3], [255.0; 3]),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let err = reader.render(&utm_box, &rgb_plan).await.unwrap_err();
@@ -717,11 +682,7 @@ async fn zarr_render_preserves_utm_epsg_geokey_and_rejects_unsupported_style_and
         .await
         .expect("open capped store");
     let png_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Grayscale),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     assert!(
@@ -904,11 +865,7 @@ async fn zarr_render_raw_f32_terrain_rgb_dem_nan_and_oob_parity() {
     let oob_geobox =
         GeoBox::from_bbox([100.0, 10.0, 104.0, 14.0], CrsModel::WGS84, 4, 4).expect("oob geobox");
     let raw_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Viridis),
         TilerOutputFormat::Raster(OutputFormat::RawF32),
     );
     let err = reader.render(&oob_geobox, &raw_plan).await.unwrap_err();

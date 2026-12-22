@@ -7,8 +7,6 @@ use crate::bbox::mixed_grid::join_asset_samples;
 #[cfg(any(test, feature = "zonal"))]
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-#[cfg(test)]
-use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_tms::GeoBox;
 
 use crate::block_store::CogBlockStore;
@@ -767,21 +765,19 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
             crate::reader::check_geotiff_render_dims(&target_geobox)?;
             let dst_affine = target_grid.general_affine();
             let base_req = crate::bbox::BboxRenderRequest {
-                bbox: target_grid.envelope(),
                 dst_crs: &target_geobox.crs,
-                native_preview: false,
-                width: target_geobox.width,
-                height: target_geobox.height,
-                poly_mask: None,
-                style: &plan.style,
                 resample: plan.resample,
-                format: cogzilla_kernel::OutputFormat::RawF32,
                 nodata_override: plan.nodata_override,
-                custom_lut: None,
-                color_formula: None,
                 return_mask: plan.return_mask,
                 unscale: plan.unscale,
                 ortho: &plan.ortho,
+                ..crate::bbox::BboxRenderRequest::new(
+                    target_grid.envelope(),
+                    target_geobox.width,
+                    target_geobox.height,
+                    &plan.style,
+                    cogzilla_kernel::OutputFormat::RawF32,
+                )
             };
             let out_fmt = match product {
                 // 2. GeoTIFF output over mixed COG+Zarr or per-slot band remapping via full renderer.

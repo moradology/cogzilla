@@ -1038,4 +1038,4 @@ pub(super) fn sample_halo_ring_with(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

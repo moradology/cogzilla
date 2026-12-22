@@ -1,99 +1,10 @@
 use super::*;
-use std::future::Future;
-use std::pin::Pin;
+use crate::mosaic::temporal_test_support::{
+    TemporalTestCatalog, TimedScene, make_const_wgs84_cog, make_window, ts_ns,
+};
 
-use cogzilla_catalog::CatalogError;
-use cogzilla_catalog::catalog::{DatetimeRange, wgs84_bbox_to_3857};
-use cogzilla_catalog::coverage::SampleGrid;
+use cogzilla_catalog::catalog::wgs84_bbox_to_3857;
 use cogzilla_io::MemoryByteStore;
-
-#[derive(Clone)]
-struct TimedScene {
-    uri: String,
-    bbox_3857: [f64; 4],
-    ts_ns: i128,
-}
-
-struct TemporalPointCatalog {
-    scenes: Vec<TimedScene>,
-}
-
-impl TemporalPointCatalog {
-    fn new(scenes: Vec<TimedScene>) -> Self {
-        Self { scenes }
-    }
-}
-
-impl SceneCatalog for TemporalPointCatalog {
-    fn len(&self) -> usize {
-        self.scenes.len()
-    }
-
-    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
-        self.scenes
-            .iter()
-            .filter(|s| {
-                s.bbox_3857[0] <= max_x
-                    && s.bbox_3857[2] >= min_x
-                    && s.bbox_3857[1] <= max_y
-                    && s.bbox_3857[3] >= min_y
-            })
-            .map(|s| s.uri.clone())
-            .collect()
-    }
-
-    fn query_bbox_3857_in_datetime_async<'a>(
-        &'a self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-        range: &'a DatetimeRange,
-        _grid: Option<SampleGrid>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, CatalogError>> + Send + 'a>> {
-        let matched: Vec<String> = self
-            .scenes
-            .iter()
-            .filter(|s| {
-                s.bbox_3857[0] <= max_x
-                    && s.bbox_3857[2] >= min_x
-                    && s.bbox_3857[1] <= max_y
-                    && s.bbox_3857[3] >= min_y
-                    && range.intersects((s.ts_ns, s.ts_ns))
-            })
-            .map(|s| s.uri.clone())
-            .collect();
-        Box::pin(async move { Ok(matched) })
-    }
-}
-
-fn make_window(raw_dt: &str, selection: Selection) -> TemporalWindow {
-    TemporalWindow {
-        datetime: raw_dt.to_string(),
-        range: DatetimeRange::parse(raw_dt).expect("valid datetime range"),
-        selection,
-    }
-}
-
-fn ts_ns(iso: &str) -> i128 {
-    DatetimeRange::parse(iso)
-        .expect("valid iso timestamp")
-        .start_ns
-        .expect("start_ns")
-}
-
-fn make_const_wgs84_cog(
-    width: u32,
-    height: u32,
-    bbox: [f64; 4],
-    band_vals: &[f32],
-    nodata: Option<f32>,
-) -> Vec<u8> {
-    cogzilla_tiff::fixture::GeoTiffBuilder::new(width, height)
-        .bounds(bbox)
-        .nodata(nodata.map(f64::from))
-        .build_f32_const(band_vals)
-}
 
 #[tokio::test]
 async fn temporal_point_and_batch_share_integer_mean_and_header_score_nodata() {
@@ -132,7 +43,7 @@ async fn temporal_point_and_batch_share_integer_mean_and_header_score_nodata() {
         });
     }
     let ctx = TilerContext::new(store, 1 << 20);
-    let catalog = TemporalPointCatalog::new(scenes);
+    let catalog = TemporalTestCatalog::new(scenes);
     let windows = [
         make_window("2024-01", Selection::Mean),
         make_window("2024-02", Selection::First),
@@ -188,7 +99,7 @@ async fn query_temporal_mosaic_point_two_window_diff_and_multipart() {
     store.insert(u2, make_const_wgs84_cog(8, 8, bbox, &[70.0, 100.0], None));
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
-    let cat = TemporalPointCatalog::new(vec![
+    let cat = TemporalTestCatalog::new(vec![
         TimedScene {
             uri: u1.into(),
             bbox_3857,
@@ -288,7 +199,7 @@ async fn query_temporal_mosaic_point_selection_modes_union_and_errors() {
     );
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
-    let cat_t1_only = TemporalPointCatalog::new(vec![
+    let cat_t1_only = TemporalTestCatalog::new(vec![
         TimedScene {
             uri: u1a.into(),
             bbox_3857,
@@ -370,7 +281,7 @@ async fn query_temporal_mosaic_point_selection_modes_union_and_errors() {
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // 4. Intersection mode where window 2 is all nodata -> output is null -> NoContent.
-    let cat_with_nd = TemporalPointCatalog::new(vec![
+    let cat_with_nd = TemporalTestCatalog::new(vec![
         TimedScene {
             uri: u1a.into(),
             bbox_3857,
@@ -421,7 +332,7 @@ async fn sample_temporal_mosaic_matrix_batch_mean_count_lastband_and_union() {
     store.insert(u2b, make_const_wgs84_cog(8, 8, bbox, &[90.0, 9.0], None));
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
-    let cat = TemporalPointCatalog::new(vec![
+    let cat = TemporalTestCatalog::new(vec![
         TimedScene {
             uri: u1a.into(),
             bbox_3857,
@@ -527,7 +438,7 @@ async fn sample_temporal_mosaic_matrix_batch_mean_count_lastband_and_union() {
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // 4. Intersection mode with missing window 2 -> NotFound; Union mode fills NaN.
-    let cat_t1_only = TemporalPointCatalog::new(vec![TimedScene {
+    let cat_t1_only = TemporalTestCatalog::new(vec![TimedScene {
         uri: u1a.into(),
         bbox_3857,
         ts_ns: ts_ns("2024-01-10T00:00:00Z"),
@@ -588,7 +499,7 @@ async fn discretize_temporal_profile_native_grid_and_geodesic_paths() {
     store.insert(u1, make_const_wgs84_cog(16, 16, bbox, &[12.0], None));
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
-    let cat = TemporalPointCatalog::new(vec![TimedScene {
+    let cat = TemporalTestCatalog::new(vec![TimedScene {
         uri: u1.into(),
         bbox_3857,
         ts_ns: ts_ns("2024-01-15T00:00:00Z"),
@@ -627,7 +538,7 @@ async fn discretize_temporal_profile_native_grid_and_geodesic_paths() {
     assert!(matches!(err, TilerError::OutOfBounds(_)));
 
     // 3. NativeGrid when catalog points to a missing COG surfaces fetch error.
-    let broken_cat = TemporalPointCatalog::new(vec![TimedScene {
+    let broken_cat = TemporalTestCatalog::new(vec![TimedScene {
         uri: "mem://bitemp_pts/prof_missing.tif".into(),
         bbox_3857,
         ts_ns: ts_ns("2024-01-15T00:00:00Z"),
@@ -647,7 +558,7 @@ async fn discretize_temporal_profile_native_grid_and_geodesic_paths() {
     );
 
     // 4. Geodesic FixedSamples does not need catalog scenes and returns Some(avg_step_m).
-    let empty_cat = TemporalPointCatalog::new(vec![]);
+    let empty_cat = TemporalTestCatalog::new(vec![]);
     let (prof_geo, step_geo) = discretize_temporal_profile_native(
         &ctx,
         &empty_cat,
@@ -667,7 +578,7 @@ async fn discretize_temporal_profile_native_grid_and_geodesic_paths() {
 async fn quality_high_without_quality_expr_errors_even_on_empty_windows() {
     let store = MemoryByteStore::new();
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
-    let empty_cat = TemporalPointCatalog::new(vec![]);
+    let empty_cat = TemporalTestCatalog::new(vec![]);
     let windows = vec![
         TemporalWindow {
             datetime: "2024-01-01T00:00:00Z/2024-01-31T00:00:00Z".into(),

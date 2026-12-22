@@ -25,19 +25,10 @@ mod async_tests {
 
     use super::*;
     use crate::zarr::store_open::open_store_and_hierarchy_url;
+    use crate::zarr::tests::{f64_le_bytes, insert_fixture};
     use cogzilla_io::MemoryByteStore;
     use cogzilla_zarr::fixture::ZarrFixtureBuilder;
     use cogzilla_zarr::select_variable;
-
-    fn f64_le(vals: &[f64]) -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
-    fn insert_fixture(mem: &MemoryByteStore, base: &str, builder: ZarrFixtureBuilder) {
-        for (k, v) in builder.build_files() {
-            mem.insert(format!("{base}/{k}"), v);
-        }
-    }
 
     fn insert_multiscale_store(mem: &MemoryByteStore, base: &str) {
         let b = ZarrFixtureBuilder::v2()
@@ -554,7 +545,7 @@ mod async_tests {
                 json!(null),
                 json!({"standard_name": "longitude"}),
             )
-            .chunk("lon", &[0, 0], f64_le(&[10.0, 11.0, 10.1, 11.1]))
+            .chunk("lon", &[0, 0], f64_le_bytes(&[10.0, 11.0, 10.1, 11.1]))
             .array_meta(
                 "lat",
                 &[2, 2],
@@ -564,7 +555,7 @@ mod async_tests {
                 json!(null),
                 json!({"standard_name": "latitude"}),
             )
-            .chunk("lat", &[0, 0], f64_le(&[21.0, 21.0, 20.0, 20.0]))
+            .chunk("lat", &[0, 0], f64_le_bytes(&[21.0, 21.0, 20.0, 20.0]))
             .array_meta(
                 "sst",
                 &[2, 2],
@@ -619,7 +610,7 @@ mod async_tests {
                 json!(null),
                 json!({"standard_name": "longitude"}),
             )
-            .chunk("x", &[0], f64_le(&[0.5, 1.5]))
+            .chunk("x", &[0], f64_le_bytes(&[0.5, 1.5]))
             .array_meta(
                 "y",
                 &[2],
@@ -629,7 +620,7 @@ mod async_tests {
                 json!(null),
                 json!({"standard_name": "latitude"}),
             )
-            .chunk("y", &[0], f64_le(&[1.5, 0.5]))
+            .chunk("y", &[0], f64_le_bytes(&[1.5, 0.5]))
             .array_meta(
                 "time",
                 &[4],
@@ -642,7 +633,7 @@ mod async_tests {
             .chunk(
                 "time",
                 &[0],
-                f64_le(&[0.0, -999.0, f64::NAN, 2.0_f64.powi(63)]),
+                f64_le_bytes(&[0.0, -999.0, f64::NAN, 2.0_f64.powi(63)]),
             )
             .array_meta(
                 "temp",

@@ -4,56 +4,22 @@ use std::sync::atomic::Ordering;
 use cogzilla_io::{IoError, OpenedCog};
 use cogzilla_kernel::ColormapName;
 use cogzilla_proj::{CrsModel, tile_bounds_3857};
-use cogzilla_raster::{Affine2D, SampleType};
-use cogzilla_tiff::{Compression, IfdMeta};
+use cogzilla_raster::SampleType;
+use cogzilla_tiff::Compression;
 
 use crate::error::TilerError;
+use crate::test_support::{band_style, make_aligned_ifd, rgb_style};
 
 use super::passthrough::{aligned_passthrough_tile_coord, splice_jpeg_tables};
 use super::*;
 
-fn make_aligned_ifd(
-    tile: TileCoord,
-    compression: Compression,
-    tile_size: u32,
-    tiles_across: u32,
-    tiles_down: u32,
-) -> IfdMeta {
-    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
-    let res_x = (max_x - min_x) / tile_size as f64;
-    let res_y = (max_y - min_y) / tile_size as f64;
-    // Anchor COG origin 1 tile west and 1 tile north so `tile` sits at internal `(tx=1, ty=1)`.
-    let origin_x = min_x - (max_x - min_x);
-    let origin_y = max_y + (max_y - min_y);
-    let pixel_to_crs = Affine2D {
-        a: res_x,
-        b: 0.0,
-        c: origin_x,
-        d: 0.0,
-        e: -res_y,
-        f: origin_y,
-    };
-    cogzilla_tiff::fixture::IfdMetaBuilder::new(tile_size * tiles_across, tile_size * tiles_down)
-        .tile_size(tile_size, tile_size)
-        .bands(3)
-        .compression(compression)
-        .photometric(6)
-        .pixel_to_crs(pixel_to_crs)
-        .build()
-}
-
 #[test]
 fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms() {
     let tile = TileCoord::new(12, 655, 1583);
-    let ifd_jpeg = make_aligned_ifd(tile, Compression::Jpeg, 256, 4, 4);
-    let ifd_webp = make_aligned_ifd(tile, Compression::Webp, 256, 4, 4);
+    let ifd_jpeg = make_aligned_ifd(tile, Compression::Jpeg, 6, 256, 4, 4);
+    let ifd_webp = make_aligned_ifd(tile, Compression::Webp, 6, 256, 4, 4);
 
-    let rgb_id = crate::plan::RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0, 0.0, 0.0],
-        rescale_max: [255.0, 255.0, 255.0],
-    };
+    let rgb_id = rgb_style([1, 2, 3], [0.0, 0.0, 0.0], [255.0, 255.0, 255.0]);
 
     let req_jpeg = TileDispatch {
         tile,
@@ -94,12 +60,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
     );
 
     // Reject rescaled request
-    let rescaled_style = crate::plan::RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [10.0, 10.0, 10.0],
-        rescale_max: [200.0, 200.0, 200.0],
-    };
+    let rescaled_style = rgb_style([1, 2, 3], [10.0, 10.0, 10.0], [200.0, 200.0, 200.0]);
     let req_rescaled = TileDispatch {
         style: &rescaled_style,
         ..req_jpeg
@@ -115,12 +76,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
     );
 
     // Reject band-swapped request
-    let swap_style = crate::plan::RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [3, 2, 1],
-        rescale_min: [0.0, 0.0, 0.0],
-        rescale_max: [255.0, 255.0, 255.0],
-    };
+    let swap_style = rgb_style([3, 2, 1], [0.0, 0.0, 0.0], [255.0, 255.0, 255.0]);
     let req_swap = TileDispatch {
         style: &swap_style,
         ..req_jpeg
@@ -160,7 +116,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
 #[tokio::test]
 async fn zero_decode_passthrough_streams_exact_bytes_without_decoding() {
     let tile = TileCoord::new(12, 655, 1583);
-    let mut ifd = make_aligned_ifd(tile, Compression::Jpeg, 256, 2, 2);
+    let mut ifd = make_aligned_ifd(tile, Compression::Jpeg, 6, 256, 2, 2);
     // Write a real payload to a temp file and point tile (1, 1) (index 3) to it.
     let payload = b"\xFF\xD8\xFF\xE0\x00\x10JFIF_ZERO_DECODE_TEST_PAYLOAD\xFF\xD9";
     let tmp_path = std::env::temp_dir().join(format!(
@@ -177,12 +133,7 @@ async fn zero_decode_passthrough_streams_exact_bytes_without_decoding() {
     let cog = OpenedCog::from_index(999_999, "mem://passthrough.tif", index);
 
     let engine = TilerContext::new(store, 16 * 1024 * 1024);
-    let style = crate::plan::RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0, 0.0, 0.0],
-        rescale_max: [255.0, 255.0, 255.0],
-    };
+    let style = rgb_style([1, 2, 3], [0.0, 0.0, 0.0], [255.0, 255.0, 255.0]);
     let req = TileDispatch {
         tile,
         tile_size: 256,
@@ -224,7 +175,7 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
         src_max_row: 4341,
         all_in_bounds: true,
     };
-    let ifd = make_aligned_ifd(TileCoord::new(8, 0, 0), Compression::None, 256, 32, 32);
+    let ifd = make_aligned_ifd(TileCoord::new(8, 0, 0), Compression::None, 6, 256, 32, 32);
     let (tx0, _tx1, ty0, _ty1) =
         tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &ifd).unwrap();
     assert_eq!(
@@ -326,12 +277,7 @@ fn value_bands_covers_custom_expr_and_terrain() {
         2
     );
     assert_eq!(
-        crate::plan::RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        }
-        .output_bands(),
+        band_style(1, (0.0, 255.0), ColormapName::Grayscale).output_bands(),
         1
     );
 }
@@ -456,7 +402,7 @@ fn resolve_dem_algorithm_and_pixel_size_uses_ground_meters_at_high_latitude() {
 /// Build an in-memory 3×3-tile Float32 EPSG:3857 DEM COG centered on `tile` (which sits at
 /// internal tile `(1, 1)` with full neighbor tiles on all four sides for DEM stencils).
 fn make_synthetic_dem_cog(tile: TileCoord) -> (cogzilla_io::MemoryByteStore, OpenedCog) {
-    let mut ifd = make_aligned_ifd(tile, Compression::None, 256, 3, 3);
+    let mut ifd = make_aligned_ifd(tile, Compression::None, 6, 256, 3, 3);
     ifd.sample_type = SampleType::Float32;
     ifd.samples_per_pixel = 1;
     ifd.photometric = 1;
@@ -668,11 +614,7 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     let mut cpu_ctx = TilerContext::new(store.clone(), 8 * 1024 * 1024);
     cpu_ctx.gpu = crate::gpu::GpuSlot::none();
 
-    let style = crate::plan::RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 65_535.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 65_535.0), ColormapName::Grayscale);
 
     // Output format selection: visual .png must NOT route through RawF32 16-bit BlackIsZero PNG,
     // while .tif and .npy still take raw numeric formats.
@@ -842,11 +784,7 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
     let mut cpu_ctx = TilerContext::new(store, 8 * 1024 * 1024);
     cpu_ctx.gpu = crate::gpu::GpuSlot::none();
 
-    let style = crate::plan::RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 255.0), ColormapName::Grayscale);
 
     let png = crate::bbox::render_bbox_with_request(
         &cpu_ctx,
@@ -907,11 +845,7 @@ fn build_two_page_geotiff_u8(
 
 #[tokio::test]
 async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
-    let style = crate::plan::RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 255.0), ColormapName::Grayscale);
 
     // Case 1 & 2: Page 1 has NewSubfileType = 0 or absent -> ignored, 0 overviews,
     // reduced 32x32 preview returns page 0's value (100.0).
@@ -1241,7 +1175,7 @@ async fn expr_vm_256_nearest_render_acquires_cpu_render_semaphore() {
     use std::time::Duration;
 
     let tile = TileCoord::new(12, 655, 1583);
-    let ifd = make_aligned_ifd(tile, Compression::None, 256, 2, 2);
+    let ifd = make_aligned_ifd(tile, Compression::None, 6, 256, 2, 2);
     let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd).build();
     let store = cogzilla_io::MemoryByteStore::new();
     let cog = Arc::new(OpenedCog::from_index(1546, "mem://expr_vm_gate.tif", index));

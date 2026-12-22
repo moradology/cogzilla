@@ -2,14 +2,12 @@
 //! (`RenderPath::Passthrough`, `RenderPath::Gpu`, `RenderPath::FusedCpu`, or `RenderPath::Generic`
 //! only when no faster path exists) and produces byte-identical output to `TilerContext::render_tile`.
 
-use std::collections::BTreeMap;
-use std::pin::Pin;
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cogzilla_catalog::{
-    CatalogError, CatalogQuery, CatalogScene, InMemoryCatalog, SceneCatalog, SceneEntry,
-};
+use cogzilla_catalog::InMemoryCatalog;
 use cogzilla_io::{MemoryByteStore, OpenedCog};
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat};
@@ -24,6 +22,9 @@ use cogzilla_tiler::{
     StacReader, TilerContext, TilerOutputFormat, ZarrOpenOpts, stac_item_from_json,
 };
 use cogzilla_tms::{GeoBox, lookup_tms};
+
+use common::catalog::TimedTestCatalog;
+use common::{band_style, rgb_style, scene_entry};
 
 fn make_aligned_jpeg_cog(
     tile: TileCoord,
@@ -80,6 +81,7 @@ fn make_const_wgs84_cog(bounds: [f64; 4], val: f32) -> Vec<u8> {
         .build_f32_const(&[val])
 }
 
+/// Unevenly spaced `lat`/`lon` axes, so reads take the rectilinear grid path.
 fn insert_minimal_zarr_v2(store: &MemoryByteStore, prefix: &str) {
     let arr = serde_json::json!({
         "chunks": [4, 4], "compressor": null, "dtype": "<f4", "fill_value": null,
@@ -133,12 +135,7 @@ async fn cog_reader_takes_passthrough_and_matches_render_tile_byte_for_byte() {
     let tms = lookup_tms("WebMercatorQuad").unwrap();
     let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(256)).unwrap();
     let plan = RenderPlan::new(
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0, 0.0, 0.0],
-            rescale_max: [255.0, 255.0, 255.0],
-        },
+        rgb_style([1, 2, 3], [0.0, 0.0, 0.0], [255.0, 255.0, 255.0]),
         TilerOutputFormat::Raster(OutputFormat::Jpeg { quality: 85 }),
     );
 
@@ -172,11 +169,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
 
     // 1. SingleBand
     let sb_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 300.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 300.0), ColormapName::Viridis),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let sb_out = reader.render(&geobox, &sb_plan).await.unwrap();
@@ -188,12 +181,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
 
     // 2. RGB
     let rgb_plan = RenderPlan::new(
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0, 0.0, 0.0],
-            rescale_max: [400.0, 400.0, 400.0],
-        },
+        rgb_style([1, 2, 3], [0.0, 0.0, 0.0], [400.0, 400.0, 400.0]),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let rgb_out = reader.render(&geobox, &rgb_plan).await.unwrap();
@@ -281,12 +269,7 @@ async fn multi_cog_reader_takes_fast_paths_and_passthrough_for_single_cog() {
     ];
     let reader = MultiCogReader::new(Arc::clone(&ctx), cogs);
     let plan = RenderPlan::new(
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0, 0.0, 0.0],
-            rescale_max: [300.0, 300.0, 300.0],
-        },
+        rgb_style([1, 2, 3], [0.0, 0.0, 0.0], [300.0, 300.0, 300.0]),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let out = reader.render(&geobox, &plan).await.unwrap();
@@ -298,12 +281,7 @@ async fn multi_cog_reader_takes_fast_paths_and_passthrough_for_single_cog() {
     let jctx = Arc::new(TilerContext::new(jstore, 16 * 1024 * 1024));
     let jreader = MultiCogReader::new(jctx, vec![jcog]);
     let jplan = RenderPlan::new(
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0, 0.0, 0.0],
-            rescale_max: [255.0, 255.0, 255.0],
-        },
+        rgb_style([1, 2, 3], [0.0, 0.0, 0.0], [255.0, 255.0, 255.0]),
         TilerOutputFormat::Raster(OutputFormat::Jpeg { quality: 85 }),
     );
     let jout = jreader.render(&geobox, &jplan).await.unwrap();
@@ -328,11 +306,7 @@ async fn zarr_reader_takes_fused_or_gpu_path_never_generic() {
     let geobox = GeoBox::from_bbox(reader.info().bounds_wgs84, CrsModel::WGS84, 16, 16).unwrap();
 
     let plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (20.0, 40.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (20.0, 40.0), ColormapName::Viridis),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let out = reader.render(&geobox, &plan).await.unwrap();
@@ -425,55 +399,12 @@ async fn stac_reader_and_stac_multi_epoch_reader_render_paths() {
     .unwrap();
     let gb2 = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
     let ep_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 100.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 100.0), ColormapName::Viridis),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let ep_out = multi_epoch.render(&gb2, &ep_plan).await.unwrap();
     assert_eq!(ep_out.path, RenderPath::Generic);
     assert!(ep_out.bytes.starts_with(b"\x89PNG"));
-}
-
-struct TimedTestCatalog {
-    entries: Vec<(String, String)>,
-}
-
-impl SceneCatalog for TimedTestCatalog {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn query_bbox_3857(&self, _min_x: f64, _min_y: f64, _max_x: f64, _max_y: f64) -> Vec<String> {
-        self.entries.iter().map(|(_, u)| u.clone()).collect()
-    }
-
-    fn query_scenes_3857_async<'a>(
-        &'a self,
-        q: &'a CatalogQuery,
-    ) -> Pin<
-        Box<dyn std::future::Future<Output = Result<Vec<CatalogScene>, CatalogError>> + Send + 'a>,
-    > {
-        let dt = q.datetime.clone();
-        let matched: Vec<CatalogScene> = self
-            .entries
-            .iter()
-            .filter(|(tag, _)| dt.as_deref().is_none_or(|d| d == tag))
-            .map(|(_, uri)| {
-                let mut assets = BTreeMap::new();
-                assets.insert("data".into(), uri.clone());
-                CatalogScene {
-                    id: None,
-                    collection: None,
-                    bbox_wgs84: None,
-                    assets,
-                }
-            })
-            .collect();
-        Box::pin(async move { Ok(matched) })
-    }
 }
 
 #[tokio::test]
@@ -489,16 +420,8 @@ async fn mosaic_reader_fast_xyz_path_and_mosaic_diff_reader_explicit_path() {
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
 
     let catalog = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://m1.tif".into(),
-            bbox_3857: [min_x, min_y, max_x, max_y],
-            priority: 1,
-        },
-        SceneEntry {
-            uri: "mem://m2.tif".into(),
-            bbox_3857: [min_x, min_y, max_x, max_y],
-            priority: 2,
-        },
+        scene_entry("mem://m1.tif", [min_x, min_y, max_x, max_y], 1),
+        scene_entry("mem://m2.tif", [min_x, min_y, max_x, max_y], 2),
     ]));
 
     // 1. MosaicReader with Selection::First on XYZ tile -> FusedCpu / Gpu (never Generic!)
@@ -508,11 +431,7 @@ async fn mosaic_reader_fast_xyz_path_and_mosaic_diff_reader_explicit_path() {
     };
     let mosaic = MosaicReader::new(Arc::clone(&ctx), Arc::clone(&catalog), query.clone());
     let plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 255.0), ColormapName::Viridis),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let out = mosaic.render(&geobox, &plan).await.unwrap();

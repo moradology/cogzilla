@@ -10,6 +10,14 @@ pub mod bitemporal;
 #[doc(hidden)]
 pub mod bitemporal_points;
 
+#[cfg(all(
+    test,
+    feature = "native-io",
+    feature = "zonal",
+    not(target_arch = "wasm32")
+))]
+mod temporal_test_support;
+
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub mod catalog_ops;

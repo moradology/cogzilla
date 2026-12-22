@@ -7,13 +7,12 @@ use std::time::{Duration, Instant};
 
 use crate::context::{GpuError, GpuHealth};
 
-#[inline]
-pub(crate) fn bgl_uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn bgl_buffer(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
+            ty,
             has_dynamic_offset: false,
             min_binding_size: None,
         },
@@ -21,32 +20,59 @@ pub(crate) fn bgl_uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-#[inline]
-pub(crate) fn bgl_storage_ro(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+pub(crate) const fn bgl_uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    bgl_buffer(binding, wgpu::BufferBindingType::Uniform)
 }
 
-#[inline]
-pub(crate) fn bgl_storage_rw(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
+pub(crate) const fn bgl_storage_ro(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    bgl_buffer(
         binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: false },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+        wgpu::BufferBindingType::Storage { read_only: true },
+    )
+}
+
+pub(crate) const fn bgl_storage_rw(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    bgl_buffer(
+        binding,
+        wgpu::BufferBindingType::Storage { read_only: false },
+    )
+}
+
+/// A uniform at binding 0, then `ro` read-only and `rw` read-write storage buffers.
+pub(crate) fn uniform_and_storage_entries(ro: u32, rw: u32) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let mut entries = vec![bgl_uniform(0)];
+    entries.extend((1..=ro).map(bgl_storage_ro));
+    entries.extend((ro + 1..=ro + rw).map(bgl_storage_rw));
+    entries
+}
+
+/// Compile `source` with one bind group of [`uniform_and_storage_entries`]. `labels` name the
+/// shader module, the bind-group layout and the pipeline layout.
+pub(crate) fn create_shader_and_layouts(
+    device: &wgpu::Device,
+    labels: [&str; 3],
+    source: &str,
+    ro: u32,
+    rw: u32,
+) -> (
+    wgpu::ShaderModule,
+    wgpu::BindGroupLayout,
+    wgpu::PipelineLayout,
+) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(labels[0]),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(labels[1]),
+        entries: &uniform_and_storage_entries(ro, rw),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(labels[2]),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    (shader, bgl, layout)
 }
 
 /// Build a `wgpu::BindGroup` binding consecutive slots `0..N` to the entire buffers in `buffers`.

@@ -7,35 +7,9 @@ use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
 /// Build a well-conditioned linear RPC00B model mapping lon in [10.0, 12.0], lat in [44.0, 46.0]
 /// onto a 100x100 image (samp in [0, 100], line in [0, 100]) with height_off = 250.0m.
 fn sample_rpc() -> RpcCoeffs {
-    let mut line_num_coeff = [0.0; 20];
-    let mut line_den_coeff = [0.0; 20];
-    let mut samp_num_coeff = [0.0; 20];
-    let mut samp_den_coeff = [0.0; 20];
-    line_den_coeff[0] = 1.0;
-    samp_den_coeff[0] = 1.0;
     // RPC00B basis is [1, L, P, H, ...]: index 1 = L (normalized lon), index 2 = P (normalized lat).
     // samp = samp_off + samp_scale * L, line = line_off + line_scale * (-P).
-    samp_num_coeff[1] = 1.0;
-    line_num_coeff[2] = -1.0;
-    RpcCoeffs {
-        err_bias: 0.0,
-        err_rand: 0.0,
-        line_off: 50.0,
-        samp_off: 50.0,
-        lat_off: 45.0,
-        long_off: 11.0,
-        height_off: 250.0,
-        line_scale: 50.0,
-        samp_scale: 50.0,
-        lat_scale: 1.0,
-        long_scale: 1.0,
-        height_scale: 500.0,
-        line_num_coeff,
-        line_den_coeff,
-        samp_num_coeff,
-        samp_den_coeff,
-        pixel_is_area: true,
-    }
+    crate::test_support::linear_rpc([2, 1], 50.0, [11.0, 45.0], 1.0, 250.0)
 }
 
 fn make_f32_dem_tif(width: u32, height: u32, bbox: [f64; 4], vals: &[f32]) -> bytes::Bytes {

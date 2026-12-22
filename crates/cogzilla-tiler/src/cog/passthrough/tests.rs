@@ -1,40 +1,10 @@
 use super::*;
+use crate::test_support::{band_style, make_aligned_ifd, rgb_style};
 
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, ResampleMode};
 use cogzilla_proj::TileCoord;
-use cogzilla_raster::Affine2D;
 use cogzilla_tiff::CogIndex;
-
-fn make_aligned_ifd(
-    tile: TileCoord,
-    compression: Compression,
-    photometric: u16,
-    tile_size: u32,
-    tiles_across: u32,
-    tiles_down: u32,
-) -> IfdMeta {
-    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
-    let res_x = (max_x - min_x) / tile_size as f64;
-    let res_y = (max_y - min_y) / tile_size as f64;
-    // Anchor COG origin 1 tile west and 1 tile north so `tile` lands at `(tx=1, ty=1)`.
-    let origin_x = min_x - (max_x - min_x);
-    let origin_y = max_y + (max_y - min_y);
-    cogzilla_tiff::fixture::IfdMetaBuilder::new(tile_size * tiles_across, tile_size * tiles_down)
-        .tile_size(tile_size, tile_size)
-        .bands(3)
-        .compression(compression)
-        .photometric(photometric)
-        .pixel_to_crs(Affine2D {
-            a: res_x,
-            b: 0.0,
-            c: origin_x,
-            d: 0.0,
-            e: -res_y,
-            f: origin_y,
-        })
-        .build()
-}
 
 fn make_3857_cog_with(uri: &str, ifd: IfdMeta, mutate: impl FnOnce(&mut CogIndex)) -> OpenedCog {
     let mut index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd).build();
@@ -47,12 +17,7 @@ fn make_3857_cog(uri: &str, ifd: IfdMeta) -> OpenedCog {
 }
 
 fn identity_rgb_style() -> RenderStyle {
-    RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    }
+    rgb_style([1, 2, 3], [0.0; 3], [255.0; 3])
 }
 
 #[test]
@@ -175,11 +140,7 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
     );
 
     // Non-RGB style rejected
-    let single_style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let single_style = band_style(1, (0.0, 255.0), ColormapName::Grayscale);
     assert_eq!(
         aligned_passthrough_tile_coord::<256>(
             &CrsModel::WEB_MERCATOR,

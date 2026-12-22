@@ -8,6 +8,7 @@ use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
+use crate::test_support::{band_style, rgb_style};
 
 use super::{
     BboxRenderRequest, ResolveCogGridRequest, render_bbox_with_request, resolve_cog_grid_for_bbox,
@@ -25,19 +26,11 @@ async fn setup_ramp_cog(
     h: u32,
     bbox: [f64; 4],
 ) -> (TilerContext<MemoryByteStore>, Arc<cogzilla_io::OpenedCog>) {
-    let store = MemoryByteStore::new();
-    store.insert("mem://bbox_ramp.tif", make_f32_ramp_cog(w, h, bbox));
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog("mem://bbox_ramp.tif").await.unwrap();
-    (ctx, cog)
+    crate::test_support::open_mem_cog("mem://bbox_ramp.tif", make_f32_ramp_cog(w, h, bbox)).await
 }
 
 fn single_band_req() -> RenderStyle {
-    RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    }
+    band_style(1, (0.0, 255.0), ColormapName::Grayscale)
 }
 
 #[tokio::test]
@@ -274,12 +267,7 @@ async fn resolve_cog_grid_for_bbox_fetches_tiles_and_rejects_bad_bands() {
 #[tokio::test]
 async fn straight_alpha_weights_only_visual_rgb() {
     let bbox = [0.0, 0.0, 2.0, 1.0];
-    let bands = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let bands = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     for (kind, expected) in [(2, [40, 0, 200, 153]), (1, [120, 0, 120, 153])] {
         let store = MemoryByteStore::new();
         let data = cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 1)
@@ -332,12 +320,7 @@ async fn straight_alpha_weights_only_visual_rgb() {
 #[tokio::test]
 async fn straight_alpha_nodata_is_per_channel() {
     let bbox = [0.0, 0.0, 2.0, 1.0];
-    let style = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let style = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     for (pixels, nodata, expected) in [
         (
             [0, 0, 0, 51, 100, 100, 100, 255],

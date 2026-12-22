@@ -27,6 +27,47 @@ fn build_2x2_v3_store(dtype_str: &str, fill_json: &str, raw_chunk: Vec<u8>) -> M
         .build_memory()
 }
 
+const DST_BOUNDS: [f64; 4] = [0.0, 0.0, 2.0, 2.0];
+
+/// Render the whole 2x2 `data` array of `store` in EPSG:4326 at native size.
+async fn render_data(
+    store: &MemoryStore,
+    caches: &ZarrCaches,
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+) -> Bytes {
+    let hier = ZarrHierarchy::open(store).await.unwrap();
+    let group = hier.group(None).unwrap();
+    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
+    let geo = resolve_geo(store, &group, sel_var.meta).await.unwrap();
+    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
+    let ctx = ZarrExecCtx::new(
+        ZarrVarCtx::new(store, caches, &sel_var),
+        None,
+        None,
+        "mem://data",
+        &test_rev,
+    );
+    let target = ZarrCoordsTarget {
+        geo: &geo,
+        selection: &ZarrBandSelection::Single(vec![]),
+        dst_crs: &CrsModel::from_epsg(4326).unwrap(),
+        dst_bounds: DST_BOUNDS,
+        dst_epsg: 4326,
+        out_w: 2,
+        out_h: 2,
+        poly_mask: None,
+        opts,
+        spec,
+        fmt,
+    };
+    render_zarr_coords_with_ctx(ctx, &target, &ZarrCaps::from_env())
+        .await
+        .unwrap()
+        .0
+}
+
 #[tokio::test]
 async fn zarr_uint64_nearest_preview_npy_and_tif_are_bit_exact() {
     let samples: [u64; 4] = [
@@ -38,14 +79,7 @@ async fn zarr_uint64_nearest_preview_npy_and_tif_are_bit_exact() {
     let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
     let store = build_2x2_v3_store("uint64", "9007199254740992", raw);
 
-    let hier = ZarrHierarchy::open(&store).await.unwrap();
-    let group = hier.group(None).unwrap();
-    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
-    let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
-    let dst_crs = CrsModel::from_epsg(4326).unwrap();
-    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
     let caches = ZarrCaches::new();
-    let selection = ZarrBandSelection::Single(vec![]);
     let spec = ZarrRenderSpec::default();
 
     for return_mask in [true, false] {
@@ -55,33 +89,8 @@ async fn zarr_uint64_nearest_preview_npy_and_tif_are_bit_exact() {
             ..ZarrRenderOpts::default()
         };
 
-        let caps = ZarrCaps::from_env();
-        let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
-        let ctx = ZarrExecCtx::new(
-            ZarrVarCtx::new(&store, &caches, &sel_var),
-            None,
-            None,
-            "mem://u64",
-            &test_rev,
-        );
-        let target = |fmt| ZarrCoordsTarget {
-            geo: &geo,
-            selection: &selection,
-            dst_crs: &dst_crs,
-            dst_bounds,
-            dst_epsg: 4326,
-            out_w: 2,
-            out_h: 2,
-            poly_mask: None,
-            opts: &opts,
-            spec: &spec,
-            fmt,
-        };
-
         // 1. NPY output
-        let (npy, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::Npy), &caps)
-            .await
-            .unwrap();
+        let npy = render_data(&store, &caches, &opts, &spec, OutputFormat::Npy).await;
 
         let (hdr, body) = parse_npy_header_and_body(&npy);
         assert!(hdr.contains("'descr': '<u8'"), "unexpected header: {hdr}");
@@ -107,9 +116,7 @@ async fn zarr_uint64_nearest_preview_npy_and_tif_are_bit_exact() {
         }
 
         // 2. GeoTIFF output
-        let (tif, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::RawF32), &caps)
-            .await
-            .unwrap();
+        let tif = render_data(&store, &caches, &opts, &spec, OutputFormat::RawF32).await;
 
         let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
         let ifd = &cog.ifds[0];
@@ -151,14 +158,7 @@ async fn zarr_int64_nearest_preview_npy_and_tif_are_bit_exact() {
     let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
     let store = build_2x2_v3_store("int64", "-9007199254740992", raw);
 
-    let hier = ZarrHierarchy::open(&store).await.unwrap();
-    let group = hier.group(None).unwrap();
-    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
-    let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
-    let dst_crs = CrsModel::from_epsg(4326).unwrap();
-    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
     let caches = ZarrCaches::new();
-    let selection = ZarrBandSelection::Single(vec![]);
     let spec = ZarrRenderSpec::default();
     let opts = ZarrRenderOpts {
         resample: ResampleMode::Nearest,
@@ -166,33 +166,8 @@ async fn zarr_int64_nearest_preview_npy_and_tif_are_bit_exact() {
         ..ZarrRenderOpts::default()
     };
 
-    let caps = ZarrCaps::from_env();
-    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
-    let ctx = ZarrExecCtx::new(
-        ZarrVarCtx::new(&store, &caches, &sel_var),
-        None,
-        None,
-        "mem://i64",
-        &test_rev,
-    );
-    let target = |fmt| ZarrCoordsTarget {
-        geo: &geo,
-        selection: &selection,
-        dst_crs: &dst_crs,
-        dst_bounds,
-        dst_epsg: 4326,
-        out_w: 2,
-        out_h: 2,
-        poly_mask: None,
-        opts: &opts,
-        spec: &spec,
-        fmt,
-    };
-
     // 1. NPY output
-    let (npy, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::Npy), &caps)
-        .await
-        .unwrap();
+    let npy = render_data(&store, &caches, &opts, &spec, OutputFormat::Npy).await;
 
     let (hdr, body) = parse_npy_header_and_body(&npy);
     assert!(hdr.contains("'descr': '<i8'"), "unexpected header: {hdr}");
@@ -208,9 +183,7 @@ async fn zarr_int64_nearest_preview_npy_and_tif_are_bit_exact() {
     assert_eq!(&words[4..8], &[i64::MIN, i64::MAX, i64::MAX, i64::MAX]);
 
     // 2. GeoTIFF output
-    let (tif, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::RawF32), &caps)
-        .await
-        .unwrap();
+    let tif = render_data(&store, &caches, &opts, &spec, OutputFormat::RawF32).await;
 
     let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
     let ifd = &cog.ifds[0];
@@ -644,14 +617,7 @@ async fn zarr_unscale_masks_packed_zero_before_scaling() {
         .chunk("data", &[0, 0], vec![2, 0, 4, 5])
         .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
         .build_memory();
-    let hier = ZarrHierarchy::open(&store).await.unwrap();
-    let group = hier.group(None).unwrap();
-    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
-    let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
-    let dst_crs = CrsModel::from_epsg(4326).unwrap();
-    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
     let caches = ZarrCaches::new();
-    let selection = ZarrBandSelection::Single(vec![]);
     let spec = ZarrRenderSpec::default();
     let opts = ZarrRenderOpts {
         resample: ResampleMode::Nearest,
@@ -660,32 +626,7 @@ async fn zarr_unscale_masks_packed_zero_before_scaling() {
         ..ZarrRenderOpts::default()
     };
 
-    let caps = ZarrCaps::from_env();
-    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
-    let ctx = ZarrExecCtx::new(
-        ZarrVarCtx::new(&store, &caches, &sel_var),
-        None,
-        None,
-        "mem://packed",
-        &test_rev,
-    );
-    let target = |fmt| ZarrCoordsTarget {
-        geo: &geo,
-        selection: &selection,
-        dst_crs: &dst_crs,
-        dst_bounds,
-        dst_epsg: 4326,
-        out_w: 2,
-        out_h: 2,
-        poly_mask: None,
-        opts: &opts,
-        spec: &spec,
-        fmt,
-    };
-
-    let (npy, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::Npy), &caps)
-        .await
-        .unwrap();
+    let npy = render_data(&store, &caches, &opts, &spec, OutputFormat::Npy).await;
 
     let (hdr, body) = parse_npy_header_and_body(&npy);
     assert!(hdr.contains("<f8"));
@@ -698,9 +639,7 @@ async fn zarr_unscale_masks_packed_zero_before_scaling() {
     assert_eq!(values[0], 0.);
     assert!(values[1].is_nan());
     assert_eq!(&values[2..], &[4., 6.]);
-    let (tif, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::RawF32), &caps)
-        .await
-        .unwrap();
+    let tif = render_data(&store, &caches, &opts, &spec, OutputFormat::RawF32).await;
     let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
     assert!(cog.nodata_f64.is_none_or(f64::is_nan));
     let (offset, len) = cog.ifds[0].tile_byte_range(0, 0, 0).unwrap();
@@ -712,14 +651,7 @@ async fn zarr_unscale_without_cf_transform_preserves_uint32_nodata() {
     let samples = [0, u32::MAX, 42, u32::MAX - 1];
     let raw: Vec<_> = samples.into_iter().flat_map(u32::to_le_bytes).collect();
     let store = build_2x2_v3_store("uint32", &u32::MAX.to_string(), raw.clone());
-    let hier = ZarrHierarchy::open(&store).await.unwrap();
-    let group = hier.group(None).unwrap();
-    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
-    let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
-    let dst_crs = CrsModel::from_epsg(4326).unwrap();
-    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
     let caches = ZarrCaches::new();
-    let selection = ZarrBandSelection::Single(vec![]);
     let spec = ZarrRenderSpec::default();
     let opts = ZarrRenderOpts {
         resample: ResampleMode::Nearest,
@@ -728,32 +660,7 @@ async fn zarr_unscale_without_cf_transform_preserves_uint32_nodata() {
         ..ZarrRenderOpts::default()
     };
 
-    let caps = ZarrCaps::from_env();
-    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
-    let ctx = ZarrExecCtx::new(
-        ZarrVarCtx::new(&store, &caches, &sel_var),
-        None,
-        None,
-        "mem://uint32",
-        &test_rev,
-    );
-    let target = |fmt| ZarrCoordsTarget {
-        geo: &geo,
-        selection: &selection,
-        dst_crs: &dst_crs,
-        dst_bounds,
-        dst_epsg: 4326,
-        out_w: 2,
-        out_h: 2,
-        poly_mask: None,
-        opts: &opts,
-        spec: &spec,
-        fmt,
-    };
-
-    let (tif, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::RawF32), &caps)
-        .await
-        .unwrap();
+    let tif = render_data(&store, &caches, &opts, &spec, OutputFormat::RawF32).await;
     let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
     let ifd = &cog.ifds[0];
     assert_eq!(ifd.sample_type, SampleType::Uint32);
@@ -771,24 +678,7 @@ async fn zarr_wide_u32_and_i32_cast_preserves_exact_values_without_f32_rounding_
     let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
     let store = build_2x2_v3_store("float64", "\"NaN\"", raw);
 
-    let hier = ZarrHierarchy::open(&store).await.unwrap();
-    let group = hier.group(None).unwrap();
-    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
-    let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
-    let dst_crs = CrsModel::from_epsg(4326).unwrap();
-    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
     let caches = ZarrCaches::new();
-    let selection = ZarrBandSelection::Single(vec![]);
-    let caps = ZarrCaps::from_env();
-    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
-    let ctx = ZarrExecCtx::new(
-        ZarrVarCtx::new(&store, &caches, &sel_var),
-        None,
-        None,
-        "mem://wide-cast",
-        &test_rev,
-    );
-
     for return_mask in [false, true] {
         let opts = ZarrRenderOpts {
             resample: ResampleMode::Nearest,
@@ -801,23 +691,8 @@ async fn zarr_wide_u32_and_i32_cast_preserves_exact_values_without_f32_rounding_
             }),
             ..ZarrRenderSpec::default()
         };
-        let make_target = |fmt| ZarrCoordsTarget {
-            geo: &geo,
-            selection: &selection,
-            dst_crs: &dst_crs,
-            dst_bounds,
-            dst_epsg: 4326,
-            out_w: 2,
-            out_h: 2,
-            poly_mask: None,
-            opts: &opts,
-            spec: &u32_spec,
-            fmt,
-        };
 
-        let (npy, _) = render_zarr_coords_with_ctx(ctx, &make_target(OutputFormat::Npy), &caps)
-            .await
-            .unwrap();
+        let npy = render_data(&store, &caches, &opts, &u32_spec, OutputFormat::Npy).await;
         let (hdr, body) = parse_npy_header_and_body(&npy);
         assert!(hdr.contains("'<u4'"), "expected '<u4', got {hdr}");
         let words: Vec<u32> = body
@@ -830,9 +705,7 @@ async fn zarr_wide_u32_and_i32_cast_preserves_exact_values_without_f32_rounding_
             "return_mask={return_mask}"
         );
 
-        let (tif, _) = render_zarr_coords_with_ctx(ctx, &make_target(OutputFormat::RawF32), &caps)
-            .await
-            .unwrap();
+        let tif = render_data(&store, &caches, &opts, &u32_spec, OutputFormat::RawF32).await;
         let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
         assert_eq!(cog.ifds[0].sample_type, SampleType::Uint32);
         let (off, len) = cog.ifds[0].tile_byte_range(0, 0, 0).unwrap();
@@ -851,7 +724,7 @@ async fn zarr_wide_u32_and_i32_cast_preserves_exact_values_without_f32_rounding_
             2,
             2,
             0,
-            dst_bounds,
+            DST_BOUNDS,
             4326,
             &opts,
             &u32_spec,
@@ -881,13 +754,7 @@ async fn zarr_wide_u32_and_i32_cast_preserves_exact_values_without_f32_rounding_
             }),
             ..ZarrRenderSpec::default()
         };
-        let i32_target = ZarrCoordsTarget {
-            spec: &i32_spec,
-            ..make_target(OutputFormat::Npy)
-        };
-        let (i32_npy, _) = render_zarr_coords_with_ctx(ctx, &i32_target, &caps)
-            .await
-            .unwrap();
+        let i32_npy = render_data(&store, &caches, &opts, &i32_spec, OutputFormat::Npy).await;
         let (i32_hdr, i32_body) = parse_npy_header_and_body(&i32_npy);
         assert!(i32_hdr.contains("'<i4'"), "expected '<i4', got {i32_hdr}");
         let i32_words: Vec<i32> = i32_body
@@ -907,24 +774,7 @@ async fn zarr_derived_wide_expr_clears_source_nodata_tag_so_valid_zero_survives_
     let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
     let store = build_2x2_v3_store("float64", "0", raw);
 
-    let hier = ZarrHierarchy::open(&store).await.unwrap();
-    let group = hier.group(None).unwrap();
-    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
-    let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
-    let dst_crs = CrsModel::from_epsg(4326).unwrap();
-    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
     let caches = ZarrCaches::new();
-    let selection = ZarrBandSelection::Single(vec![]);
-    let caps = ZarrCaps::from_env();
-    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
-    let ctx = ZarrExecCtx::new(
-        ZarrVarCtx::new(&store, &caches, &sel_var),
-        None,
-        None,
-        "mem://derived-nodata",
-        &test_rev,
-    );
-
     let expr_spec = ZarrRenderSpec {
         expr: Some(crate::shims::ExprProgram::compile("b1 - 7").unwrap()),
         ..ZarrRenderSpec::default()
@@ -935,22 +785,7 @@ async fn zarr_derived_wide_expr_clears_source_nodata_tag_so_valid_zero_survives_
             return_mask,
             ..ZarrRenderOpts::default()
         };
-        let target = ZarrCoordsTarget {
-            geo: &geo,
-            selection: &selection,
-            dst_crs: &dst_crs,
-            dst_bounds,
-            dst_epsg: 4326,
-            out_w: 2,
-            out_h: 2,
-            poly_mask: None,
-            opts: &opts,
-            spec: &expr_spec,
-            fmt: OutputFormat::RawF32,
-        };
-        let (tif, _) = render_zarr_coords_with_ctx(ctx, &target, &caps)
-            .await
-            .unwrap();
+        let tif = render_data(&store, &caches, &opts, &expr_spec, OutputFormat::RawF32).await;
         let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
         assert_eq!(cog.ifds[0].sample_type, SampleType::Float64);
         assert!(
@@ -975,25 +810,14 @@ async fn zarr_derived_wide_expr_clears_source_nodata_tag_so_valid_zero_survives_
         ..ZarrRenderOpts::default()
     };
     let direct_spec = ZarrRenderSpec::default();
-    let (direct_tif, _) = render_zarr_coords_with_ctx(
-        ctx,
-        &ZarrCoordsTarget {
-            geo: &geo,
-            selection: &selection,
-            dst_crs: &dst_crs,
-            dst_bounds,
-            dst_epsg: 4326,
-            out_w: 2,
-            out_h: 2,
-            poly_mask: None,
-            opts: &direct_opts,
-            spec: &direct_spec,
-            fmt: OutputFormat::RawF32,
-        },
-        &caps,
+    let direct_tif = render_data(
+        &store,
+        &caches,
+        &direct_opts,
+        &direct_spec,
+        OutputFormat::RawF32,
     )
-    .await
-    .unwrap();
+    .await;
     let direct_cog = cogzilla_tiff::parse_cog(&direct_tif).unwrap();
     assert_eq!(direct_cog.nodata_f64, Some(0.0));
 }

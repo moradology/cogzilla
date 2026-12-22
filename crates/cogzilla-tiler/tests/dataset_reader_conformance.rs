@@ -14,6 +14,8 @@
 
 #![cfg(feature = "native-io")]
 
+mod common;
+
 use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
@@ -27,8 +29,13 @@ use cogzilla_tiler::{
     TilerContext, TilerError, TilerOutputFormat,
 };
 use cogzilla_tms::GeoBox;
+use common::band_style;
+#[cfg(feature = "mosaic")]
+use common::scene_entry;
 #[cfg(feature = "zonal")]
-use cogzilla_zonal::{StatCount, StatScalar};
+use common::stat_count_to_f64;
+#[cfg(feature = "zarr")]
+use common::zarr_v2::lat_lon_zarr_v2;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const BOUNDS: [f64; 4] = [-10.0, 40.0, -9.0, 41.0];
@@ -36,19 +43,6 @@ const VALID_LON: f64 = -9.5;
 const VALID_LAT: f64 = 40.5;
 const OOB_LON: f64 = 50.0;
 const OOB_LAT: f64 = -20.0;
-
-#[cfg(feature = "zonal")]
-fn stat_scalar_to_f64(s: StatScalar) -> f64 {
-    s.as_f64()
-}
-
-#[cfg(feature = "zonal")]
-fn stat_count_to_f64(c: StatCount) -> f64 {
-    match c {
-        StatCount::Int(n) => n as f64,
-        StatCount::Float(v) => v,
-    }
-}
 
 /// Synthesize a multi-band `w x h` Float32 GeoTIFF in WGS84 (`EPSG:4326`) with
 /// smooth finite gradient values so `min <= mean <= max` is non-trivial.
@@ -67,61 +61,6 @@ fn make_constant_wgs84_cog(w: u32, h: u32, bounds: [f64; 4], value: f32) -> Vec<
     cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
         .bounds(bounds)
         .build_f32_const(&[value])
-}
-
-/// Populate a tiny consolidated Zarr v2 Float32 grid in `MemoryByteStore`.
-#[cfg(feature = "zarr")]
-fn insert_zarr_v2_fixture(store: &MemoryByteStore, prefix: &str, values: &[f32; 16]) {
-    let arr = serde_json::json!({
-        "chunks": [4, 4],
-        "compressor": null,
-        "dtype": "<f4",
-        "fill_value": null,
-        "filters": null,
-        "order": "C",
-        "shape": [4, 4],
-        "zarr_format": 2
-    });
-    let coord = serde_json::json!({
-        "chunks": [4],
-        "compressor": null,
-        "dtype": "<f8",
-        "fill_value": null,
-        "filters": null,
-        "order": "C",
-        "shape": [4],
-        "zarr_format": 2
-    });
-    let zmetadata = serde_json::json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "var/.zarray": arr,
-            "var/.zattrs": { "_ARRAY_DIMENSIONS": ["lat", "lon"] },
-            "lat/.zarray": coord,
-            "lat/.zattrs": { "_ARRAY_DIMENSIONS": ["lat"] },
-            "lon/.zarray": coord,
-            "lon/.zattrs": { "_ARRAY_DIMENSIONS": ["lon"] }
-        }
-    });
-    store.insert(
-        format!("{prefix}/.zmetadata"),
-        zmetadata.to_string().into_bytes(),
-    );
-    let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    store.insert(format!("{prefix}/var/0.0"), data);
-    // Pixel centers spanning BOUNDS = [-10.0, 40.0, -9.0, 41.0]
-    let lats: Vec<u8> = [40.875f64, 40.625, 40.375, 40.125]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    store.insert(format!("{prefix}/lat/0"), lats);
-    let lons: Vec<u8> = [-9.875f64, -9.625, -9.375, -9.125]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    store.insert(format!("{prefix}/lon/0"), lons);
 }
 
 /// Shared [`DatasetReader`] conformance contract.
@@ -196,11 +135,7 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
 
     // 3. render(): produces valid PNG bytes starting with PNG magic header
     let plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Viridis,
-        },
+        band_style(1, (0.0, 255.0), ColormapName::Viridis),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let rendered = reader
@@ -356,14 +291,14 @@ async fn assert_dataset_statistics<R: DatasetReader>(reader: &R, label: &str, ba
             valid_px > 0.0,
             "{label}: statistics() band {name} must have valid_pixels > 0, got {valid_px}"
         );
-        let min = stat_scalar_to_f64(
-            band.min
-                .unwrap_or_else(|| panic!("{label}: statistics() band {name} missing min")),
-        );
-        let max = stat_scalar_to_f64(
-            band.max
-                .unwrap_or_else(|| panic!("{label}: statistics() band {name} missing max")),
-        );
+        let min = band
+            .min
+            .unwrap_or_else(|| panic!("{label}: statistics() band {name} missing min"))
+            .as_f64();
+        let max = band
+            .max
+            .unwrap_or_else(|| panic!("{label}: statistics() band {name} missing max"))
+            .as_f64();
         let mean = band
             .mean
             .unwrap_or_else(|| panic!("{label}: statistics() band {name} missing mean"));
@@ -536,9 +471,7 @@ async fn dataset_reader_conformance_stac_and_multi_epoch_reader() {
 #[cfg(feature = "mosaic")]
 #[tokio::test]
 async fn dataset_reader_conformance_mosaic_and_mosaic_diff_reader() {
-    use cogzilla_catalog::{
-        InMemoryCatalog, SceneEntry, parse_iso_datetime_bounds_ns, wgs84_bbox_to_3857,
-    };
+    use cogzilla_catalog::{InMemoryCatalog, parse_iso_datetime_bounds_ns, wgs84_bbox_to_3857};
     use cogzilla_kernel::pixel_selection::Selection;
     use cogzilla_tiler::{MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec};
 
@@ -557,19 +490,11 @@ async fn dataset_reader_conformance_mosaic_and_mosaic_diff_reader() {
     let dt_sep = parse_iso_datetime_bounds_ns("2024-09-15T12:00:00Z").unwrap();
     let catalog = Arc::new(InMemoryCatalog::new_with_datetimes(vec![
         (
-            SceneEntry {
-                uri: "mem://conformance/m_jun.tif".into(),
-                bbox_3857,
-                priority: 10,
-            },
+            scene_entry("mem://conformance/m_jun.tif", bbox_3857, 10),
             Some(dt_jun),
         ),
         (
-            SceneEntry {
-                uri: "mem://conformance/m_sep.tif".into(),
-                bbox_3857,
-                priority: 20,
-            },
+            scene_entry("mem://conformance/m_sep.tif", bbox_3857, 20),
             Some(dt_sep),
         ),
     ]));
@@ -612,7 +537,9 @@ async fn dataset_reader_conformance_zarr_reader() {
 
     let store = MemoryByteStore::new();
     let vals: [f32; 16] = std::array::from_fn(|i| 20.0 + (i as f32) * 1.5);
-    insert_zarr_v2_fixture(&store, "mem://conformance/climate.zarr", &vals);
+    for (key, bytes) in lat_lon_zarr_v2("mem://conformance/climate.zarr", &vals) {
+        store.insert(key, bytes);
+    }
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let reader = ctx
         .open_zarr(
@@ -633,7 +560,7 @@ async fn dataset_reader_conformance_zarr_reader() {
 #[cfg(feature = "zonal")]
 #[tokio::test]
 async fn dataset_reader_cross_backend_numerical_agreement() {
-    use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
+    use cogzilla_catalog::{InMemoryCatalog, wgs84_bbox_to_3857};
     use cogzilla_kernel::pixel_selection::Selection;
     use cogzilla_tiler::{
         MosaicQuery, MosaicReader, StacReader, ZarrOpenOpts, stac_item_from_json,
@@ -645,7 +572,9 @@ async fn dataset_reader_cross_backend_numerical_agreement() {
         "mem://conformance/const.tif",
         make_constant_wgs84_cog(16, 16, BOUNDS, EXPECTED_VAL),
     );
-    insert_zarr_v2_fixture(&store, "mem://conformance/const.zarr", &[EXPECTED_VAL; 16]);
+    for (key, bytes) in lat_lon_zarr_v2("mem://conformance/const.zarr", &[EXPECTED_VAL; 16]) {
+        store.insert(key, bytes);
+    }
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
 
     let cog = CogReader::open(Arc::clone(&ctx), "mem://conformance/const.tif")
@@ -683,11 +612,11 @@ async fn dataset_reader_cross_backend_numerical_agreement() {
         .unwrap();
     let mosaic = MosaicReader::new(
         ctx,
-        Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-            uri: "mem://conformance/const.tif".into(),
-            bbox_3857: wgs84_bbox_to_3857(BOUNDS),
-            priority: 1,
-        }])),
+        Arc::new(InMemoryCatalog::new(vec![scene_entry(
+            "mem://conformance/const.tif",
+            wgs84_bbox_to_3857(BOUNDS),
+            1,
+        )])),
         MosaicQuery {
             pixel_selection: Selection::First,
             ..MosaicQuery::default()
@@ -731,7 +660,9 @@ async fn cog_zarr_wave2_reader_parity() {
             .bounds(BOUNDS)
             .build_f32_fn(1, |_, x, y| values[(4 * y + x) as usize]),
     );
-    insert_zarr_v2_fixture(&store, "mem://grid.zarr", &values);
+    for (key, bytes) in lat_lon_zarr_v2("mem://grid.zarr", &values) {
+        store.insert(key, bytes);
+    }
     let ctx = Arc::new(TilerContext::new(store, 4 << 20));
     let cog = CogReader::open(ctx.clone(), "mem://grid.tif")
         .await
@@ -756,11 +687,7 @@ async fn cog_zarr_wave2_reader_parity() {
         let samples = reader.read(&window, &ReadOpts::default()).await.unwrap();
         assert_eq!(samples.band_to_f32(0).unwrap(), values);
         let plan = RenderPlan::new(
-            RenderStyle::SingleBand {
-                band_1based: 1,
-                rescale: (1., 16.),
-                colormap: ColormapName::Viridis,
-            },
+            band_style(1, (1., 16.), ColormapName::Viridis),
             TilerOutputFormat::Raster(OutputFormat::Png),
         );
         let png = reader.render(&window, &plan).await.unwrap();

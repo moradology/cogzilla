@@ -1,5 +1,6 @@
 use super::*;
 use crate::ortho::OrthoOptions;
+use crate::test_support::{bytes_to_f64s as decode_raw_f64, open_mem_cog, parse_npy, wgs84_ref};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_proj::CrsModel;
 use cogzilla_proj::LonDomain;
@@ -9,20 +10,25 @@ use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffWriteOptions,
 };
 
-fn parse_npy(bytes: &[u8]) -> (&str, &[u8]) {
-    assert!(bytes.len() >= 10);
-    assert_eq!(&bytes[..6], b"\x93NUMPY");
-    let hlen = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-    let header = std::str::from_utf8(&bytes[10..10 + hlen]).expect("utf8 npy header");
-    (header, &bytes[10 + hlen..])
-}
-
-fn decode_raw_f64(bytes: &[u8]) -> Vec<f64> {
-    assert_eq!(bytes.len() % 8, 0);
-    bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-        .collect()
+/// WGS84 nearest-neighbour request for band 1 as exact `f64`, unmasked `.npy` output.
+fn exact_req(bbox: [f64; 4], width: u32, height: u32) -> ExactF64RenderRequest<'static> {
+    ExactF64RenderRequest {
+        bbox,
+        dst_crs: wgs84_ref(),
+        native_preview: false,
+        width,
+        height,
+        poly_mask: None,
+        bands_1based: &[1],
+        resample: ResampleMode::Nearest,
+        nodata_override: None,
+        unscale: false,
+        out_kind: SampleType::Float64,
+        return_mask: false,
+        as_raw_f64: false,
+        allow_empty: false,
+        ortho: &crate::bbox::core::NO_ORTHO,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -78,25 +84,12 @@ async fn f64_exact_raw_and_npy_preserve_precision_nodata_override_and_unscale() 
 
     let ctx = TilerContext::new(store, 1024 * 1024);
     let cog = ctx.open_cog("mem://f64.tif").await.unwrap();
-    let ortho = OrthoOptions::default();
 
     // 1. Raw f64 preserves bit-exact values and maps file nodata (-9999) to NaN.
     let req = ExactF64RenderRequest {
-        bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 4,
-        height: 4,
-        poly_mask: None,
-        bands_1based: &[1],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        unscale: false,
-        out_kind: SampleType::Float64,
         return_mask: true,
         as_raw_f64: true,
-        allow_empty: false,
-        ortho: &ortho,
+        ..exact_req([0.0, 0.0, 4.0, 4.0], 4, 4)
     };
     let out_raw = render_exact_f64_array_with_ortho(&ctx, &cog, &req)
         .await
@@ -214,26 +207,13 @@ async fn exact_int64_and_uint64_npy_fast_paths_preserve_64bit_values_chunky_and_
     );
 
     let ctx = TilerContext::new(store, 1024 * 1024);
-    let ortho = OrthoOptions::default();
 
     // Int64 chunky exact .npy
     let cog_i64 = ctx.open_cog("mem://i64_chunky.tif").await.unwrap();
     let req_i64 = ExactF64RenderRequest {
-        bbox: [0.0, 0.0, 2.0, 2.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 2,
-        height: 2,
-        poly_mask: None,
         bands_1based: &[1, 2],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        unscale: false,
         out_kind: SampleType::Int64,
-        return_mask: false,
-        as_raw_f64: false,
-        allow_empty: false,
-        ortho: &ortho,
+        ..exact_req([0.0, 0.0, 2.0, 2.0], 2, 2)
     };
     let npy_i64 = render_exact_f64_array_with_ortho(&ctx, &cog_i64, &req_i64)
         .await
@@ -308,26 +288,12 @@ async fn int64_and_uint64_nodata_override_fill_and_unrepresentable_fallback() {
     );
 
     let ctx = TilerContext::new(store, 1024 * 1024);
-    let ortho = OrthoOptions::default();
     let cog_i64 = ctx.open_cog("mem://i64_nd.tif").await.unwrap();
     let cog_u64 = ctx.open_cog("mem://u64_nd.tif").await.unwrap();
 
     let base_i64 = ExactF64RenderRequest {
-        bbox: [0.0, 0.0, 2.0, 2.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 2,
-        height: 2,
-        poly_mask: None,
-        bands_1based: &[1],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        unscale: false,
         out_kind: SampleType::Int64,
-        return_mask: false,
-        as_raw_f64: false,
-        allow_empty: false,
-        ortho: &ortho,
+        ..exact_req([0.0, 0.0, 2.0, 2.0], 2, 2)
     };
 
     // 1. Int64 with nodata_override=42 (differs from file's -9999):
@@ -450,25 +416,13 @@ async fn resampling_modes_native_preview_bounds_errors_and_polygon_mask() {
 
     let ctx = TilerContext::new(store, 1024 * 1024);
     let cog = ctx.open_cog("mem://ramp.tif").await.unwrap();
-    let ortho = OrthoOptions::default();
 
     // 1. Invalid band indices -> BadRequest.
     let bad_band = ExactF64RenderRequest {
-        bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 2,
-        height: 2,
-        poly_mask: None,
         bands_1based: &[0],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        unscale: false,
-        out_kind: SampleType::Float64,
         return_mask: true,
         as_raw_f64: true,
-        allow_empty: false,
-        ortho: &ortho,
+        ..exact_req([0.0, 0.0, 4.0, 4.0], 2, 2)
     };
     assert!(matches!(
         render_exact_f64_array_with_ortho(&ctx, &cog, &bad_band).await,
@@ -628,21 +582,11 @@ async fn fetch_blocks_for_mask_mode_respects_return_mask_on_alpha_cog() {
         &ctx,
         &cog,
         &ExactF64RenderRequest {
-            bbox: [0.0, 0.0, 16.0, 16.0],
             dst_crs: &cogzilla_proj::CrsModel::WGS84,
             native_preview: true,
-            width: 16,
-            height: 16,
-            poly_mask: None,
-            bands_1based: &[1],
-            resample: ResampleMode::Nearest,
-            nodata_override: None,
-            unscale: false,
-            out_kind: SampleType::Float64,
-            return_mask: false,
             as_raw_f64: true,
             allow_empty: true,
-            ortho: &crate::ortho::OrthoOptions::default(),
+            ..exact_req([0.0, 0.0, 16.0, 16.0], 16, 16)
         },
     )
     .await
@@ -682,31 +626,16 @@ async fn parsed_tiff_f64_scale_precision_preserved_in_exact_f64_and_pgstac_warp_
         .gdal_metadata(xml)
         .build_raw_ifd(1, 64, 3, &raw_bytes);
 
-    let store = MemoryByteStore::new();
-    store.insert("mem://f64_scale_1698.tif", tiff);
-    let ctx = TilerContext::new(store, 1024 * 1024);
-    let cog = ctx.open_cog("mem://f64_scale_1698.tif").await.unwrap();
+    let (ctx, cog) = open_mem_cog("mem://f64_scale_1698.tif", tiff).await;
     assert_eq!(cog.index.scales_f64[0], scale_f64);
     assert_eq!(cog.index.offsets_f64[0], offset_f64);
 
     // 1. exact_f64 path preserves full f64 scale/offset precision.
-    let ortho = crate::ortho::OrthoOptions::default();
     let req = ExactF64RenderRequest {
-        bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 4,
-        height: 4,
-        poly_mask: None,
-        bands_1based: &[1],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
         unscale: true,
-        out_kind: SampleType::Float64,
         return_mask: true,
         as_raw_f64: true,
-        allow_empty: false,
-        ortho: &ortho,
+        ..exact_req([0.0, 0.0, 4.0, 4.0], 4, 4)
     };
     let out_raw = render_exact_f64_array_with_ortho(&ctx, &cog, &req)
         .await
@@ -825,28 +754,15 @@ async fn int64_and_uint64_nodata_gt_2_pow_53_return_mask_and_boundary_conversion
     );
 
     let ctx = TilerContext::new(store, 1024 * 1024);
-    let ortho = OrthoOptions::default();
     let cog_i64 = ctx.open_cog("mem://i64_gt53.tif").await.unwrap();
     let cog_u64 = ctx.open_cog("mem://u64_gt53.tif").await.unwrap();
     assert_eq!(cog_i64.index.nodata_i64, Some(nd_i64));
     assert_eq!(cog_u64.index.nodata_u64, Some(nd_u64));
 
     let base_i64 = ExactF64RenderRequest {
-        bbox: [0.0, 0.0, 2.0, 2.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 2,
-        height: 2,
-        poly_mask: None,
-        bands_1based: &[1],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        unscale: false,
         out_kind: SampleType::Int64,
         return_mask: true,
-        as_raw_f64: false,
-        allow_empty: false,
-        ortho: &ortho,
+        ..exact_req([0.0, 0.0, 2.0, 2.0], 2, 2)
     };
 
     // 1. Int64 with return_mask=true: pixel 0 (== 2^53+1) is masked; neighbor 2^53 is valid.
@@ -1029,26 +945,12 @@ async fn int64_and_uint64_allow_empty_polygon_mask_native_preview_and_f64_fallth
     );
 
     let ctx = TilerContext::new(store, 1024 * 1024);
-    let ortho = OrthoOptions::default();
     let cog_i64 = ctx.open_cog("mem://i64_misc.tif").await.unwrap();
     let cog_u64 = ctx.open_cog("mem://u64_misc.tif").await.unwrap();
 
     let base_i64 = ExactF64RenderRequest {
-        bbox: [0.0, 0.0, 2.0, 2.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 2,
-        height: 2,
-        poly_mask: None,
-        bands_1based: &[1],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        unscale: false,
         out_kind: SampleType::Int64,
-        return_mask: false,
-        as_raw_f64: false,
-        allow_empty: false,
-        ortho: &ortho,
+        ..exact_req([0.0, 0.0, 2.0, 2.0], 2, 2)
     };
 
     // 1. allow_empty on exact Int64 fast path (return_mask=false fills -77; return_mask=true fills 0 + mask i64::MIN).
@@ -1206,25 +1108,13 @@ async fn planar_f64_path_multiband_unscale_reordered_bands_and_resampling() {
     idx.scales_f64 = vec![2.0, 0.5];
     idx.offsets_f64 = vec![10.0, -3.0];
     let scaled_cog = OpenedCog::from_index(603, cog.uri.clone(), idx);
-    let ortho = OrthoOptions::default();
 
     // 1. Reordered bands [2, 1] with per-band f64 unscale in Planar layout.
     let req = ExactF64RenderRequest {
-        bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 4,
-        height: 4,
-        poly_mask: None,
         bands_1based: &[2, 1],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
         unscale: true,
-        out_kind: SampleType::Float64,
-        return_mask: false,
         as_raw_f64: true,
-        allow_empty: false,
-        ortho: &ortho,
+        ..exact_req([0.0, 0.0, 4.0, 4.0], 4, 4)
     };
     let vals = decode_raw_f64(
         &render_exact_f64_array_with_ortho(&ctx, &scaled_cog, &req)
@@ -1368,27 +1258,14 @@ async fn f64_resampling_kernels_and_int32_uint32_npy_rounding_and_masks() {
     );
 
     let ctx = TilerContext::new(store, 1024 * 1024);
-    let ortho = OrthoOptions::default();
     let cog_f64 = ctx.open_cog("mem://kernels.tif").await.unwrap();
     let cog_i32 = ctx.open_cog("mem://i32_exact.tif").await.unwrap();
     let cog_u32 = ctx.open_cog("mem://u32_exact.tif").await.unwrap();
 
     let base = ExactF64RenderRequest {
-        bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 1,
-        height: 1,
-        poly_mask: None,
-        bands_1based: &[1],
         resample: ResampleMode::Min,
-        nodata_override: None,
-        unscale: false,
-        out_kind: SampleType::Float64,
-        return_mask: false,
         as_raw_f64: true,
-        allow_empty: false,
-        ortho: &ortho,
+        ..exact_req([0.0, 0.0, 4.0, 4.0], 1, 1)
     };
 
     // 1. Footprint modes on 4x4 -> 1x1.
@@ -1635,27 +1512,14 @@ async fn alpha_mask_propagation_web_mercator_multitile_and_edge_errors() {
     );
 
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let ortho = OrthoOptions::default();
     let cog_alpha = ctx.open_cog("mem://f64_alpha.tif").await.unwrap();
     let cog_mt_f64 = ctx.open_cog("mem://mt_f64.tif").await.unwrap();
     let cog_mt_i64 = ctx.open_cog("mem://mt_i64.tif").await.unwrap();
 
     let base = ExactF64RenderRequest {
-        bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 4,
-        height: 4,
-        poly_mask: None,
-        bands_1based: &[1],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        unscale: false,
-        out_kind: SampleType::Float64,
         return_mask: true,
         as_raw_f64: true,
-        allow_empty: false,
-        ortho: &ortho,
+        ..exact_req([0.0, 0.0, 4.0, 4.0], 4, 4)
     };
 
     // Alpha propagation: return_mask=true masks pixel 0 to NaN; return_mask=false keeps 77.25.
@@ -1825,26 +1689,14 @@ async fn render_row_in(
     resample: ResampleMode,
     dst_crs: &CrsModel,
 ) -> Vec<f64> {
-    let store = MemoryByteStore::new();
-    store.insert("mem://row.tif", Bytes::from(tiff));
-    let ctx = TilerContext::new(store, 1024 * 1024);
-    let cog = ctx.open_cog("mem://row.tif").await.unwrap();
+    let (ctx, cog) = open_mem_cog("mem://row.tif", tiff).await;
     let req = ExactF64RenderRequest {
-        bbox,
         dst_crs,
         native_preview,
-        width,
-        height: 1,
-        poly_mask: None,
-        bands_1based: &[1],
         resample,
-        nodata_override: None,
-        unscale: false,
-        out_kind: SampleType::Float64,
         return_mask: true,
         as_raw_f64: true,
-        allow_empty: false,
-        ortho: &OrthoOptions::default(),
+        ..exact_req(bbox, width, 1)
     };
     decode_raw_f64(
         &render_exact_f64_array_with_ortho(&ctx, &cog, &req)
@@ -2006,21 +1858,9 @@ async fn native_nearest_exact_half_pixel_tie() {
     let ctx = TilerContext::new(store, 1024 * 1024);
     let cog = ctx.open_cog("mem://tie.tif").await.unwrap();
     let req = ExactF64RenderRequest {
-        bbox,
-        dst_crs: &CrsModel::WGS84,
         native_preview: true,
-        width: 11,
-        height: 1,
-        poly_mask: None,
-        bands_1based: &[1],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        unscale: false,
-        out_kind: SampleType::Float64,
-        return_mask: false,
         as_raw_f64: true,
-        allow_empty: false,
-        ortho: &OrthoOptions::default(),
+        ..exact_req(bbox, 11, 1)
     };
     let bytes = render_exact_f64_array_with_ortho(&ctx, &cog, &req)
         .await
@@ -2059,21 +1899,9 @@ async fn exact_stack_restores_each_native_sentinel_in_slot_order() {
         ctx.open_cog("mem://b.tif").await.unwrap(),
     ];
     let req = ExactF64RenderRequest {
-        bbox: [0., 0., 2., 1.],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 2,
-        height: 1,
-        poly_mask: None,
         bands_1based: &[2, 1],
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        unscale: false,
         out_kind: SampleType::Int64,
-        return_mask: false,
-        as_raw_f64: false,
-        allow_empty: false,
-        ortho: &OrthoOptions::default(),
+        ..exact_req([0., 0., 2., 1.], 2, 1)
     };
     let style = crate::RenderStyle::MultiBand {
         bands_1based: vec![2, 1],

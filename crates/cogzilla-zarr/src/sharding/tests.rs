@@ -189,31 +189,6 @@ async fn shard_replacement_between_index_and_payload_detects_mismatch_and_return
             })
         }
 
-        fn get_shard_index_tail<'a>(
-            &'a self,
-            key: &'a str,
-            index_bytes: u64,
-            _demanded_chunks: usize,
-            _total_inner_chunks: usize,
-            _uncompressed_shard_bytes: u64,
-        ) -> BoxFuture<'a, Result<Option<crate::store::ShardIndexTail>, ZarrError>> {
-            Box::pin(async move {
-                let Some((raw, total_size, validator)) = self
-                    .get_suffix_with_size_and_validator(key, index_bytes)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                let start = total_size.saturating_sub(raw.len() as u64);
-                Ok(Some(crate::store::ShardIndexTail {
-                    raw,
-                    start,
-                    total_size,
-                    validator,
-                }))
-            })
-        }
-
         fn get_range_validated<'a>(
             &'a self,
             key: &'a str,
@@ -276,27 +251,7 @@ async fn shard_replacement_between_index_and_payload_detects_mismatch_and_return
         }],
         index_location: IndexLocation::End,
     };
-    let meta_bytes = serde_json::to_vec(&serde_json::json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [1, 4],
-        "data_type": "float32",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": "NaN",
-        "codecs": [{
-            "name": "sharding_indexed",
-            "configuration": {
-                "chunk_shape": [1, 2],
-                "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                "index_codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                "index_location": "end"
-            }
-        }],
-        "dimension_names": ["y", "x"]
-    }))
-    .unwrap();
-    let meta = ArrayMeta::from_v3(&meta_bytes).unwrap();
+    let meta = crate::fixture::sharded_row_meta(4, "end");
 
     // 1. Single replacement between index and payload read (batch path):
     //    First payload attempt detects revision mismatch -> retries with v2 index -> returns v2_c0
@@ -647,26 +602,7 @@ async fn batched_then_single_shard_lookup_issues_exactly_one_shard_footer_get() 
 #[tokio::test]
 async fn shard_index_rejects_entries_overlapping_index_for_start_and_end_locations() {
     let build_meta = |index_location: &str| {
-        let meta_bytes = serde_json::to_vec(&serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [1, 4],
-            "data_type": "float32",
-            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
-            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-            "fill_value": "NaN",
-            "codecs": [{
-                "name": "sharding_indexed",
-                "configuration": {
-                    "chunk_shape": [1, 2],
-                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                    "index_codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                    "index_location": index_location
-                }
-            }]
-        }))
-        .unwrap();
-        let meta = ArrayMeta::from_v3(&meta_bytes).unwrap();
+        let meta = crate::fixture::sharded_row_meta(4, index_location);
         let cfg = ShardingConfig::from_meta(&meta).unwrap().unwrap();
         (meta, cfg)
     };

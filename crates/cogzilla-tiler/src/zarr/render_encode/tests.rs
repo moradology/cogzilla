@@ -13,6 +13,33 @@ fn parse_npy(npy: &[u8]) -> (&str, &[u8]) {
     (hdr, &npy[10 + hlen..])
 }
 
+/// Specs whose algorithm, custom colormap or color formula rules out native-dtype output.
+fn styled_specs() -> [ZarrRenderSpec; 3] {
+    [
+        ZarrRenderSpec {
+            alg: Some(ZarrAlg::Ceil),
+            ..ZarrRenderSpec::default()
+        },
+        ZarrRenderSpec {
+            custom_cmap: cogzilla_kernel::CustomColormapLookup::from_json(
+                r#"{"0":[0,0,0,255]}"#,
+                cogzilla_kernel::colormap::JsonKind::Linear(cogzilla_kernel::ColormapSpace::Srgb),
+                cogzilla_kernel::ColormapKeys::Rescaled,
+            )
+            .unwrap(),
+            ..ZarrRenderSpec::default()
+        },
+        ZarrRenderSpec {
+            color_formula: Some(
+                "gamma RGB 1.5"
+                    .parse::<cogzilla_kernel::ColorFormula>()
+                    .unwrap(),
+            ),
+            ..ZarrRenderSpec::default()
+        },
+    ]
+}
+
 fn make_v3_meta(dtype_str: &str, scale_offset: Option<(f64, f64)>) -> ArrayMeta {
     let attrs = match scale_offset {
         Some((s, o)) => format!(r#"{{"scale_factor": {s}, "add_offset": {o}}}"#),
@@ -115,34 +142,11 @@ fn zarr_exact_int64_dtype_covers_all_guards() {
             None
         );
     }
-    let spec_cases = [
-        ZarrRenderSpec {
-            expr: Some(ZarrRenderSpec::compile_single_band_expr("b1 + 1.0").unwrap()),
-            ..ZarrRenderSpec::default()
-        },
-        ZarrRenderSpec {
-            alg: Some(ZarrAlg::Ceil),
-            ..ZarrRenderSpec::default()
-        },
-        ZarrRenderSpec {
-            custom_cmap: cogzilla_kernel::CustomColormapLookup::from_json(
-                r#"{"0":[0,0,0,255]}"#,
-                cogzilla_kernel::colormap::JsonKind::Linear(cogzilla_kernel::ColormapSpace::Srgb),
-                cogzilla_kernel::ColormapKeys::Rescaled,
-            )
-            .unwrap(),
-            ..ZarrRenderSpec::default()
-        },
-        ZarrRenderSpec {
-            color_formula: Some(
-                "gamma RGB 1.5"
-                    .parse::<cogzilla_kernel::ColorFormula>()
-                    .unwrap(),
-            ),
-            ..ZarrRenderSpec::default()
-        },
-    ];
-    for spec in &spec_cases {
+    let math = ZarrRenderSpec {
+        expr: Some(ZarrRenderSpec::compile_single_band_expr("b1 + 1.0").unwrap()),
+        ..ZarrRenderSpec::default()
+    };
+    for spec in std::iter::once(&math).chain(&styled_specs()) {
         assert_eq!(
             zarr_exact_int64_dtype(&i64_plain, &nearest, spec, &single),
             None
@@ -343,35 +347,13 @@ fn zarr_wide_f64_dtype_and_encode_zarr_f64_plane_handle_wide_cf_unscale_and_form
         zarr_wide_f64_dtype(&i32_meta, &default_opts, &math, &single),
         Some(SampleType::Float64)
     );
-    for spec in [
-        ZarrRenderSpec {
-            expr: Some(ZarrRenderSpec::compile_single_band_expr("focal_mean(b1, 1)").unwrap()),
-            ..ZarrRenderSpec::default()
-        },
-        ZarrRenderSpec {
-            alg: Some(ZarrAlg::Ceil),
-            ..ZarrRenderSpec::default()
-        },
-        ZarrRenderSpec {
-            custom_cmap: cogzilla_kernel::CustomColormapLookup::from_json(
-                r#"{"0":[0,0,0,255]}"#,
-                cogzilla_kernel::colormap::JsonKind::Linear(cogzilla_kernel::ColormapSpace::Srgb),
-                cogzilla_kernel::ColormapKeys::Rescaled,
-            )
-            .unwrap(),
-            ..ZarrRenderSpec::default()
-        },
-        ZarrRenderSpec {
-            color_formula: Some(
-                "gamma RGB 1.5"
-                    .parse::<cogzilla_kernel::ColorFormula>()
-                    .unwrap(),
-            ),
-            ..ZarrRenderSpec::default()
-        },
-    ] {
+    let spatial = ZarrRenderSpec {
+        expr: Some(ZarrRenderSpec::compile_single_band_expr("focal_mean(b1, 1)").unwrap()),
+        ..ZarrRenderSpec::default()
+    };
+    for spec in std::iter::once(&spatial).chain(&styled_specs()) {
         assert_eq!(
-            zarr_wide_f64_dtype(&f64_meta, &default_opts, &spec, &single),
+            zarr_wide_f64_dtype(&f64_meta, &default_opts, spec, &single),
             None
         );
     }

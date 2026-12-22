@@ -266,21 +266,20 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         let resample = if same_crs { p.resampling } else { p.reproject };
         let default_ortho = OrthoOptions::default();
         let make_req = |req_bands, format| crate::bbox::BboxRenderRequest {
-            bbox: p.bbox,
             dst_crs: p.dst_crs,
-            native_preview: false,
-            width: width as u32,
-            height: height as u32,
             poly_mask: p.mask,
-            style: req_bands,
             resample,
-            format,
-            nodata_override: None,
             custom_lut: p.custom_lut,
-            color_formula: None,
             return_mask: true,
             unscale: p.unscale,
             ortho: &default_ortho,
+            ..crate::bbox::BboxRenderRequest::new(
+                p.bbox,
+                width as u32,
+                height as u32,
+                req_bands,
+                format,
+            )
         };
         let (data_bands, _) = scene_data_bands_and_dtype(&cogs);
         let needs_raw_score = |m: Selection| {

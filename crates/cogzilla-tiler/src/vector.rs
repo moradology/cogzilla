@@ -653,6 +653,19 @@ pub fn extract_vector_geojson(
     }
     let empty_fc = || br#"{"type":"FeatureCollection","features":[]}"#.to_vec();
     let is_dst_geo = dst_crs.is_wgs84_degrees();
+    // Adds one feature unless reprojection leaves no polygon.
+    let push_feature = |features: &mut Vec<_>, polygons: Vec<_>, properties: &dyn Fn() -> _| {
+        let polygons = polygons.into_iter().map(polygon_rings).collect();
+        let coords = reproject_polygons_geojson(polygons, grid_crs, dst_crs, is_dst_geo);
+        if !coords.is_empty() {
+            let mut feature = serde_json::json!({
+                "type": "Feature",
+                "geometry": { "type": "MultiPolygon", "coordinates": coords },
+            });
+            feature["properties"] = properties();
+            features.push(feature);
+        }
+    };
 
     match mode {
         VectorExtractMode::Contours => unreachable!(),
@@ -667,21 +680,12 @@ pub fn extract_vector_geojson(
             let bands = grid.try_isobands(&breaks, MAX_CONTOUR_VERTICES)?;
             let mut features = Vec::with_capacity(bands.len());
             for band in bands {
-                let polygons = band.polygons.into_iter().map(polygon_rings).collect();
-                let coords = reproject_polygons_geojson(polygons, grid_crs, dst_crs, is_dst_geo);
-                if !coords.is_empty() {
-                    features.push(serde_json::json!({
-                        "type": "Feature",
-                        "geometry": {
-                            "type": "MultiPolygon",
-                            "coordinates": coords,
-                        },
-                        "properties": {
-                            "min_elevation": band.lower,
-                            "max_elevation": band.upper,
-                        }
-                    }));
-                }
+                push_feature(&mut features, band.polygons, &|| {
+                    serde_json::json!({
+                        "min_elevation": band.lower,
+                        "max_elevation": band.upper,
+                    })
+                });
             }
             serialize_geojson_fc(features)
         }
@@ -689,21 +693,11 @@ pub fn extract_vector_geojson(
             let classes = grid.try_polygonize(MAX_CONTOUR_VERTICES)?;
             let mut features = Vec::with_capacity(classes.len());
             for cls in classes {
-                let polygons = cls.polygons.into_iter().map(polygon_rings).collect();
-                let coords = reproject_polygons_geojson(polygons, grid_crs, dst_crs, is_dst_geo);
-                if !coords.is_empty() {
-                    features.push(serde_json::json!({
-                        "type": "Feature",
-                        "geometry": {
-                            "type": "MultiPolygon",
-                            "coordinates": coords,
-                        },
-                        "properties": {
-                            "value": cls.class,
-                            "class": cls.class,
-                        }
-                    }));
-                }
+                push_feature(
+                    &mut features,
+                    cls.polygons,
+                    &|| serde_json::json!({ "value": cls.class, "class": cls.class }),
+                );
             }
             serialize_geojson_fc(features)
         }
@@ -899,25 +893,23 @@ pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
         engine,
         cogs,
         &crate::bbox::BboxRenderRequest {
-            bbox: render_bbox,
             dst_crs: grid_crs,
-            native_preview: false,
-            width,
-            height,
-            poly_mask: None,
-            style: bands,
             resample,
-            format: if wide_expr {
-                OutputFormat::RawF64
-            } else {
-                OutputFormat::RawF32
-            },
             nodata_override,
-            custom_lut: None,
-            color_formula: None,
             return_mask: true,
             unscale,
             ortho,
+            ..crate::bbox::BboxRenderRequest::new(
+                render_bbox,
+                width,
+                height,
+                bands,
+                if wide_expr {
+                    OutputFormat::RawF64
+                } else {
+                    OutputFormat::RawF32
+                },
+            )
         },
     )
     .await?;
