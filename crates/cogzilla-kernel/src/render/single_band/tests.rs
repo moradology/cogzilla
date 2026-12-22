@@ -6,6 +6,7 @@ use flate2::read::ZlibDecoder;
 
 use super::*;
 use crate::colormap::ColormapName;
+use crate::{DemAlgorithm, render_dem_algorithm, render_terrain_tile};
 
 type MultiBlockCase<'a> = (
     &'static str,
@@ -1083,6 +1084,147 @@ fn encode_single_band_rows_with_scratch_png_modes_and_palette_transparency() {
             } else {
                 let v = (py * 60 + px * 10) as u8;
                 assert_eq!(got, pal.index(v));
+            }
+        }
+    }
+}
+
+/// An infinite pixel encodes to the same bytes as a NaN one, whether or not its block holds
+/// another NaN (#3489).
+#[test]
+fn infinite_pixels_encode_like_nan() {
+    let plan = sep_plan::<4>(|i| i as f32, |i| i as f32, (0, 3, 0, 3), true);
+    let plane = |special: f32, with_nan: bool| -> [f32; 16] {
+        std::array::from_fn(|i| match i {
+            5 => special,
+            10 if with_nan => f32::NAN,
+            _ => i as f32,
+        })
+    };
+    let band = |values: &[f32; 16], wide: bool| {
+        // As the decoders report it: only NaN is missing, and float64 extremes are clamped.
+        let clean = !values.iter().any(|v| v.is_nan());
+        let (mut min, mut max) = values
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
+                (lo.min(v), hi.max(v))
+            });
+        let at = |c: u32, r: u32| values[(r * 4 + c) as usize];
+        let mut band = if wide {
+            (min, max) = (min.max(f32::MIN), max.min(f32::MAX));
+            f64_band(4, 4, clean, |c, r| f64::from(at(c, r)))
+        } else {
+            f32_band(4, 4, clean, at)
+        };
+        (band.stats.min, band.stats.max) = (min, max);
+        band
+    };
+    let mut wrong = Vec::new();
+    for colormap in [ColormapName::Grayscale, ColormapName::Viridis] {
+        for format in [OutputFormat::Png, OutputFormat::RawRgba] {
+            let style = SingleBandStyle::default()
+                .rescale(0.0, 15.0)
+                .colormap(colormap)
+                .resample(ResampleMode::Nearest)
+                .format(format);
+            for inf in [f32::INFINITY, f32::NEG_INFINITY] {
+                for with_nan in [false, true] {
+                    let (got, want) = (plane(inf, with_nan), plane(f32::NAN, with_nan));
+                    let case = format!("{colormap:?} {format:?} {inf} with_nan={with_nan}");
+                    for wide in [false, true] {
+                        let [got, want] = [&got, &want].map(|values| {
+                            let band = band(values, wide);
+                            let blocks = [Some(&band)];
+                            let src = BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &blocks);
+                            render_single_band(&plan, &src, &style)
+                        });
+                        if got != want {
+                            wrong.push(format!("tile {case} f64={wide}"));
+                        }
+                    }
+                    for alg in [
+                        DemAlgorithm::Terrarium {
+                            nodata_height: None,
+                        },
+                        DemAlgorithm::Hillshade {
+                            azimuth_deg: 315.0,
+                            altitude_deg: 45.0,
+                            z_factor: 1.0,
+                        },
+                    ] {
+                        let [got, want] = [&got, &want].map(|values| {
+                            let band = band(values, false);
+                            let blocks = [Some(&band)];
+                            let src = BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &blocks);
+                            if matches!(alg, DemAlgorithm::Terrarium { .. }) {
+                                render_terrain_tile(&plan, &src, alg, style.resample, format)
+                            } else {
+                                render_dem_algorithm(&plan, &src, alg, 1.0, &style)
+                            }
+                        });
+                        if got != want {
+                            wrong.push(format!("{alg:?} {case}"));
+                        }
+                    }
+                    let [got, want] =
+                        [&got, &want].map(|v| crate::render_f32_array(v, 4, 4, &style).unwrap());
+                    if got != want {
+                        wrong.push(format!("array {case}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "infinity drawn opaque:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// An infinity in a block only makes its own pixel transparent: finite neighborhoods keep the
+/// clean blend, whose f64 intermediates neither round `100.0` nor overflow `f32::MAX` (#3489).
+#[test]
+fn infinity_leaves_finite_bilinear_neighborhoods_alone() {
+    for (value, frac) in [(100.0, 0.04), (f32::MAX, 0.16)] {
+        let mut band = f32_band(8, 8, true, |c, r| {
+            if (c, r) == (4, 4) {
+                f32::INFINITY
+            } else {
+                value
+            }
+        });
+        band.stats.max = f32::INFINITY;
+        let blocks = [Some(&band)];
+        let src = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &blocks);
+        assert!(src.no_nodata() && !src.all_finite());
+        // Only the last pixel, at (3, 3), blends the infinite sample.
+        let at = |i: usize| i as f32 + frac;
+        let bounds = (0, 4, 0, 4);
+        for plan in [
+            sep_plan::<4>(at, at, bounds, true),
+            exact_plan::<4>(|px, py| (at(px), at(py)), bounds, true),
+        ] {
+            let style = SingleBandStyle::default()
+                .rescale(0.0, value)
+                .resample(ResampleMode::Bilinear);
+            let mut sampled = [0.0f32; 16];
+            sample_single_band_into(&plan, &src, ResampleMode::Bilinear, &mut sampled);
+            let raw = render_single_band(&plan, &src, &style.format(OutputFormat::RawF32));
+            for plane in [&sampled[..], &bytes_to_f32s(&raw)] {
+                assert_eq!(plane[..15], [value; 15]);
+                assert!(!plane[15].is_finite());
+            }
+            for colormap in [ColormapName::Grayscale, ColormapName::Viridis] {
+                let style = style.colormap(colormap);
+                let rgba = render_single_band(&plan, &src, &style.format(OutputFormat::RawRgba));
+                let png = render_single_band(&plan, &src, &style.format(OutputFormat::Png));
+                let (_, _, png) = cogzilla_codec::png::decode_png_rgba(&png).unwrap();
+                for pixels in [&rgba[..], &png[..]] {
+                    let alpha: Vec<u8> = pixels.chunks_exact(4).map(|px| px[3]).collect();
+                    assert_eq!(alpha[..15], [255; 15], "{colormap:?} {value}");
+                    assert_eq!(alpha[15], 0, "{colormap:?} {value}");
+                }
             }
         }
     }

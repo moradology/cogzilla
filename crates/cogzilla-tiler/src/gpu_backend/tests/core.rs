@@ -973,10 +973,15 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
     let w = N as u32;
     let h = N as u32;
     let band = f32_band(w, h, false, 0.0, 1000.0, |x, y| {
-        // Mix finite gradient values with nodata (NaN) pixels in border and interior patches.
+        // Mix finite gradient values with nodata (NaN) pixels in border and interior patches,
+        // and one pixel of each infinity.
         let is_nodata = x < 8 || y < 8 || ((x / 32 + y / 32) % 5 == 0 && x % 32 < 12);
         if is_nodata {
             f32::NAN
+        } else if (x, y) == (100, 100) {
+            f32::INFINITY
+        } else if (x, y) == (101, 100) {
+            f32::NEG_INFINITY
         } else {
             (x as f32 * 0.5 + y as f32 * 0.5) / (N as f32 - 1.0) * 1000.0
         }

@@ -401,6 +401,7 @@ pub fn render_terrain_tile<const N: usize>(
     }
     let missing_planes = terrain_missing_planes(algorithm);
     let clean = super::clean_sampler(plan, resample)(src);
+    let opaque = clean && src.all_finite();
 
     let precise = algorithm.is_terrain_rgb_encoding() && src.has_f64_samples();
     let (scale_x, scale_y) = coord_plan_scale(plan);
@@ -483,7 +484,7 @@ pub fn render_terrain_tile<const N: usize>(
         | OutputFormat::Avif { .. }
         | OutputFormat::Jxl { .. }
         | OutputFormat::Jpeg { .. }
-            if clean =>
+            if opaque =>
         {
             SCRATCH.with(|cell| {
                 let mut guard = cell.borrow_mut();
@@ -551,7 +552,7 @@ pub fn render_terrain_tile<const N: usize>(
         | OutputFormat::Jpeg { .. }
         | OutputFormat::RawRgba => {
             super::rgb::encode_packed_rgb_rows::<N, true>(format, |py, row_rgba| {
-                if clean {
+                if opaque {
                     terrain_row!(py, |px, elev| {
                         let [r, g, b] = encode_terrain_pixel(algorithm, elev);
                         let off = px * 4;
@@ -1553,7 +1554,8 @@ unsafe fn eval_hillshade_row_clean_simd<const N: usize>(
 }
 
 /// Sample `plan` over `[0..N x 0..N]` plus a `halo`-pixel extrapolated collar on every side into
-/// `elev` (`(N + 2*halo)^2`), returning `(interior_clean, halo_clean)`.
+/// `elev` (`(N + 2*halo)^2`), returning whether the interior and the whole
+/// plane are known to be finite.
 pub(super) fn sample_halo_plane_into<const N: usize>(
     plan: &CoordPlan<N>,
     src: &BandSource<'_>,
@@ -1751,7 +1753,8 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
         }
     }
 
-    let mut halo_clean = clean;
+    let interior_finite = clean && src.all_finite();
+    let mut halo_clean = interior_finite;
     if halo_clean && halo > 0 {
         'check: for ry in 0..pad {
             let row_off = ry * pad;
@@ -1774,7 +1777,7 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
             }
         }
     }
-    (clean, halo_clean)
+    (interior_finite, halo_clean)
 }
 
 /// Multi-scale Topographic Position Index `z_c - mean(window \ {z_c})` over an
@@ -2362,7 +2365,7 @@ where
         let row_idx = &mut row_buf[..N];
         for px in 0..N {
             let val = eval_px(px, py);
-            if val.is_nan() {
+            if !val.is_finite() {
                 has_nodata = true;
                 row_idx[px] = 0;
             } else if is_opaque_dem {

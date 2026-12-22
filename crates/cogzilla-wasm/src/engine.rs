@@ -1432,8 +1432,8 @@ impl WasmEngine {
         render_tile_f32, opts: &RenderOptions, render_tile_with_format(Call::Raw(opts), RawF32)
     );
 
-    /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into uncompressed RGBA8
-    /// (`plane.len() * 4` bytes) without re-decoding or re-resampling the COG.
+    /// Colorize a cached single-band `f32` tile plane (non-finite `NaN`/`±Inf` = transparent) into
+    /// uncompressed RGBA8 (`plane.len() * 4` bytes) without re-decoding or re-resampling the COG.
     pub fn colorize_f32_plane_rgba(
         plane: &[f32],
         rescale_min: f32,
@@ -1446,8 +1446,9 @@ impl WasmEngine {
             .map_err(WasmError::bad_request)
     }
 
-    /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into a compact 8-bit
-    /// indexed/grayscale PNG for instant MapLibre `addProtocol` re-styling without re-resampling.
+    /// Colorize a cached single-band `f32` tile plane (non-finite `NaN`/`±Inf` = transparent) into
+    /// a compact 8-bit indexed/grayscale PNG for instant MapLibre `addProtocol` re-styling without
+    /// re-resampling.
     pub fn colorize_f32_plane_png(
         plane: &[f32],
         width: u32,
