@@ -6,11 +6,10 @@
 use std::sync::Arc;
 
 use parquet::basic::Compression;
-use parquet::column::writer::ColumnWriter;
-use parquet::data_type::ByteArray;
+use parquet::data_type::{ByteArray, ByteArrayType, DataType, DoubleType, Int32Type, Int64Type};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
-use parquet::file::writer::SerializedFileWriter;
+use parquet::file::writer::{SerializedFileWriter, SerializedRowGroupWriter};
 use parquet::schema::parser::parse_message_type;
 use serde_json::json;
 
@@ -149,14 +148,38 @@ impl GeoParquetSpec {
 #[derive(Debug, Clone, Default)]
 pub struct WriterOptions;
 
+fn map_err(e: parquet::errors::ParquetError) -> MlError {
+    MlError::ParquetWrite(e.to_string())
+}
+
+/// Write the row group's next leaf, whose schema type must be `D`.
+fn write_column<D: DataType>(
+    rg: &mut SerializedRowGroupWriter<'_, &mut Vec<u8>>,
+    values: &[D::T],
+    def_levels: Option<&[i16]>,
+) -> Result<(), MlError> {
+    let mut cw = rg.next_column().map_err(map_err)?.expect("schema leaf");
+    cw.typed::<D>()
+        .write_batch(values, def_levels, None)
+        .map_err(map_err)?;
+    cw.close().map_err(map_err)
+}
+
+fn write_optional<D: DataType>(
+    rg: &mut SerializedRowGroupWriter<'_, &mut Vec<u8>>,
+    rows: impl Iterator<Item = Option<D::T>> + Clone,
+) -> Result<(), MlError> {
+    let defs: Vec<i16> = rows.clone().map(|v| i16::from(v.is_some())).collect();
+    let present: Vec<D::T> = rows.flatten().collect();
+    write_column::<D>(rg, &present, Some(&defs))
+}
+
 /// Write a GeoParquet v1.1 file into an in-memory buffer.
 pub fn write_geoparquet(
     cols: &[Column],
     geo: &GeoParquetSpec,
     _opts: &WriterOptions,
 ) -> Result<Vec<u8>, MlError> {
-    let map_err = |e: parquet::errors::ParquetError| MlError::ParquetWrite(e.to_string());
-
     let num_rows = cols.first().map_or(0, |c| c.data.len());
     for col in cols {
         if col.data.len() != num_rows {
@@ -227,96 +250,38 @@ pub fn write_geoparquet(
         let mut rg = writer.next_row_group().map_err(map_err)?;
         for col in cols {
             match &col.data {
-                ColumnData::Int32(Values::Required(vals)) => {
-                    let mut cw = rg.next_column().map_err(map_err)?.expect("int32 col");
-                    if let ColumnWriter::Int32ColumnWriter(typed) = cw.untyped() {
-                        typed.write_batch(vals, None, None).map_err(map_err)?;
-                    }
-                    cw.close().map_err(map_err)?;
+                ColumnData::Int32(Values::Required(v)) => {
+                    write_column::<Int32Type>(&mut rg, v, None)?;
                 }
-                ColumnData::Int32(Values::Optional(vals)) => {
-                    let mut cw = rg.next_column().map_err(map_err)?.expect("opt int32 col");
-                    let defs: Vec<i16> = vals.iter().map(|v| i16::from(v.is_some())).collect();
-                    let present: Vec<i32> = vals.iter().copied().flatten().collect();
-                    if let ColumnWriter::Int32ColumnWriter(typed) = cw.untyped() {
-                        typed
-                            .write_batch(&present, Some(&defs), None)
-                            .map_err(map_err)?;
-                    }
-                    cw.close().map_err(map_err)?;
+                ColumnData::Int32(Values::Optional(v)) => {
+                    write_optional::<Int32Type>(&mut rg, v.iter().copied())?;
                 }
-                ColumnData::Int64(Values::Required(vals)) => {
-                    let mut cw = rg.next_column().map_err(map_err)?.expect("int64 col");
-                    if let ColumnWriter::Int64ColumnWriter(typed) = cw.untyped() {
-                        typed.write_batch(vals, None, None).map_err(map_err)?;
-                    }
-                    cw.close().map_err(map_err)?;
+                ColumnData::Int64(Values::Required(v)) => {
+                    write_column::<Int64Type>(&mut rg, v, None)?;
                 }
-                ColumnData::Int64(Values::Optional(vals)) => {
-                    let mut cw = rg.next_column().map_err(map_err)?.expect("opt int64 col");
-                    let defs: Vec<i16> = vals.iter().map(|v| i16::from(v.is_some())).collect();
-                    let present: Vec<i64> = vals.iter().copied().flatten().collect();
-                    if let ColumnWriter::Int64ColumnWriter(typed) = cw.untyped() {
-                        typed
-                            .write_batch(&present, Some(&defs), None)
-                            .map_err(map_err)?;
-                    }
-                    cw.close().map_err(map_err)?;
+                ColumnData::Int64(Values::Optional(v)) => {
+                    write_optional::<Int64Type>(&mut rg, v.iter().copied())?;
                 }
-                ColumnData::Utf8(Values::Required(vals)) => {
-                    let mut cw = rg.next_column().map_err(map_err)?.expect("utf8 col");
-                    let bytes: Vec<ByteArray> =
-                        vals.iter().map(|s| ByteArray::from(s.as_str())).collect();
-                    if let ColumnWriter::ByteArrayColumnWriter(typed) = cw.untyped() {
-                        typed.write_batch(&bytes, None, None).map_err(map_err)?;
-                    }
-                    cw.close().map_err(map_err)?;
+                ColumnData::Utf8(Values::Required(v)) => {
+                    let bytes: Vec<_> = v.iter().map(|s| ByteArray::from(s.as_str())).collect();
+                    write_column::<ByteArrayType>(&mut rg, &bytes, None)?;
                 }
-                ColumnData::Utf8(Values::Optional(vals)) => {
-                    let mut cw = rg.next_column().map_err(map_err)?.expect("opt utf8 col");
-                    let defs: Vec<i16> = vals.iter().map(|v| i16::from(v.is_some())).collect();
-                    let bytes: Vec<ByteArray> = vals
-                        .iter()
-                        .filter_map(|v| v.as_deref().map(ByteArray::from))
-                        .collect();
-                    if let ColumnWriter::ByteArrayColumnWriter(typed) = cw.untyped() {
-                        typed
-                            .write_batch(&bytes, Some(&defs), None)
-                            .map_err(map_err)?;
-                    }
-                    cw.close().map_err(map_err)?;
+                ColumnData::Utf8(Values::Optional(v)) => {
+                    let bytes = v.iter().map(|s| s.as_deref().map(ByteArray::from));
+                    write_optional::<ByteArrayType>(&mut rg, bytes)?;
                 }
-                ColumnData::Binary(Values::Required(vals)) => {
-                    let mut cw = rg.next_column().map_err(map_err)?.expect("binary col");
-                    let bytes: Vec<ByteArray> =
-                        vals.iter().map(|b| ByteArray::from(b.as_slice())).collect();
-                    if let ColumnWriter::ByteArrayColumnWriter(typed) = cw.untyped() {
-                        typed.write_batch(&bytes, None, None).map_err(map_err)?;
-                    }
-                    cw.close().map_err(map_err)?;
+                ColumnData::Binary(Values::Required(v)) => {
+                    let bytes: Vec<_> = v.iter().map(|b| ByteArray::from(b.as_slice())).collect();
+                    write_column::<ByteArrayType>(&mut rg, &bytes, None)?;
                 }
-                ColumnData::Binary(Values::Optional(vals)) => {
-                    let mut cw = rg.next_column().map_err(map_err)?.expect("opt binary col");
-                    let defs: Vec<i16> = vals.iter().map(|v| i16::from(v.is_some())).collect();
-                    let bytes: Vec<ByteArray> = vals
-                        .iter()
-                        .filter_map(|v| v.as_deref().map(ByteArray::from))
-                        .collect();
-                    if let ColumnWriter::ByteArrayColumnWriter(typed) = cw.untyped() {
-                        typed
-                            .write_batch(&bytes, Some(&defs), None)
-                            .map_err(map_err)?;
-                    }
-                    cw.close().map_err(map_err)?;
+                ColumnData::Binary(Values::Optional(v)) => {
+                    let bytes = v.iter().map(|b| b.as_deref().map(ByteArray::from));
+                    write_optional::<ByteArrayType>(&mut rg, bytes)?;
                 }
                 ColumnData::Bbox(vals) => {
                     for axis in 0..4 {
-                        let mut cw = rg.next_column().map_err(map_err)?.expect("bbox leaf col");
                         let coords: Vec<f64> = vals.iter().map(|bb| bb[axis]).collect();
-                        if let ColumnWriter::DoubleColumnWriter(typed) = cw.untyped() {
-                            typed.write_batch(&coords, None, None).map_err(map_err)?;
-                        }
-                        cw.close().map_err(map_err)?;
+                        write_column::<DoubleType>(&mut rg, &coords, None)?;
                     }
                 }
             }

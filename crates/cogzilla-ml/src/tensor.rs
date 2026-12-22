@@ -96,24 +96,6 @@ impl SafeTensorDtype {
             Self::U64 | Self::I64 | Self::F64 => 8,
         }
     }
-
-    /// Convert to [`SampleType`].
-    pub const fn to_sample_type(self) -> SampleType {
-        match self {
-            Self::Bool => SampleType::Bool,
-            Self::U8 => SampleType::Uint8,
-            Self::I8 => SampleType::Int8,
-            Self::U16 => SampleType::Uint16,
-            Self::I16 => SampleType::Int16,
-            Self::U32 => SampleType::Uint32,
-            Self::I32 => SampleType::Int32,
-            Self::U64 => SampleType::Uint64,
-            Self::I64 => SampleType::Int64,
-            Self::F16 => SampleType::Float16,
-            Self::F32 => SampleType::Float32,
-            Self::F64 => SampleType::Float64,
-        }
-    }
 }
 
 impl TryFrom<SampleType> for SafeTensorDtype {
@@ -145,14 +127,6 @@ pub struct TensorEntry<'a> {
     pub dtype: SafeTensorDtype,
     pub shape: &'a [usize],
     /// Contiguous little-endian raw bytes matching `shape.iter().product() * dtype.byte_width()`.
-    pub data: &'a [u8],
-}
-
-/// Zero-copy decoded tensor view returned inside [`DecodedSafeTensors`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DecodedTensor<'a> {
-    pub dtype: SafeTensorDtype,
-    pub shape: &'a [usize],
     pub data: &'a [u8],
 }
 
