@@ -955,3 +955,44 @@ async fn sample_pmtiles_point_rgb_rgba_terrain_and_mvt() {
     .unwrap_err();
     assert!(matches!(mvt_err, TilerError::BadRequest(_)));
 }
+
+/// #3475: mounted archives are cached under a mount-qualified key, so `SourceChanged`
+/// eviction must use that key or the reopen returns the same stale archive.
+#[tokio::test]
+async fn pmtiles_source_changed_evicts_mounted_archives() {
+    let uri = "mem://swap.pmtiles";
+    let archive_bytes = |tile: &[u8]| {
+        let mut builder = cogzilla_pmtiles::PmTilesBuilder::new(TileType::Png)
+            .with_internal_compression(Compression::None)
+            .with_tile_compression(Compression::None);
+        builder.add_tile(0, 0, 0, tile.to_vec()).unwrap();
+        builder.build().unwrap()
+    };
+    let swap =
+        || SwapOnValidatedFetchStore::new(uri, archive_bytes(b"old"), archive_bytes(b"newer"));
+
+    let registered = cogzilla_io::CogStore::new(1024 * 1024);
+    registered.register_scheme_store("mem", swap()).unwrap();
+    let fallback = cogzilla_io::CogStore::builder()
+        .fallback_store(swap())
+        .build();
+
+    for (mount, io) in [("registered", registered), ("fallback", fallback)] {
+        let pmtiles = PmTilesState::new();
+        let stale = open_pmtiles(&io, &pmtiles, uri).await.unwrap();
+        let err = fetch_passthrough_tile(&pmtiles, &stale, 0, 0, 0)
+            .await
+            .unwrap_err();
+        assert!(is_source_changed(&err), "{mount}: {err}");
+
+        let fresh = open_pmtiles(&io, &pmtiles, uri).await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&stale, &fresh),
+            "{mount}: stale archive reused"
+        );
+        let tile = fetch_passthrough_tile(&pmtiles, &fresh, 0, 0, 0)
+            .await
+            .unwrap();
+        assert_eq!(tile.as_ref(), b"newer", "{mount}");
+    }
+}
