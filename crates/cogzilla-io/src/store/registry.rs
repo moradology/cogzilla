@@ -794,7 +794,9 @@ impl CogStore {
                     Ok(same)
                 }
                 Err(e) => {
-                    self.invalidate_uri(uri, Some(cog.id));
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        self.invalidate_uri(uri, Some(cog.id));
+                    }
                     Err(IoError::Fs(e))
                 }
             },
@@ -804,6 +806,7 @@ impl CogStore {
                 validator,
                 opened_at,
                 last_checked_ms,
+                revalidate_seq,
                 revalidate_lock,
             } => {
                 // If this URI came from a custom scheme mount that has since been replaced,
@@ -822,7 +825,8 @@ impl CogStore {
                 }
                 // Singleflight TTL revalidation: serialize concurrent waiters and re-check TTL
                 // (and whether this cog was already invalidated) after acquiring the lock.
-                let _guard =
+                let seen_seq = revalidate_seq.load(Ordering::Acquire);
+                let mut last_failure =
                     crate::upstream_wait::lock_tracking_upstream_wait(revalidate_lock).await;
                 let now_ms = opened_at.elapsed().as_millis() as u64;
                 let prev_ms = last_checked_ms.load(Ordering::Acquire);
@@ -837,21 +841,47 @@ impl CogStore {
                 if !still_cached {
                     return Ok(false);
                 }
+                // A check that failed while we were queued answers for us too; otherwise
+                // every waiter would sit through its own attempt against a failing origin.
+                if let Some((failed_seq, e)) = last_failure.as_ref()
+                    && *failed_seq > seen_seq
+                {
+                    return Err(IoError::Shared(Arc::clone(e)));
+                }
                 if validator.strong_etag().is_some() {
                     let src = self.resolve_cog_source(cog)?;
                     match src.revalidate_remote(validator).await {
                         Ok(true) => {
+                            *last_failure = None;
                             last_checked_ms
                                 .store(opened_at.elapsed().as_millis() as u64, Ordering::Release);
                             Ok(true)
                         }
                         Ok(false) => {
+                            *last_failure = None;
                             self.invalidate_uri(uri, Some(cog.id));
                             Ok(false)
                         }
                         Err(e) => {
-                            self.invalidate_uri(uri, Some(cog.id));
-                            Err(e)
+                            // Anything else (5xx, 429, auth, timeouts) says nothing about the
+                            // bytes: keep them, and leave `last_checked_ms` for a later retry.
+                            // `416` means the object is now empty.
+                            if matches!(
+                                e.root(),
+                                IoError::SourceChanged { .. }
+                                    | IoError::HttpStatus {
+                                        status: 404 | 410 | 416,
+                                        ..
+                                    }
+                            ) {
+                                *last_failure = None;
+                                self.invalidate_uri(uri, Some(cog.id));
+                                return Err(e);
+                            }
+                            let seq = revalidate_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                            let e = Arc::new(e);
+                            *last_failure = Some((seq, Arc::clone(&e)));
+                            Err(IoError::Shared(e))
                         }
                     }
                 } else {
@@ -1241,7 +1271,8 @@ impl CogStore {
                             validator,
                             opened_at: std::time::Instant::now(),
                             last_checked_ms: AtomicU64::new(0),
-                            revalidate_lock: tokio::sync::Mutex::new(()),
+                            revalidate_seq: AtomicU64::new(0),
+                            revalidate_lock: Default::default(),
                         };
                         let strip = if self.raw_cache.is_enabled() {
                             prefetched_single_strip(&idx, &first_resp)

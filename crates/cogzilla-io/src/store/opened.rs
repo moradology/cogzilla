@@ -45,9 +45,14 @@ pub enum SourceFreshness {
         opened_at: std::time::Instant,
         /// Elapsed milliseconds since opening at the last successful check.
         last_checked_ms: AtomicU64,
+        /// Monotonic counter incremented when a conditional revalidation probe fails
+        /// inconclusively, so callers queued behind it share the error without depending on clock
+        /// granularity.
+        revalidate_seq: AtomicU64,
         /// Serializes TTL-expired conditional revalidation so N concurrent requests don't fire N
-        /// simultaneous `Range: bytes=0-0` GETs when the TTL ticks over.
-        revalidate_lock: tokio::sync::Mutex<()>,
+        /// simultaneous `Range: bytes=0-0` GETs when the TTL ticks over. Holds the last
+        /// inconclusive check's `(seq, error)` for callers queued behind it.
+        revalidate_lock: tokio::sync::Mutex<Option<(u64, std::sync::Arc<crate::IoError>)>>,
     },
 }
 
@@ -80,7 +85,8 @@ impl SourceFreshness {
                 validator: validator.clone(),
                 opened_at: *opened_at,
                 last_checked_ms: AtomicU64::new(last_checked_ms.load(Ordering::Relaxed)),
-                revalidate_lock: tokio::sync::Mutex::new(()),
+                revalidate_seq: AtomicU64::new(0),
+                revalidate_lock: Default::default(),
             },
         }
     }

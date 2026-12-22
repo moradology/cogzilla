@@ -561,3 +561,57 @@ async fn dropping_feature_collection_request_aborts_workers_and_signals_their_pr
         assert_eq!(probe.check(), Err(cogzilla_tiler::WorkError::Cancelled));
     }
 }
+
+/// An inconclusive check keeps the source (no epoch bump), so only the explicit eviction stops
+/// routes that ignore the error from serving a tile they could not verify.
+#[tokio::test]
+async fn failed_freshness_check_still_evicts_tiles_3481() {
+    let dir = std::env::temp_dir().join(format!("cogzilla-api-3481-{}", std::process::id()));
+    let parent = dir.join("sub");
+    std::fs::create_dir_all(&parent).unwrap();
+    let source = crate::http::test_support::TempTestFile::write_geotiff(
+        "freshness_3481",
+        4326,
+        [-10.0, -10.0, 10.0, 10.0],
+        1,
+        cogzilla_tiler::SampleType::Float32,
+        &[1.0; 4],
+        2,
+        2,
+    );
+    let path = parent.join("a.tif");
+    std::fs::copy(&source.path, &path).unwrap();
+    let uri = path.to_str().unwrap().to_owned();
+
+    let store = std::sync::Arc::new(cogzilla_tiler::CogStore::new(1024 * 1024));
+    let engine = TileEngine::with_store_and_tile_cache(store, 64 * 1024);
+    engine.store.open_uri(&uri).await.unwrap();
+    engine
+        .tile_cache
+        .get_or_render(format!("/cog/tiles/0/0/0.png?url={uri}"), || async {
+            Ok((bytes::Bytes::from_static(b"PNG"), "image/png"))
+        })
+        .await
+        .unwrap();
+    assert!(engine.tile_cache.current_bytes() > 0);
+    let epoch = engine
+        .store
+        .invalidation_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+
+    // ENOTDIR: the check fails without saying the file changed or is gone.
+    std::fs::rename(&parent, dir.join("moved")).unwrap();
+    std::fs::write(&parent, b"").unwrap();
+    let result = ensure_sources_fresh_for_cache(&engine, std::slice::from_ref(&uri), None).await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(result.is_err());
+    assert_eq!(
+        engine
+            .store
+            .invalidation_epoch
+            .load(std::sync::atomic::Ordering::Acquire),
+        epoch
+    );
+    assert_eq!(engine.tile_cache.current_bytes(), 0);
+}
