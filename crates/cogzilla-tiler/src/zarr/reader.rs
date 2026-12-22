@@ -99,17 +99,20 @@ impl<S: ByteStore> std::fmt::Debug for ZarrReader<S> {
     }
 }
 
-struct ZarrReaderInitParams<'a, S: ByteStore> {
-    adapter: ByteStoreZarrAdapter<S>,
-    hierarchy: Arc<ZarrHierarchy>,
-    revision: ZarrSourceRevision,
-    caches: &'a Arc<ZarrCaches>,
-    gpu: GpuSlot,
-    stats: Option<Arc<EngineStats>>,
-    uri: &'a str,
-    variable: Option<&'a str>,
-    group: Option<&'a str>,
-    opts: &'a ZarrOpenOpts,
+/// An opened store plus the variable, group and selection [`resolve_opened_asset`] applies to it.
+pub(super) struct ZarrAssetParams<'a, S: ByteStore> {
+    pub(super) adapter: ByteStoreZarrAdapter<S>,
+    pub(super) hierarchy: Arc<ZarrHierarchy>,
+    pub(super) revision: ZarrSourceRevision,
+    pub(super) caches: &'a Arc<ZarrCaches>,
+    pub(super) uri: &'a str,
+    pub(super) variable: Option<&'a str>,
+    pub(super) group: Option<&'a str>,
+    /// Used in place of `opts.sel`.
+    pub(super) sel: &'a [String],
+    /// Used in place of `opts.cube_vars_hint`.
+    pub(super) cube_vars_hint: Option<&'a [String]>,
+    pub(super) opts: &'a ZarrOpenOpts,
 }
 
 impl<S: ByteStore> OpenedZarrAsset<S> {
@@ -128,111 +131,146 @@ impl<S: ByteStore> OpenedZarrAsset<S> {
     }
 }
 
+/// Probe and select the variable, then resolve its georeferencing and selection concurrently.
+pub(super) async fn resolve_opened_asset<S: ByteStore>(
+    params: ZarrAssetParams<'_, S>,
+) -> Result<
+    (
+        Arc<OpenedZarrAsset<S>>,
+        Arc<ZarrHierarchy>,
+        ZarrBandSelection,
+    ),
+    ZarrError,
+> {
+    let ZarrAssetParams {
+        adapter,
+        hierarchy,
+        revision,
+        caches,
+        uri,
+        variable,
+        group,
+        sel,
+        cube_vars_hint,
+        opts,
+    } = params;
+    let hierarchy = caches
+        .ensure_variable_probed_cached(
+            (!uri.is_empty()).then_some(uri),
+            &revision,
+            &adapter,
+            hierarchy,
+            group,
+            variable,
+        )
+        .await?;
+    let grp = hierarchy.group(group)?;
+
+    let effective_var = super::asset::effective_variable(&grp, variable, cube_vars_hint);
+    let sel_var = select_variable(&hierarchy, group, effective_var.as_deref())?;
+    let geo_params = ZarrGeoResolveParams {
+        url: Some(uri),
+        revision: &revision,
+        store: &adapter,
+        group: &grp,
+        group_path: group,
+        variable: &sel_var.name,
+        meta: sel_var.meta,
+    };
+    let geo_fut = caches.resolve_geo_cached(&geo_params);
+    let cache_ctx = ZarrCoordCacheCtx {
+        caches,
+        url: (!uri.is_empty()).then_some(uri),
+        revision: &revision,
+    };
+    let sel_fut = async {
+        if opts.temporal_op.is_some()
+            || opts.require_pinned
+            || !sel.is_empty()
+            || !opts.pinned_indices.is_empty()
+            || opts.bidx_0based.is_some()
+        {
+            resolve_zarr_selection_with_pins_cached(
+                &ZarrSelectionParams {
+                    store: &adapter,
+                    hierarchy: &hierarchy,
+                    group: &grp,
+                    sel_var: &sel_var,
+                    sel_params: sel,
+                    bidx_0based: opts.bidx_0based,
+                    decode_times: opts.decode_times,
+                    temporal_op: opts.temporal_op.as_deref(),
+                    trend_unit: opts.trend_unit.as_deref(),
+                    threshold_explicit: opts.threshold_explicit,
+                },
+                &opts.pinned_indices,
+                Some(cache_ctx),
+            )
+            .await
+        } else {
+            Ok(ZarrBandSelection::Single(Vec::new()))
+        }
+    };
+    let (geo, selection) =
+        futures_util::future::try_join(Box::pin(geo_fut), Box::pin(sel_fut)).await?;
+
+    let pinned = match &selection {
+        ZarrBandSelection::Single(p) => p.clone(),
+        ZarrBandSelection::Temporal(plan) => plan.pinned.clone(),
+    };
+    let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
+    let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
+    let wgs84_bounds = wgs84_bounds_for_geo(&geo, width, height);
+    let caps = opts.caps.unwrap_or_else(ZarrCaps::from_env);
+
+    let asset = Arc::new(OpenedZarrAsset {
+        store: adapter,
+        caches: Arc::clone(caches),
+        store_url: uri.to_string(),
+        revision,
+        store_prefix: sel_var.store_prefix,
+        group_path: group.map(str::to_string),
+        variable: sel_var.name,
+        meta: sel_var.meta.clone(),
+        dims: sel_var.dims,
+        pinned,
+        valid_min: sel_var.valid_min,
+        valid_max: sel_var.valid_max,
+        dtype: sel_var.meta.dtype,
+        geo,
+        wgs84_bounds,
+        caps,
+    });
+
+    Ok((asset, hierarchy, selection))
+}
+
 impl<S: ByteStore> ZarrReader<S> {
     async fn from_store_and_hierarchy(
-        params: ZarrReaderInitParams<'_, S>,
+        (adapter, hierarchy, revision): (
+            ByteStoreZarrAdapter<S>,
+            Arc<ZarrHierarchy>,
+            ZarrSourceRevision,
+        ),
+        caches: &Arc<ZarrCaches>,
+        (gpu, stats): (GpuSlot, Option<Arc<EngineStats>>),
+        uri: &str,
+        (group, variable): (Option<String>, Option<String>),
+        opts: &ZarrOpenOpts,
     ) -> Result<Arc<Self>, ZarrError> {
-        let ZarrReaderInitParams {
+        let (asset, hierarchy, selection) = resolve_opened_asset(ZarrAssetParams {
             adapter,
             hierarchy,
             revision,
             caches,
-            gpu,
-            stats,
             uri,
-            variable,
-            group,
+            variable: variable.as_deref(),
+            group: group.as_deref(),
+            sel: &opts.sel,
+            cube_vars_hint: opts.cube_vars_hint.as_deref(),
             opts,
-        } = params;
-        let hierarchy = caches
-            .ensure_variable_probed_cached(
-                (!uri.is_empty()).then_some(uri),
-                &revision,
-                &adapter,
-                hierarchy,
-                group,
-                variable,
-            )
-            .await?;
-        let grp = hierarchy.group(group)?;
-
-        let effective_var =
-            super::asset::effective_variable(&grp, variable, opts.cube_vars_hint.as_deref());
-        let sel_var = select_variable(&hierarchy, group, effective_var.as_deref())?;
-        let geo_params = ZarrGeoResolveParams {
-            url: Some(uri),
-            revision: &revision,
-            store: &adapter,
-            group: &grp,
-            group_path: group,
-            variable: &sel_var.name,
-            meta: sel_var.meta,
-        };
-        let geo_fut = caches.resolve_geo_cached(&geo_params);
-        let cache_ctx = ZarrCoordCacheCtx {
-            caches,
-            url: (!uri.is_empty()).then_some(uri),
-            revision: &revision,
-        };
-        let sel_fut = async {
-            if opts.temporal_op.is_some()
-                || opts.require_pinned
-                || !opts.sel.is_empty()
-                || !opts.pinned_indices.is_empty()
-                || opts.bidx_0based.is_some()
-            {
-                resolve_zarr_selection_with_pins_cached(
-                    &ZarrSelectionParams {
-                        store: &adapter,
-                        hierarchy: &hierarchy,
-                        group: &grp,
-                        sel_var: &sel_var,
-                        sel_params: &opts.sel,
-                        bidx_0based: opts.bidx_0based,
-                        decode_times: opts.decode_times,
-                        temporal_op: opts.temporal_op.as_deref(),
-                        trend_unit: opts.trend_unit.as_deref(),
-                        threshold_explicit: opts.threshold_explicit,
-                    },
-                    &opts.pinned_indices,
-                    Some(cache_ctx),
-                )
-                .await
-            } else {
-                Ok(ZarrBandSelection::Single(Vec::new()))
-            }
-        };
-        let (geo, selection) =
-            futures_util::future::try_join(Box::pin(geo_fut), Box::pin(sel_fut)).await?;
-
-        let pinned = match &selection {
-            ZarrBandSelection::Single(p) => p.clone(),
-            ZarrBandSelection::Temporal(plan) => plan.pinned.clone(),
-        };
-        let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-        let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-        let wgs84_bounds = wgs84_bounds_for_geo(&geo, width, height);
-        let caps = opts.caps.unwrap_or_else(ZarrCaps::from_env);
-
-        let asset = Arc::new(OpenedZarrAsset {
-            store: adapter,
-            caches: Arc::clone(caches),
-            store_url: uri.to_string(),
-            revision,
-            store_prefix: sel_var.store_prefix,
-            group_path: group.map(str::to_string),
-            variable: sel_var.name,
-            meta: sel_var.meta.clone(),
-            dims: sel_var.dims,
-            pinned,
-            valid_min: sel_var.valid_min,
-            valid_max: sel_var.valid_max,
-            dtype: sel_var.meta.dtype,
-            geo,
-            wgs84_bounds,
-            caps,
-        });
-
+        })
+        .await?;
         Ok(Arc::new(Self {
             asset,
             hierarchy,
@@ -257,24 +295,13 @@ impl<S: ByteStore> ZarrReader<S> {
     ) -> Result<Arc<Self>, ZarrError> {
         let (adapter, hierarchy, revision) =
             open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
-        let (eff_group, eff_variable) = if opts.default_multiscale {
+        let target = if opts.default_multiscale {
             resolve_default_multiscale_target(&hierarchy, group, variable)
         } else {
             (group.map(str::to_string), variable.map(str::to_string))
         };
-        Self::from_store_and_hierarchy(ZarrReaderInitParams {
-            adapter,
-            hierarchy,
-            revision,
-            caches,
-            gpu,
-            stats,
-            uri,
-            variable: eff_variable.as_deref(),
-            group: eff_group.as_deref(),
-            opts,
-        })
-        .await
+        let opened = (adapter, hierarchy, revision);
+        Self::from_store_and_hierarchy(opened, caches, (gpu, stats), uri, target, opts).await
     }
 
     /// Open a [`ZarrReader<S>`] selecting the optimal multiscale overview group for a tile's
@@ -295,33 +322,21 @@ impl<S: ByteStore> ZarrReader<S> {
     ) -> Result<Arc<Self>, ZarrError> {
         let (adapter, hierarchy, revision) =
             open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
-        let (eff_group, eff_variable) =
-            resolve_multiscale_target_for_tile(&ZarrMultiscaleTileParams {
-                caches,
-                url: (!uri.is_empty()).then_some(uri),
-                revision: &revision,
-                store: &adapter,
-                hierarchy: &hierarchy,
-                explicit_group: group,
-                variable,
-                dst_crs,
-                tile_bounds,
-                out_dim,
-            })
-            .await;
-        Self::from_store_and_hierarchy(ZarrReaderInitParams {
-            adapter,
-            hierarchy,
-            revision,
+        let target = resolve_multiscale_target_for_tile(&ZarrMultiscaleTileParams {
             caches,
-            gpu,
-            stats,
-            uri,
-            variable: eff_variable.as_deref(),
-            group: eff_group.as_deref(),
-            opts,
+            url: (!uri.is_empty()).then_some(uri),
+            revision: &revision,
+            store: &adapter,
+            hierarchy: &hierarchy,
+            explicit_group: group,
+            variable,
+            dst_crs,
+            tile_bounds,
+            out_dim,
         })
-        .await
+        .await;
+        let opened = (adapter, hierarchy, revision);
+        Self::from_store_and_hierarchy(opened, caches, (gpu, stats), uri, target, opts).await
     }
 
     /// Open a [`ZarrReader<S>`] directly from a store, [`ZarrCaches`], a [`GpuSlot`],

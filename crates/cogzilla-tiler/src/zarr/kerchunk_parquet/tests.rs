@@ -16,6 +16,33 @@ fn run_async<F: std::future::Future>(fut: F) -> F::Output {
         .block_on(fut)
 }
 
+fn build_one_ref_parquet(uri: &str, len: i64) -> Vec<u8> {
+    let unset = ("", 0, 0, None);
+    build_two_rg_parquet(&[(uri, 0, len, None), unset, unset, unset])
+}
+
+/// `.zmetadata` of a parquet reference store holding one 2x2 float32 array `v` in one chunk.
+fn single_var_zmetadata() -> Vec<u8> {
+    let zmeta = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "record_size": 10,
+        "metadata": {
+            ".zgroup": { "zarr_format": 2 },
+            "v/.zarray": {
+                "zarr_format": 2,
+                "shape": [2, 2],
+                "chunks": [2, 2],
+                "dtype": "<f4",
+                "compressor": null,
+                "fill_value": "NaN",
+                "order": "C",
+                "filters": null
+            }
+        }
+    });
+    serde_json::to_vec(&zmeta).unwrap()
+}
+
 fn build_two_rg_parquet(rows: &[(&str, i64, i64, Option<&[u8]>)]) -> Vec<u8> {
     // 2 rows per row group, 2 row groups -> 4 rows total (demonstrates RowGroup skipping!)
     assert_eq!(rows.len(), 4);
@@ -193,12 +220,7 @@ fn parquet_ref_store_reads_single_row_group_lazily_and_decodes_virtual_chunks() 
 
 #[test]
 fn parquet_ref_store_blocks_remote_local_ssrf() {
-    let parq_bytes = build_two_rg_parquet(&[
-        ("file:///etc/passwd", 0, 16, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-    ]);
+    let parq_bytes = build_one_ref_parquet("file:///etc/passwd", 16);
     let zmeta = serde_json::json!({
         "zarr_consolidated_format": 1,
         "record_size": 4,
@@ -570,36 +592,9 @@ async fn parquet_ref_store_generation_advance_between_lookup_and_insert_does_not
     let chunk_v1: Vec<u8> = [1.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
     let chunk_v2: Vec<u8> = [99.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
 
-    let parq_v1 = build_two_rg_parquet(&[
-        ("https://cdn.example/c1.bin", 0, chunk_v1.len() as i64, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-    ]);
-    let parq_v2 = build_two_rg_parquet(&[
-        ("https://cdn.example/c2.bin", 0, chunk_v2.len() as i64, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-    ]);
-    let zmeta = serde_json::json!({
-        "zarr_consolidated_format": 1,
-        "record_size": 10,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            "v/.zarray": {
-                "zarr_format": 2,
-                "shape": [2, 2],
-                "chunks": [2, 2],
-                "dtype": "<f4",
-                "compressor": null,
-                "fill_value": "NaN",
-                "order": "C",
-                "filters": null
-            }
-        }
-    });
-    let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+    let parq_v1 = build_one_ref_parquet("https://cdn.example/c1.bin", chunk_v1.len() as i64);
+    let parq_v2 = build_one_ref_parquet("https://cdn.example/c2.bin", chunk_v2.len() as i64);
+    let zmeta_bytes = single_var_zmetadata();
 
     let backing = Arc::new(MutableCountingStore::new());
     backing.put(".zmetadata", zmeta_bytes.clone(), Some("meta-v1"));
@@ -739,36 +734,9 @@ async fn parquet_ref_store_detects_replacement_between_footer_and_row_group_io_1
         }
     }
 
-    let parq_v1 = build_two_rg_parquet(&[
-        ("https://cdn.example/c1.bin", 0, 16, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-    ]);
-    let parq_v2 = build_two_rg_parquet(&[
-        ("https://cdn.example/c2.bin", 0, 16, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-    ]);
-    let zmeta = serde_json::json!({
-        "zarr_consolidated_format": 1,
-        "record_size": 10,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            "v/.zarray": {
-                "zarr_format": 2,
-                "shape": [2, 2],
-                "chunks": [2, 2],
-                "dtype": "<f4",
-                "compressor": null,
-                "fill_value": "NaN",
-                "order": "C",
-                "filters": null
-            }
-        }
-    });
-    let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+    let parq_v1 = build_one_ref_parquet("https://cdn.example/c1.bin", 16);
+    let parq_v2 = build_one_ref_parquet("https://cdn.example/c2.bin", 16);
+    let zmeta_bytes = single_var_zmetadata();
 
     let store = SwapAfterFooterStore {
         state: Mutex::new(("parq-v1".to_string(), parq_v1)),
@@ -888,36 +856,9 @@ async fn parquet_ref_store_handles_head_only_validator_when_range_206_omits_etag
         }
     }
 
-    let parq_v1 = build_two_rg_parquet(&[
-        ("https://cdn.example/h1.bin", 0, 16, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-    ]);
-    let parq_v2 = build_two_rg_parquet(&[
-        ("https://cdn.example/h2.bin", 0, 16, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-        ("", 0, 0, None),
-    ]);
-    let zmeta = serde_json::json!({
-        "zarr_consolidated_format": 1,
-        "record_size": 10,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            "v/.zarray": {
-                "zarr_format": 2,
-                "shape": [2, 2],
-                "chunks": [2, 2],
-                "dtype": "<f4",
-                "compressor": null,
-                "fill_value": "NaN",
-                "order": "C",
-                "filters": null
-            }
-        }
-    });
-    let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+    let parq_v1 = build_one_ref_parquet("https://cdn.example/h1.bin", 16);
+    let parq_v2 = build_one_ref_parquet("https://cdn.example/h2.bin", 16);
+    let zmeta_bytes = single_var_zmetadata();
 
     let backing = Arc::new(HeadOnlyEtagStore {
         state: Mutex::new(("e:\"v1\"".to_string(), parq_v1)),

@@ -28,7 +28,7 @@ use crate::zarr::render::{
     resolve_zarr_tif_dtype, zarr_scientific_jxl_kind, zarr_wide_f64_dtype,
 };
 #[cfg(feature = "zonal")]
-use crate::zarr::render_encode::{sample_window_f32, sample_window_f64, zarr_meta_needs_f64};
+use crate::zarr::render_encode::{sample_window, zarr_meta_needs_f64};
 
 pub(crate) struct ZarrTileTarget<'a> {
     pub geo: &'a ZarrGeo,
@@ -621,7 +621,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
         };
         let band_stat = if is_wide_f64 {
             let mut pixels = if native {
-                sample_window_f64(&src, 0, 0, w, h)
+                sample_window((0, 0), (w, h), |c, r| src.sample_f64_checked(c, r))
             } else if opts.resample.is_footprint() {
                 footprint().collect()
             } else {
@@ -637,7 +637,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
             compute_f64_band_stats(&pixels, &sel_var.name, &f64_opts)
         } else {
             let mut pixels = if native {
-                sample_window_f32(&src, 0, 0, w, h)
+                sample_window((0, 0), (w, h), |c, r| src.sample_checked(c, r))
             } else if opts.resample.is_footprint() {
                 super::grid_coords::native_footprint_plane(
                     &src,

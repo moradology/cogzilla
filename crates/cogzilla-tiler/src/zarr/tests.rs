@@ -14,26 +14,18 @@ use cogzilla_zonal::PolygonMaskCrsExt;
 use cogzilla_zonal::{PolygonMask, StatCount, StatsOptions};
 use serde_json::json;
 
-fn insert_fixture(mem: &MemoryByteStore, base: &str, builder: ZarrFixtureBuilder) {
+pub(super) fn insert_fixture(mem: &MemoryByteStore, base: &str, builder: ZarrFixtureBuilder) {
     for (k, v) in builder.build_files() {
         mem.insert(format!("{base}/{k}"), v);
     }
 }
 
-fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
+pub(super) fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn f64_le_bytes(vals: &[f64]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 8);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
+pub(super) fn f64_le_bytes(vals: &[f64]) -> Vec<u8> {
+    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 /// Build a 2D Zarr v2 consolidated store in `MemoryByteStore`.
@@ -1178,27 +1170,6 @@ async fn zarr_cf_valid_range_masks_tiles_point_stats_packed_and_timeseries_1857(
 async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
     let u16_bytes =
         |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
-    let build_shard = |inner_chunks: &[Option<&[u8]>]| -> Vec<u8> {
-        let mut shard = Vec::new();
-        let mut index = Vec::new();
-        for chunk in inner_chunks {
-            match chunk {
-                Some(raw) => {
-                    let off = shard.len() as u64;
-                    let len = raw.len() as u64;
-                    index.extend_from_slice(&off.to_le_bytes());
-                    index.extend_from_slice(&len.to_le_bytes());
-                    shard.extend_from_slice(raw);
-                }
-                None => {
-                    index.extend_from_slice(&u64::MAX.to_le_bytes());
-                    index.extend_from_slice(&u64::MAX.to_le_bytes());
-                }
-            }
-        }
-        shard.extend_from_slice(&index);
-        shard
-    };
 
     let left = u16_bytes(&[1, 3, 2, 4]);
     let fill_right = u16_bytes(&[7, 7, 7, 7]);
@@ -1285,9 +1256,9 @@ async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
 
         if sharded {
             let shard = if write_fill {
-                build_shard(&[Some(&left), Some(&fill_right)])
+                cogzilla_zarr::fixture::shard_bytes(&[Some(&left), Some(&fill_right)])
             } else {
-                build_shard(&[Some(&left), None])
+                cogzilla_zarr::fixture::shard_bytes(&[Some(&left), None])
             };
             mem.insert(format!("{base}/elev/c/0/0"), shard);
         } else {

@@ -683,6 +683,21 @@ impl TileTemporalAccumulator {
         band_from_plane(self.finalize_plane(), tw, vw, vh)
     }
 
+    #[inline]
+    fn harmonic_fit(&self, n: u32, idx: usize) -> Option<[f64; 3]> {
+        solve_harmonic_3x3(HarmonicNormalSums {
+            n,
+            sum_c: self.sum_c[idx],
+            sum_s: self.sum_s[idx],
+            sum_cc: self.sum_cc[idx],
+            sum_cs: self.sum_cs[idx],
+            sum_ss: self.sum_ss[idx],
+            sum_y: self.sum_y[idx],
+            sum_cy: self.sum_cy[idx],
+            sum_sy: self.sum_sy[idx],
+        })
+    }
+
     pub(crate) fn finalize_plane(self) -> Box<[f64]> {
         let mut out = vec![f64::NAN; self.tw * self.th].into_boxed_slice();
         let mut slope_scratch = Vec::new();
@@ -748,54 +763,25 @@ impl TileTemporalAccumulator {
                             self.c_ty[idx] / self.m2_t[idx]
                         }
                     }
-                    TemporalOp::HarmonicAmp => solve_harmonic_3x3(HarmonicNormalSums {
-                        n,
-                        sum_c: self.sum_c[idx],
-                        sum_s: self.sum_s[idx],
-                        sum_cc: self.sum_cc[idx],
-                        sum_cs: self.sum_cs[idx],
-                        sum_ss: self.sum_ss[idx],
-                        sum_y: self.sum_y[idx],
-                        sum_cy: self.sum_cy[idx],
-                        sum_sy: self.sum_sy[idx],
-                    })
-                    .map_or(f64::NAN, |[_, c1, s1]| c1.hypot(s1)),
-                    TemporalOp::HarmonicPhase => solve_harmonic_3x3(HarmonicNormalSums {
-                        n,
-                        sum_c: self.sum_c[idx],
-                        sum_s: self.sum_s[idx],
-                        sum_cc: self.sum_cc[idx],
-                        sum_cs: self.sum_cs[idx],
-                        sum_ss: self.sum_ss[idx],
-                        sum_y: self.sum_y[idx],
-                        sum_cy: self.sum_cy[idx],
-                        sum_sy: self.sum_sy[idx],
-                    })
-                    .map_or(f64::NAN, |[_, c1, s1]| {
-                        if c1 == 0.0 && s1 == 0.0 {
-                            0.0
-                        } else {
-                            s1.atan2(c1)
-                        }
-                    }),
+                    TemporalOp::HarmonicAmp => self
+                        .harmonic_fit(n, idx)
+                        .map_or(f64::NAN, |[_, c1, s1]| c1.hypot(s1)),
+                    TemporalOp::HarmonicPhase => {
+                        self.harmonic_fit(n, idx).map_or(f64::NAN, |[_, c1, s1]| {
+                            if c1 == 0.0 && s1 == 0.0 {
+                                0.0
+                            } else {
+                                s1.atan2(c1)
+                            }
+                        })
+                    }
                     TemporalOp::DeseasonalizedAnomaly => {
                         let last_y = self.last_y[idx];
                         let last_t = self.last_t[idx];
                         if !last_y.is_finite() || !last_t.is_finite() {
                             f64::NAN
                         } else {
-                            solve_harmonic_3x3(HarmonicNormalSums {
-                                n,
-                                sum_c: self.sum_c[idx],
-                                sum_s: self.sum_s[idx],
-                                sum_cc: self.sum_cc[idx],
-                                sum_cs: self.sum_cs[idx],
-                                sum_ss: self.sum_ss[idx],
-                                sum_y: self.sum_y[idx],
-                                sum_cy: self.sum_cy[idx],
-                                sum_sy: self.sum_sy[idx],
-                            })
-                            .map_or(f64::NAN, |[c0, c1, s1]| {
+                            self.harmonic_fit(n, idx).map_or(f64::NAN, |[c0, c1, s1]| {
                                 let (sin_l, cos_l) = (self.omega * last_t).sin_cos();
                                 last_y - (c0 + c1 * cos_l + s1 * sin_l)
                             })

@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::*;
 
-fn regular_geo_wgs84(
+pub(in crate::zarr) fn regular_geo_wgs84(
     width: u32,
     height: u32,
     origin_x: f64,
@@ -47,7 +47,7 @@ fn regular_geo_wgs84(
     }
 }
 
-fn rectilinear_geo_wgs84(xs: &[f64], ys: &[f64]) -> ZarrGeo {
+pub(in crate::zarr) fn rectilinear_geo_wgs84(xs: &[f64], ys: &[f64]) -> ZarrGeo {
     let ax = RectilinearAxis::from_centers("lon", xs).expect("valid x axis");
     let ay = RectilinearAxis::from_centers("lat", ys).expect("valid y axis");
     let bounds = [ax.min_val, ay.min_val, ax.max_val, ay.max_val];
@@ -69,12 +69,27 @@ fn rectilinear_geo_wgs84(xs: &[f64], ys: &[f64]) -> ZarrGeo {
 }
 
 fn curvilinear_geo_wgs84(width: u32, height: u32) -> ZarrGeo {
+    curvilinear_geo_from(width, height, |c, r| {
+        (
+            10.0 + c + r * 0.1,
+            20.0 + (f64::from(height) - 1.0 - r) + c * 0.05,
+        )
+    })
+}
+
+/// Curvilinear WGS84 grid whose cell `(col, row)` is centred at `lon_lat(col, row)`.
+pub(in crate::zarr) fn curvilinear_geo_from(
+    width: u32,
+    height: u32,
+    lon_lat: impl Fn(f64, f64) -> (f64, f64),
+) -> ZarrGeo {
     let mut xs = Vec::with_capacity((width * height) as usize);
     let mut ys = Vec::with_capacity((width * height) as usize);
     for r in 0..height {
         for c in 0..width {
-            xs.push(10.0 + (c as f64) * 1.0 + (r as f64) * 0.1);
-            ys.push(20.0 + ((height - 1 - r) as f64) * 1.0 + (c as f64) * 0.05);
+            let (x, y) = lon_lat(f64::from(c), f64::from(r));
+            xs.push(x);
+            ys.push(y);
         }
     }
     let curv =
