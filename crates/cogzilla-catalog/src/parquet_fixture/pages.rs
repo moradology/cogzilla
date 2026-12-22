@@ -125,6 +125,17 @@ pub fn encode_rle_bits(present: &[bool]) -> Vec<u8> {
     out
 }
 
+/// One bit-packed run for presence flags (no length prefix).
+pub fn encode_bit_packed_bits(present: &[bool]) -> Vec<u8> {
+    let num_groups = present.len().div_ceil(8).max(1);
+    let mut out = vec![0u8; 1 + num_groups];
+    out[0] = ((num_groups as u8) << 1) | 1;
+    for (i, &p) in present.iter().enumerate() {
+        out[1 + i / 8] |= u8::from(p) << (i % 8);
+    }
+    out
+}
+
 /// [`encode_rle_bits`] with the 4-byte little-endian length prefix used by `DataPage` v1.
 pub fn encode_v1_def_levels(present: &[bool]) -> Vec<u8> {
     let rle = encode_rle_bits(present);

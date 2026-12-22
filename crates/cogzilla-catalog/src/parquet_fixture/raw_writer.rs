@@ -215,89 +215,9 @@ impl Column {
         }
     }
 
-    /// Construct a `BOOLEAN` column from `Vec<bool>`, `Vec<Option<bool>>`, or [`Values<bool>`].
-    pub fn bool(name: impl Into<String>, values: impl Into<Values<bool>>) -> Self {
-        Self::new(name, ColumnData::Bool(values.into()))
-    }
-
-    /// Construct a nullable `BOOLEAN` column.
-    pub fn opt_bool(
-        name: impl Into<String>,
-        values: impl IntoIterator<Item = Option<bool>>,
-    ) -> Self {
-        Self::new(
-            name,
-            ColumnData::Bool(Values::Optional(values.into_iter().collect())),
-        )
-    }
-
-    /// Construct an `INT32` column from `Vec<i32>`, `Vec<Option<i32>>`, or [`Values<i32>`].
-    pub fn int32(name: impl Into<String>, values: impl Into<Values<i32>>) -> Self {
-        Self::new(name, ColumnData::Int32(values.into()))
-    }
-
-    /// Construct a nullable `INT32` column.
-    pub fn opt_int32(
-        name: impl Into<String>,
-        values: impl IntoIterator<Item = Option<i32>>,
-    ) -> Self {
-        Self::new(
-            name,
-            ColumnData::Int32(Values::Optional(values.into_iter().collect())),
-        )
-    }
-
     /// Construct an `INT64` column from `Vec<i64>`, `Vec<Option<i64>>`, or [`Values<i64>`].
     pub fn int64(name: impl Into<String>, values: impl Into<Values<i64>>) -> Self {
         Self::new(name, ColumnData::Int64(values.into()))
-    }
-
-    /// Construct a nullable `INT64` column.
-    pub fn opt_int64(
-        name: impl Into<String>,
-        values: impl IntoIterator<Item = Option<i64>>,
-    ) -> Self {
-        Self::new(
-            name,
-            ColumnData::Int64(Values::Optional(values.into_iter().collect())),
-        )
-    }
-
-    /// Construct a `FLOAT` column from `Vec<f32>`, `Vec<Option<f32>>`, or [`Values<f32>`].
-    pub fn float(name: impl Into<String>, values: impl Into<Values<f32>>) -> Self {
-        Self::new(name, ColumnData::Float(values.into()))
-    }
-
-    /// Construct a nullable `FLOAT` column.
-    pub fn opt_float(
-        name: impl Into<String>,
-        values: impl IntoIterator<Item = Option<f32>>,
-    ) -> Self {
-        Self::new(
-            name,
-            ColumnData::Float(Values::Optional(values.into_iter().collect())),
-        )
-    }
-
-    /// Construct a `DOUBLE` column from `Vec<f64>`, `Vec<Option<f64>>`, or [`Values<f64>`].
-    pub fn double(name: impl Into<String>, values: impl Into<Values<f64>>) -> Self {
-        Self::new(name, ColumnData::Double(values.into()))
-    }
-
-    /// Construct a nullable `DOUBLE` column.
-    pub fn opt_double(
-        name: impl Into<String>,
-        values: impl IntoIterator<Item = Option<f64>>,
-    ) -> Self {
-        Self::new(
-            name,
-            ColumnData::Double(Values::Optional(values.into_iter().collect())),
-        )
-    }
-
-    /// Construct a UTF-8 string column from `Vec<String>`, `Vec<&str>`, `Vec<Option<_>>`, or [`Values<String>`].
-    pub fn utf8(name: impl Into<String>, values: impl Into<Values<String>>) -> Self {
-        Self::new(name, ColumnData::Utf8(values.into()))
     }
 
     /// Construct a nullable UTF-8 string column from any iterable of `Option<impl Into<String>>`.
@@ -310,35 +230,6 @@ impl Column {
             ColumnData::Utf8(Values::Optional(
                 values.into_iter().map(|v| v.map(Into::into)).collect(),
             )),
-        )
-    }
-
-    /// Construct a raw binary (`BYTE_ARRAY`) column from `Vec<Vec<u8>>`, `Vec<Option<Vec<u8>>>`, or [`Values<Vec<u8>>`].
-    pub fn binary(name: impl Into<String>, values: impl Into<Values<Vec<u8>>>) -> Self {
-        Self::new(name, ColumnData::Binary(values.into()))
-    }
-
-    /// Construct a nullable binary (`BYTE_ARRAY`) column.
-    pub fn opt_binary<B: Into<Vec<u8>>>(
-        name: impl Into<String>,
-        values: impl IntoIterator<Item = Option<B>>,
-    ) -> Self {
-        Self::new(
-            name,
-            ColumnData::Binary(Values::Optional(
-                values.into_iter().map(|v| v.map(Into::into)).collect(),
-            )),
-        )
-    }
-
-    /// Construct a nested `bbox.{xmin,ymin,xmax,ymax}` struct column from [`Bbox2D`] or `[f64; 4]` values.
-    pub fn bbox(
-        name: impl Into<String>,
-        boxes: impl IntoIterator<Item = impl Into<Bbox2D>>,
-    ) -> Self {
-        Self::new(
-            name,
-            ColumnData::Bbox(boxes.into_iter().map(|b| b.into().to_xy_array()).collect()),
         )
     }
 
@@ -422,12 +313,6 @@ impl GeoParquetSpec {
         self
     }
 
-    /// Set [`Self::edges`].
-    pub fn with_edges(mut self, edges: parqour::geoparquet::Edges) -> Self {
-        self.edges = edges;
-        self
-    }
-
     /// Set [`Self::primary_column`].
     pub fn with_primary_column(mut self, name: impl Into<String>) -> Self {
         self.primary_column = name.into();
@@ -446,12 +331,6 @@ impl GeoParquetSpec {
     /// Set [`Self::bbox`] from a typed [`Bbox2D`] or `[xmin, ymin, xmax, ymax]`.
     pub fn with_bbox(mut self, bbox: impl Into<Bbox2D>) -> Self {
         self.bbox = Some(bbox.into().to_xy_array());
-        self
-    }
-
-    /// Set [`Self::bbox_column`] to `Some(name)`.
-    pub fn with_bbox_column(mut self, name: impl Into<String>) -> Self {
-        self.bbox_column = Some(name.into());
         self
     }
 

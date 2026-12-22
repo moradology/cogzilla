@@ -10,63 +10,15 @@
 use crate::common;
 use std::sync::Arc;
 
-use cogzilla_catalog::parquet_fixture::fixture::{
-    FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
+use cogzilla_catalog::parquet_fixture::{
+    FixtureColumnOrders, FixtureSchema, FixtureValues, LevelEncoder, ParquetFixtureBuilder,
+    encode_bit_packed_bits, stac_geo_json, union_bbox,
 };
+use cogzilla_rt::text::percent_encode_component as percent_encode;
 use common::{MockHttpRangeServer, get, get_ok_json, post_json, run_on_large_stack};
 use hyper::StatusCode;
-use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
+use parqour::{CompressionCodec, PhysicalType, Repetition};
 use serde_json::{Value, json};
-
-fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
-    cogzilla_catalog::parquet_fixture::wrap_data_page_v1(
-        raw.len(),
-        comp,
-        num_values,
-        Encoding::Plain,
-    )
-}
-
-fn req_f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {
-    let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-    wrap_v1(vals.len(), &raw, &comp)
-}
-
-fn req_str_page(vals: &[&str]) -> (Vec<u8>, usize, usize) {
-    let mut raw = Vec::new();
-    for s in vals {
-        raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        raw.extend_from_slice(s.as_bytes());
-    }
-    let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-    wrap_v1(vals.len(), &raw, &comp)
-}
-
-fn nullable_str_page(vals: &[Option<&str>]) -> (Vec<u8>, usize, usize) {
-    let num_groups = vals.len().div_ceil(8).max(1);
-    let mut def_rle = Vec::with_capacity(1 + num_groups);
-    def_rle.push(((num_groups as u8) << 1) | 1);
-    for g in 0..num_groups {
-        let mut byte = 0u8;
-        for b in 0..8 {
-            let idx = g * 8 + b;
-            if idx < vals.len() && vals[idx].is_some() {
-                byte |= 1 << b;
-            }
-        }
-        def_rle.push(byte);
-    }
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
-    raw.extend_from_slice(&def_rle);
-    for s in vals.iter().flatten() {
-        raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        raw.extend_from_slice(s.as_bytes());
-    }
-    let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-    wrap_v1(vals.len(), &raw, &comp)
-}
 
 struct Cql2TestRow<'a> {
     id: &'a str,
@@ -83,176 +35,58 @@ struct Cql2TestRow<'a> {
 fn build_cql2_test_geoparquet(rows: &[Cql2TestRow<'_>]) -> Vec<u8> {
     let mut fb = ParquetFixtureBuilder::new();
     let rg_start = fb.len();
-    let n = rows.len();
-    let mut overall_bbox = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-    let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) = (
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-    );
-    let (
-        mut ids,
-        mut dts,
-        mut starts,
-        mut ends,
-        mut clouds,
-        mut plats,
-        mut titles,
-        mut assets_jsons,
-    ) = (
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-    );
-    for r in rows {
-        overall_bbox[0] = overall_bbox[0].min(r.bbox[0]);
-        overall_bbox[1] = overall_bbox[1].min(r.bbox[1]);
-        overall_bbox[2] = overall_bbox[2].max(r.bbox[2]);
-        overall_bbox[3] = overall_bbox[3].max(r.bbox[3]);
-        xmins.push(r.bbox[0]);
-        ymins.push(r.bbox[1]);
-        xmaxs.push(r.bbox[2]);
-        ymaxs.push(r.bbox[3]);
-        ids.push(r.id);
-        dts.push(r.datetime);
-        starts.push(r.start_datetime);
-        ends.push(r.end_datetime);
-        clouds.push(r.cloud_cover);
-        plats.push(r.platform);
-        titles.push(r.title);
-        assets_jsons.push(
-            json!({ "visual": { "href": r.visual_href, "type": "image/tiff; application=geotiff" } })
-                .to_string(),
-        );
-    }
-    let assets_refs: Vec<&str> = assets_jsons.iter().map(String::as_str).collect();
-
     let mut cols = Vec::new();
-    let push = |fb: &mut ParquetFixtureBuilder,
-                cols: &mut Vec<FixtureChunk>,
-                pt: PhysicalType,
-                path: &[&str],
-                page: (Vec<u8>, usize, usize),
-                num_values: usize,
-                min_value: Option<Vec<u8>>,
-                max_value: Option<Vec<u8>>,
-                null_count: i64| {
-        let offset = fb.write_page_bytes(&page.0);
-        cols.push(FixtureChunk {
-            pt,
-            path: path.iter().map(|s| (*s).to_string()).collect(),
-            codec: CompressionCodec::Zstd,
-            encoding: Encoding::Plain,
-            offset,
-            uncomp: page.1,
-            comp: page.2,
-            num_values,
-            min_value,
-            max_value,
-            null_count: Some(null_count),
-        });
-    };
-    let push_f64 = |fb: &mut ParquetFixtureBuilder,
-                    cols: &mut Vec<FixtureChunk>,
-                    path: &[&str],
-                    vals: &[f64]| {
-        let mn = vals
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min)
-            .to_le_bytes()
-            .to_vec();
-        let mx = vals
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max)
-            .to_le_bytes()
-            .to_vec();
-        push(
-            fb,
-            cols,
-            PhysicalType::Double,
-            path,
-            req_f64_page(vals),
-            vals.len(),
-            Some(mn),
-            Some(mx),
-            0,
-        );
-    };
-    let push_str = |fb: &mut ParquetFixtureBuilder,
-                    cols: &mut Vec<FixtureChunk>,
-                    path: &[&str],
-                    vals: &[&str]| {
-        let mn = (*vals.iter().min().unwrap()).as_bytes().to_vec();
-        let mx = (*vals.iter().max().unwrap()).as_bytes().to_vec();
-        push(
-            fb,
-            cols,
-            PhysicalType::ByteArray,
-            path,
-            req_str_page(vals),
-            vals.len(),
-            Some(mn),
-            Some(mx),
-            0,
-        );
-    };
-    let push_opt_str = |fb: &mut ParquetFixtureBuilder,
-                        cols: &mut Vec<FixtureChunk>,
-                        path: &[&str],
-                        vals: &[Option<&str>]| {
-        let nc = vals.iter().filter(|v| v.is_none()).count() as i64;
-        let mn = vals
-            .iter()
-            .flatten()
-            .copied()
-            .min()
-            .map(|s| s.as_bytes().to_vec());
-        let mx = vals
-            .iter()
-            .flatten()
-            .copied()
-            .max()
-            .map(|s| s.as_bytes().to_vec());
-        push(
-            fb,
-            cols,
-            PhysicalType::ByteArray,
-            path,
-            nullable_str_page(vals),
-            vals.len(),
-            mn,
-            mx,
-            nc,
-        );
-    };
-
-    push_f64(&mut fb, &mut cols, &["bbox", "xmin"], &xmins);
-    push_f64(&mut fb, &mut cols, &["bbox", "ymin"], &ymins);
-    push_f64(&mut fb, &mut cols, &["bbox", "xmax"], &xmaxs);
-    push_f64(&mut fb, &mut cols, &["bbox", "ymax"], &ymaxs);
-    push_str(&mut fb, &mut cols, &["id"], &ids);
-    push_opt_str(&mut fb, &mut cols, &["datetime"], &dts);
-    push_opt_str(&mut fb, &mut cols, &["start_datetime"], &starts);
-    push_opt_str(&mut fb, &mut cols, &["end_datetime"], &ends);
-    push_f64(&mut fb, &mut cols, &["eo:cloud_cover"], &clouds);
-    push_str(&mut fb, &mut cols, &["platform"], &plats);
-    push_str(&mut fb, &mut cols, &["title"], &titles);
-    push_str(&mut fb, &mut cols, &["assets"], &assets_refs);
-
-    fb.push_row_group(rg_start, n as i64, 256, cols);
+    let boxes: Vec<_> = rows.iter().map(|r| r.bbox).collect();
+    fb.push_bbox_columns(&mut cols, CompressionCodec::Zstd, &boxes);
+    let assets: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            json!({ "visual": { "href": r.visual_href, "type": "image/tiff; application=geotiff" } })
+                .to_string()
+        })
+        .collect();
+    let optional = Some(encode_bit_packed_bits as LevelEncoder);
+    for (name, values, levels) in [
+        ("id", FixtureValues::strs(rows.iter().map(|r| r.id)), None),
+        (
+            "datetime",
+            FixtureValues::opt_strs(rows.iter().map(|r| r.datetime)),
+            optional,
+        ),
+        (
+            "start_datetime",
+            FixtureValues::opt_strs(rows.iter().map(|r| r.start_datetime)),
+            optional,
+        ),
+        (
+            "end_datetime",
+            FixtureValues::opt_strs(rows.iter().map(|r| r.end_datetime)),
+            optional,
+        ),
+        (
+            "eo:cloud_cover",
+            FixtureValues::f64s(rows.iter().map(|r| r.cloud_cover)),
+            None,
+        ),
+        (
+            "platform",
+            FixtureValues::strs(rows.iter().map(|r| r.platform)),
+            None,
+        ),
+        (
+            "title",
+            FixtureValues::strs(rows.iter().map(|r| r.title)),
+            None,
+        ),
+        (
+            "assets",
+            FixtureValues::strs(assets.iter().map(String::as_str)),
+            None,
+        ),
+    ] {
+        fb.push_column(&mut cols, CompressionCodec::Zstd, &[name], &values, levels);
+    }
+    fb.push_row_group(rg_start, rows.len() as i64, 256, cols);
     fb.set_schema(vec![
         FixtureSchema::group("schema", Repetition::Required, 9),
         FixtureSchema::group("bbox", Repetition::Required, 4),
@@ -277,40 +111,9 @@ fn build_cql2_test_geoparquet(rows: &[Cql2TestRow<'_>]) -> Vec<u8> {
         FixtureSchema::leaf("title", PhysicalType::ByteArray, Repetition::Required),
         FixtureSchema::leaf("assets", PhysicalType::ByteArray, Repetition::Required),
     ]);
-    fb.add_kv(
-        "geo",
-        json!({
-            "version": "1.1.0",
-            "primary_column": "geometry",
-            "columns": {
-                "geometry": {
-                    "encoding": "WKB",
-                    "geometry_types": ["Polygon"],
-                    "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
-                    "bbox": overall_bbox
-                }
-            }
-        })
-        .to_string(),
-    );
+    fb.add_kv("geo", stac_geo_json(union_bbox(boxes)));
     fb.set_column_orders(FixtureColumnOrders::TypeDefined(12));
     fb.finish().0
-}
-
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
 }
 
 fn extract_matched_ids(body: &Value) -> Vec<String> {

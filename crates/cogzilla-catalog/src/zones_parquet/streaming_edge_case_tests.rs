@@ -7,7 +7,6 @@ use crate::parquet_fixture::writer::{
     write_geoparquet,
 };
 use cogzilla_io::MemoryByteStore;
-use parqour::CompressionCodec;
 
 #[tokio::test]
 async fn streaming_splits_more_than_64_features_into_bounded_batches() {
@@ -22,14 +21,7 @@ async fn streaming_splits_more_than_64_features_into_bounded_batches() {
             }
         })
         .collect();
-    let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
-        geo_json: None,
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
-    };
+    let cfg = GeoParquetBuildConfig::default();
     let (bytes, _) = build_geoparquet(
         &[rows],
         &[("id", TestColKind::Int64 { signed: true })],
@@ -73,14 +65,7 @@ async fn streaming_enforces_max_features_limit() {
             props: BTreeMap::new(),
         })
         .collect();
-    let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
-        geo_json: None,
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
-    };
+    let cfg = GeoParquetBuildConfig::default();
     let (bytes, _) = build_geoparquet(&[rows], &[], &cfg);
     let store = MemoryByteStore::new();
     store.insert("mem://limit.parquet", bytes);
@@ -129,12 +114,8 @@ async fn streaming_reads_dictionary_v2_encoded_geometry() {
         },
     ];
     let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
-        geo_json: None,
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
         use_dict_v2_for_geom: true,
-        pad_between_row_groups: 0,
+        ..Default::default()
     };
     let (bytes, _) = build_geoparquet(&[rows], &[], &cfg);
     let store = MemoryByteStore::new();
@@ -198,12 +179,8 @@ async fn streaming_excludes_null_wkb_geometry_when_bbox_filtered() {
 #[tokio::test]
 async fn flat_property_columns_excludes_primary_geometry_and_nested_bbox() {
     let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
-        geo_json: None,
         include_bbox_cols: true,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
+        ..Default::default()
     };
     let row = RowSpec {
         wkb: encode_wkb(&ZoneGeometry::Point([0.0, 0.0]), true, None),

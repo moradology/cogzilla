@@ -1,6 +1,6 @@
 use super::super::GeoparquetOptions;
 use super::super::test_fixtures::{
-    RichStacRow, build_custom_stac_geoparquet, build_rich_stac_geoparquet,
+    StacFixtureRow, build_custom_stac_geoparquet, build_rich_stac_geoparquet,
     build_rich_stac_geoparquet_with_datetime_null_counts,
 };
 use super::*;
@@ -302,23 +302,23 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
     let ts_aug = parse_rfc3339_to_utc_ns("2025-08-10T12:00:00Z").unwrap().0 / 1_000_000;
 
     let rows = [
-        vec![RichStacRow {
+        vec![StacFixtureRow {
             id: "r0",
             collection: "alpha",
             bbox: [-10.0, -10.0, 0.0, 0.0],
-            datetime_ms: ts_may as i64,
-            cloud_cover: 10.0,
-            platform: "p1",
+            datetime_ms: Some(ts_may as i64),
+            cloud_cover: Some(10.0),
+            platform: Some("p1"),
             red_href: "https://cdn.example/r0_red.tif",
             nir_href: "https://cdn.example/r0_nir.tif",
         }],
-        vec![RichStacRow {
+        vec![StacFixtureRow {
             id: "r1",
             collection: "zeta",
             bbox: [10.0, 10.0, 20.0, 20.0],
-            datetime_ms: ts_aug as i64,
-            cloud_cover: 75.0,
-            platform: "p2",
+            datetime_ms: Some(ts_aug as i64),
+            cloud_cover: Some(75.0),
+            platform: Some("p2"),
             red_href: "https://cdn.example/r1_red.tif",
             nir_href: "https://cdn.example/r1_nir.tif",
         }],
@@ -441,13 +441,13 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
 async fn query_rejects_degenerate_bboxes_without_io_and_handles_missing_asset_error() {
     let ts = parse_rfc3339_to_utc_ns("2025-02-01T00:00:00Z").unwrap().0 / 1_000_000;
     let (pfile, _) = build_rich_stac_geoparquet(
-        &[vec![RichStacRow {
+        &[vec![StacFixtureRow {
             id: "s0",
             collection: "c",
             bbox: [-5.0, -5.0, 5.0, 5.0],
-            datetime_ms: ts as i64,
-            cloud_cover: 1.0,
-            platform: "p",
+            datetime_ms: Some(ts as i64),
+            cloud_cover: Some(1.0),
+            platform: Some("p"),
             red_href: "https://cdn.example/scene_red.tif",
             nir_href: "https://cdn.example/scene_nir.tif",
         }]],
@@ -512,43 +512,43 @@ async fn scan_limit_and_sort_by_datetime_and_cache_invalidation_work_across_path
 
     let (pfile, _) = build_rich_stac_geoparquet(
         &[vec![
-            RichStacRow {
+            StacFixtureRow {
                 id: "s_jan",
                 collection: "c",
                 bbox: [0.0, 0.0, 2.0, 2.0],
-                datetime_ms: ts1 as i64,
-                cloud_cover: 1.0,
-                platform: "p",
+                datetime_ms: Some(ts1 as i64),
+                cloud_cover: Some(1.0),
+                platform: Some("p"),
                 red_href: "https://cdn.example/1.tif",
                 nir_href: "https://cdn.example/1n.tif",
             },
-            RichStacRow {
+            StacFixtureRow {
                 id: "s_sep",
                 collection: "c",
                 bbox: [2.0, 0.0, 4.0, 2.0],
-                datetime_ms: ts4 as i64,
-                cloud_cover: 1.0,
-                platform: "p",
+                datetime_ms: Some(ts4 as i64),
+                cloud_cover: Some(1.0),
+                platform: Some("p"),
                 red_href: "https://cdn.example/4.tif",
                 nir_href: "https://cdn.example/4n.tif",
             },
-            RichStacRow {
+            StacFixtureRow {
                 id: "s_mar",
                 collection: "c",
                 bbox: [4.0, 0.0, 6.0, 2.0],
-                datetime_ms: ts2 as i64,
-                cloud_cover: 1.0,
-                platform: "p",
+                datetime_ms: Some(ts2 as i64),
+                cloud_cover: Some(1.0),
+                platform: Some("p"),
                 red_href: "https://cdn.example/2.tif",
                 nir_href: "https://cdn.example/2n.tif",
             },
-            RichStacRow {
+            StacFixtureRow {
                 id: "s_jun",
                 collection: "c",
                 bbox: [6.0, 0.0, 8.0, 2.0],
-                datetime_ms: ts3 as i64,
-                cloud_cover: 1.0,
-                platform: "p",
+                datetime_ms: Some(ts3 as i64),
+                cloud_cover: Some(1.0),
+                platform: Some("p"),
                 red_href: "https://cdn.example/3.tif",
                 nir_href: "https://cdn.example/3n.tif",
             },
@@ -803,7 +803,7 @@ async fn iceberg_date_datetime_bounds_cover_the_whole_upper_day() {
     }
 }
 
-fn four_scene_catalog_rows() -> Vec<RichStacRow<'static>> {
+fn four_scene_catalog_rows() -> Vec<StacFixtureRow<'static>> {
     [
         ("s0", [0.0, 0.0, 2.0, 2.0], "https://cdn.example/0.tif"),
         ("s1", [2.5, 0.0, 4.5, 2.0], "https://cdn.example/1.tif"),
@@ -811,13 +811,13 @@ fn four_scene_catalog_rows() -> Vec<RichStacRow<'static>> {
         ("s3", [7.5, 0.0, 9.5, 2.0], "https://cdn.example/3.tif"),
     ]
     .into_iter()
-    .map(|(id, bbox, red_href)| RichStacRow {
+    .map(|(id, bbox, red_href)| StacFixtureRow {
         id,
         collection: "sentinel-2-l2a",
         bbox,
-        datetime_ms: 1_735_689_600_000,
-        cloud_cover: 1.0,
-        platform: "p",
+        datetime_ms: Some(1_735_689_600_000),
+        cloud_cover: Some(1.0),
+        platform: Some("p"),
         red_href,
         nir_href: "https://cdn.example/nir.tif",
     })
@@ -825,7 +825,7 @@ fn four_scene_catalog_rows() -> Vec<RichStacRow<'static>> {
 }
 
 async fn open_four_scene_catalog(
-    rg_rows: &[Vec<RichStacRow<'_>>],
+    rg_rows: &[Vec<StacFixtureRow<'_>>],
 ) -> (
     Arc<MemoryByteStore>,
     Arc<GeoparquetCatalog<MemoryByteStore>>,

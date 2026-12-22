@@ -3,7 +3,6 @@ use super::test_parquet_builder::{
 };
 use super::*;
 use cogzilla_io::MemoryByteStore;
-use parqour::CompressionCodec;
 
 fn rect_row(id: i64, bb: [f64; 4]) -> RowSpec {
     let [x0, y0, x1, y1] = bb;
@@ -19,7 +18,6 @@ fn rect_row(id: i64, bb: [f64; 4]) -> RowSpec {
 
 fn three_rg_geoparquet() -> Vec<u8> {
     let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
         geo_json: Some(
             serde_json::json!({
                 "version": "1.1.0",
@@ -34,9 +32,7 @@ fn three_rg_geoparquet() -> Vec<u8> {
             .to_string(),
         ),
         include_bbox_cols: true,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
+        ..Default::default()
     };
     let rgs = vec![
         vec![rect_row(1, [0.0, 0.0, 10.0, 10.0])],
@@ -125,14 +121,7 @@ async fn row_group_pruning_keeps_boundary_touching_bbox() {
 
 #[tokio::test]
 async fn row_group_pruning_conservatively_keeps_row_group_without_bbox_cols() {
-    let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
-        geo_json: None,
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
-    };
+    let cfg = GeoParquetBuildConfig::default();
     let (bytes, _) = build_geoparquet(
         &[vec![rect_row(42, [0.0, 0.0, 10.0, 10.0])]],
         &[("id", TestColKind::Int64 { signed: true })],

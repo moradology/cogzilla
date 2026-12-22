@@ -7,7 +7,6 @@ use crate::parquet_fixture::writer::{
     write_geoparquet,
 };
 use cogzilla_io::MemoryByteStore;
-use parqour::CompressionCodec;
 
 fn point_row(x: f64, y: f64) -> RowSpec {
     RowSpec {
@@ -15,6 +14,18 @@ fn point_row(x: f64, y: f64) -> RowSpec {
         bbox: Some([x, y, x, y]),
         props: BTreeMap::new(),
     }
+}
+
+/// Write one point row as `cfg` describes and open the file.
+async fn open_point(
+    [x, y]: [f64; 2],
+    prop_cols: &[(&str, TestColKind)],
+    cfg: &GeoParquetBuildConfig<'_>,
+) -> Result<GeoparquetZoneSource<MemoryByteStore>, IoError> {
+    let (bytes, _) = build_geoparquet(&[vec![point_row(x, y)]], prop_cols, cfg);
+    let store = MemoryByteStore::new();
+    store.insert("mem://point.parquet", bytes);
+    GeoparquetZoneSource::open_with_store(store, "mem://point.parquet", 0).await
 }
 
 #[tokio::test]
@@ -32,18 +43,9 @@ async fn geoparquet_parses_custom_primary_column_name() {
     let cfg = GeoParquetBuildConfig {
         geom_col: "geom",
         geo_json: Some(geo.to_string()),
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
+        ..Default::default()
     };
-    let (bytes, _) = build_geoparquet(&[vec![point_row(3.0, 4.0)]], &[], &cfg);
-    let store = MemoryByteStore::new();
-    store.insert("mem://custom_primary.parquet", bytes);
-
-    let src = GeoparquetZoneSource::open_with_store(store, "mem://custom_primary.parquet", 0)
-        .await
-        .unwrap();
+    let src = open_point([3.0, 4.0], &[], &cfg).await.unwrap();
     assert_eq!(src.geo_metadata().unwrap().primary_column(), "geom");
     let mut stream = src.prepare_query(None, None, None, 10).await.unwrap();
     let batch = stream.next_batch().await.unwrap().unwrap();
@@ -65,20 +67,10 @@ async fn geoparquet_extracts_file_level_bbox_from_geo_metadata() {
         }
     });
     let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
         geo_json: Some(geo.to_string()),
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
+        ..Default::default()
     };
-    let (bytes, _) = build_geoparquet(&[vec![point_row(1.0, 2.0)]], &[], &cfg);
-    let store = MemoryByteStore::new();
-    store.insert("mem://file_bbox.parquet", bytes);
-
-    let src = GeoparquetZoneSource::open_with_store(store, "mem://file_bbox.parquet", 0)
-        .await
-        .unwrap();
+    let src = open_point([1.0, 2.0], &[], &cfg).await.unwrap();
     assert_eq!(src.file_bbox(), Some([-10.0, -5.0, 20.0, 15.0]));
     assert_eq!(
         src.file_bounds_evidence(),
@@ -136,41 +128,19 @@ async fn geoparquet_extracts_covering_bbox_columns() {
         }
     });
     let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
         geo_json: Some(geo.to_string()),
         include_bbox_cols: true,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
+        ..Default::default()
     };
-    let (bytes, _) = build_geoparquet(&[vec![point_row(2.0, 3.0)]], &[], &cfg);
-    let store = MemoryByteStore::new();
-    store.insert("mem://covering.parquet", bytes);
-
-    let src = GeoparquetZoneSource::open_with_store(store, "mem://covering.parquet", 0)
-        .await
-        .unwrap();
+    let src = open_point([2.0, 3.0], &[], &cfg).await.unwrap();
     // No file-level bbox in geo JSON, so file_bbox is aggregated from RG covering bbox stats.
     assert_eq!(src.file_bbox(), Some([2.0, 3.0, 2.0, 3.0]));
 }
 
 #[tokio::test]
 async fn geoparquet_opens_plain_parquet_without_geo_metadata() {
-    let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
-        geo_json: None,
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
-    };
-    let (bytes, _) = build_geoparquet(&[vec![point_row(7.0, 8.0)]], &[], &cfg);
-    let store = MemoryByteStore::new();
-    store.insert("mem://plain.parquet", bytes);
-
-    let src = GeoparquetZoneSource::open_with_store(store, "mem://plain.parquet", 0)
-        .await
-        .unwrap();
+    let cfg = GeoParquetBuildConfig::default();
+    let src = open_point([7.0, 8.0], &[], &cfg).await.unwrap();
     assert!(src.geo_metadata().is_none());
     assert!(src.geo_crs_state().is_none());
     assert!(src.geo_crs().is_none());
@@ -180,20 +150,10 @@ async fn geoparquet_opens_plain_parquet_without_geo_metadata() {
 #[tokio::test]
 async fn geoparquet_rejects_malformed_geo_json() {
     let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
         geo_json: Some("{not-valid-json".to_string()),
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
+        ..Default::default()
     };
-    let (bytes, _) = build_geoparquet(&[vec![point_row(0.0, 0.0)]], &[], &cfg);
-    let store = MemoryByteStore::new();
-    store.insert("mem://bad_geo.parquet", bytes);
-
-    let err = GeoparquetZoneSource::open_with_store(store, "mem://bad_geo.parquet", 0)
-        .await
-        .unwrap_err();
+    let err = open_point([0.0, 0.0], &[], &cfg).await.unwrap_err();
     assert!(matches!(err, IoError::InvalidZone(_)));
 }
 
@@ -210,20 +170,10 @@ async fn geoparquet_rejects_non_wkb_geometry_encoding() {
         }
     });
     let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
         geo_json: Some(geo.to_string()),
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
+        ..Default::default()
     };
-    let (bytes, _) = build_geoparquet(&[vec![point_row(0.0, 0.0)]], &[], &cfg);
-    let store = MemoryByteStore::new();
-    store.insert("mem://native_enc.parquet", bytes);
-
-    let err = GeoparquetZoneSource::open_with_store(store, "mem://native_enc.parquet", 0)
-        .await
-        .unwrap_err();
+    let err = open_point([0.0, 0.0], &[], &cfg).await.unwrap_err();
     assert!(matches!(err, IoError::Unsupported(_)));
 }
 
@@ -240,24 +190,16 @@ async fn geoparquet_rejects_missing_geometry_column() {
         }
     });
     let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
         geo_json: Some(geo.to_string()),
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
+        ..Default::default()
     };
-    let (bytes, _) = build_geoparquet(
-        &[vec![point_row(0.0, 0.0)]],
+    let err = open_point(
+        [0.0, 0.0],
         &[("id", TestColKind::Int32 { signed: true })],
         &cfg,
-    );
-    let store = MemoryByteStore::new();
-    store.insert("mem://missing_geom.parquet", bytes);
-
-    let err = GeoparquetZoneSource::open_with_store(store, "mem://missing_geom.parquet", 0)
-        .await
-        .unwrap_err();
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, IoError::InvalidZone(_)));
 }
 
