@@ -1124,11 +1124,6 @@ pub fn validate_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError
 
 #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
 pub fn validate_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError> {
-    validate_pure_zstd_header(src, max_out)
-}
-
-#[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
-fn validate_pure_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError> {
     if src.len() < 4 {
         return Err(CodecError::ZstdHeader("truncated zstd frame"));
     }
@@ -1344,7 +1339,7 @@ pub fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
 pub fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
-    validate_pure_zstd_header(src, dst.len())?;
+    validate_zstd_header(src, dst.len())?;
     let expected = dst.len();
     with_zstd_scratch(|scratch| {
         blosc_decode::zstd::decompress_frames_into(src, dst, usize::MAX, scratch)
@@ -2051,26 +2046,29 @@ pub fn decode_webp_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     if st != libwebp_sys::VP8StatusCode::VP8_STATUS_OK
         || features.width <= 0
         || features.height <= 0
-        || features.width > 16_384
-        || features.height > 16_384
     {
         return Err(CodecError::Webp);
     }
-    let w = features.width as u32;
-    let h = features.height as u32;
-    let channels: u8 = if features.has_alpha != 0 { 4 } else { 3 };
-    let byte_len = (w as usize)
-        .checked_mul(h as usize)
+    let (w, h) = (features.width as u32, features.height as u32);
+    let mut img = blank_webp_image(w, h, features.has_alpha != 0)?;
+    decode_webp_into_buf(src, w, h, img.channels as usize, &mut img.pixels)?;
+    Ok(img)
+}
+
+/// Check WebP dimensions and allocate the RGB or RGBA image they describe.
+#[cfg(feature = "webp")]
+fn blank_webp_image(width: u32, height: u32, has_alpha: bool) -> Result<DecodedImage, CodecError> {
+    let channels: u8 = if has_alpha { 4 } else { 3 };
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(channels as usize))
-        .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
+        .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES && width.max(height) <= 16_384)
         .ok_or(CodecError::Webp)?;
-    let mut pixels = vec![0u8; byte_len];
-    decode_webp_into_buf(src, w, h, channels as usize, &mut pixels)?;
     Ok(DecodedImage {
-        width: w,
-        height: h,
+        width,
+        height,
         channels,
-        pixels,
+        pixels: vec![0u8; byte_len],
     })
 }
 
@@ -2082,23 +2080,10 @@ pub fn decode_webp_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     let mut dec =
         image_webp::WebPDecoder::new(std::io::Cursor::new(src)).map_err(|_| CodecError::Webp)?;
     let (w, h) = dec.dimensions();
-    if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
-        return Err(CodecError::Webp);
-    }
-    let channels: u8 = if dec.has_alpha() { 4 } else { 3 };
-    let byte_len = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|px| px.checked_mul(channels as usize))
-        .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
-        .ok_or(CodecError::Webp)?;
-    let mut pixels = vec![0u8; byte_len];
-    dec.read_image(&mut pixels).map_err(|_| CodecError::Webp)?;
-    Ok(DecodedImage {
-        width: w,
-        height: h,
-        channels,
-        pixels,
-    })
+    let mut img = blank_webp_image(w, h, dec.has_alpha())?;
+    dec.read_image(&mut img.pixels)
+        .map_err(|_| CodecError::Webp)?;
+    Ok(img)
 }
 
 #[cfg(not(feature = "webp"))]
@@ -2343,13 +2328,8 @@ pub fn decode_tile_rows_exact(
     nodata_f64: Option<f64>,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(
-        compressed,
-        layout,
-        TileNodata::from_f64(nodata_f64),
-        actual_rows,
-        TileDecodeMode::Masked,
-    )
+    let nodata = TileNodata::from_f64(nodata_f64);
+    decode_tile_rows_with_nodata(compressed, layout, nodata, actual_rows)
 }
 
 /// Like [`decode_tile_rows_exact`], accepting exact `i64`/`u64` nodata sentinels alongside `f64`.
@@ -3186,17 +3166,14 @@ fn apply_rgba_alpha_if_present(
                 |v| v as f32,
             ))
         }
+        // Every 64-bit integer is within f32 range, so the cast needs no clamp.
         BandData::I64 { data, nodata, .. } if nodata.is_some() => {
             *nodata = None;
-            Some(opaque_stats(data.iter().copied(), |v| {
-                (v as f32).clamp(f32::MIN, f32::MAX)
-            }))
+            Some(opaque_stats(data.iter().copied(), |v| v as f32))
         }
         BandData::U64 { data, nodata, .. } if nodata.is_some() => {
             *nodata = None;
-            Some(opaque_stats(data.iter().copied(), |v| {
-                (v as f32).clamp(f32::MIN, f32::MAX)
-            }))
+            Some(opaque_stats(data.iter().copied(), |v| v as f32))
         }
         _ => None,
     };
@@ -3534,119 +3511,84 @@ fn mask_band_where(
     mut is_masked: impl FnMut(usize, f64) -> bool,
 ) {
     let clamp_f64 = |v: f64| (v as f32).clamp(f32::MIN, f32::MAX);
+    macro_rules! scan_complex {
+        ($f:ident, $re:ident, $im:ident, $to_stat:expr) => {
+            mask_scan(
+                $re.len().min(limit),
+                $f::INFINITY,
+                $f::NEG_INFINITY,
+                $to_stat,
+                |i| {
+                    let (r, im_v) = ($re[i], $im[i]);
+                    if r.is_finite() && im_v.is_finite() {
+                        let amp = r.hypot(im_v);
+                        if !is_masked(i, amp as f64) {
+                            return Some(amp);
+                        }
+                    }
+                    $re[i] = $f::NAN;
+                    $im[i] = $f::NAN;
+                    None
+                },
+            )
+        };
+    }
+    macro_rules! scan_int64 {
+        ($t:ident, $data:ident, $nodata:ident, $valid:ident) => {{
+            let mask_buf = $valid.get_or_insert_with(|| vec![1u8; $data.len()].into_boxed_slice());
+            mask_scan(
+                $data.len().min(limit),
+                $t::MAX,
+                $t::MIN,
+                |v| v as f32,
+                |i| {
+                    let v = $data[i];
+                    if mask_buf[i] == 0 || *$nodata == Some(v) || is_masked(i, v as f64) {
+                        mask_buf[i] = 0;
+                        None
+                    } else {
+                        Some(v)
+                    }
+                },
+            )
+        }};
+    }
+    macro_rules! scan_float {
+        ($f:ident, $slice:ident, $to_stat:expr) => {
+            mask_scan(
+                $slice.len().min(limit),
+                $f::INFINITY,
+                $f::NEG_INFINITY,
+                $to_stat,
+                |i| {
+                    let v = $slice[i];
+                    if v.is_nan() || is_masked(i, v as f64) {
+                        $slice[i] = $f::NAN;
+                        None
+                    } else {
+                        Some(v)
+                    }
+                },
+            )
+        };
+    }
     b.stats = match &mut b.data {
-        BandData::ComplexF32 { re, im } => mask_scan(
-            re.len().min(limit),
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            |v| v,
-            |i| {
-                let (r, im_v) = (re[i], im[i]);
-                if r.is_finite() && im_v.is_finite() {
-                    let amp = r.hypot(im_v);
-                    if !is_masked(i, f64::from(amp)) {
-                        return Some(amp);
-                    }
-                }
-                re[i] = f32::NAN;
-                im[i] = f32::NAN;
-                None
-            },
-        ),
-        BandData::ComplexF64 { re, im } => mask_scan(
-            re.len().min(limit),
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            clamp_f64,
-            |i| {
-                let (r, im_v) = (re[i], im[i]);
-                if r.is_finite() && im_v.is_finite() {
-                    let amp = r.hypot(im_v);
-                    if !is_masked(i, amp) {
-                        return Some(amp);
-                    }
-                }
-                re[i] = f64::NAN;
-                im[i] = f64::NAN;
-                None
-            },
-        ),
+        BandData::ComplexF32 { re, im } => scan_complex!(f32, re, im, |v| v),
+        BandData::ComplexF64 { re, im } => scan_complex!(f64, re, im, clamp_f64),
         BandData::I64 {
             data,
             nodata,
             valid,
-        } => {
-            let mask_buf = valid.get_or_insert_with(|| vec![1u8; data.len()].into_boxed_slice());
-            mask_scan(
-                data.len().min(limit),
-                i64::MAX,
-                i64::MIN,
-                |v| (v as f32).clamp(f32::MIN, f32::MAX),
-                |i| {
-                    let v = data[i];
-                    if mask_buf[i] == 0 || *nodata == Some(v) || is_masked(i, v as f64) {
-                        mask_buf[i] = 0;
-                        None
-                    } else {
-                        Some(v)
-                    }
-                },
-            )
-        }
+        } => scan_int64!(i64, data, nodata, valid),
         BandData::U64 {
             data,
             nodata,
             valid,
-        } => {
-            let mask_buf = valid.get_or_insert_with(|| vec![1u8; data.len()].into_boxed_slice());
-            mask_scan(
-                data.len().min(limit),
-                u64::MAX,
-                u64::MIN,
-                |v| (v as f32).clamp(f32::MIN, f32::MAX),
-                |i| {
-                    let v = data[i];
-                    if mask_buf[i] == 0 || *nodata == Some(v) || is_masked(i, v as f64) {
-                        mask_buf[i] = 0;
-                        None
-                    } else {
-                        Some(v)
-                    }
-                },
-            )
-        }
-        BandData::F64(slice) => mask_scan(
-            slice.len().min(limit),
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            clamp_f64,
-            |i| {
-                let v = slice[i];
-                if v.is_nan() || is_masked(i, v) {
-                    slice[i] = f64::NAN;
-                    None
-                } else {
-                    Some(v)
-                }
-            },
-        ),
+        } => scan_int64!(u64, data, nodata, valid),
+        BandData::F64(slice) => scan_float!(f64, slice, clamp_f64),
         _ => {
             let slice = b.data.make_f32_mut();
-            mask_scan(
-                slice.len().min(limit),
-                f32::INFINITY,
-                f32::NEG_INFINITY,
-                |v| v,
-                |i| {
-                    let v = slice[i];
-                    if v.is_nan() || is_masked(i, f64::from(v)) {
-                        slice[i] = f32::NAN;
-                        None
-                    } else {
-                        Some(v)
-                    }
-                },
-            )
+            scan_float!(f32, slice, |v| v)
         }
     };
 }
