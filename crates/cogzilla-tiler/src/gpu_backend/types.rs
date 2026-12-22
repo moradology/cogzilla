@@ -479,7 +479,7 @@ pub struct ZarrGpuSourceKey<'a> {
     pub nodata_override: Option<cogzilla_raster::ScalarValue>,
 }
 
-/// Band shape + resolved source planes for `GpuBackend::try_render_bbox`.
+/// Band shape + resolved source planes for `GpuBackend::prepare_bbox_job`.
 #[derive(Debug)]
 pub enum GpuBboxBands<'a> {
     Single {
@@ -557,7 +557,7 @@ pub enum GpuBboxBands<'a> {
     },
 }
 
-/// Desired output mode for `GpuBackend::try_render_bbox`.
+/// Desired output mode for `GpuBackend::prepare_bbox_job`.
 #[derive(Debug)]
 pub enum GpuBboxOutput<'a> {
     /// Styled single-band / DEM / Spectral / Expr output via a resolved 256-entry RGB LUT.
@@ -622,36 +622,6 @@ pub enum GpuBboxOutput<'a> {
     },
     /// Raw `f32` plane(s) for `.npy`, `.tif`, `.f32`, or multi-scene mosaic fetches.
     F32 { resample: ResampleMode },
-    /// 1-pass fused GPU resampling + band statistics / histogram / percentiles.
-    Stats {
-        resample: ResampleMode,
-        num_bins: usize,
-        hist_range: Option<(f64, f64)>,
-        percentiles: &'a [f64],
-    },
-}
-
-/// Output produced by `GpuBackend::try_render_bbox`.
-#[derive(Debug)]
-pub enum GpuBboxResult {
-    Bytes(Bytes),
-    Stats(ReducedBandStats),
-}
-
-impl GpuBboxResult {
-    pub fn into_bytes(self) -> Option<Bytes> {
-        match self {
-            Self::Bytes(b) => Some(b),
-            _ => None,
-        }
-    }
-
-    pub fn into_stats(self) -> Option<ReducedBandStats> {
-        match self {
-            Self::Stats(s) => Some(s),
-            _ => None,
-        }
-    }
 }
 
 /// Shared polygon coverage, area-weighting, histogram, and percentile parameters for
@@ -670,7 +640,7 @@ pub struct WeightedZonalConfig<'a> {
     pub percentiles: &'a [f64],
 }
 
-/// Dual-`CoordPlan` pansharpening request for `GpuBackend::try_render_pansharpen_dual`.
+/// Dual-`CoordPlan` pansharpening request for `GpuBackend::try_render_pansharpen_dual_async`.
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PansharpenDualRequest<'a> {
@@ -694,7 +664,7 @@ pub(crate) struct PansharpenDualRequest<'a> {
 }
 
 /// Already-sampled 3-band `f32` planes and output options for
-/// `GpuBackend::try_eval_lupton_rgb_planes`.
+/// `GpuBackend::try_eval_lupton_rgb_planes_async`.
 #[derive(Debug, Clone, Copy)]
 pub struct LuptonPlanesRequest<'a> {
     pub planes: [&'a [f32]; 3],

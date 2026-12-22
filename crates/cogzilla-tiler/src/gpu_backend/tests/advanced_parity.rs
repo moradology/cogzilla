@@ -1,3 +1,4 @@
+use super::super::test_support::dem_bands;
 use super::super::*;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
 use cogzilla_kernel::{ColormapName, RgbStyle, SpeckleAlgorithm, SpectralExpr, sample_cubic};
@@ -92,12 +93,12 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
             format: OutputFormat::RawF32,
         };
         let gpu_tpi = gpu
-            .try_render_bbox_dem_f32(
-                None,
+            .render_bbox(
                 coords,
-                &src_dem,
-                DemTileParams::isotropic(alg, 30.0),
-                ResampleMode::Bilinear,
+                &dem_bands(None, &src_dem, DemTileParams::isotropic(alg, 30.0)),
+                &GpuBboxOutput::F32 {
+                    resample: ResampleMode::Bilinear,
+                },
             )
             .expect("TPI r=2..32 must execute on GPU");
         let cpu_tpi =
@@ -245,20 +246,19 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
         format: OutputFormat::RawRgba,
     };
     let gpu_sar_rgba = gpu
-        .try_render_bbox_speckle_rgb(
-            None,
+        .render_bbox(
             coords,
-            &sar_srcs,
-            SpeckleFilterSpec {
+            &GpuBboxBands::Speckle {
+                cache_key: None,
+                srcs: &sar_srcs,
                 algorithm: lee,
                 post: Some(SpectralExpr::SarRgb),
             },
-            RgbRenderOpts {
+            &GpuBboxOutput::StyledRgb {
                 style: &sar_style,
-                lupton: None,
                 color_formula: None,
+                return_mask: true,
             },
-            true,
         )
         .expect("GPU must run Speckle + SarRgb RGBA8");
     let cpu_sar_rgba = cogzilla_kernel::render_speckle_tile::<N>(
@@ -288,15 +288,17 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
     );
 
     let gpu_nd_f32 = gpu
-        .try_render_bbox_speckle_f32(
-            None,
+        .render_bbox(
             coords,
-            &sar_srcs,
-            SpeckleFilterSpec {
+            &GpuBboxBands::Speckle {
+                cache_key: None,
+                srcs: &sar_srcs,
                 algorithm: lee,
                 post: Some(SpectralExpr::NormalizedDiff),
             },
-            ResampleMode::Nearest,
+            &GpuBboxOutput::F32 {
+                resample: ResampleMode::Nearest,
+            },
         )
         .expect("GPU must run Speckle + NormalizedDiff RawF32");
     let cpu_nd_f32 = cogzilla_kernel::render_speckle_tile::<N>(
@@ -534,7 +536,7 @@ fn commit3_pansharpen_dual_coord_parity() {
             &ms_srcs4[..3]
         };
         let gpu_f32 = gpu
-            .try_render_pansharpen_dual(&PansharpenDualRequest {
+            .render_pansharpen(&PansharpenDualRequest {
                 ms_cache_key: None,
                 ms_coords,
                 ms_srcs: ms_slice,
@@ -604,7 +606,7 @@ fn commit3_pansharpen_dual_coord_parity() {
         let rmin = [1000.0f32; 3];
         let rmax = [20000.0f32; 3];
         let gpu_rgba = gpu
-            .try_render_pansharpen_dual(&PansharpenDualRequest {
+            .render_pansharpen(&PansharpenDualRequest {
                 ms_cache_key: None,
                 ms_coords,
                 ms_srcs: ms_slice,
@@ -982,16 +984,20 @@ async fn run_horizon_dem_cpu_gpu_parity<const N: usize>(gpu: &GpuBackend, radius
     }
     for &alg in &horizon_algs {
         let raw = gpu
-            .try_render_bbox_dem_f32(
-                None,
+            .render_bbox(
                 coords,
-                &src,
-                DemTileParams {
-                    algorithm: alg,
-                    pixel_size_x_m: dx_m,
-                    pixel_size_y_m: dy_m,
+                &dem_bands(
+                    None,
+                    &src,
+                    DemTileParams {
+                        algorithm: alg,
+                        pixel_size_x_m: dx_m,
+                        pixel_size_y_m: dy_m,
+                    },
+                ),
+                &GpuBboxOutput::F32 {
+                    resample: ResampleMode::Bilinear,
                 },
-                ResampleMode::Bilinear,
             )
             .expect("GPU must execute horizon RawF32");
         assert_eq!(raw.len(), N * N * 4);

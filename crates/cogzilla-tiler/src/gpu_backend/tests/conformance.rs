@@ -1,5 +1,6 @@
 //! Shared numerical controls for #3023 and #3026. Always run the CPU
 //! controls, even on hosts that cannot initialize the live WGSL backend.
+use super::super::test_support::dem_bands;
 use super::super::*;
 use super::diff_fuzz::{decode_f32_le, make_f32_band};
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
@@ -109,12 +110,16 @@ fn expressions(gpu: Option<&GpuBackend>) {
         };
         ConformanceCase { name, policy, cpu }.check(gpu, |gpu| {
             let raw = gpu
-                .try_render_bbox_expr_f32(
-                    None,
+                .render_bbox(
                     coords,
-                    std::slice::from_ref(&source),
-                    &prog,
-                    ResampleMode::Nearest,
+                    &GpuBboxBands::Expr {
+                        cache_key: None,
+                        srcs: std::slice::from_ref(&source),
+                        prog: &prog,
+                    },
+                    &GpuBboxOutput::F32 {
+                        resample: ResampleMode::Nearest,
+                    },
                 )
                 .expect("expression must dispatch");
             let output = decode_f32_le(&raw);
@@ -195,12 +200,12 @@ fn terrain(gpu: Option<&GpuBackend>) {
             }
             .check(gpu, |gpu| {
                 decode_f32_le(
-                    &gpu.try_render_bbox_dem_f32(
-                        None,
+                    &gpu.render_bbox(
                         BboxCoordSource::Separable { u: &u, v: &v },
-                        &src,
-                        DemTileParams::isotropic(alg, 1.),
-                        ResampleMode::Nearest,
+                        &dem_bands(None, &src, DemTileParams::isotropic(alg, 1.)),
+                        &GpuBboxOutput::F32 {
+                            resample: ResampleMode::Nearest,
+                        },
                     )
                     .expect("DEM must dispatch"),
                 )
@@ -253,8 +258,15 @@ fn sampling(gpu: Option<&GpuBackend>) {
         }
         .check(gpu, |gpu| {
             decode_f32_le(
-                &gpu.try_render_bbox_single_band_f32(None, coords, &src, mode)
-                    .expect("sampling must dispatch"),
+                &gpu.render_bbox(
+                    coords,
+                    &GpuBboxBands::Single {
+                        cache_key: None,
+                        src: &src,
+                    },
+                    &GpuBboxOutput::F32 { resample: mode },
+                )
+                .expect("sampling must dispatch"),
             )
         });
     };
@@ -292,7 +304,7 @@ fn filters(gpu: Option<&GpuBackend>) {
         }
         .check(gpu, |gpu| {
             decode_f32_le(
-                &gpu.try_render_pansharpen_dual(&PansharpenDualRequest {
+                &gpu.render_pansharpen(&PansharpenDualRequest {
                     ms_cache_key: None,
                     ms_coords: coords,
                     ms_srcs: &srcs[..3],
@@ -337,18 +349,20 @@ fn filters(gpu: Option<&GpuBackend>) {
             let blocks = [Some(&band)];
             let src = BandSource::new(3, 1, 3, 1, 0, 0, 1, 1, &blocks);
             decode_f32_le(
-                &gpu.try_render_bbox_speckle_f32(
-                    None,
+                &gpu.render_bbox(
                     BboxCoordSource::Separable {
                         u: &[0., 1., 2.],
                         v: &[0.],
                     },
-                    &[src],
-                    SpeckleFilterSpec {
+                    &GpuBboxBands::Speckle {
+                        cache_key: None,
+                        srcs: &[src],
                         algorithm,
                         post: None,
                     },
-                    ResampleMode::Nearest,
+                    &GpuBboxOutput::F32 {
+                        resample: ResampleMode::Nearest,
+                    },
                 )
                 .expect("speckle must dispatch"),
             )
@@ -705,18 +719,31 @@ fn semantic_fallback_preserves_health() {
     let src = BandSource::new(1, 1, 1, 1, 0, 0, 1, 1, &blocks);
     let coords = BboxCoordSource::Separable { u: &[0.], v: &[0.] };
     let prog = ExprProgram::compile("sin(b1)").unwrap();
-    let result = gpu.try_render_bbox_expr_f32(
-        None,
+    let result = gpu.render_bbox(
         coords,
-        std::slice::from_ref(&src),
-        &prog,
-        ResampleMode::Nearest,
+        &GpuBboxBands::Expr {
+            cache_key: None,
+            srcs: std::slice::from_ref(&src),
+            prog: &prog,
+        },
+        &GpuBboxOutput::F32 {
+            resample: ResampleMode::Nearest,
+        },
     );
     assert!(result.is_none());
     assert!(FLOAT.matches(prog.eval(&[src.sample_checked(0, 0)]), 0.4205478));
     assert!(
-        gpu.try_render_bbox_single_band_f32(None, coords, &src, ResampleMode::Average)
-            .is_none()
+        gpu.render_bbox(
+            coords,
+            &GpuBboxBands::Single {
+                cache_key: None,
+                src: &src
+            },
+            &GpuBboxOutput::F32 {
+                resample: ResampleMode::Average
+            },
+        )
+        .is_none()
     );
     assert!(
         gpu.try_reduce_f32_stats(&[0., f32::MAX], None, 2, None, &[])
@@ -742,7 +769,16 @@ fn semantic_fallback_preserves_health() {
     assert_eq!(gpu.in_flight(), 0);
     assert_eq!(gpu.ctx.last_error(), None);
     let next = gpu
-        .try_render_bbox_single_band_f32(None, coords, &src, ResampleMode::Nearest)
+        .render_bbox(
+            coords,
+            &GpuBboxBands::Single {
+                cache_key: None,
+                src: &src,
+            },
+            &GpuBboxOutput::F32 {
+                resample: ResampleMode::Nearest,
+            },
+        )
         .expect("next eligible request must execute on the same device");
     assert_eq!(decode_f32_le(&next), [1e7]);
     assert!(gpu.is_healthy());
@@ -817,7 +853,17 @@ fn rgb_luma_gpu_parity() {
             let axis: Vec<_> = (0..16).map(|v| v as f32).collect();
             let coords = BboxCoordSource::Separable { u: &axis, v: &axis };
             let raw = gpu
-                .try_render_bbox_expr_f32(None, coords, &sources, &prog, ResampleMode::Nearest)
+                .render_bbox(
+                    coords,
+                    &GpuBboxBands::Expr {
+                        cache_key: None,
+                        srcs: &sources,
+                        prog: &prog,
+                    },
+                    &GpuBboxOutput::F32 {
+                        resample: ResampleMode::Nearest,
+                    },
+                )
                 .expect("luma must dispatch");
             decode_f32_le(&raw)
         });

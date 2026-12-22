@@ -434,41 +434,6 @@ fn to_owned_plan_shifts_all_variants_by_slab_base_offset() {
 }
 
 #[test]
-fn gpu_bbox_result_accessors_extract_matching_variant() {
-    let b = GpuBboxResult::Bytes(Bytes::from_static(b"ok"));
-    assert_eq!(b.into_bytes(), Some(Bytes::from_static(b"ok")));
-
-    let b2 = GpuBboxResult::Bytes(Bytes::from_static(b"ok"));
-    assert!(b2.into_stats().is_none());
-
-    let stats = ReducedBandStats {
-        total_pixels: 4,
-        valid_pixels: 4,
-        masked_pixels: 0,
-        valid_percent: 100.0,
-        min: Some(1.0),
-        max: Some(10.0),
-        mean: Some(5.5),
-        sum: 22.0,
-        std: Some(2.5),
-        median: Some(5.5),
-        majority: None,
-        minority: None,
-        unique_bins: 4,
-        percentiles: vec![],
-        hist_counts: vec![],
-        hist_edges: vec![],
-    };
-    let s = GpuBboxResult::Stats(stats.clone());
-    let extracted = s.into_stats().expect("expected Stats");
-    assert_eq!(extracted.valid_pixels, 4);
-    assert_eq!(extracted.sum, 22.0);
-
-    let s2 = GpuBboxResult::Stats(stats);
-    assert!(s2.into_bytes().is_none());
-}
-
-#[test]
 fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
     let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU bbox prepare guard test (no adapter)");
@@ -680,7 +645,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
 }
 
 #[test]
-fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
+fn render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
     let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU bbox dispatch table test (no adapter)");
         return;
@@ -705,7 +670,7 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
     let gray_lut: [[u8; 3]; 256] = std::array::from_fn(|i| [i as u8; 3]);
     let lupton = LuptonParams::default();
 
-    // Unfilled (bands, out) cells in try_render_bbox must return None cleanly.
+    // Unfilled (bands, out) cells must return None cleanly.
     let single_bands = GpuBboxBands::Single {
         cache_key: None,
         src: &src,
@@ -727,7 +692,7 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
     };
 
     assert!(
-        gpu.try_render_bbox(
+        gpu.render_bbox(
             coords,
             &single_bands,
             &GpuBboxOutput::StyledRgb {
@@ -739,7 +704,7 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
         .is_none()
     );
     assert!(
-        gpu.try_render_bbox(
+        gpu.render_bbox(
             coords,
             &single_bands,
             &GpuBboxOutput::StyledTerrain {
@@ -751,7 +716,7 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
         .is_none()
     );
     assert!(
-        gpu.try_render_bbox(
+        gpu.render_bbox(
             coords,
             &single_bands,
             &GpuBboxOutput::LuptonF32 {
@@ -762,7 +727,7 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
         .is_none()
     );
     assert!(
-        gpu.try_render_bbox(
+        gpu.render_bbox(
             coords,
             &rgb_bands,
             &GpuBboxOutput::StyledLut {
@@ -774,7 +739,7 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
         .is_none()
     );
     assert!(
-        gpu.try_render_bbox(
+        gpu.render_bbox(
             coords,
             &rgb_bands,
             &GpuBboxOutput::F32 {
@@ -784,26 +749,13 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
         .is_none()
     );
     assert!(
-        gpu.try_render_bbox(
+        gpu.render_bbox(
             coords,
             &multi_bands,
             &GpuBboxOutput::StyledLut {
                 style: &style_rgba,
                 rgb_lut: lut,
                 return_mask: true,
-            },
-        )
-        .is_none()
-    );
-    assert!(
-        gpu.try_render_bbox(
-            coords,
-            &terrain_bands,
-            &GpuBboxOutput::Stats {
-                resample: ResampleMode::Nearest,
-                num_bins: 10,
-                hist_range: None,
-                percentiles: &[],
             },
         )
         .is_none()
@@ -894,20 +846,6 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
         }
     ));
 
-    // Styles not split into prepare_bbox_job return None (handled by try_render_bbox).
-    assert!(
-        gpu.prepare_bbox_job(
-            coords,
-            &single_bands,
-            &GpuBboxOutput::Stats {
-                resample: ResampleMode::Nearest,
-                num_bins: 10,
-                hist_range: None,
-                percentiles: &[],
-            },
-        )
-        .is_none()
-    );
     // `StyledTerrain` is now prepared exhaustively via `prepare_bbox_job` (#3403).
     assert!(matches!(
         gpu.prepare_bbox_job(
@@ -932,7 +870,7 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
 }
 
 #[test]
-fn try_render_bbox_single_band_f32_matches_cpu_with_nodata_and_mask() {
+fn render_bbox_single_band_f32_matches_cpu_with_nodata_and_mask() {
     let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU bbox f32 parity test (no adapter)");
         return;
@@ -959,16 +897,15 @@ fn try_render_bbox_single_band_f32_matches_cpu_with_nodata_and_mask() {
         src: &src,
     };
 
-    // 1. Nearest raw f32 via unified try_render_bbox entrypoint.
+    // 1. Nearest raw f32 via the unified bbox path.
     let raw = gpu
-        .try_render_bbox(
+        .render_bbox(
             BboxCoordSource::Separable { u: &u, v: &v },
             &bands,
             &GpuBboxOutput::F32 {
                 resample: ResampleMode::Nearest,
             },
         )
-        .and_then(GpuBboxResult::into_bytes)
         .expect("GPU single-band f32 render should succeed");
     assert_eq!(raw.len(), dst_w * dst_h * 4);
 
@@ -1002,7 +939,7 @@ fn try_render_bbox_single_band_f32_matches_cpu_with_nodata_and_mask() {
         }
     }
     let masked_raw = gpu
-        .try_render_bbox(
+        .render_bbox(
             BboxCoordSource::SeparableMasked {
                 u: &u,
                 v: &v,
@@ -1013,7 +950,6 @@ fn try_render_bbox_single_band_f32_matches_cpu_with_nodata_and_mask() {
                 resample: ResampleMode::Nearest,
             },
         )
-        .and_then(GpuBboxResult::into_bytes)
         .expect("GPU masked single-band f32 render should succeed");
     assert_eq!(masked_raw.len(), dst_w * dst_h * 4);
 
@@ -1039,7 +975,7 @@ fn try_render_bbox_single_band_f32_matches_cpu_with_nodata_and_mask() {
 }
 
 #[test]
-fn try_render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
+fn render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
     let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU bbox styled RGBA + stats parity test (no adapter)");
         return;
@@ -1066,7 +1002,7 @@ fn try_render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
     let style = default_single_style(OutputFormat::RawRgba, ResampleMode::Nearest);
     let lut = ColormapName::Viridis.lut().rgb_table();
     let rgba = gpu
-        .try_render_bbox(
+        .render_bbox(
             coords,
             &bands,
             &GpuBboxOutput::StyledLut {
@@ -1075,7 +1011,6 @@ fn try_render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
                 return_mask: true,
             },
         )
-        .and_then(GpuBboxResult::into_bytes)
         .expect("GPU styled RawRgba render should succeed");
     assert_eq!(rgba.len(), 16 * 16 * 4);
 
@@ -1111,7 +1046,7 @@ fn try_render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
     // 2. Styled PNG emits valid PNG signature via IndexedU8 path.
     let style_png = default_single_style(OutputFormat::Png, ResampleMode::Nearest);
     let png = gpu
-        .try_render_bbox(
+        .render_bbox(
             coords,
             &bands,
             &GpuBboxOutput::StyledLut {
@@ -1120,26 +1055,15 @@ fn try_render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
                 return_mask: true,
             },
         )
-        .and_then(GpuBboxResult::into_bytes)
         .expect("GPU styled PNG render should succeed");
     assert!(
         png.starts_with(b"\x89PNG\r\n\x1a\n"),
         "expected valid PNG header"
     );
 
-    // 3. Fused GPU Stats parity via try_render_bbox: values 1..=254 (254 valid pixels).
+    // 3. Fused GPU Stats parity: values 1..=254 (254 valid pixels).
     let stats = gpu
-        .try_render_bbox(
-            coords,
-            &bands,
-            &GpuBboxOutput::Stats {
-                resample: ResampleMode::Nearest,
-                num_bins: 10,
-                hist_range: None,
-                percentiles: &[50.0],
-            },
-        )
-        .and_then(GpuBboxResult::into_stats)
+        .render_bbox_stats(coords, &bands, ResampleMode::Nearest, 10, &[50.0])
         .expect("GPU single-band stats should succeed");
     assert_eq!(stats.valid_pixels, 254);
     assert_eq!(stats.masked_pixels, 2);

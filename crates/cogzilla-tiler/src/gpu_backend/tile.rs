@@ -55,11 +55,7 @@ impl GpuBackend {
             return self.submit_coalesced_async(job).await.map(Bytes::from);
         }
         if out_ch == 1 {
-            let out = StyledOutput {
-                style: spec.single_style,
-                rgb_lut: spec.single_style.colormap.lut().rgb_table(),
-                return_mask: true,
-            };
+            let out = StyledOutput::for_tile(spec.single_style);
             let (job, out_kind, dst_w, dst_h) =
                 self.prepare_bbox_speckle_lut(cache_key, coords, srcs, speckle, out, active)?;
             return self
@@ -104,11 +100,7 @@ impl GpuBackend {
         let coords = BboxCoordSource::from_coord_plan(plan);
         let ticket = self.admit()?;
         let active = ticket.active();
-        let out = StyledOutput {
-            style,
-            rgb_lut: style.colormap.lut().rgb_table(),
-            return_mask: true,
-        };
+        let out = StyledOutput::for_tile(style);
         let (job, out_kind, dst_w, dst_h) =
             self.prepare_bbox_single_band(cache_key, coords, src, out, active)?;
         self.submit_styled_async(job, out_kind, (dst_w, dst_h), out)
@@ -160,11 +152,7 @@ impl GpuBackend {
         let coords = BboxCoordSource::from_coord_plan(plan);
         let ticket = self.admit()?;
         let active = ticket.active();
-        let styled = StyledOutput {
-            style,
-            rgb_lut: style.colormap.lut().rgb_table(),
-            return_mask: true,
-        };
+        let styled = StyledOutput::for_tile(style);
         let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem_input(
             input,
             coords,
@@ -301,11 +289,7 @@ impl GpuBackend {
         );
         let ticket = self.admit()?;
         let active = ticket.active();
-        let out = StyledOutput {
-            style,
-            rgb_lut: style.colormap.lut().rgb_table(),
-            return_mask: true,
-        };
+        let out = StyledOutput::for_tile(style);
         let (job, out_kind, dst_w, dst_h) =
             self.prepare_bbox_instrs(cache_key, coords, srcs, &instrs, out, active)?;
         self.submit_styled_async(job, out_kind, (dst_w, dst_h), out)
@@ -328,11 +312,7 @@ impl GpuBackend {
             Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &prog.used_bands, srcs);
         let ticket = self.admit()?;
         let active = ticket.active();
-        let out = StyledOutput {
-            style,
-            rgb_lut: style.colormap.lut().rgb_table(),
-            return_mask: true,
-        };
+        let out = StyledOutput::for_tile(style);
         let (job, out_kind, dst_w, dst_h) =
             self.prepare_bbox_instrs(cache_key, coords, srcs, &instrs, out, active)?;
         self.submit_styled_async(job, out_kind, (dst_w, dst_h), out)
@@ -387,12 +367,7 @@ impl GpuBackend {
             source_id.bands_1based,
             srcs,
         );
-        let style = RgbStyle {
-            rescale_min: params.minimum,
-            rescale_max: [0.0; 3],
-            resample,
-            format,
-        };
+        let style = lupton_rgb_style(params, resample, format);
         let ticket = self.admit()?;
         let active = ticket.active();
         let (job, dst_w, dst_h) = self.prepare_bbox_rgb(
@@ -450,10 +425,7 @@ impl GpuBackend {
         );
         let warm_slab = key.and_then(|k| self.slab_cache.get(&k.raw));
         let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src);
-        let per_tile_bytes = match out_kind {
-            GpuPixelOutput::IndexedU8 => tile_size * tile_size,
-            GpuPixelOutput::Rgba8 => tile_size * tile_size * 4,
-        };
+        let per_tile_bytes = tile_size * tile_size * bytes_per_pixel(out_kind);
         if !self.decide_for_next_arrival(GateRequest {
             op: gpu_mode.to_policy_op(),
             dst_pixels: tile_size * tile_size,

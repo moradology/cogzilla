@@ -1,3 +1,4 @@
+use super::super::test_support::dem_bands;
 use super::super::*;
 use crate::ExprProgram;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
@@ -49,14 +50,18 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
         .collect();
 
     // 1. 4-band planar RawF32 cube
-    if let Some(raw) = gpu.try_render_bbox_multiband_f32(
-        None,
+    if let Some(raw) = gpu.render_bbox(
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
         },
-        &srcs,
-        ResampleMode::Lanczos,
+        &GpuBboxBands::MultiBand {
+            cache_key: None,
+            srcs: &srcs,
+        },
+        &GpuBboxOutput::F32 {
+            resample: ResampleMode::Lanczos,
+        },
     ) {
         assert_eq!(raw.len(), 4 * n * n * 4);
         let mut max_err = 0.0f32;
@@ -90,18 +95,20 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
         ExprProgram::compile("b2*0.001").unwrap(),
         ExprProgram::compile("sqrt(b3)").unwrap(),
     ];
-    if let Some(raw) = gpu.try_render_bbox_expr_rgb_f32(
+    if let Some(raw) = gpu.render_bbox(
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
         },
-        ExprRgbBands {
+        &GpuBboxBands::ExprRgb {
             cache_key: None,
             unique_bands: &[1, 2, 3],
             srcs: &srcs[..3],
             progs: &progs,
         },
-        ResampleMode::Lanczos,
+        &GpuBboxOutput::F32 {
+            resample: ResampleMode::Lanczos,
+        },
     ) {
         assert_eq!(raw.len(), 3 * n * n * 4);
         let mut max_err = 0.0f32;
@@ -193,15 +200,19 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
         .map(|i| (i as f32 / n as f32) * (sh as f32 - 1.0))
         .collect();
 
-    // 1. Verify bit-exact ResampleMode::Nearest via try_render_bbox_single_band_f32
-    if let Some(raw) = gpu.try_render_bbox_single_band_f32(
-        GpuBackend::cog_slab_key(778, 0, DecodeMask::Apply, 0, &s0),
+    // 1. Verify bit-exact ResampleMode::Nearest single-band f32
+    if let Some(raw) = gpu.render_bbox(
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
         },
-        &s0,
-        ResampleMode::Nearest,
+        &GpuBboxBands::Single {
+            cache_key: GpuBackend::cog_slab_key(778, 0, DecodeMask::Apply, 0, &s0),
+            src: &s0,
+        },
+        &GpuBboxOutput::F32 {
+            resample: ResampleMode::Nearest,
+        },
     ) {
         assert_eq!(raw.len(), n * n * 4);
         for py in (0..n).step_by(31) {
@@ -225,45 +236,41 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
         }
     }
 
-    // 2. Verify 1-pass fused try_render_bbox_single_band_stats (Nearest)
-    if let Some(st) = gpu.try_render_bbox_single_band_stats(
-        GpuBackend::cog_slab_key(778, 0, DecodeMask::Apply, 0, &s0),
+    // 2. Verify 1-pass fused single-band stats (Nearest)
+    if let Some(st) = gpu.render_bbox_stats(
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
         },
-        &s0,
-        BboxStatsSpec {
-            resample: ResampleMode::Nearest,
-            num_bins: 10,
-            hist_range: None,
-            percentiles: &[2.0, 50.0, 98.0],
+        &GpuBboxBands::Single {
+            cache_key: GpuBackend::cog_slab_key(778, 0, DecodeMask::Apply, 0, &s0),
+            src: &s0,
         },
+        ResampleMode::Nearest,
+        10,
+        &[2.0, 50.0, 98.0],
     ) {
         assert_eq!(st.valid_pixels, n * n);
         assert!((st.min.unwrap() - 500.0).abs() < 1.0);
         assert!((st.max.unwrap() - 1499.0).abs() < 1.0);
     }
 
-    // 3. Verify 1-pass fused try_render_bbox_expr_stats (NDVI, Nearest)
+    // 3. Verify 1-pass fused expression stats (NDVI, Nearest)
     let prog = ExprProgram::compile("(b1-b2)/(b1+b2)").expect("compile ndvi");
     let st = gpu
-        .try_render_bbox_expr_stats(
+        .render_bbox_stats(
             BboxCoordSource::Separable {
                 u: &u_coords,
                 v: &v_coords,
             },
-            ExprBands {
+            &GpuBboxBands::Expr {
                 cache_key: None,
                 srcs: &[s1, s0],
                 prog: &prog,
             },
-            BboxStatsSpec {
-                resample: ResampleMode::Nearest,
-                num_bins: 10,
-                hist_range: None,
-                percentiles: &[2.0, 50.0, 98.0],
-            },
+            ResampleMode::Nearest,
+            10,
+            &[2.0, 50.0, 98.0],
         )
         .expect("fused expr stats");
     assert_eq!(st.valid_pixels, n * n);
@@ -805,7 +812,17 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     );
 
     let gpu_contours_f32 = gpu
-        .try_render_bbox_terrain_f32(None, coords, &src0, contours, ResampleMode::Nearest)
+        .render_bbox(
+            coords,
+            &GpuBboxBands::Terrain {
+                cache_key: None,
+                src: &src0,
+                algorithm: contours,
+            },
+            &GpuBboxOutput::F32 {
+                resample: ResampleMode::Nearest,
+            },
+        )
         .expect("GPU must execute Contours RawF32");
     assert_eq!(gpu_contours_f32.len(), 3 * N * N * 4);
 
@@ -831,13 +848,13 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         format: OutputFormat::RawRgba,
     };
     let sr_f32 = gpu
-        .try_render_bbox_dem_shaded_relief_f32(
-            None,
+        .render_bbox(
             coords,
-            &src0,
-            DemTileParams::isotropic(sr, 30.0),
-            &sr_style,
-            &terrain_lut,
+            &dem_bands(None, &src0, DemTileParams::isotropic(sr, 30.0)),
+            &GpuBboxOutput::ShadedReliefF32 {
+                style: &sr_style,
+                rgb_lut: &terrain_lut,
+            },
         )
         .expect("GPU must execute ShadedRelief RawF32");
     assert_eq!(sr_f32.len(), 3 * N * N * 4);
@@ -845,17 +862,13 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         .parse::<ColorFormula>()
         .unwrap();
     let sr_cf_rgba = gpu
-        .try_render_bbox_dem_shaded_relief(
-            None,
+        .render_bbox(
             coords,
-            &src0,
-            DemTileParams::isotropic(sr, 30.0),
-            StyledDemOutput {
-                styled: StyledOutput {
-                    style: &sr_style,
-                    rgb_lut: &terrain_lut,
-                    return_mask: true,
-                },
+            &dem_bands(None, &src0, DemTileParams::isotropic(sr, 30.0)),
+            &GpuBboxOutput::StyledShadedRelief {
+                style: &sr_style,
+                rgb_lut: &terrain_lut,
+                return_mask: true,
                 color_formula: Some(&cf),
             },
         )
@@ -927,7 +940,7 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         "ShadedRelief RawF32 max diff {max_sr_f32_diff} > 2.0"
     );
 
-    // 3. LuptonRgb RawF32 + try_eval_lupton_rgb_planes
+    // 3. LuptonRgb RawF32
     let lup_params = LuptonParams {
         q: 8.0,
         stretch: 600.0,
@@ -937,7 +950,17 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     let mk_src1 = || BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g1);
     let rgb_srcs = [mk_src0(), mk_src1(), mk_src0()];
     let gpu_lup_f32 = gpu
-        .try_render_bbox_lupton_rgb_f32(None, coords, &rgb_srcs, &lup_params, ResampleMode::Nearest)
+        .render_bbox(
+            coords,
+            &GpuBboxBands::Rgb {
+                cache_key: None,
+                srcs: &rgb_srcs,
+            },
+            &GpuBboxOutput::LuptonF32 {
+                params: &lup_params,
+                resample: ResampleMode::Nearest,
+            },
+        )
         .expect("GPU must execute LuptonRgb RawF32");
     let cpu_lup_f32 = cogzilla_kernel::render_lupton_rgb::<N>(
         &plan,

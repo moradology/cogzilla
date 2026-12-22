@@ -4,12 +4,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, GpuBandStats, GpuColorFormula, GpuColormapMode, GpuOp,
-    GpuPixelOutput, GpuSpecklePost, OwnedCoordPlan, pack_rgb_lut,
+    CoalescedJob, CoalescedOutput, GpuColorFormula, GpuColormapMode, GpuOp, GpuPixelOutput,
+    GpuSpecklePost, OwnedCoordPlan, pack_rgb_lut,
 };
-use cogzilla_kernel::{
-    BandSource, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SpectralExpr,
-};
+use cogzilla_kernel::{BandSource, LuptonParams, OutputFormat, ResampleMode, SpectralExpr};
 
 use super::*;
 
@@ -24,7 +22,7 @@ struct SpeckleRenderSpec {
 
 impl GpuBackend {
     #[allow(clippy::too_many_arguments)]
-    fn resolve_multiband_plan(
+    pub(super) fn resolve_multiband_plan(
         &self,
         cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
@@ -43,8 +41,9 @@ impl GpuBackend {
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+        let (slab, plan) = self.gate_and_resolve_multiband(
             cache_key,
+            coords,
             srcs,
             PolicyGate {
                 op,
@@ -54,11 +53,6 @@ impl GpuBackend {
                 active,
             },
         )?;
-        let plan = to_owned_plan(
-            coords,
-            super::local_base(base_col, srcs[0].origin().col),
-            super::local_base(base_row, srcs[0].origin().row),
-        );
         Some((slab, plan, dst_w, dst_h))
     }
 
@@ -138,10 +132,6 @@ impl GpuBackend {
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
         let out_kind =
             styled_pixel_output_for_lut(out.style.format, out.return_mask, false, out.rgb_lut)?;
-        let bpp = match out_kind {
-            GpuPixelOutput::IndexedU8 => 1,
-            GpuPixelOutput::Rgba8 => 4,
-        };
         let (job, dst_w, dst_h) = self.build_speckle_job(
             cache_key,
             coords,
@@ -156,7 +146,7 @@ impl GpuBackend {
                 lut_u32: pack_rgb_lut(out.rgb_lut),
                 formula: NO_FORMULA,
                 output: out_kind.into(),
-                readback_bpp: bpp,
+                readback_bpp: bytes_per_pixel(out_kind),
             },
         )?;
         Some((job, out_kind, dst_w, dst_h))
@@ -221,110 +211,6 @@ impl GpuBackend {
                 output: CoalescedOutput::RawF32,
                 readback_bpp: out_ch * 4,
             },
-        )
-    }
-
-    pub(super) fn try_render_bbox_speckle_with_lut(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        speckle: SpeckleFilterSpec,
-        out: StyledOutput<'_>,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let (job, out_kind, dst_w, dst_h) =
-            self.prepare_bbox_speckle_lut(cache_key, coords, srcs, speckle, out, active)?;
-        self.submit_styled(job, out_kind, (dst_w, dst_h), out)
-    }
-
-    pub(super) fn try_render_bbox_speckle_rgb(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        speckle: SpeckleFilterSpec,
-        opts: RgbRenderOpts<'_>,
-        return_mask: bool,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let (job, dst_w, dst_h) =
-            self.prepare_bbox_speckle_rgb(cache_key, coords, srcs, speckle, opts, active)?;
-        self.submit_rgba(job, dst_w, dst_h, opts.style.format, return_mask)
-    }
-
-    pub(super) fn try_render_bbox_speckle_f32(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        speckle: SpeckleFilterSpec,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let (job, _dst_w, _dst_h) =
-            self.prepare_bbox_speckle_f32(cache_key, coords, srcs, speckle, resample, active)?;
-        let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
-        Some(Bytes::from(raw))
-    }
-
-    pub(super) fn try_render_bbox_speckle_stats(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        speckle: SpeckleFilterSpec,
-        stats: BboxStatsSpec<'_>,
-    ) -> Option<GpuBandStats> {
-        let gpu_mode =
-            self.resolve_eligible(GpuEligibility::resample_fixed(stats.resample, &coords))?;
-        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0
-            || dst_h == 0
-            || GpuEligibility::bands(srcs.len()).is_err()
-            || Self::speckle_out_channels(srcs.len(), speckle.post) != 1
-        {
-            self.record_fallback(if dst_w == 0 || dst_h == 0 {
-                GpuFallbackReason::InvalidDimensions
-            } else {
-                GpuFallbackReason::Unsupported
-            });
-            return None;
-        }
-        self.require(GpuEligibility::speckle(speckle.algorithm))?;
-        self.require(GpuEligibility::sources(srcs, GpuOp::SpeckleWindowed))?;
-        let gpu_post = self.supported(Self::translate_speckle_post(speckle.post))?;
-        if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
-            return None;
-        }
-        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
-        let _ticket = self.admit()?;
-        let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
-        let plan = to_owned_plan(
-            coords,
-            super::local_base(base_col, srcs[0].origin().col),
-            super::local_base(base_row, srcs[0].origin().row),
-        );
-        self.submit_fused_stats(
-            CoalescedJob::Speckle {
-                slab,
-                plan,
-                mode: gpu_mode,
-                alg: speckle.algorithm,
-                post: gpu_post,
-                rescale_min: [0.0; 3],
-                rescale_max: [1.0; 3],
-                lut_u32: [0u32; 256],
-                formula: NO_FORMULA,
-                output: CoalescedOutput::RawF32,
-            },
-            dst_w * dst_h,
-            stats.num_bins,
-            stats.hist_range,
-            stats.percentiles,
         )
     }
 
@@ -416,22 +302,6 @@ impl GpuBackend {
         })
     }
 
-    pub(super) fn try_render_bbox_lupton_rgb_f32(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>; 3],
-        params: &LuptonParams,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let job =
-            self.prepare_bbox_lupton_rgb_f32(cache_key, coords, srcs, params, resample, active)?;
-        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
-            .map(Bytes::from)
-    }
-
     pub(super) fn prepare_pansharpen_dual(
         &self,
         req: &PansharpenDualRequest<'_>,
@@ -518,16 +388,8 @@ impl GpuBackend {
             self.resolve_multiband_slab(req.ms_cache_key, warm_ms, req.ms_srcs)?;
         let (pan_slab, pan_bc, pan_br) =
             self.resolve_source_slab(pan_key, warm_pan, req.pan_src)?;
-        let ms_plan = to_owned_plan(
-            req.ms_coords,
-            super::local_base(ms_bc, req.ms_srcs[0].origin().col),
-            super::local_base(ms_br, req.ms_srcs[0].origin().row),
-        );
-        let pan_plan = to_owned_plan(
-            req.pan_coords,
-            super::local_base(pan_bc, req.pan_src.origin().col),
-            super::local_base(pan_br, req.pan_src.origin().row),
-        );
+        let ms_plan = slab_local_plan(req.ms_coords, ms_bc, ms_br, &req.ms_srcs[0]);
+        let pan_plan = slab_local_plan(req.pan_coords, pan_bc, pan_br, req.pan_src);
         let job = CoalescedJob::Pansharpen {
             ms_slab,
             ms_plan: Box::new(ms_plan),
@@ -570,30 +432,6 @@ impl GpuBackend {
             .await_prepared_bbox_job(prepared, None, work_class, None)
             .await?;
         Some(self.finish_prepared_bbox_job(completed, working_mem))
-    }
-
-    /// Dual-`CoordPlan` GPU pansharpening across `(ms_coords, ms_srcs)` (`3..=4` bands) and
-    /// independent `(pan_coords, pan_src)` (`1` PAN band), supporting visual (`Rgba8`/`Jpeg`) and
-    /// 3-plane planar `RawF32` / `.npy` outputs in a single `CommandEncoder`.
-    pub(crate) fn try_render_pansharpen_dual(
-        &self,
-        req: &PansharpenDualRequest<'_>,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let prepared = self.prepare_pansharpen_dual(req, active)?;
-        match prepared.post {
-            super::PreparedGpuBboxPost::RawF32 => self
-                .submit_coalesced_sync(prepared.job, cogzilla_gpu::WorkClass::Auto)
-                .map(Bytes::from),
-            super::PreparedGpuBboxPost::Rgba {
-                dst_w,
-                dst_h,
-                format,
-                return_mask,
-            } => self.submit_rgba(prepared.job, dst_w, dst_h, format, return_mask),
-            super::PreparedGpuBboxPost::StyledIndexed { .. } => None,
-        }
     }
 
     pub(super) fn prepare_lupton_rgb_planes(
@@ -687,72 +525,6 @@ impl GpuBackend {
         Some(self.finish_prepared_bbox_job(completed, working_mem))
     }
 
-    /// Evaluate Lupton `asinh` RGB stretch on already-sampled 3-band `f32` planes (used by
-    /// `multi_asset` mixed-grid composites for both visual and `.npy`/`.f32` outputs).
-    pub fn try_eval_lupton_rgb_planes(&self, req: &LuptonPlanesRequest<'_>) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let prepared = self.prepare_lupton_rgb_planes(req, active)?;
-        match prepared.post {
-            super::PreparedGpuBboxPost::RawF32 => self
-                .submit_coalesced_sync(prepared.job, cogzilla_gpu::WorkClass::Auto)
-                .map(Bytes::from),
-            super::PreparedGpuBboxPost::Rgba {
-                dst_w,
-                dst_h,
-                format,
-                return_mask,
-            } => self.submit_rgba(prepared.job, dst_w, dst_h, format, return_mask),
-            super::PreparedGpuBboxPost::StyledIndexed { .. } => None,
-        }
-    }
-
-    /// Attempt GPU-accelerated 3-band RGB rendering (with optional fused `ColorFormula`:
-    /// Gamma/Sigmoidal LUT + CIE LCH Saturation) for arbitrary `BboxCoordSource`
-    /// (`Separable`, `Grid2D`, or `Exact2D` for `/cog/preview`, `/cog/bbox`, `/cog/feature`, and tiles).
-    pub(super) fn try_render_bbox_rgb(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>; 3],
-        opts: RgbRenderOpts<'_>,
-        return_mask: bool,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let (job, dst_w, dst_h) = self.prepare_bbox_rgb(cache_key, coords, srcs, opts, active)?;
-        self.submit_rgba(job, dst_w, dst_h, opts.style.format, return_mask)
-    }
-
-    pub(super) fn try_render_bbox_lupton_rgb(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>; 3],
-        opts: LuptonRenderOpts<'_>,
-    ) -> Option<Bytes> {
-        let style = RgbStyle {
-            rescale_min: opts.params.minimum,
-            rescale_max: [0.0; 3],
-            resample: opts.resample,
-            format: opts.format,
-        };
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let (job, dst_w, dst_h) = self.prepare_bbox_rgb(
-            cache_key,
-            coords,
-            srcs,
-            RgbRenderOpts {
-                style: &style,
-                lupton: Some(opts.params),
-                color_formula: opts.color_formula,
-            },
-            active,
-        )?;
-        self.submit_rgba(job, dst_w, dst_h, opts.format, opts.return_mask)
-    }
-
     pub(super) fn prepare_bbox_sar_rgb(
         &self,
         cache_key: Option<MultiBandCacheKey>,
@@ -789,23 +561,6 @@ impl GpuBackend {
             dst_w,
             dst_h,
         ))
-    }
-
-    /// Attempt GPU-accelerated Dual-Pol SAR False-Color RGB (with optional fused `ColorFormula`
-    /// and `GpuMultiBandCache`) for `/cog/preview`, `/cog/bbox`, `/cog/feature`, and tiles.
-    pub(super) fn try_render_bbox_sar_rgb(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>; 2],
-        opts: RgbRenderOpts<'_>,
-        return_mask: bool,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let (job, dst_w, dst_h) =
-            self.prepare_bbox_sar_rgb(cache_key, coords, srcs, opts, active)?;
-        self.submit_rgba(job, dst_w, dst_h, opts.style.format, return_mask)
     }
 
     /// Attempt GPU-accelerated 3-expression `CustomExprRgb` rendering (with optional fused
@@ -855,19 +610,6 @@ impl GpuBackend {
         Some((job, dst_w, dst_h))
     }
 
-    pub(super) fn try_render_bbox_expr_rgb(
-        &self,
-        coords: BboxCoordSource<'_>,
-        bands: ExprRgbBands<'_>,
-        opts: RgbRenderOpts<'_>,
-        return_mask: bool,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let (job, dst_w, dst_h) = self.prepare_bbox_expr_rgb(coords, bands, opts, active)?;
-        self.submit_rgba(job, dst_w, dst_h, opts.style.format, return_mask)
-    }
-
     pub(super) fn prepare_bbox_multiband_f32(
         &self,
         cache_key: Option<MultiBandCacheKey>,
@@ -893,22 +635,6 @@ impl GpuBackend {
             plan,
             mode: gpu_mode,
         })
-    }
-
-    /// Attempt GPU-accelerated multi-band planar `(num_bands, dst_h, dst_w)` Float32 resampling
-    /// for `.npy`, Float32 `.tif`, and `.f32` scientific ML tensor cubes (`1..=8` bands).
-    pub(super) fn try_render_bbox_multiband_f32(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let job = self.prepare_bbox_multiband_f32(cache_key, coords, srcs, resample, active)?;
-        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
-            .map(Bytes::from)
     }
 
     pub(super) fn prepare_bbox_expr_rgb_f32(
@@ -946,20 +672,5 @@ impl GpuBackend {
             instrs,
             lens,
         })
-    }
-
-    /// Attempt GPU-accelerated planar `(3, dst_h, dst_w)` Float32 evaluation for 3-expression
-    /// `CustomExprRgb` `.npy` / Float32 `.tif` / `.f32` exports.
-    pub(super) fn try_render_bbox_expr_rgb_f32(
-        &self,
-        coords: BboxCoordSource<'_>,
-        bands: ExprRgbBands<'_>,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let job = self.prepare_bbox_expr_rgb_f32(coords, bands, resample, active)?;
-        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
-            .map(Bytes::from)
     }
 }

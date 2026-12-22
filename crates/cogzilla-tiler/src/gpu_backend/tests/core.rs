@@ -224,14 +224,16 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
     }
 
     // Verify GPU RawRgba crop output against CPU sample_cubic on a 1024x1024 crop
-    if let Some(rgba) = gpu.try_render_bbox_single_band_with_lut(
-        GpuBackend::cog_slab_key(99, 0, DecodeMask::Apply, 0, &src),
+    if let Some(rgba) = gpu.render_bbox(
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
         },
-        &src,
-        StyledOutput {
+        &GpuBboxBands::Single {
+            cache_key: GpuBackend::cog_slab_key(99, 0, DecodeMask::Apply, 0, &src),
+            src: &src,
+        },
+        &GpuBboxOutput::StyledLut {
             style: &style,
             rgb_lut: style.colormap.lut().rgb_table(),
             return_mask: true,
@@ -637,16 +639,18 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
         resample: ResampleMode::Lanczos,
         format: OutputFormat::RawRgba,
     };
-    if let Some(rgba) = gpu.try_render_bbox_single_band_with_lut(
-        GpuBackend::cog_slab_key(777, 0, DecodeMask::Apply, 0, &src),
+    if let Some(rgba) = gpu.render_bbox(
         BboxCoordSource::Exact2D {
             dst_w,
             dst_h,
             u_map: &u_map,
             v_map: &v_map,
         },
-        &src,
-        StyledOutput {
+        &GpuBboxBands::Single {
+            cache_key: GpuBackend::cog_slab_key(777, 0, DecodeMask::Apply, 0, &src),
+            src: &src,
+        },
+        &GpuBboxOutput::StyledLut {
             style: &style,
             rgb_lut: style.colormap.lut().rgb_table(),
             return_mask: true,
@@ -740,21 +744,38 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
     assert!(key.is_some());
 
     // First call populates multi_slab_cache; second call hits VRAM cache with 0 upload
-    let rgb_opts = RgbRenderOpts {
-        style: &style,
-        lupton: None,
-        color_formula: Some(&cf),
-    };
     let coords = || BboxCoordSource::Separable {
         u: &u_coords,
         v: &v_coords,
     };
-    let first = gpu.try_render_bbox_rgb(key, coords(), &srcs, rgb_opts, true);
+    let first = gpu.render_bbox(
+        coords(),
+        &GpuBboxBands::Rgb {
+            cache_key: key,
+            srcs: &srcs,
+        },
+        &GpuBboxOutput::StyledRgb {
+            style: &style,
+            color_formula: Some(&cf),
+            return_mask: true,
+        },
+    );
     if let Some(rgba1) = first {
         let st1 = gpu.multi_slab_cache.stats();
         assert_eq!(st1.entries, 1);
         let rgba2 = gpu
-            .try_render_bbox_rgb(key, coords(), &srcs, rgb_opts, true)
+            .render_bbox(
+                coords(),
+                &GpuBboxBands::Rgb {
+                    cache_key: key,
+                    srcs: &srcs,
+                },
+                &GpuBboxOutput::StyledRgb {
+                    style: &style,
+                    color_formula: Some(&cf),
+                    return_mask: true,
+                },
+            )
             .expect("warm cached RGB render should use GPU");
         assert_eq!(
             rgba1, rgba2,
@@ -1061,14 +1082,16 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
         let lut = cmap.lut();
         let cpu_png = cogzilla_kernel::render_single_band::<N>(&plan, &src, &style);
         let gpu_png = gpu
-            .try_render_bbox_single_band_with_lut(
-                GpuBackend::cog_slab_key(878, 0, DecodeMask::Apply, 0, &src),
+            .render_bbox(
                 BboxCoordSource::Separable {
                     u: &u_arr,
                     v: &v_arr,
                 },
-                &src,
-                StyledOutput {
+                &GpuBboxBands::Single {
+                    cache_key: GpuBackend::cog_slab_key(878, 0, DecodeMask::Apply, 0, &src),
+                    src: &src,
+                },
+                &GpuBboxOutput::StyledLut {
                     style: &style,
                     rgb_lut: lut.rgb_table(),
                     return_mask: true,
