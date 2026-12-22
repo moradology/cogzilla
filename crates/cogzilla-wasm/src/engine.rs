@@ -1425,6 +1425,13 @@ impl WasmEngine {
         render_tile_rgba, opts: &RenderOptions, render_tile_with_format(Call::Raw(opts), RawRgba)
     );
 
+    tile_entry_point!(
+        /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band, CHW order)
+        /// for WebGL2 `R32F` shader upload or instant client-side re-styling via
+        /// [`Self::colorize_f32_plane_rgba`] / [`Self::colorize_f32_plane_png`].
+        render_tile_f32, opts: &RenderOptions, render_tile_with_format(Call::Raw(opts), RawF32)
+    );
+
     /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into uncompressed RGBA8
     /// (`plane.len() * 4` bytes) without re-decoding or re-resampling the COG.
     pub fn colorize_f32_plane_rgba(
