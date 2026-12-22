@@ -305,27 +305,28 @@ fn resolve_styled_rgb_lut_applies_formula_before_builtin_colormap() {
 fn slab_key_folds_overrides_and_supports_large_grids() {
     let blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None];
     let base = BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks);
-    let k_base = source_slab_key(42, 0, DecodeMask::Apply, 0, &base).expect("base key");
+    let k_base = GpuBackend::cog_slab_key(42, 0, DecodeMask::Apply, 0, &base).expect("base key");
 
     let with_nd =
         BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks).with_nodata_override(Some(0.0));
-    let k_nd = source_slab_key(42, 0, DecodeMask::Apply, 0, &with_nd).expect("nodata key");
+    let k_nd = GpuBackend::cog_slab_key(42, 0, DecodeMask::Apply, 0, &with_nd).expect("nodata key");
     assert_ne!(k_base, k_nd);
 
     let with_unscale =
         BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks).with_scale_offset(0.001, 10.0);
     let k_unscale =
-        source_slab_key(42, 0, DecodeMask::Apply, 0, &with_unscale).expect("unscale key");
+        GpuBackend::cog_slab_key(42, 0, DecodeMask::Apply, 0, &with_unscale).expect("unscale key");
     assert_ne!(k_base, k_unscale);
     assert_ne!(k_nd, k_unscale);
 
-    let k_bypass = source_slab_key(42, 0, DecodeMask::Bypass, 0, &base).expect("bypass key");
+    let k_bypass =
+        GpuBackend::cog_slab_key(42, 0, DecodeMask::Bypass, 0, &base).expect("bypass key");
     assert_ne!(k_base, k_bypass);
 
     let huge_blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None; 256];
     let huge_grid = BandSource::new(256, 2048, 256, 8, 0, 0, 1, 256, &huge_blocks);
-    let k_huge =
-        source_slab_key(42, 0, DecodeMask::Apply, 0, &huge_grid).expect("grid >= 256 supported");
+    let k_huge = GpuBackend::cog_slab_key(42, 0, DecodeMask::Apply, 0, &huge_grid)
+        .expect("grid >= 256 supported");
     assert_eq!(k_huge.raw.grid_h, 256);
 
     let z0 = ZarrGpuSourceKey {

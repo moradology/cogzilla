@@ -111,7 +111,7 @@ struct SceneStackLayout {
 }
 
 /// Scene upload mode for [`GpuMosaicCompositor::composite`].
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum MosaicUpload<'a> {
     /// Single-band scene planes uploaded directly into the persistent `scene_buf`.
     Direct {

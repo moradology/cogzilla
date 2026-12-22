@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, GpuColorFormula, GpuColormapMode, GpuOp, GpuPixelOutput,
-    GpuSpecklePost, OwnedCoordPlan, pack_rgb_lut,
+    CoalescedJob, CoalescedOutput, GpuColorFormula, GpuColormapMode, GpuInstr, GpuOp,
+    GpuPixelOutput, GpuSpecklePost, OwnedCoordPlan, pack_rgb_lut,
 };
 use cogzilla_kernel::{BandSource, LuptonParams, OutputFormat, ResampleMode, SpectralExpr};
 
@@ -251,11 +251,7 @@ impl GpuBackend {
                 mode: gpu_mode,
                 rescale_min,
                 rescale_max,
-                nodata_fill: [
-                    srcs[0].nodata_fill(),
-                    srcs[1].nodata_fill(),
-                    srcs[2].nodata_fill(),
-                ],
+                nodata_fill: srcs.each_ref().map(BandSource::nodata_fill),
                 formula: gpu_formula,
                 lupton: lupton_pair,
                 output: CoalescedOutput::Rgba8,
@@ -291,11 +287,7 @@ impl GpuBackend {
             mode: gpu_mode,
             rescale_min: params.minimum,
             rescale_max: [0.0; 3],
-            nodata_fill: [
-                srcs[0].nodata_fill(),
-                srcs[1].nodata_fill(),
-                srcs[2].nodata_fill(),
-            ],
+            nodata_fill: srcs.each_ref().map(BandSource::nodata_fill),
             formula: NO_FORMULA,
             lupton: Some([params.q, params.stretch]),
             output: CoalescedOutput::RawF32,
@@ -347,7 +339,7 @@ impl GpuBackend {
         let warm_ms = req
             .ms_cache_key
             .and_then(|k| self.multi_slab_cache.get(&k.raw));
-        let pan_key = source_slab_key(
+        let pan_key = Self::cog_slab_key(
             req.pan_cog_id,
             req.pan_ifd_idx,
             req.pan_decode_mask,
@@ -563,6 +555,19 @@ impl GpuBackend {
         ))
     }
 
+    /// Pack the three programs into one instruction stream once every GPU domain check passes.
+    fn eligible_expr_rgb(&self, bands: ExprRgbBands<'_>) -> Option<(Vec<GpuInstr>, [u8; 3])> {
+        for prog in bands.progs {
+            self.require(GpuEligibility::expr_constants(prog))?;
+        }
+        let packed = self.supported(Self::compile_expr_rgb_to_gpu(
+            bands.progs,
+            bands.unique_bands,
+        ))?;
+        self.require(GpuEligibility::expression(&packed.0, bands.srcs))?;
+        Some(packed)
+    }
+
     /// Attempt GPU-accelerated 3-expression `CustomExprRgb` rendering (with optional fused
     /// `ColorFormula` and `GpuMultiBandCache`) for `/cog/preview`, `/cog/bbox`, `/cog/crop`,
     /// and `/cog/feature`.
@@ -580,14 +585,7 @@ impl GpuBackend {
             self.resolve_eligible(GpuEligibility::resample_fixed(opts.style.resample, &coords))?;
         let gpu_formula =
             self.resolve_eligible(GpuEligibility::color_formula(opts.color_formula))?;
-        for prog in bands.progs {
-            self.require(GpuEligibility::expr_constants(prog))?;
-        }
-        let (instrs, lens) = self.supported(Self::compile_expr_rgb_to_gpu(
-            bands.progs,
-            bands.unique_bands,
-        ))?;
-        self.require(GpuEligibility::expression(&instrs, bands.srcs))?;
+        let (instrs, lens) = self.eligible_expr_rgb(bands)?;
         let (slab, plan, dst_w, dst_h) = self.resolve_multiband_plan(
             bands.cache_key,
             coords,
@@ -648,14 +646,7 @@ impl GpuBackend {
             return None;
         }
         let gpu_mode = self.resolve_eligible(GpuEligibility::resample_fixed(resample, &coords))?;
-        for prog in bands.progs {
-            self.require(GpuEligibility::expr_constants(prog))?;
-        }
-        let (instrs, lens) = self.supported(Self::compile_expr_rgb_to_gpu(
-            bands.progs,
-            bands.unique_bands,
-        ))?;
-        self.require(GpuEligibility::expression(&instrs, bands.srcs))?;
+        let (instrs, lens) = self.eligible_expr_rgb(bands)?;
         let (slab, plan, _, _) = self.resolve_multiband_plan(
             bands.cache_key,
             coords,

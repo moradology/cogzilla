@@ -179,7 +179,7 @@ impl GpuBackend {
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
         let cache_key = source_id.and_then(|id| {
-            source_slab_key(id.cog_id, id.ifd_idx, DecodeMask::Apply, id.band0, src)
+            Self::cog_slab_key(id.cog_id, id.ifd_idx, DecodeMask::Apply, id.band0, src)
         });
         self.try_render_dem_input(
             super::dem_terrain::DemInput::Single { cache_key, src },
@@ -239,7 +239,7 @@ impl GpuBackend {
         terrain: TerrainOutputParams,
     ) -> Option<Bytes> {
         let cache_key = source_id.and_then(|id| {
-            source_slab_key(id.cog_id, id.ifd_idx, DecodeMask::Apply, id.band0, src)
+            Self::cog_slab_key(id.cog_id, id.ifd_idx, DecodeMask::Apply, id.band0, src)
         });
         self.try_render_terrain_input(
             super::dem_terrain::DemInput::Single { cache_key, src },
@@ -416,7 +416,7 @@ impl GpuBackend {
             style.colormap.lut().rgb_table(),
         )?;
 
-        let key = source_slab_key(
+        let key = Self::cog_slab_key(
             source_id.cog_id,
             source_id.ifd_idx,
             DecodeMask::Apply,
