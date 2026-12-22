@@ -327,7 +327,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             continue;
         }
         if let Some(filter) = cql2
-            && filter.prune_row_group(part.meta(), rg, &|prop| {
+            && filter.prune_row_group(&part.file, rg_idx, &|prop| {
                 resolve_prop(prop)?.stats_leaf(&part)
             }) == PruneDecision::DefiniteSkip
         {
@@ -409,7 +409,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
         };
 
         let ids = match id_leaf.and_then(|l| cols.take(l)) {
-            Some(dc) => dc.into_flat_strings()?,
+            Some(dc) => dc.read::<Vec<Option<String>>>()?,
             None => vec![None; n_rows],
         };
         let dts = match dt_leaf.and_then(|li| {
@@ -417,12 +417,12 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
                 .map(|dc| (dc, part.meta().leaves()[li].timestamp_unit()))
         }) {
             Some((dc, Some(tu))) if tu.is_adjusted_to_utc => dc
-                .into_flat_i64()?
+                .read::<Vec<Option<i64>>>()?
                 .into_iter()
                 .map(|v| v.and_then(|n| format_utc_ns_rfc3339(scale_ts_to_ns(n, tu.unit))))
                 .collect(),
             Some((dc, _)) => dc
-                .into_flat_strings()
+                .read::<Vec<Option<String>>>()
                 .unwrap_or_else(|_| vec![None; n_rows]),
             None => vec![None; n_rows],
         };
@@ -509,14 +509,14 @@ fn extract_row_bboxes(
         match expected_rows {
             Some(n) => Ok(cols
                 .take(li)
-                .map(|c| c.into_flat_f64())
+                .map(|c| c.read::<Vec<Option<f64>>>())
                 .transpose()?
                 .unwrap_or_else(|| vec![None; n])),
             None => {
                 let dc = cols
                     .take(li)
                     .ok_or_else(|| CatalogError::BadRequest("missing bbox column".into()))?;
-                Ok(dc.into_flat_f64()?)
+                Ok(dc.read::<Vec<Option<f64>>>()?)
             }
         }
     };
@@ -942,7 +942,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         };
 
         let ids = match part.id_leaf.and_then(|li| col_map.take(li)) {
-            Some(dc) => dc.into_flat_strings()?,
+            Some(dc) => dc.read::<Vec<Option<String>>>()?,
             None => vec![None; n_rows],
         };
 
@@ -990,7 +990,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         };
 
         let colls = match part.collection_leaf.and_then(|li| col_map.take(li)) {
-            Some(dc) => dc.into_flat_strings()?,
+            Some(dc) => dc.read::<Vec<Option<String>>>()?,
             None => {
                 // No collection column: use the single partition-level value from the Hive path.
                 let fallback = part_source
@@ -1307,7 +1307,7 @@ pub(super) fn surviving_rgs_in_partition(
         .row_groups()
         .iter()
         .enumerate()
-        .filter_map(|(idx, rg)| {
+        .filter_map(|(idx, _)| {
             if let Some(&ev) = part.rg_bounds.get(idx)
                 && ev.can_prune_geographic(wgs84_bbox)
             {
@@ -1315,27 +1315,15 @@ pub(super) fn surviving_rgs_in_partition(
             }
             if !collections.is_empty()
                 && let Some(cl) = part.collection_leaf
-                && let Some(cm) = rg.columns().get(cl).and_then(|c| c.meta_data())
-                && let Some(st) = cm.statistics()
-                && let Some((cmin, cmax)) =
-                    st.min_max_str(&part.meta().leaves()[cl], part.meta().column_order(cl))
-                && !collections
-                    .iter()
-                    .any(|w| w.as_str() >= cmin && w.as_str() <= cmax)
+                && let Some((cmin, cmax)) = part.file.min_max::<String>(idx, cl)
+                && !collections.iter().any(|w| w >= &cmin && w <= &cmax)
             {
                 return None;
             }
             if let Some(q_dt) = dt_range
                 && let Some(dl) = part.datetime_leaf
-                && let Some(cm) = rg.columns().get(dl).and_then(|c| c.meta_data())
-                && let Some(st) = cm.statistics()
+                && let Some(summary) = summary_from_parquet_stats(&part.file, idx, dl)
             {
-                let summary = summary_from_parquet_stats(
-                    &part.meta().leaves()[dl],
-                    part.meta().column_order(dl),
-                    st,
-                    rg.num_rows(),
-                );
                 let has_fallback_cols =
                     part.start_datetime_leaf.is_some() || part.end_datetime_leaf.is_some();
                 let datetime_has_no_nulls = summary.null_count == Some(0);
@@ -1351,7 +1339,7 @@ pub(super) fn surviving_rgs_in_partition(
                 }
             }
             if let Some(filter) = cql_filter {
-                let dec = filter.prune_row_group(part.meta(), rg, &|prop| {
+                let dec = filter.prune_row_group(&part.file, idx, &|prop| {
                     part.filter_columns.get(prop)?.stats_leaf(part)
                 });
                 if dec == PruneDecision::DefiniteSkip {

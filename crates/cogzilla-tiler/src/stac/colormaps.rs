@@ -45,7 +45,7 @@ pub fn get_colormap_png(
     if vertical {
         let denom = (h.saturating_sub(1)).max(1);
         for y in 0..h {
-            let c = lut.rgb()[((y * 255 + denom / 2) / denom).min(255)];
+            let c = lut.rgb_table()[((y * 255 + denom / 2) / denom).min(255)];
             for x in 0..w {
                 row[x * 3..x * 3 + 3].copy_from_slice(&c);
             }
@@ -54,7 +54,7 @@ pub fn get_colormap_png(
     } else {
         let denom = (w.saturating_sub(1)).max(1);
         for x in 0..w {
-            let c = lut.rgb()[((x * 255 + denom / 2) / denom).min(255)];
+            let c = lut.rgb_table()[((x * 255 + denom / 2) / denom).min(255)];
             row[x * 3..x * 3 + 3].copy_from_slice(&c);
         }
         for y in 0..h {

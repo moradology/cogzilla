@@ -934,11 +934,11 @@ fn estimate_fallback_scale(
         let (sx, sy) = if same_3857 || same_geo {
             (dx, dy)
         } else {
-            let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+            let (lon, lat) = dst_crs.to_lonlat_deg_raw(dx, dy);
             if !lon.is_finite() || !lat.is_finite() {
                 return None;
             }
-            geo.crs.model.from_lonlat_deg(lon, lat)
+            geo.crs.model.from_lonlat_deg_raw(lon, lat)
         };
         geo.crs_to_pixel(sx, sy)
     };

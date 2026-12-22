@@ -319,10 +319,10 @@ async fn compute_on_grid<S: CogBlockStore>(
                 let (rx0, ry0) = resolved.model.nominal_deg_per_px();
                 (rx0.max(1e-6), ry0.max(1e-6))
             } else if let Some(crs_to_px) = full.pixel_to_crs.invert() {
-                let (sx, sy) = crs.from_lonlat_deg(cx, cy);
+                let (sx, sy) = crs.from_lonlat_deg_raw(cx, cy);
                 let (col, row) = crs_to_px.forward(sx, sy);
                 let (sx1, sy1) = full.pixel_to_crs.forward(col + 1.0, row + 1.0);
-                let (lo1, la1) = crs.to_lonlat_deg(sx1, sy1);
+                let (lo1, la1) = crs.to_lonlat_deg_raw(sx1, sy1);
                 ((lo1 - cx).abs().max(1e-6), (la1 - cy).abs().max(1e-6))
             } else {
                 (1e-5, 1e-5)
@@ -422,7 +422,7 @@ async fn compute_on_grid<S: CogBlockStore>(
         let mut rendered: Vec<(String, String, Vec<f32>)> = Vec::new();
         let grid_opts = if let Some(ref exprs) = opts.expressions {
             let expr_dtype = exprs.first().map(|(desc, _)| {
-                HistDtype::for_expression(
+                crate::statistics::expression_hist_dtype(
                     desc,
                     cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
                 )
@@ -573,10 +573,12 @@ async fn compute_on_grid<S: CogBlockStore>(
                 colormap: ColormapName::Grayscale,
             };
             let expr_opts = StatsOptions {
-                hist_dtype: opts.hist_dtype.or(Some(HistDtype::for_expression(
-                    desc,
-                    cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
-                ))),
+                hist_dtype: opts
+                    .hist_dtype
+                    .or(Some(crate::statistics::expression_hist_dtype(
+                        desc,
+                        cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
+                    ))),
                 ..opts.clone()
             };
             let stat = if valid.is_some() {
@@ -868,6 +870,50 @@ fn push_ifd_band_block_indices(
         }
     }
     Ok(())
+}
+
+/// NumPy keeps float32 edges for float32 bands unless a float literal promotes the expression.
+pub(crate) fn expression_hist_dtype(expr: &str, bands: HistDtype) -> HistDtype {
+    if bands == HistDtype::Float32 && !has_float_literal(expr) {
+        HistDtype::Float32
+    } else {
+        HistDtype::Float64
+    }
+}
+
+fn has_float_literal(expr: &str) -> bool {
+    let b = expr.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            // A name: skip it with its digits.
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'.' {
+                return true;
+            }
+            if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+                let mut j = i + 1;
+                if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+                    j += 1;
+                }
+                if j < b.len() && b[j].is_ascii_digit() {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]

@@ -275,9 +275,13 @@ fn gpu_eligibility_guards_modes_scales_bands_scenes_formula_and_expr() {
     );
 
     // ColorFormula: Gamma + Saturation is GPU-compatible; Sigmoidal after Saturation is not.
-    let ok_cf = cogzilla_kernel::ColorFormula::parse("Gamma RGB 1.5 Saturation 1.2").unwrap();
+    let ok_cf = "Gamma RGB 1.5 Saturation 1.2"
+        .parse::<cogzilla_kernel::ColorFormula>()
+        .unwrap();
     assert!(GpuEligibility::color_formula(Some(&ok_cf)).is_ok());
-    let bad_cf = cogzilla_kernel::ColorFormula::parse("Saturation 1.2 Gamma RGB 1.5").unwrap();
+    let bad_cf = "Saturation 1.2 Gamma RGB 1.5"
+        .parse::<cogzilla_kernel::ColorFormula>()
+        .unwrap();
     assert_eq!(
         GpuEligibility::color_formula(Some(&bad_cf)).err(),
         Some(GpuEligibilityError::UnsupportedColorFormula)
@@ -287,13 +291,13 @@ fn gpu_eligibility_guards_modes_scales_bands_scenes_formula_and_expr() {
 #[test]
 fn styled_pixel_output_for_lut_routes_indexed_rgba_and_unsupported_formats() {
     // Non-grayscale palettes route through IndexedU8 to match CPU build_plte_nodata bit-for-bit.
-    let viridis = ColormapName::Viridis.lut().rgb();
+    let viridis = ColormapName::Viridis.lut().rgb_table();
     assert_eq!(
         styled_pixel_output_for_lut(OutputFormat::Png, true, false, viridis),
         Some(GpuPixelOutput::IndexedU8)
     );
     // Grayscale routes through exact Rgba8 (CPU emits unmerged L/LA PNG).
-    let gray = ColormapName::Grayscale.lut().rgb();
+    let gray = ColormapName::Grayscale.lut().rgb_table();
     assert_eq!(
         styled_pixel_output_for_lut(OutputFormat::Png, true, false, gray),
         Some(GpuPixelOutput::Rgba8)
@@ -477,7 +481,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
     let u: Vec<f32> = (0..16).map(|i| 32.5 + i as f32).collect();
     let v: Vec<f32> = (0..12).map(|i| 32.5 + i as f32).collect();
     let u_5x: Vec<f32> = (0..8).map(|i| 32.5 + i as f32 * 5.0).collect();
-    let lut = ColormapName::Viridis.lut().rgb();
+    let lut = ColormapName::Viridis.lut().rgb_table();
 
     // 1. Zero width / zero height -> None.
     let style_rgba = default_single_style(OutputFormat::RawRgba, ResampleMode::Bilinear);
@@ -697,7 +701,7 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
     let style_rgba = default_single_style(OutputFormat::RawRgba, ResampleMode::Nearest);
     let style_png = default_single_style(OutputFormat::Png, ResampleMode::Nearest);
     let rgb_style = default_rgb_style(OutputFormat::RawRgba, ResampleMode::Nearest);
-    let lut = ColormapName::Viridis.lut().rgb();
+    let lut = ColormapName::Viridis.lut().rgb_table();
     let gray_lut: [[u8; 3]; 256] = std::array::from_fn(|i| [i as u8; 3]);
     let lupton = LuptonParams::default();
 
@@ -834,7 +838,7 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
             &single_bands,
             &GpuBboxOutput::StyledLut {
                 style: &style_png,
-                rgb_lut: ColormapName::Accent.lut().rgb(),
+                rgb_lut: ColormapName::Accent.lut().rgb_table(),
                 return_mask: true,
             },
         )
@@ -1060,7 +1064,7 @@ fn try_render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
 
     // 1. Styled RawRgba parity against CPU Viridis LUT + nodata alpha=0.
     let style = default_single_style(OutputFormat::RawRgba, ResampleMode::Nearest);
-    let lut = ColormapName::Viridis.lut().rgb();
+    let lut = ColormapName::Viridis.lut().rgb_table();
     let rgba = gpu
         .try_render_bbox(
             coords,

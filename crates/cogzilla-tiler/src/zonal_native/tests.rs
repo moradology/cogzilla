@@ -215,8 +215,8 @@ fn gcp_nonlinear_warp_line_measurement_uses_gcp_poly_not_affine() {
     let crs = CrsModel::from_epsg(32610).unwrap();
     // Interior segment along row = 50 from col = 10 (x = 500_105) to col = 30 (x = 500_345):
     // True GCP length = 240 m, whereas best-fit affine over [0..100] has slope 15 m/px (~300 m).
-    let (lon0, lat0) = crs.to_lonlat_deg(500_105.0, 4_199_500.0);
-    let (lon1, lat1) = crs.to_lonlat_deg(500_345.0, 4_199_500.0);
+    let (lon0, lat0) = crs.to_lonlat_deg_raw(500_105.0, 4_199_500.0);
+    let (lon1, lat1) = crs.to_lonlat_deg_raw(500_345.0, 4_199_500.0);
     let line_json = serde_json::json!({
         "type": "LineString",
         "coordinates": [[lon0, lat0], [lon1, lat1]]

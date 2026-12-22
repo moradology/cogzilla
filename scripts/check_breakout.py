@@ -134,4 +134,6 @@ if __name__ == "__main__":
     os.chdir(ROOT)
     if args.consumer_only is None:
         matrix()
+        # The matrix does not build every dependency of the offline consumer.
+        run("fetch")
     consumer((args.consumer_only or ROOT).resolve())

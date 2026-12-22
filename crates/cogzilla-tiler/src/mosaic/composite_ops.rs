@@ -872,7 +872,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             exact_opts.hist_dtype = Some(if method == Selection::Count {
                 HistDtype::Float64
             } else if let Some(expr) = opts.expr_raw {
-                HistDtype::for_expression(expr, band_dtype)
+                crate::statistics::expression_hist_dtype(expr, band_dtype)
             } else {
                 band_dtype
             });
@@ -1191,7 +1191,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         eff_opts.hist_dtype = Some(if method == Selection::Count {
             HistDtype::Float64
         } else if let Some(expr) = opts.expr_raw {
-            HistDtype::for_expression(expr, band_dtype)
+            crate::statistics::expression_hist_dtype(expr, band_dtype)
         } else {
             band_dtype
         });
@@ -1412,7 +1412,7 @@ fn build_empty_mosaic_stats_json(
         eff_opts.hist_dtype = Some(if method == Selection::Count {
             HistDtype::Float64
         } else if let Some(expr) = opts.expr_raw {
-            HistDtype::for_expression(expr, band_dtype)
+            crate::statistics::expression_hist_dtype(expr, band_dtype)
         } else {
             band_dtype
         });

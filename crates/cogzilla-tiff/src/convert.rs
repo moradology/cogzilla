@@ -149,139 +149,26 @@ fn mask_block_layout(v: &ch::MaskBlockLayout) -> Result<cc::MaskBlockLayout, Tif
     })
 }
 
-pub(crate) fn geo_keys(v: ch::GeoKeys) -> cr::GeoKeys {
-    // `cog-header` and `cogzilla-raster` may resolve `GeoKeys` from different `pure-proj` revisions;
-    // the `#[non_exhaustive]` struct is rebuilt field by field from `Default`.
-    let mut out = cr::GeoKeys::default();
-    out.model_type = v.model_type;
-    out.raster_type = v.raster_type;
-    out.geographic_type = v.geographic_type;
-    out.vertical_type = v.vertical_type;
-    out.vertical_units = v.vertical_units;
-    out.projected_cs_type = v.projected_cs_type;
-    out.projection_code = v.projection_code;
-    out.proj_coord_trans = v.proj_coord_trans;
-    out.proj_linear_units = v.proj_linear_units;
-    out.semi_major_axis = v.semi_major_axis;
-    out.semi_minor_axis = v.semi_minor_axis;
-    out.inv_flattening = v.inv_flattening;
-    out.std_parallel_1 = v.std_parallel_1;
-    out.std_parallel_2 = v.std_parallel_2;
-    out.nat_origin_long = v.nat_origin_long;
-    out.nat_origin_lat = v.nat_origin_lat;
-    out.false_easting = v.false_easting;
-    out.false_northing = v.false_northing;
-    out.center_long = v.center_long;
-    out.center_lat = v.center_lat;
-    out.scale_at_nat_origin = v.scale_at_nat_origin;
-    out.geodetic_datum = v.geodetic_datum;
-    out.prime_meridian = v.prime_meridian;
-    out.prime_meridian_long = v.prime_meridian_long;
-    out.geog_angular_units = v.geog_angular_units;
-    out.ellipsoid = v.ellipsoid;
-    out.false_origin_long = v.false_origin_long;
-    out.false_origin_lat = v.false_origin_lat;
-    out.false_origin_easting = v.false_origin_easting;
-    out.false_origin_northing = v.false_origin_northing;
-    out.center_easting = v.center_easting;
-    out.center_northing = v.center_northing;
-    out.scale_at_center = v.scale_at_center;
-    out.azimuth_angle = v.azimuth_angle;
-    out.straight_vert_pole_long = v.straight_vert_pole_long;
-    out.rectified_grid_angle = v.rectified_grid_angle;
-    out.gt_citation = v.gt_citation;
-    out.pcs_citation = v.pcs_citation;
-    out
+/// GDAL_METADATA `role="colorinterp"` value; a role-less `COLORINTERP` item is plain metadata.
+fn band_colorinterp(band: &ch::Band) -> Option<&str> {
+    band.color_interp().map(str::trim)
 }
 
-pub(crate) fn affine(v: ch::Affine2D) -> cr::Affine2D {
-    cr::Affine2D {
-        a: v.a,
-        b: v.b,
-        c: v.c,
-        d: v.d,
-        e: v.e,
-        f: v.f,
-    }
-}
-
-pub(crate) fn rpc_coeffs(v: ch::RpcCoeffs) -> cr::RpcCoeffs {
-    cr::RpcCoeffs {
-        err_bias: v.err_bias,
-        err_rand: v.err_rand,
-        line_off: v.line_off,
-        samp_off: v.samp_off,
-        lat_off: v.lat_off,
-        long_off: v.long_off,
-        height_off: v.height_off,
-        line_scale: v.line_scale,
-        samp_scale: v.samp_scale,
-        lat_scale: v.lat_scale,
-        long_scale: v.long_scale,
-        height_scale: v.height_scale,
-        line_num_coeff: v.line_num_coeff,
-        line_den_coeff: v.line_den_coeff,
-        samp_num_coeff: v.samp_num_coeff,
-        samp_den_coeff: v.samp_den_coeff,
-        pixel_is_area: v.pixel_is_area,
-    }
-}
-
-/// Linear `(tile_offsets, tile_byte_counts)` tables.
-type BlockTables = (Box<[u64]>, Box<[u32]>);
-
-/// Offset/byte-count tables for `tiles_across x tiles_down` blocks (times `planes` for planar
-/// layouts), in cogzilla's band-major linear order; sparse blocks are `(0, 0)`.
-fn block_tables(
-    planes: u16,
-    (tiles_across, tiles_down): (u32, u32),
-    mut tile: impl FnMut(u32, u32, u16) -> Result<ch::TileLocation, ch::TiffError>,
-) -> Result<BlockTables, TiffError> {
-    let n = usize::from(planes)
-        .checked_mul(tiles_across as usize)
-        .and_then(|n| n.checked_mul(tiles_down as usize))
-        .ok_or(TiffError::Corrupt("tile table size overflows usize"))?;
-    let mut offsets = Vec::with_capacity(n);
-    let mut counts = Vec::with_capacity(n);
-    for band in 0..planes {
-        for ty in 0..tiles_down {
-            for tx in 0..tiles_across {
-                match tile(tx, ty, band).map_err(tiff_error)? {
-                    ch::TileLocation::Data(r) => {
-                        offsets.push(r.start());
-                        counts.push(
-                            u32::try_from(r.len())
-                                .map_err(|_| TiffError::Corrupt("tile byte count exceeds u32"))?,
-                        );
-                    }
-                    ch::TileLocation::Sparse => {
-                        offsets.push(0);
-                        counts.push(0);
-                    }
-                }
-            }
-        }
-    }
-    Ok((offsets.into_boxed_slice(), counts.into_boxed_slice()))
-}
-
-fn mask_ifd(v: &ch::MaskIfd) -> Result<MaskIfdMeta, TiffError> {
-    let (width, height) = v.size();
-    let layout = mask_block_layout(v.layout())?;
-    let (tiles_across, tiles_down) = v.tile_grid();
-    let (tile_offsets, tile_byte_counts) =
-        block_tables(1, (tiles_across, tiles_down), |tx, ty, _| v.tile(tx, ty))?;
+fn mask_ifd(v: ch::MaskIfd) -> Result<MaskIfdMeta, TiffError> {
+    let p = v.into_full_parts();
+    let layout = mask_block_layout(&p.layout)?;
+    let (tile_offsets, tile_byte_counts) = p.tile_table.into_arrays();
     Ok(MaskIfdMeta {
-        width,
-        height,
+        width: p.width,
+        height: p.height,
         tile_width: layout.tile_width,
         tile_height: layout.tile_height,
-        tiles_across,
-        tiles_down,
+        tiles_across: p.tiles_across,
+        tiles_down: p.tiles_down,
         bits_per_sample: layout.bits_per_sample,
         compression: layout.compression,
         predictor: layout.predictor,
-        is_stripped: matches!(v.layout().chunking(), ch::Chunking::Strips { .. }),
+        is_stripped: matches!(p.layout.chunking(), ch::Chunking::Strips { .. }),
         layout,
         tile_offsets,
         tile_byte_counts,
@@ -289,33 +176,21 @@ fn mask_ifd(v: &ch::MaskIfd) -> Result<MaskIfdMeta, TiffError> {
 }
 
 fn ifd(v: ch::Ifd, gcp_poly: Option<cr::GcpPoly>) -> Result<IfdMeta, TiffError> {
-    let (width, height) = v.size();
-    let (tiles_across, tiles_down) = v.tile_grid();
-    let planes = match v.layout().planar_config() {
-        ch::PlanarConfig::Chunky => 1,
-        ch::PlanarConfig::Planar => v.layout().samples_per_pixel(),
-    };
-    let (tile_offsets, tile_byte_counts) =
-        block_tables(planes, (tiles_across, tiles_down), |tx, ty, b| {
-            v.tile(tx, ty, b)
-        })?;
-    let (pixel_to_crs, crs_to_pixel) = match v.transform() {
-        Some(t) => {
-            let fwd = affine(t.affine());
-            // `PixelTransform` guarantees an invertible affine.
-            (fwd, fwd.invert().unwrap_or(IDENTITY))
-        }
+    let p = v.into_full_parts();
+    let (pixel_to_crs, crs_to_pixel) = match p.transform {
+        Some(t) => (t.affine(), t.inverse()),
         None => (IDENTITY, IDENTITY),
     };
-    let mask_ifd = v.mask().map(mask_ifd).transpose()?.map(Box::new);
-    let layout = block_layout(v.into_layout())?;
+    let mask_ifd = p.mask.map(mask_ifd).transpose()?.map(Box::new);
+    let (tile_offsets, tile_byte_counts) = p.tile_table.into_arrays();
+    let layout = block_layout(p.layout)?;
     Ok(IfdMeta {
-        width,
-        height,
+        width: p.width,
+        height: p.height,
         tile_width: layout.tile_width,
         tile_height: layout.tile_height,
-        tiles_across,
-        tiles_down,
+        tiles_across: p.tiles_across,
+        tiles_down: p.tiles_down,
         sample_type: layout.sample_type,
         samples_per_pixel: layout.samples_per_pixel,
         planar_config: layout.planar_config,
@@ -369,24 +244,6 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         _ => (Georef::None { rpc_unusable }, None),
     };
 
-    // GCP warp: fit from `cog-header`'s already-parsed `tiepoints` into `pure-proj`'s `GcpPoly`
-    // (which keeps its coefficients private), then scale per overview.
-    let base_poly = if parts
-        .full_res
-        .transform()
-        .and_then(ch::PixelTransform::gcp_poly)
-        .is_some()
-        && !parts.tiepoints.is_empty()
-    {
-        let pixel_is_point = parts.geo_keys.raster_type == Some(2);
-        cr::fit_gcps(&parts.tiepoints, pixel_is_point)
-            .ok()
-            .and_then(|fit| fit.into_parts().1)
-    } else {
-        None
-    };
-
-    let (bw, bh) = parts.full_res.size();
     let main_ifd_offset = parts.full_res.offset();
     let mut ifd_offsets = Vec::with_capacity(1 + parts.overviews.len());
     ifd_offsets.push(main_ifd_offset);
@@ -394,13 +251,18 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         ifd_offsets.push(ov.offset());
     }
 
+    // GCP warp: cog-header fits the polynomial from the tiepoints and scales it per overview.
+    let gcp_poly = |level: &ch::Ifd| -> Option<cr::GcpPoly> {
+        level
+            .transform()
+            .and_then(ch::PixelTransform::gcp_poly)
+            .map(|p| AsRef::<cr::GcpPoly>::as_ref(p).clone())
+    };
     let mut ifds_vec = Vec::with_capacity(1 + parts.overviews.len());
-    ifds_vec.push(ifd(parts.full_res, base_poly.clone())?);
+    let poly = gcp_poly(&parts.full_res);
+    ifds_vec.push(ifd(parts.full_res, poly)?);
     for level in parts.overviews {
-        let poly = base_poly.as_ref().map(|p| {
-            let (w, h) = level.size();
-            p.scaled_for_overview(f64::from(bw) / f64::from(w), f64::from(bh) / f64::from(h))
-        });
+        let poly = gcp_poly(&level);
         ifds_vec.push(ifd(level, poly)?);
     }
 
@@ -415,13 +277,8 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
             let base = spp - extra_len;
             let mut changed = false;
             for (pos, es) in meta_ifd.extra_samples.iter_mut().enumerate() {
-                if let Some(band) = parts.bands.get(base + pos)
-                    && let Some((_, ci)) = band
-                        .metadata
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
-                {
-                    let is_alpha = ci.trim().eq_ignore_ascii_case("alpha");
+                if let Some(ci) = parts.bands.get(base + pos).and_then(band_colorinterp) {
+                    let is_alpha = ci.eq_ignore_ascii_case("alpha");
                     if (*es == 1 || *es == 2) && !is_alpha {
                         *es = 0;
                         changed = true;
@@ -447,12 +304,11 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
                 let mut synthesized = vec![0u16; spp - base];
                 let mut found_alpha = false;
                 for (pos, es) in synthesized.iter_mut().enumerate() {
-                    if let Some(band) = parts.bands.get(base + pos)
-                        && let Some((_, ci)) = band
-                            .metadata
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
-                        && ci.trim().eq_ignore_ascii_case("alpha")
+                    if parts
+                        .bands
+                        .get(base + pos)
+                        .and_then(band_colorinterp)
+                        .is_some_and(|ci| ci.eq_ignore_ascii_case("alpha"))
                     {
                         *es = 2;
                         found_alpha = true;
@@ -474,6 +330,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
     let mut scales_f64 = Vec::with_capacity(n_bands);
     let mut offsets_f64 = Vec::with_capacity(n_bands);
     let mut band_metadata = Vec::with_capacity(n_bands);
+    let mut band_color_interp = Vec::with_capacity(n_bands);
     let mut band_descriptions = Vec::with_capacity(n_bands);
     for band in parts.bands {
         scales.push(band.scale as f32);
@@ -481,6 +338,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         scales_f64.push(band.scale);
         offsets_f64.push(band.offset);
         band_metadata.push(band.metadata);
+        band_color_interp.push(band.color_interp);
         band_descriptions.push(band.description);
     }
 
@@ -488,7 +346,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         byte_order: byte_order(parts.byte_order),
         is_bigtiff: parts.variant == ch::TiffVariant::Big,
         georef,
-        rpc: rpc.map(|r| Box::new(rpc_coeffs(r.into_coeffs()))),
+        rpc: rpc.map(|r| Box::new(r.into_coeffs())),
         main_ifd_offset,
         known_incompatible_edition: false,
         ifd_offsets,
@@ -502,9 +360,10 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         scales_f64,
         offsets_f64,
         band_metadata,
+        band_color_interp,
         band_descriptions,
         color_map: parts.color_map.map(Vec::from),
-        geo_keys: geo_keys(parts.geo_keys),
+        geo_keys: parts.geo_keys,
         ifds,
     })
 }

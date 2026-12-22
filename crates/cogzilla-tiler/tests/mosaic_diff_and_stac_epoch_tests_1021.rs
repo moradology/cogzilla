@@ -46,10 +46,7 @@ const NODATA_VAL: f32 = -9999.0;
 
 #[cfg(feature = "zonal")]
 fn stat_scalar_to_f64(s: StatScalar) -> f64 {
-    match s {
-        StatScalar::F32(v) => f64::from(v),
-        StatScalar::F64(v) => v,
-    }
+    s.as_f64()
 }
 
 #[cfg(feature = "zonal")]

@@ -480,7 +480,7 @@ async fn geoparquet_projected_crs_auto_resolve_and_v1_file_bbox_pruning() {
     let lat = 0.5 * (wgs_b[1].as_f64().unwrap() + wgs_b[3].as_f64().unwrap());
     let (ux, uy) = cogzilla_proj::CrsModel::from_epsg(32610)
         .unwrap()
-        .from_lonlat_deg(lon, lat);
+        .from_lonlat_deg_raw(lon, lat);
     let utm_bbox = [ux - 400.0, uy - 400.0, ux + 400.0, uy + 400.0];
     let utm_poly = ZoneGeometry::Polygon(vec![rect_ring(utm_bbox)]);
 

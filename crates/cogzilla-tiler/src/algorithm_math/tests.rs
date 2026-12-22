@@ -57,7 +57,7 @@ fn signed_unsigned_32_bit_casts_wrap_in_f64() {
         (SampleType::Uint32, "int32", 4294967295.0, -1.0),
     ] {
         let expr = integer_band("cast", 1, Some(src), Some(dst)).0;
-        let program = cogzilla_kernel::point_expr::NumexprProgram::parse(&expr, 1).unwrap();
+        let program = cogzilla_kernel::point_expr::NumexprProgram::compile(&expr, 1).unwrap();
         assert_eq!(crate::shims::point_eval(&program, 0, &[value]), expected);
     }
 }

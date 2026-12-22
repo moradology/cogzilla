@@ -2485,8 +2485,8 @@ async fn s1_cylindrical_equal_area_exact_in_worldcrs84_and_worldmercator() {
             for py in 0..256usize {
                 let dy = tb[3] - (py as f64 + 0.5) * dly;
                 for px in 0..256usize {
-                    let (lon, lat) = dst_crs.to_lonlat_deg(tb[0] + (px as f64 + 0.5) * dlx, dy);
-                    let (sx, sy) = crs.from_lonlat_deg(lon, lat);
+                    let (lon, lat) = dst_crs.to_lonlat_deg_raw(tb[0] + (px as f64 + 0.5) * dlx, dy);
+                    let (sx, sy) = crs.from_lonlat_deg_raw(lon, lat);
                     let (col, row) = (
                         ((sx - ox) / px_sz).floor() as i64,
                         ((oy - sy) / px_sz).floor() as i64,
@@ -6987,7 +6987,7 @@ async fn cog_tiles_bbox_point_support_omerc_and_krovak_5514() {
 
     let make_proj = |epsg: u16, name: &str, lon: f64, lat: f64| {
         let crs = cogzilla_proj::CrsModel::from_epsg(u32::from(epsg)).unwrap();
-        let (cx, cy) = crs.from_lonlat_deg(lon, lat);
+        let (cx, cy) = crs.from_lonlat_deg_raw(lon, lat);
         let p = tmp.join(name);
         write_synthetic_f32_projected_geotiff(
             &p,

@@ -11,16 +11,11 @@ fn poke(file: &ParquetFile) {
     let meta = file.metadata();
     let _ = GeoParquetSpatialIndex::from_meta_with_heuristic_bbox(meta);
     for (i, rg) in meta.row_groups().iter().enumerate().take(8) {
-        for (li, c) in rg.columns().iter().enumerate().take(64) {
-            let order = meta.column_order(li);
-            if let (Some(cm), Some(leaf)) = (c.meta_data(), meta.leaves().get(li)) {
-                if let Some(st) = cm.statistics() {
-                    let _ = st.min_max_i64(leaf, order);
-                    let _ = st.min_max_f64(leaf, order);
-                    let _ = st.min_max_str(leaf, order);
-                    let _ = st.min_max_bool(leaf, order);
-                }
-            }
+        for li in 0..rg.columns().len().min(64) {
+            let _ = file.min_max::<i64>(i, li);
+            let _ = file.min_max::<f64>(i, li);
+            let _ = file.min_max::<String>(i, li);
+            let _ = file.min_max::<bool>(i, li);
         }
         let all: Vec<usize> = (0..meta.leaves().len().min(64)).collect();
         let _ = file.plan(i, &all);

@@ -3555,7 +3555,7 @@ fn singular_point(crs: &CrsModel) -> Option<(f64, f64)> {
     let Projection::Laea(p) = crs.projection() else {
         return None;
     };
-    let (_, lat0) = crs.to_lonlat_deg(p.false_easting(), p.false_northing());
+    let (_, lat0) = crs.to_lonlat_deg_raw(p.false_easting(), p.false_northing());
     Some((p.lon0_deg() + 180.0, -lat0))
 }
 
@@ -3687,7 +3687,7 @@ fn singular_bounds(
     for i in 0..4 {
         let (x0, y0) = corners[i];
         let (x1, y1) = corners[(i + 1) % 4];
-        let sample = |t: f64| crs.from_lonlat_deg(x0 + t * (x1 - x0), y0 + t * (y1 - y0));
+        let sample = |t: f64| crs.from_lonlat_deg_raw(x0 + t * (x1 - x0), y0 + t * (y1 - y0));
         // Samples at or next to the singular point project to no finite position or jump
         // across the plane, so refinement there can stop short of the tolerance.
         let mut steps = 8_u32;
@@ -3739,8 +3739,8 @@ fn singular_bounds(
     let vertical =
         stations(span_y, gy0, gy1).flat_map(|y| [(gx0 + inset_x, y), (gx1 - inset_x, y)]);
     for (x, y) in horizontal.chain(vertical) {
-        let (lon, lat) = crs.to_lonlat_deg(x, y);
-        let (rx, ry) = crs.from_lonlat_deg(lon, lat);
+        let (lon, lat) = crs.to_lonlat_deg_raw(x, y);
+        let (rx, ry) = crs.from_lonlat_deg_raw(lon, lat);
         let in_lon = [lon - 360.0, lon, lon + 360.0]
             .iter()
             .any(|l| (w..=e).contains(l));
@@ -3805,7 +3805,7 @@ fn domain_bounds(
         // Reject rings whose radii cannot reach any part of the matrix.
         let (ox, oy) = (ps.false_easting(), ps.false_northing());
         let radius = |lat| {
-            let (x, y) = crs.from_lonlat_deg(lon0, lat);
+            let (x, y) = crs.from_lonlat_deg_raw(lon0, lat);
             (x - ox).hypot(y - oy)
         };
         let (rs, rn) = (radius(s), radius(n));
@@ -3826,10 +3826,10 @@ fn domain_bounds(
         let meridians = (start..=end).map(|k| lon0 + 90.0 * f64::from(k));
         for lon in [w, e].into_iter().chain(meridians) {
             for lat in [s, n] {
-                acc.push_point(Some(crs.from_lonlat_deg(lon, lat)));
+                acc.push_point(Some(crs.from_lonlat_deg_raw(lon, lat)));
             }
             if !acc.all_ok {
-                acc.push_point(Some(crs.from_lonlat_deg(lon, s.midpoint(n))));
+                acc.push_point(Some(crs.from_lonlat_deg_raw(lon, s.midpoint(n))));
             }
         }
         if !acc.is_valid() {
@@ -3857,7 +3857,7 @@ fn domain_bounds(
         return singular_bounds(crs, [w, s, e, n], spans, grid);
     }
     for (lon, lat) in corners {
-        acc.push_point(Some(crs.from_lonlat_deg(lon, lat)));
+        acc.push_point(Some(crs.from_lonlat_deg_raw(lon, lat)));
     }
     if ![
         CrsModel::WGS84,
@@ -3872,7 +3872,7 @@ fn domain_bounds(
         for i in 0..4 {
             let (x0, y0) = corners[i];
             let (x1, y1) = corners[(i + 1) % 4];
-            let sample = |t: f64| crs.from_lonlat_deg(x0 + t * (x1 - x0), y0 + t * (y1 - y0));
+            let sample = |t: f64| crs.from_lonlat_deg_raw(x0 + t * (x1 - x0), y0 + t * (y1 - y0));
             let mut steps = 8;
             loop {
                 let mut prev = sample(0.0);
@@ -4047,7 +4047,7 @@ impl TmsDef {
         ];
         let project = |[west, east]: [f64; 2]| {
             if point {
-                let (x, y) = crs.from_lonlat_deg(west, s);
+                let (x, y) = crs.from_lonlat_deg_raw(west, s);
                 (x.is_finite() && y.is_finite()).then_some([x, y, x, y])
             } else {
                 projected_bounds(crs, [west, s_in, east, n_in], [sx, sy], grid)
@@ -4354,10 +4354,10 @@ impl TmsDef {
         } else {
             let (x0, y0) = pixel_to_crs.forward(0.0, 0.0);
             let (x1, y1) = pixel_to_crs.forward(width as f64, height as f64);
-            let (lo0, la0) = src_crs.to_lonlat_deg(x0, y0);
-            let (lo1, la1) = src_crs.to_lonlat_deg(x1, y1);
-            let (dx0, dy0) = dst_crs.from_lonlat_deg(lo0, la0);
-            let (dx1, dy1) = dst_crs.from_lonlat_deg(lo1, la1);
+            let (lo0, la0) = src_crs.to_lonlat_deg_raw(x0, y0);
+            let (lo1, la1) = src_crs.to_lonlat_deg_raw(x1, y1);
+            let (dx0, dy0) = dst_crs.from_lonlat_deg_raw(lo0, la0);
+            let (dx1, dy1) = dst_crs.from_lonlat_deg_raw(lo1, la1);
             let diag_src = ((width as f64).hypot(height as f64)).max(1.0);
             let diag_dst = (dx1 - dx0).hypot(dy1 - dy0);
             diag_dst / diag_src

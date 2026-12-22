@@ -6,7 +6,7 @@ Everything `pure-proj` exports is re-exported unchanged; the CRS engine's own te
 
 ## Main Public Entry Points
 
-- `CrsModel` (`from_epsg`, `from_user_str`, `from_wkt`, `transformer_to`, `from_lonlat_deg`, `to_lonlat_deg`, `is_web_mercator`), `Transformer`, `LonDomain` — CRS representation and point transformation.
+- `CrsModel` (`from_epsg`, `from_user_str`, `from_wkt`, `transformer_to`, `from_lonlat_deg_raw`, `to_lonlat_deg_raw`, `is_web_mercator`), `Transformer`, `LonDomain` — CRS representation and point transformation.
 - `wkt::extract_epsg`, `wkt::DeclaredCrs`, `epsg_codes`, `crs_model_from_crs` — EPSG and WKT CRS resolution and validation.
 - `CrsZoomExt`, `RpcZoomExt` — TiTiler-compatible `(minzoom, maxzoom)` estimation for `CrsModel` / `RpcModel`.
 - `ProjErrorExt::error_kind` — bridge from `pure_proj::CrsError` / `TransformError` / `GeoKeyError` to the workspace-wide `cogzilla_rt::ErrorKind`.
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (x, y) = CrsModel::WGS84
         .transformer_to(&mercator)
         .point(-122.4194, 37.7749)?;
-    let (lon, lat) = mercator.to_lonlat_deg(x, y);
+    let (lon, lat) = mercator.to_lonlat_deg_raw(x, y);
     assert!((lon - (-122.4194)).abs() < 1e-6);
     assert!((lat - 37.7749).abs() < 1e-6);
     Ok(())

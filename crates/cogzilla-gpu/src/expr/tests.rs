@@ -1,8 +1,8 @@
 use bytemuck::Zeroable;
-use cogzilla_kernel::expr_vm::wire::{Arity, Pow2};
+use cogzilla_kernel::expr_vm::wire::{Arithmetic, Arity, Backend, OpBudget, Pow2};
 use cogzilla_kernel::expr_vm::{
-    Arithmetic, Backend, Band, DIV_EPSILON, GPU_MAX_BANDS as KERNEL_GPU_MAX_BANDS,
-    GPU_MAX_OPS as KERNEL_GPU_MAX_OPS, Op, OpBudget, PointwiseProgram, wire,
+    Band, DIV_EPSILON, GPU_MAX_BANDS as KERNEL_GPU_MAX_BANDS, GPU_MAX_OPS as KERNEL_GPU_MAX_OPS,
+    Op, PointwiseProgram, wire,
 };
 
 /// Whether the CPU VM accepts bytecode whose stack peaks at `depth` (`depth` constants

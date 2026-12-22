@@ -209,11 +209,11 @@ fuzz_target!(|i: In| {
     if let Ok(mut rg) = file.decode_slice(0, &[0], &buf, &DecodeOptions::default())
         && let Some(dc) = rg.take(0)
     {
-        let _ = dc.clone().into_flat_strings();
+        let _ = dc.clone().read::<Vec<Option<String>>>();
         let _ = dc.iter_flat_bytes().map(|it| it.count());
-        let _ = dc.clone().into_flat_i64();
-        let _ = dc.clone().into_flat_f64();
-        let _ = dc.clone().into_flat_bool();
+        let _ = dc.clone().read::<Vec<Option<i64>>>();
+        let _ = dc.clone().read::<Vec<Option<f64>>>();
+        let _ = dc.clone().read::<Vec<Option<bool>>>();
         let _ = dc.into_row_grouped_strings(4);
     }
 });

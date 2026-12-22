@@ -754,7 +754,7 @@ impl CurvilinearGrid2D {
             180.0,
             |col, row| {
                 let (sx, sy) = self.pixel_to_crs(col, row);
-                (sx.is_finite() && sy.is_finite()).then(|| crs.to_lonlat_deg(sx, sy))
+                (sx.is_finite() && sy.is_finite()).then(|| crs.to_lonlat_deg_raw(sx, sy))
             },
         );
         if !acc.is_valid() {

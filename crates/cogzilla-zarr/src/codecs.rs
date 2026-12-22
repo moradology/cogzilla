@@ -1,7 +1,7 @@
 //! Zarr chunk codec chain execution: bytes -> native-endian C-order sample bytes.
 //!
 //! Reuses `cogzilla-codec` for `gzip`, `zlib`, `zstd`, and optional `brotli`,
-//! plus `lz4` (raw numcodecs block + frame, decoded with `lz4_flex` in safe mode), `shuffle`, `bitshuffle`,
+//! plus `lz4` (raw numcodecs block via `blosc_decode::lz4`, frame via `lz4_flex` in safe mode), `shuffle`, `bitshuffle`,
 //! `bytes` endianness, and `transpose`.
 
 use std::borrow::Cow;

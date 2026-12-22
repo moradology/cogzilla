@@ -565,7 +565,7 @@ pub fn sample_channel_from_preloaded(
                             let (lon, lat) = match lonlat_cached {
                                 Some(ll) => ll,
                                 None => {
-                                    let ll = ref_crs.to_lonlat_deg(rx, ry);
+                                    let ll = ref_crs.to_lonlat_deg_raw(rx, ry);
                                     lonlat_cached = Some(ll);
                                     ll
                                 }
@@ -577,7 +577,7 @@ pub fn sample_channel_from_preloaded(
                                 ok = false;
                                 break;
                             }
-                            slot_crs.from_lonlat_deg(lon, lat)
+                            slot_crs.from_lonlat_deg_raw(lon, lat)
                         };
                         let slot_ifd = &cogs[slot].index.ifds[preloaded[slot].ifd_idx];
                         let (scol, srow) = if slot == ref_slot {

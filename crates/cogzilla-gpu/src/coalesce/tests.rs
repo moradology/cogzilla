@@ -49,7 +49,7 @@ fn heterogeneous_concurrent_burst_coalesces_and_matches_serial() {
         .map(|i| 8.0 + (i as f32 / n as f32) * 238.0)
         .collect();
     let lut = cogzilla_kernel::ColormapName::Viridis.lut();
-    let lut_u32 = pack_rgb_lut(lut.rgb());
+    let lut_u32 = pack_rgb_lut(lut.rgb_table());
 
     let serial_coalescer = GpuCoalescer::new(&ctx, 1, 0);
     // Serial ground truth for 3 distinct job types
@@ -1333,7 +1333,7 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
     };
 
     let lut = cogzilla_kernel::ColormapName::Viridis.lut();
-    let lut_u32 = pack_rgb_lut(lut.rgb());
+    let lut_u32 = pack_rgb_lut(lut.rgb_table());
     let make_job_idx8 = |slab: Arc<GpuSlab>, dim: usize| CoalescedJob::Colormap {
         slab,
         plan: OwnedCoordPlan::Separable1D {

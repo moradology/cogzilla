@@ -485,9 +485,9 @@ dependencies = [
 
 [[package]]
 name = "blosc-decode"
-version = "0.2.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "302f49e6c0521fc41d23bbcb5522bfc4f88e08075ea2c36c6b36f57bd4260b88"
+checksum = "5145d9a0e6ab0323746c22971cac0c9e4bc07090897ff9113d6df3210ea2ede1"
 
 [[package]]
 name = "borsh"
@@ -691,9 +691,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cmaps"
-version = "0.2.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c316989aae6be4e058389bf80aca0e961547d724085fb2b1bc432e33e825cd21"
+checksum = "9ed71849428fbe5ec19296d98c16947d621022b3d2a0ee8fcb32f683550f045b"
 dependencies = [
  "serde",
  "serde_json",
@@ -718,9 +718,9 @@ dependencies = [
 
 [[package]]
 name = "cog-header"
-version = "0.3.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd8b9992bd564f293beb8f62c7c9bca5655038fa2f00db9992d52b0140ace4a3"
+checksum = "d51a6518553167fee01672294779e8424c503b2d7ce5ee5f77c05375b66a1bf4"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -809,7 +809,6 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
  "cogzilla-zonal",
- "exactcover",
  "futures-util",
  "parqour",
  "serde_json",
@@ -822,6 +821,7 @@ dependencies = [
 name = "cogzilla-codec"
 version = "0.17.0"
 dependencies = [
+ "blosc-decode",
  "brotli",
  "cogzilla-raster",
  "cogzilla-rt",
@@ -838,7 +838,6 @@ dependencies = [
  "libwebp-sys",
  "pnjet",
  "proptest",
- "ruzstd",
  "thiserror",
  "tifflzw",
  "zstd-sys",
@@ -865,7 +864,7 @@ name = "cogzilla-io"
 version = "0.17.0"
 dependencies = [
  "ahash",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "cogzilla-codec",
  "cogzilla-io",
@@ -925,7 +924,7 @@ dependencies = [
 name = "cogzilla-lambda"
 version = "0.17.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "cogzilla-api",
  "lambda_http",
@@ -960,7 +959,7 @@ dependencies = [
 name = "cogzilla-pgstac"
 version = "0.17.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "cogzilla-catalog",
  "cogzilla-raster",
  "cogzilla-rt",
@@ -1145,7 +1144,7 @@ dependencies = [
 name = "cogzilla-zarr"
 version = "0.17.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blosc-decode",
  "bytes",
  "cogzilla-codec",
@@ -1383,9 +1382,9 @@ dependencies = [
 
 [[package]]
 name = "deltiff"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fcc62c058b2b660ee95cc3aee48a6e6cd1fbadcbc144d53424beba69b2c764e"
+checksum = "b7f44cbec03d295553ebab3792672d1551f76b78b15e1aefb10a807da48ba91b"
 
 [[package]]
 name = "der"
@@ -1548,12 +1547,11 @@ dependencies = [
 
 [[package]]
 name = "exactcover"
-version = "0.2.0"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a6f12f2a51126aef7dec98d295727fa0da3c5b393fbcf2d8067f44d7c85495"
+checksum = "ecb51b7b48877f857091316445fc95ed57948a57ef03dbc1b732cd02e5022efc"
 dependencies = [
- "isoline",
- "pure-proj",
+ "pure-proj-core",
  "serde_json",
  "thiserror",
 ]
@@ -1799,7 +1797,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror",
- "windows 0.58.0",
+ "windows",
 ]
 
 [[package]]
@@ -2034,7 +2032,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.58.0",
+ "windows-core",
 ]
 
 [[package]]
@@ -2213,9 +2211,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "isoline"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20ed398a4271fd84ac1bca4e7ae6179a421cddf0e7c457cd5d5740c411b0790c"
+checksum = "8d82d295279724bee6da46b3f54348ce768e87a27d62dba355b8e7e01343ec7b"
 
 [[package]]
 name = "itertools"
@@ -2465,9 +2463,9 @@ dependencies = [
 
 [[package]]
 name = "jxlite"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6842ddb79573ee9557ec63af5afee3c732bfa7042595e28e596f4caadfb079d"
+checksum = "d8a23cd419ea273a45144353dc331d4f9b84a2314a4adc90c9d6c0634f9d9a84"
 
 [[package]]
 name = "khronos-egl"
@@ -3201,9 +3199,9 @@ dependencies = [
 
 [[package]]
 name = "parqour"
-version = "0.1.3"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5679c97a6564a74dffc1a4ef4d048069a2a498a1602c35223eb1a8a5107c7b4"
+checksum = "ddf1c4c73b2eea258726339b658335c6da45009610b5a23ae3edcfd8298d1dd1"
 dependencies = [
  "blosc-decode",
  "brotli",
@@ -3320,9 +3318,9 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pnjet"
-version = "0.1.2"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "847b7053c673fa7a311787feea286d0f9e62bcb085633a0d9cb4e47e2d43091e"
+checksum = "b765f070a9980466f42d13acda2d620346cd4b06c810d79017bc249670eb8dc9"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -3470,9 +3468,9 @@ dependencies = [
 
 [[package]]
 name = "pure-proj"
-version = "0.1.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a998f7eb68cb4eceeba600466e845facf3a551630ed2914264712f8a4d85a6da"
+checksum = "c136481e22598592f309df9b9948504beb32253f3f7edb002ecc1e52df4d3f32"
 dependencies = [
  "pure-proj-core",
  "pure-proj-sensor",
@@ -3482,18 +3480,18 @@ dependencies = [
 
 [[package]]
 name = "pure-proj-core"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f1bbe11607936bd596511228ae80d93ff47e61821ca973e966f003c05aaccdb"
+checksum = "b9c6385db1021d8e49a40f3021cb7fbd0607ab174886fceea39eee4946060c68"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "pure-proj-sensor"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "765702499b6ca483a0790174c8efa8cb8274c296de808e987480179c59e67e23"
+checksum = "5ec0b7302c0d50db1937f799839ab1f7569083d8a4af25934ae059fd1ec819b6"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -3752,9 +3750,9 @@ checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 
 [[package]]
 name = "rastermath"
-version = "0.2.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4606e2d15f91735bf62d7d603c43ce3c4b38a712d80eaf5daef37a8a69e39f70"
+checksum = "4702b130e3599e4a9f0657775f3d5148870d51f469b3f52cb57019ff98f1e443"
 
 [[package]]
 name = "rav1e"
@@ -4028,15 +4026,6 @@ dependencies = [
  "quick-error 1.2.3",
  "tempfile",
  "wait-timeout",
-]
-
-[[package]]
-name = "ruzstd"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
-dependencies = [
- "twox-hash",
 ]
 
 [[package]]
@@ -5234,9 +5223,9 @@ dependencies = [
  "wgpu-naga-bridge",
  "wgpu-sync",
  "wgpu-types",
- "windows 0.62.2",
- "windows-core 0.62.2",
- "windows-result 0.4.1",
+ "windows",
+ "windows-core",
+ "windows-result",
 ]
 
 [[package]]
@@ -5304,22 +5293,12 @@ dependencies = [
 
 [[package]]
 name = "windows"
-version = "0.58.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd04d41d93c4992d421894c18c8b43496aa748dd4c081bac0dc93eb0489272b6"
-dependencies = [
- "windows-core 0.58.0",
- "windows-targets",
-]
-
-[[package]]
-name = "windows"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
 dependencies = [
  "windows-collections",
- "windows-core 0.62.2",
+ "windows-core",
  "windows-future",
  "windows-numerics",
 ]
@@ -5330,20 +5309,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
 dependencies = [
- "windows-core 0.62.2",
-]
-
-[[package]]
-name = "windows-core"
-version = "0.58.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba6d44ec8c2591c134257ce647b7ea6b20335bf6379a27dac5f1641fcf59f99"
-dependencies = [
- "windows-implement 0.58.0",
- "windows-interface 0.58.0",
- "windows-result 0.2.0",
- "windows-strings 0.1.0",
- "windows-targets",
+ "windows-core",
 ]
 
 [[package]]
@@ -5352,11 +5318,11 @@ version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
 dependencies = [
- "windows-implement 0.60.2",
- "windows-interface 0.59.3",
+ "windows-implement",
+ "windows-interface",
  "windows-link",
- "windows-result 0.4.1",
- "windows-strings 0.5.1",
+ "windows-result",
+ "windows-strings",
 ]
 
 [[package]]
@@ -5365,20 +5331,9 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
- "windows-core 0.62.2",
+ "windows-core",
  "windows-link",
  "windows-threading",
-]
-
-[[package]]
-name = "windows-implement"
-version = "0.58.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bbd5b46c938e506ecbce286b6628a02171d56153ba733b6c741fc627ec9579b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -5386,17 +5341,6 @@ name = "windows-implement"
 version = "0.60.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "windows-interface"
-version = "0.58.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "053c4c462dc91d3b1504c6fe5a726dd15e216ba718e84a0e46a88fbe5ded3515"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5426,17 +5370,8 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
- "windows-core 0.62.2",
+ "windows-core",
  "windows-link",
-]
-
-[[package]]
-name = "windows-result"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d1043d8214f791817bab27572aaa8af63732e11bf84aa21a45a78d6c317ae0e"
-dependencies = [
- "windows-targets",
 ]
 
 [[package]]
@@ -5446,16 +5381,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
  "windows-link",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cd9b125c486025df0eabcb585e62173c6c9eddcec5d117d3b6e8c30e2ee4d10"
-dependencies = [
- "windows-result 0.2.0",
- "windows-targets",
 ]
 
 [[package]]
@@ -5628,14 +5553,14 @@ dependencies = [
 
 [[package]]
 name = "zarr-virtual"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64b553021ada7428f50a3ee0a8971d92b1053e7f454f805b153188c0a8fba6f9"
+checksum = "938f71ab72d31af2bdabd40027d929e2e11f339ee6c7003de4534a1ce0a45b5c"
 dependencies = [
  "base64 0.23.1",
+ "blosc-decode",
  "bytes",
  "futures-util",
- "ruzstd",
  "serde_json",
 ]
 

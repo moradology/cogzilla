@@ -88,10 +88,10 @@
 //! assert!((preset.eval_slice(&[0.6, 0.2]) - 0.5).abs() < 1e-6);
 //!
 //! let cmap = ColormapName::from_str("viridis")?;
-//! let rgb = cmap.lut().rgb()[128];
+//! let rgb = cmap.lut().rgb_table()[128];
 //! assert_ne!(rgb, [0, 0, 0]);
 //!
-//! let formula = ColorFormula::parse("Gamma RGB 1.5")?;
+//! let formula = "Gamma RGB 1.5".parse::<ColorFormula>()?;
 //! let [r, g, b] = formula.apply(rgb);
 //! assert!(r >= rgb[0] && g >= rgb[1] && b >= rgb[2]);
 //! # }
@@ -138,7 +138,6 @@ pub use rastermath_compat::{expr_ast, expr_focal, expr_vm};
 pub mod colormap2d;
 pub mod jpeg_fast;
 pub mod jxl;
-pub(crate) mod math_fast;
 pub mod pixel_selection;
 pub mod png_fast;
 #[cfg(feature = "expr-vm")]
@@ -166,15 +165,12 @@ pub use colormap::{
     ColormapKeys, ColormapLut, ColormapName, ColormapSpace, CustomColormap, CustomColormapLookup,
 };
 pub use colormap_catalog::{COLORMAP_CATALOG_NAMES, parse_catalog_name};
-pub use colormap2d::{
-    Colormap2d, Colormap2dName, Lut2d, colorize_bivariate_rgba, render_legend_png,
-};
+pub use colormap2d::{Colormap2dName, Lut2d, colorize_bivariate_rgba, render_legend_png};
 #[cfg(feature = "expr-vm")]
 pub use expr_focal::SpatialOp;
 #[cfg(feature = "expr-vm")]
 pub use expr_vm::{
-    Arithmetic, Backend, Band, CompileError, CompileOptions, EvalError, OpBudget, PointwiseProgram,
-    Precision, Program, SpatialProgram,
+    Band, CompileError, CompileOptions, EvalError, PointwiseProgram, Program, SpatialProgram,
 };
 pub use jpeg_fast::{
     try_encode_jpeg_gray, try_encode_jpeg_rgb, try_encode_jpeg_rgba, try_encode_jpeg_rgba_as,

@@ -114,7 +114,7 @@ fn main() {
         .unwrap();
 
     let lut = ColormapName::Viridis.lut();
-    let lut_u32 = pack_rgb_lut(lut.rgb());
+    let lut_u32 = pack_rgb_lut(lut.rgb_table());
     let rmin = 800.0f32;
     let rmax = 1600.0f32;
 

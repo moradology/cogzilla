@@ -191,8 +191,8 @@ fn tile_box_intersects_rpc_handles_overlap_disjoint_and_enclosing_tile() {
         [-180.0, -85.0, 180.0, 85.0],
     ));
     // Overlapping WebMercator tile around (11.0, 45.0).
-    let (mx0, my0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(10.5, 44.5);
-    let (mx1, my1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(11.5, 45.5);
+    let (mx0, my0) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(10.5, 44.5);
+    let (mx1, my1) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(11.5, 45.5);
     assert!(tile_box_intersects_rpc(
         &model,
         100,

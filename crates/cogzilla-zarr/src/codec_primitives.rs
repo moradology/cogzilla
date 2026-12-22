@@ -45,7 +45,15 @@ pub fn unshuffle_bytes_into(
     elem_size: usize,
     chunk_key: &str,
 ) -> Result<(), ZarrError> {
-    blosc_decode::shuffle::unshuffle_bytes_into(src, dst, elem_size).map_err(|e| ZarrError::Codec {
+    if elem_size == 0 {
+        return Err(ZarrError::Codec {
+            codec: "shuffle".into(),
+            chunk_key: chunk_key.into(),
+            detail: "shuffle element size must be greater than zero".into(),
+        });
+    }
+    dst.resize(src.len(), 0);
+    blosc_decode::shuffle::unshuffle_into(src, dst, elem_size).map_err(|e| ZarrError::Codec {
         codec: "shuffle".into(),
         chunk_key: chunk_key.into(),
         detail: e.to_string(),

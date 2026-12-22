@@ -177,7 +177,7 @@ pub(crate) struct PointProgram;
 #[cfg(not(feature = "expr-vm"))]
 #[allow(dead_code)]
 impl PointProgram {
-    pub(crate) fn parse(_expr: &str, _n_bands: usize) -> Result<Self, String> {
+    pub(crate) fn compile(_expr: &str, _n_bands: usize) -> Result<Self, String> {
         Err("point expressions require the `expr-vm` feature".into())
     }
 

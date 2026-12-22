@@ -48,7 +48,7 @@ pub(super) fn parse_local_cog(source: &CogSource) -> Result<CogIndex, IoError> {
         .read_local_up_to(0, INITIAL_HEADER_FETCH_BYTES)?
         .ok_or_else(|| IoError::Tiff(TiffError::Corrupt("expected local COG source")))?;
     let mut total_fetched = first_chunk.len() as u64;
-    let mut header = HeaderBytes::with_chunk(0, first_chunk);
+    let mut header = HeaderBytes::with_chunk(0, first_chunk)?;
     let mut header_fetches = 0u32;
 
     loop {
@@ -97,7 +97,7 @@ pub(super) fn parse_local_cog(source: &CogSource) -> Result<CogIndex, IoError> {
                 }));
             }
             total_fetched = total_fetched.saturating_add(more.len() as u64);
-            header.insert(offset, &more);
+            header.insert(offset, &more)?;
         }
     }
 }
@@ -150,7 +150,7 @@ where
     const MAX_HEADER_DISCOVERY_TOTAL_SPANS: usize = 256;
 
     let mut total_fetched = first_chunk.len() as u64;
-    let mut header = HeaderBytes::with_chunk(0, first_chunk);
+    let mut header = HeaderBytes::with_chunk(0, first_chunk)?;
     let mut header_waves = 0u32;
     let mut total_header_spans = 0usize;
 
@@ -254,7 +254,7 @@ where
                     let (fetch_start, fetch_end) = spans[0];
                     let more = fetch_more(fetch_start, fetch_end).await?;
                     total_fetched = total_fetched.saturating_add(more.len() as u64);
-                    header.insert(fetch_start, &more);
+                    header.insert(fetch_start, &more)?;
                 } else {
                     let fetch_ref = &fetch_more;
                     let fetched: Vec<Result<(u64, bytes::Bytes), IoError>> = stream::iter(spans)
@@ -268,7 +268,7 @@ where
                     for res in fetched {
                         let (fetch_start, more) = res?;
                         total_fetched = total_fetched.saturating_add(more.len() as u64);
-                        header.insert(fetch_start, &more);
+                        header.insert(fetch_start, &more)?;
                     }
                 }
 

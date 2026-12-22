@@ -350,7 +350,7 @@ impl GeoBox {
         let epsg = auto_utm_epsg(lon, lat)?;
         let crs = CrsModel::from_epsg(epsg)?;
         let lon_norm = normalize_geographic_lon(lon).ok_or(TmsError::InvalidCoord { lon, lat })?;
-        let (cx, cy) = crs.from_lonlat_deg(lon_norm, lat);
+        let (cx, cy) = crs.from_lonlat_deg_raw(lon_norm, lat);
         if !cx.is_finite() || !cy.is_finite() {
             return Err(TmsError::InvalidGeoBox(format!(
                 "failed to project ({lon}, {lat}) into EPSG:{epsg}"

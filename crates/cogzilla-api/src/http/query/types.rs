@@ -334,7 +334,7 @@ impl ParsedQuery {
     pub(in crate::http) fn parse_color_formula(&self) -> Result<Option<ColorFormula>, TilerError> {
         self.color_formula
             .as_deref()
-            .map(ColorFormula::parse)
+            .map(str::parse::<ColorFormula>)
             .transpose()
             .map_err(|e| TilerError::BadRequest(e.to_string()))
     }

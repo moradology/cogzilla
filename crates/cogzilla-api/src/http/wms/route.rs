@@ -159,7 +159,7 @@ pub(in crate::http) async fn handle_route_wms(
                         &point,
                         SampleType::Float64,
                         info_format,
-                        dst_crs.to_lonlat_deg(x, y),
+                        dst_crs.to_lonlat_deg_raw(x, y),
                     )
                 } else {
                     feature_info_text(&text_point, SampleType::Int32)

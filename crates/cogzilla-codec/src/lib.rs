@@ -536,7 +536,7 @@ pub fn compress_zstd_into(src: &[u8], level: i32, out: &mut Vec<u8>) -> Result<(
 }
 
 /// Zstd compression is unavailable without the `zstd` and `c-codecs` features (or on `wasm32`,
-/// where `ruzstd` is decoder-only).
+/// where the pure-Rust zstd backend only decodes).
 #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
 pub fn compress_zstd_into(_src: &[u8], _level: i32, _out: &mut Vec<u8>) -> Result<(), CodecError> {
     Err(CodecError::Unsupported(
@@ -1127,71 +1127,78 @@ pub fn validate_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError
     validate_pure_zstd_header(src, max_out)
 }
 
-#[cfg(any(
-    test,
-    not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))
-))]
+#[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
 fn validate_pure_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError> {
     if src.len() < 4 {
         return Err(CodecError::ZstdHeader("truncated zstd frame"));
     }
-    // Zstd magic number: 0xFD2FB528 (little-endian) or skippable frame 0x184D2A50..=0x184D2A5F
+    // Skippable frames (magic 0x184D2A50..=0x184D2A5F) declare no content size.
     let magic = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
     if (magic & 0xFFFF_FFF0) == 0x184D_2A50 {
         return Ok(());
     }
-    if magic != 0xFD2F_B528 {
-        return Err(CodecError::ZstdHeader("corrupt zstd frame header"));
-    }
-    // Parse RFC 8878 §3.1.1.1 Frame_Header_Descriptor to check declared Frame_Content_Size
-    // before initializing ruzstd (whose default 128 MiB window cap would otherwise report
-    // single-segment oversized frames as ZstdHeader instead of SizeMismatch/OutputLimitExceeded).
-    let Some(&fhd) = src.get(4) else {
-        return Err(CodecError::ZstdHeader("truncated zstd frame"));
-    };
-    // RFC 8878 §3.1.1.1.1: Reserved_Bit (bit 3) MUST be zero.
-    if (fhd & 0x08) != 0 {
-        return Err(CodecError::ZstdHeader("corrupt zstd frame header"));
-    }
-    let fcs_flag = fhd >> 6;
-    let single_segment = (fhd & 0x20) != 0;
-    let dict_id_flag = fhd & 0x03;
-    let window_len = usize::from(!single_segment);
-    let dict_id_len = match dict_id_flag {
-        0 => 0,
-        1 => 1,
-        2 => 2,
-        _ => 4,
-    };
-    let fcs_len = match (fcs_flag, single_segment) {
-        (0, false) => 0,
-        (0, true) => 1,
-        (1, _) => 2,
-        (2, _) => 4,
-        _ => 8,
-    };
-    let fcs_off = 5 + window_len + dict_id_len;
-    if src.len() < fcs_off + fcs_len {
-        return Err(CodecError::ZstdHeader("truncated zstd frame"));
-    }
-    if fcs_len > 0 {
-        let fcs = &src[fcs_off..fcs_off + fcs_len];
-        let content_size = match fcs_len {
-            1 => u64::from(fcs[0]),
-            2 => u64::from(u16::from_le_bytes([fcs[0], fcs[1]])) + 256,
-            4 => u64::from(u32::from_le_bytes([fcs[0], fcs[1], fcs[2], fcs[3]])),
-            _ => u64::from_le_bytes([
-                fcs[0], fcs[1], fcs[2], fcs[3], fcs[4], fcs[5], fcs[6], fcs[7],
-            ]),
-        };
-        if content_size > max_out as u64 {
+    #[cfg(feature = "zstd")]
+    {
+        let header = blosc_decode::zstd::validate_frame_header(src, usize::MAX)
+            .map_err(pure_zstd_error)?;
+        if let Some(size) = header.content_size()
+            && size > max_out as u64
+        {
             return Err(CodecError::SizeMismatch {
                 expected: max_out,
-                got: usize::try_from(content_size).unwrap_or(usize::MAX),
+                got: usize::try_from(size).unwrap_or(usize::MAX),
             });
         }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "zstd"))]
+    {
+        let _ = max_out;
+        Err(CodecError::Unsupported(
+            "zstd decompression requires the `zstd` feature".into(),
+        ))
+    }
+}
+
+/// Map a pure-Rust zstd decoder error onto [`CodecError`].
+#[cfg(all(
+    feature = "zstd",
+    any(test, not(all(feature = "c-codecs", not(target_arch = "wasm32"))))
+))]
+fn pure_zstd_error(err: blosc_decode::zstd::Error) -> CodecError {
+    use blosc_decode::zstd::Error as E;
+    CodecError::ZstdHeader(match err {
+        E::BadMagic | E::SkippableFrame => "corrupt zstd frame header",
+        E::BadChecksum => "zstd content checksum mismatch",
+        E::ContentSizeMismatch => "incomplete or incorrect frame content size",
+        E::UnsupportedDictionary | E::InvalidDictionary | E::DictionaryMismatch => {
+            "zstd dictionaries are not supported"
+        }
+        E::WindowTooLarge => "zstd window too large",
+        E::AllocationFailed => "zstd decoder allocation failed",
+        _ => "corrupt or truncated zstd frame",
+    })
+}
+
+/// Run `f` with this thread's pure-Rust zstd decoder state.
+#[cfg(all(
+    feature = "zstd",
+    not(all(feature = "c-codecs", not(target_arch = "wasm32")))
+))]
+fn with_zstd_scratch<R>(f: impl FnOnce(&mut blosc_decode::zstd::ZstdScratch) -> R) -> R {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<blosc_decode::zstd::ZstdScratch> =
+            std::cell::RefCell::new(blosc_decode::zstd::ZstdScratch::new());
+    }
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let out = f(&mut scratch);
+        // Same cap as the codec scratch: one huge frame must not pin its tables forever.
+        if scratch.allocated_bytes() > 4 * 1024 * 1024 {
+            scratch.shrink_to(4 * 1024 * 1024);
+        }
+        out
+    })
 }
 
 #[cfg(feature = "deflate")]
@@ -1337,83 +1344,19 @@ pub fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
 pub fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
-    decode_zstd_frames(src, dst.len(), |offset, bytes| {
-        dst[offset..offset + bytes.len()].copy_from_slice(bytes);
+    validate_pure_zstd_header(src, dst.len())?;
+    let expected = dst.len();
+    with_zstd_scratch(|scratch| {
+        blosc_decode::zstd::decompress_frames_into(src, dst, usize::MAX, scratch)
     })
-}
-
-// StreamingDecoder stops after one frame and exposes (but does not compare) its
-// checksum. Drain each frame before comparing, including when the budget is exhausted.
-#[cfg(all(
-    feature = "zstd",
-    any(test, not(all(feature = "c-codecs", not(target_arch = "wasm32"))))
-))]
-fn decode_zstd_frames(
-    mut src: &[u8],
-    limit: usize,
-    mut emit: impl FnMut(usize, &[u8]),
-) -> Result<usize, CodecError> {
-    use std::io::Read;
-    let mut total = 0;
-    let mut buf = [0; 8192];
-    loop {
-        validate_pure_zstd_header(src, limit - total).map_err(|err| match err {
-            CodecError::SizeMismatch { got, .. } => CodecError::SizeMismatch {
-                expected: limit,
-                got: total.saturating_add(got),
-            },
-            other => other,
-        })?;
-        // Skippable frames have an independent little-endian payload length.
-        if let [0x50..=0x5f, 0x2a, 0x4d, 0x18, rest @ ..] = src {
-            let Some((len, payload)) = rest.split_first_chunk::<4>() else {
-                return Err(CodecError::ZstdHeader("truncated skippable frame"));
-            };
-            let n = usize::try_from(u32::from_le_bytes(*len)).map_err(|_| CodecError::Zstd(1))?;
-            src = payload
-                .get(n..)
-                .ok_or(CodecError::ZstdHeader("truncated skippable frame"))?;
-        } else {
-            let start = total;
-            let has_size = src[4] & 0xe0 != 0;
-            let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
-                .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
-            loop {
-                let n = dec.read(&mut buf).map_err(|_| CodecError::Zstd(1))?;
-                if n == 0 {
-                    break;
-                }
-                if n > limit - total {
-                    return Err(CodecError::SizeMismatch {
-                        expected: limit,
-                        got: total.saturating_add(n),
-                    });
-                }
-                emit(total, &buf[..n]);
-                total += n;
-            }
-            if !dec.decoder.is_finished()
-                || (has_size && dec.decoder.content_size() != (total - start) as u64)
-            {
-                return Err(CodecError::ZstdHeader(
-                    "incomplete or incorrect frame content size",
-                ));
-            }
-            if src[4] & 4 != 0 {
-                let checksum = dec
-                    .decoder
-                    .get_checksum_from_data()
-                    .ok_or(CodecError::ZstdHeader("truncated zstd content checksum"))?;
-                if Some(checksum) != dec.decoder.get_calculated_checksum() {
-                    return Err(CodecError::ZstdHeader("zstd content checksum mismatch"));
-                }
-            }
-            src = dec.into_inner();
-        }
-        if src.is_empty() {
-            return Ok(total);
-        }
-    }
+    .map_err(|err| match err {
+        // The decoder stops at the first byte past `dst`, so `got` is a lower bound.
+        blosc_decode::zstd::Error::OutputTooSmall => CodecError::SizeMismatch {
+            expected,
+            got: expected.saturating_add(1),
+        },
+        other => pure_zstd_error(other),
+    })
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -1485,13 +1428,13 @@ fn check_zstd_prefix_bounds(
 }
 
 /// Whether the active Zstd backend supports streaming prefix decoding without downloading
-/// trailing compressed blocks (supported on both native `zstd-sys` and pure-Rust `ruzstd`
-/// via [`ruzstd::decoding::FrameDecoder`]).
+/// trailing compressed blocks (native `zstd-sys` and the pure-Rust `blosc-decode` decoder both
+/// do).
 pub const fn zstd_prefix_supported() -> bool {
     cfg!(feature = "zstd")
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
 fn zstd_prefix_header_ready(src: &[u8]) -> bool {
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
     if src.len() < 5 || src[0..4] != ZSTD_MAGIC {
@@ -1606,9 +1549,8 @@ pub fn zstd_prefix_into(
     })
 }
 
-/// Pure-Rust `ruzstd` implementation of [`zstd_prefix_into`] using [`ruzstd::decoding::FrameDecoder`]
-/// block-level decoding so single-segment frames yield their leading prefix after decoding only
-/// the blocks covering `dst.len()` (enabling sub-chunk prefix Range GETs on `wasm32` too).
+/// Pure-Rust implementation of [`zstd_prefix_into`]: decodes only the blocks covering
+/// `dst.len()` (enabling sub-chunk prefix Range GETs on `wasm32` too).
 #[cfg(all(
     feature = "zstd",
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
@@ -1618,69 +1560,30 @@ pub fn zstd_prefix_into(
     dst: &mut [u8],
     expected_frame_size: Option<usize>,
 ) -> Result<Option<usize>, CodecError> {
-    use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
-    if !zstd_prefix_header_ready(src) {
+    use blosc_decode::zstd::{self as bz, Error as E};
+    // Short, skippable, dictionary or malformed headers and checksummed frames fall back to a
+    // full read.
+    let Ok(header) = bz::validate_frame_header(src, usize::MAX) else {
+        return Ok(None);
+    };
+    if header.has_checksum() {
         return Ok(None);
     }
-    let mut cursor = src;
-    let mut dec = FrameDecoder::new();
-    // Cap `max_window_size` BEFORE `init()` so a hostile 9-byte header cannot reserve 100 MiB
-    // inside `DecodeBuffer::reset` before `check_zstd_prefix_bounds` runs (important on wasm32).
-    let window_cap = expected_frame_size
-        .unwrap_or(dst.len())
-        .max(dst.len())
-        .max(128 * 1024) as u64;
-    dec.set_max_window_size(window_cap);
-    if dec.init(&mut cursor).is_err() {
-        return Ok(None);
-    }
-    let has_fcs = (src[4] >> 6) != 0 || (src[4] & 0x20) != 0;
-    let declared_fcs = dec.content_size();
-    if has_fcs && !check_zstd_prefix_bounds(declared_fcs, dst.len(), expected_frame_size)? {
+    if let Some(fcs) = header.content_size()
+        && !check_zstd_prefix_bounds(fcs, dst.len(), expected_frame_size)?
+    {
         return Ok(None);
     }
     if dst.is_empty() {
         return Ok(Some(0));
     }
-    let Ok(finished) = dec.decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBytes(dst.len()))
-    else {
-        return Ok(None);
-    };
-    if !finished {
-        // `FrameDecoder::collect` retains `window_size` bytes (the full FCS on single-segment
-        // frames) while `!is_finished()`. Since `zstd_prefix_header_ready` already verified
-        // `Content_Checksum_flag == 0`, feeding a 3-byte empty `Last_Block=1, Raw, Size=0`
-        // header cleanly finalizes the decoder so `collect()` drains the decoded prefix.
-        debug_assert_eq!(
-            src[4] & 0x04,
-            0,
-            "synthetic last block requires no checksum"
-        );
-        const EMPTY_LAST_RAW_BLOCK: [u8; 3] = [0x01, 0x00, 0x00];
-        if dec
-            .decode_blocks(
-                &EMPTY_LAST_RAW_BLOCK[..],
-                BlockDecodingStrategy::UptoBlocks(1),
-            )
-            .is_err()
-        {
-            return Ok(None);
-        }
+    let wanted = dst.len();
+    match with_zstd_scratch(|scratch| bz::decompress_prefix_into(src, dst, usize::MAX, scratch)) {
+        Ok(n) if n == wanted => Ok(Some(n)),
+        // A prefix that ends before `dst` is full (or corrupt blocks in it): read it all.
+        Ok(_) | Err(E::Malformed) => Ok(None),
+        Err(other) => Err(pure_zstd_error(other)),
     }
-    let Some(buf) = dec.collect() else {
-        return Ok(None);
-    };
-    if finished && has_fcs && buf.len() as u64 != declared_fcs {
-        return Err(CodecError::SizeMismatch {
-            expected: usize::try_from(declared_fcs).unwrap_or(usize::MAX),
-            got: buf.len(),
-        });
-    }
-    if buf.len() < dst.len() {
-        return Ok(None);
-    }
-    dst.copy_from_slice(&buf[..dst.len()]);
-    Ok(Some(dst.len()))
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -1730,16 +1633,24 @@ pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
 pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    let mut out = Vec::with_capacity(src.len().min(max_out_bytes));
-    decode_zstd_frames(src, max_out_bytes, |_, bytes| out.extend_from_slice(bytes)).map_err(
-        |e| match e {
-            CodecError::SizeMismatch { .. } => CodecError::OutputLimitExceeded {
-                limit: max_out_bytes,
-            },
-            other => other,
+    pure_zstd_limited(src, max_out_bytes)
+}
+
+#[cfg(all(
+    feature = "zstd",
+    any(test, not(all(feature = "c-codecs", not(target_arch = "wasm32"))))
+))]
+fn pure_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
+    // An empty input decodes to nothing in `blosc-decode`; keep it an error, as on native.
+    if src.len() < 4 {
+        return Err(CodecError::ZstdHeader("truncated zstd frame"));
+    }
+    blosc_decode::zstd::decompress_frames_capped(src, max_out_bytes).map_err(|err| match err {
+        blosc_decode::zstd::Error::OutputTooSmall => CodecError::OutputLimitExceeded {
+            limit: max_out_bytes,
         },
-    )?;
-    Ok(out)
+        other => pure_zstd_error(other),
+    })
 }
 
 #[cfg(not(feature = "zstd"))]

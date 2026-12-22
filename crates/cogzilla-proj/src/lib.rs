@@ -37,7 +37,7 @@
 //! let (x, y) = CrsModel::WGS84
 //!     .transformer_to(&mercator)
 //!     .point(-122.4194, 37.7749)?;
-//! let (lon, lat) = mercator.to_lonlat_deg(x, y);
+//! let (lon, lat) = mercator.to_lonlat_deg_raw(x, y);
 //! assert!((lon - (-122.4194)).abs() < 1e-6);
 //! assert!((lat - 37.7749).abs() < 1e-6);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -81,15 +81,16 @@ pub use pure_proj::edge_bounds;
 
 pub use pure_proj::{
     Affine2D, Bounds, CrsError, CrsModel, DatumBridge, Ellipsoid, GeoBounds, GridFallback,
-    HelmertTransform, LinearUnit, LonDomain, LonSpan, Projection, TransformError, Transformer,
-    epsg_codes,
+    HelmertTransform, LinearUnit, LonDomain, LonSpan, Poles, Projection, TransformError,
+    Transformer, epsg_codes,
 };
 pub use pure_proj::{geodesic, geotiff, grids, projections, sensor, tiles, wkt};
 
 // Flat convenience re-exports of the items the workspace reaches for most often, so downstream
 // crates keep a single `cogzilla_proj::` vocabulary.
 pub use pure_proj::geodesic::{
-    LocalFrame, geodesic_direct, geodesic_inverse, normalize_geographic_lon, unwrap_lon_near,
+    LocalFrame, direct as geodesic_direct, inverse as geodesic_inverse, normalize_geographic_lon,
+    unwrap_lon_near,
 };
 pub use pure_proj::geotiff::{GeoKeyError, GeoKeys, is_geographic_epsg};
 pub use pure_proj::projections::*;

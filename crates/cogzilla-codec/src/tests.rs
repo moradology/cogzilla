@@ -776,7 +776,7 @@ fn decompress_zstd_limited_reports_limit_not_corruption_2767() {
         );
     }
 
-    // Single-segment frame declaring > 128 MiB (ruzstd's default window cap) must report
+    // Single-segment frame declaring > 128 MiB must report
     // OutputLimitExceeded rather than ZstdHeader on both C and pure-Rust backends.
     let mut huge_decl = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0];
     huge_decl.extend_from_slice(&(256u32 * 1024 * 1024).to_le_bytes());
@@ -1873,10 +1873,7 @@ fn zstd_complete_frames_and_checksums_2971() {
     // Low 32 bits of XXH64("A", 0), little endian.
     const VALID: &[u8] = b"\x28\xb5\x2f\xfd\x24\x01\x09\0\0A\x84\xb6\x95\xd0";
     const BAD: &[u8] = b"\x28\xb5\x2f\xfd\x24\x01\x09\0\0A\0\0\0\0";
-    let pure = |s: &[u8], limit| {
-        let mut out = Vec::new();
-        decode_zstd_frames(s, limit, |_, bytes| out.extend_from_slice(bytes)).map(|_| out)
-    };
+    let pure = pure_zstd_limited;
     for stream in [
         [A, B].concat(),
         [VALID, B].concat(),

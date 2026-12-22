@@ -71,6 +71,8 @@ pub mod geoparquet;
     any(test, feature = "test-fixtures", feature = "test-util")
 ))]
 pub mod parquet_fixture;
+#[cfg(feature = "parquet")]
+pub mod wkb;
 #[cfg(feature = "zones")]
 pub mod zones;
 #[cfg(feature = "zones")]

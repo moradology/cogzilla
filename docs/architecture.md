@@ -48,7 +48,7 @@ flowchart TD
 - **`crates/cogzilla-tiff`**: Zero-unsafe Classic/BigTIFF and GeoTIFF parser **and writer** (`geotiff.rs`, moved from `cogzilla-kernel`) with compact IFD index, GeoKey/GCP/RPC00B tag and sidecar parsing, and GDAL metadata support (tiled or stripped). Adapts sparse headers from `cog-header` to raster metadata and delegates block decoding to `cogzilla-codec`.
 - **`crates/cogzilla-proj`**: Zero-unsafe CRS math, generated EPSG table, ellipsoid/geodesic math, Helmert datum shifts, Web Mercator/UTM/Albers/LCC/LAEA/Polar/Oblique/Geostationary/Sinusoidal projections, RPC projection engine, and reprojection plans. Uses `pure-proj` for the CRS engine and owns tile reprojection plans and zoom estimates.
 - **`crates/cogzilla-tms`**: Zero-unsafe OGC Tile Matrix Set (all 13 `morecantile` TMS definitions), `GeoBox`, and UTM grid math.
-- **`parqour`** (external crate, `git = moradology/parqour`): Minimal pure-Rust ranged Apache Parquet reader for Kerchunk Parquet virtual Zarr stores, STAC-GeoParquet catalogs, and GeoParquet zone tables.
+- **`parqour`** (external crate on crates.io, `moradology/parqour`): Minimal pure-Rust ranged Apache Parquet reader for Kerchunk Parquet virtual Zarr stores, STAC-GeoParquet catalogs, and GeoParquet zone tables.
 - **`crates/cogzilla-pmtiles`**: Pure-Rust, IO-free PMTiles v3 header/directory parser, Hilbert curve mapper, and writer.
 
 ### Layer 2 — Compute, Zarr & zonal engines (IO-free)
@@ -78,7 +78,7 @@ flowchart TD
 
 ## Migrating from the 0.15 workspace
 
-The extraction changes public Rust imports. Treat incompatible imports and type changes as a minor-version migration during 0.x development. The existing 0.15.0 archives remain unchanged. Until the independent packages are published, use the source revisions in the workspace lockfile for local testing.
+The extraction changes public Rust imports. Treat incompatible imports and type changes as a minor-version migration during 0.x development. The existing 0.15.0 archives remain unchanged. All extracted packages resolve from crates.io via the workspace manifest and lockfile.
 
 | Previous API | Replacement | Consumer change |
 | --- | --- | --- |

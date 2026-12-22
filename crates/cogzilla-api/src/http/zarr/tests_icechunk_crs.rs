@@ -456,10 +456,10 @@ async fn zarr_info_point_tiles_support_geos_rad_m_omerc_rotated_pole_and_krovak(
 
     let (jx, jy) = cogzilla_tiler::CrsModel::from_epsg(26931)
         .unwrap()
-        .from_lonlat_deg(-134.42, 58.30);
+        .from_lonlat_deg_raw(-134.42, 58.30);
     let (kx, ky) = cogzilla_tiler::CrsModel::from_epsg(5514)
         .unwrap()
-        .from_lonlat_deg(14.42, 50.08);
+        .from_lonlat_deg_raw(14.42, 50.08);
     let grid500 = |cx: f64, cy: f64| -> (Vec<f64>, Vec<f64>) {
         (
             (0..n)

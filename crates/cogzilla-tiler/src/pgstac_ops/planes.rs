@@ -846,7 +846,8 @@ impl PlanesTile {
         resolve_kind: impl Fn(SampleType, bool) -> SampleType,
     ) -> Result<(Bytes, &'static str), TilerError> {
         for expression in self.assets.iter().filter_map(|a| a.expression.as_deref()) {
-            if Program::parse(expression, usize::from(u16::MAX)).is_ok_and(|p| !p.arithmetic_only())
+            if Program::compile(expression, usize::from(u16::MAX))
+                .is_ok_and(|p| !p.arithmetic_only())
             {
                 return Err(TilerError::BadRequest(format!(
                     "expression '{expression}' is read on points and statistics; pictures and arrays take arithmetic and the functions of one argument"
@@ -1107,9 +1108,7 @@ pub(super) fn encode_planes_scientific_jxl(
     }
     #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
     {
-        use cogzilla_codec::jxl_encode::{
-            JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
-        };
+        use cogzilla_codec::jxl_encode::{AlphaMode, JxlPlanes, JxlQuality, encode_jxl_planes};
 
         let invalid_dimensions = || {
             TilerError::BadRequest(format!(
@@ -1161,8 +1160,8 @@ pub(super) fn encode_planes_scientific_jxl(
                     JxlPlanes::F32(&refs),
                     w,
                     h,
-                    JxlBitDepth::Float32,
-                    JxlEncodeOptions::lossless(),
+                    AlphaMode::None,
+                    JxlQuality::Lossless,
                 )
                 .map(|b| Some(Bytes::from(b)))
                 .map_err(|e| TilerError::Io(e.into()))

@@ -849,7 +849,7 @@ pub async fn query_mosaic_point_assets(
     lat: f64,
     params: &CatalogFilterParams,
 ) -> Result<Vec<String>, TilerError> {
-    let (mx, my) = cogzilla_proj::CrsModel::WEB_MERCATOR.from_lonlat_deg(lon, lat);
+    let (mx, my) = cogzilla_proj::CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(lon, lat);
     let mut list_params = params.clone();
     list_params.allow_coverage_pruning = false;
     let catalog = mosaic.as_catalog();

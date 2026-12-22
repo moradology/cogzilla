@@ -43,10 +43,7 @@ fn insert_fixture(mem: &MemoryByteStore, base: &str, builder: ZarrFixtureBuilder
 
 #[cfg(feature = "zonal")]
 fn stat_scalar_to_f64(s: StatScalar) -> f64 {
-    match s {
-        StatScalar::F32(v) => f64::from(v),
-        StatScalar::F64(v) => v,
-    }
+    s.as_f64()
 }
 
 /// Insert a 2D `(y=4, x=4)` consolidated Zarr v2 Float32 store covering `[0, 0, 4, 4]` in EPSG:4326.
@@ -664,8 +661,8 @@ async fn zarr_render_preserves_utm_epsg_geokey_and_rejects_unsupported_style_and
 
     // Fixture covers lon 0..4, lat 0..4 -> UTM 31N = EPSG:32631.
     let utm31 = CrsModel::from_epsg(32631).expect("EPSG:32631");
-    let (minx, miny) = utm31.from_lonlat_deg(0.5, 0.5);
-    let (maxx, maxy) = utm31.from_lonlat_deg(3.5, 3.5);
+    let (minx, miny) = utm31.from_lonlat_deg_raw(0.5, 0.5);
+    let (maxx, maxy) = utm31.from_lonlat_deg_raw(3.5, 3.5);
     let utm_box =
         GeoBox::from_bbox_epsg([minx, miny, maxx, maxy], 32631, 4, 4).expect("utm geobox");
     let tif_plan = RenderPlan::new(

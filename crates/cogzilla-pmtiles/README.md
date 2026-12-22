@@ -74,7 +74,7 @@ fn main() -> Result<(), cogzilla_pmtiles::PmTilesError> {
 
 - `default` = `["c-codecs"]`
 - `c-codecs` — enables C-accelerated gzip/zstd directory and tile decompression via `cogzilla-codec/c-codecs` (**requires a C compiler** on non-WASM targets).
-- Disable default features (`--no-default-features`) for a 100% pure-Rust build using `flate2`, `ruzstd`, and `brotli`.
+- Disable default features (`--no-default-features`) for a 100% pure-Rust build using `flate2`, `blosc-decode`, and `brotli`.
 
 ## Pre-1.0 Compatibility
 

@@ -519,7 +519,7 @@ impl ZarrGeo {
         if !lon.is_finite() || !lat.is_finite() || lat.abs() > 90.0 + 1e-9 {
             return None;
         }
-        let (sx, sy) = self.crs.model.from_lonlat_deg(lon, lat);
+        let (sx, sy) = self.crs.model.from_lonlat_deg_raw(lon, lat);
         self.crs_to_pixel(sx, sy)
     }
 
@@ -677,7 +677,7 @@ impl ZarrGeo {
             for (col, row) in pts {
                 let (sx, sy) = self.pixel_to_crs(col, row);
                 if sx.is_finite() && sy.is_finite() {
-                    let (lon, lat) = self.crs.model.to_lonlat_deg(sx, sy);
+                    let (lon, lat) = self.crs.model.to_lonlat_deg_raw(sx, sy);
                     if lon.is_finite() && lat.is_finite() {
                         if let Some(pl) = prev_lon
                             && (lon - pl).abs() > 180.0

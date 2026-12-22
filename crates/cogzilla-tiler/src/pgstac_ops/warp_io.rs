@@ -164,7 +164,7 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
                 } else {
                     (across, lat)
                 };
-                let (x, y) = crs.from_lonlat_deg(lon, lat);
+                let (x, y) = crs.from_lonlat_deg_raw(lon, lat);
                 let x = midpoint.map_or(x, |mid| cogzilla_proj::unwrap_lon_near(x, mid));
                 ifd.crs_to_pixel.forward(x, y)
             };

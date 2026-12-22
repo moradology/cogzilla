@@ -202,8 +202,8 @@ fn build_zarr_tile_plan_rectilinear_separable_and_non_separable() {
 
     // Non-separable destination CRS (UTM 31N covering lon 0..6°, lat 2..10°) falls back to Exact2D.
     let utm31n = CrsModel::from_epsg(32631).expect("UTM 31N");
-    let (x0, y0) = utm31n.from_lonlat_deg(2.0, 2.0);
-    let (x1, y1) = utm31n.from_lonlat_deg(5.0, 5.0);
+    let (x0, y0) = utm31n.from_lonlat_deg_raw(2.0, 2.0);
+    let (x1, y1) = utm31n.from_lonlat_deg_raw(5.0, 5.0);
     let plan_utm = build_zarr_tile_plan::<16>(
         "CustomUtm",
         TileCoord::new(0, 0, 0),
@@ -329,8 +329,8 @@ fn zarr_geo_covers_bbox_and_wgs84_bounds_for_geo() {
     ));
 
     // Cross-CRS check in EPSG:3857
-    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(12.0, 12.0);
-    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(18.0, 18.0);
+    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(12.0, 12.0);
+    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(18.0, 18.0);
     assert!(zarr_geo_covers_bbox(
         &reg,
         &CrsModel::WEB_MERCATOR,
@@ -424,8 +424,8 @@ fn multiscale_downsample_factor_handles_invalid_same_crs_and_cross_crs() {
     assert!((f_3857 - 0.5).abs() < 1e-9);
 
     // Cross-CRS: EPSG:3857 tile at equator vs Geographic base_res = 0.01 deg.
-    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(0.0, 0.0);
-    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(1.0, 1.0);
+    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(0.0, 0.0);
+    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(1.0, 1.0);
     let f_cross = multiscale_downsample_factor(
         &CrsModel::WEB_MERCATOR,
         [x0, y0, x1, y1],

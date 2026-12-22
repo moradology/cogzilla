@@ -74,7 +74,7 @@ fn mosaic_colormap_colour_discrete_and_intervals() {
 
 #[test]
 fn map_after_formula_take_and_colour_and_one_grey_band() {
-    let formula = ColorFormula::parse("gamma rgb 2").unwrap();
+    let formula = "gamma rgb 2".parse::<ColorFormula>().unwrap();
 
     // Single Grayscale -> None; one_grey_band -> true.
     let mut single_grey = RenderStyle::SingleBand {
@@ -100,7 +100,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     let mut rgba = vec![128, 128, 128, 255, 99, 88, 77, 0];
     maf.colour(&mut rgba);
     let expected_level = maf.levels[128];
-    let expected_rgb = ColormapName::Viridis.lut().rgb()[usize::from(expected_level)];
+    let expected_rgb = ColormapName::Viridis.lut().rgb_table()[usize::from(expected_level)];
     assert_eq!(
         &rgba[0..4],
         &[expected_rgb[0], expected_rgb[1], expected_rgb[2], 255]
@@ -188,7 +188,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
 
 #[test]
 fn paint_bands_covers_one_two_three_and_invalid_band_counts() {
-    let formula = ColorFormula::parse("gamma rgb 2").unwrap();
+    let formula = "gamma rgb 2".parse::<ColorFormula>().unwrap();
 
     // 1-band without custom colormap (with and without formula).
     let sel1 = Selected {

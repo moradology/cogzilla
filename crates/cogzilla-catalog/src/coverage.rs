@@ -3,8 +3,12 @@
 //! Used by `cogzilla-catalog`'s STAC-GeoParquet backend and downstream mosaic scanners
 //! to stop scanning scenes as soon as every sample in the target window or bbox is covered.
 
-pub use exactcover::sample_grid::{SampleCoverage as Coverage, SampleGrid};
-pub use exactcover::{Polygon, Ring};
+mod sample_grid;
+/// A single ring of `[x, y]` vertices.
+pub type Ring = Vec<[f64; 2]>;
+/// A polygon represented as `[exterior, hole1, ...]`.
+pub type Polygon = Vec<Ring>;
+pub use sample_grid::{SampleCoverage as Coverage, SampleGrid};
 
 /// Result of decoding an ISO WKB / EWKB geometry's envelope and polygons in one checked pass.
 #[cfg(feature = "parquet")]

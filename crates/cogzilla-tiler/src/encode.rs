@@ -286,16 +286,14 @@ pub(crate) fn paint_scalar_plane_rgba(
         return;
     };
     assert!(mask.len() >= npix);
-    for ((dst, &v), &a) in rgba[..npix * 4]
-        .chunks_exact_mut(4)
-        .zip(plane.iter())
-        .zip(mask[..npix].iter())
+    colorizer.colorize_masked_into(&mut rgba[..npix * 4], plane, mask);
+    for (px, &a) in rgba[..npix * 4]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(&mask[..npix])
     {
-        if a != 0 && v.is_finite() {
-            let mut px = colorizer.rgba(v);
-            px[3] = ((u16::from(px[3]) * u16::from(a)) / 255) as u8;
-            dst.copy_from_slice(&px);
-        }
+        px[3] = ((u16::from(px[3]) * u16::from(a)) / 255) as u8;
     }
 }
 

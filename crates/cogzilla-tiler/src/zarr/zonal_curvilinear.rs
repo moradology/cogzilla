@@ -568,7 +568,7 @@ fn burn_curvilinear_polygons(
             };
 
             if fallback {
-                corners = corners.map(|(x, y)| geo.crs.model.to_lonlat_deg(x, y));
+                corners = corners.map(|(x, y)| geo.crs.model.to_lonlat_deg_raw(x, y));
                 if corners
                     .iter()
                     .any(|(x, y)| !x.is_finite() || !y.is_finite())

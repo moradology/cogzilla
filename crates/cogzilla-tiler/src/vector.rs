@@ -419,7 +419,7 @@ fn reproject_xy(src: &CrsModel, dst: &CrsModel, p: [f64; 2]) -> Option<[f64; 2]>
     let (lon, lat) = if src.is_wgs84_degrees() {
         (p[0], p[1])
     } else {
-        src.to_lonlat_deg(p[0], p[1])
+        src.to_lonlat_deg_raw(p[0], p[1])
     };
     if !lon.is_finite() || !lat.is_finite() {
         return None;
@@ -430,7 +430,7 @@ fn reproject_xy(src: &CrsModel, dst: &CrsModel, p: [f64; 2]) -> Option<[f64; 2]>
         let (mx, my) = cogzilla_proj::lonlat_deg_to_mercator(lon, lat);
         (mx.is_finite() && my.is_finite()).then_some([mx, my])
     } else {
-        let (dx, dy) = dst.from_lonlat_deg(lon, lat);
+        let (dx, dy) = dst.from_lonlat_deg_raw(lon, lat);
         (dx.is_finite() && dy.is_finite()).then_some([dx, dy])
     }
 }
@@ -725,6 +725,9 @@ pub fn extract_vector_mvt(
         .map_err(|e| TilerError::BadRequest(format!("invalid MVT layer: {e}")))?;
 
     if let Some((data_min, data_max)) = grid.finite_min_max() {
+        let mut world = layer
+            .in_world(unbuffered_tile_bounds)
+            .map_err(|e| TilerError::BadRequest(format!("invalid MVT tile bounds: {e}")))?;
         match mode {
             VectorExtractMode::Contours => {
                 let levels = resolve_contour_levels(data_min, data_max, spec)?;
@@ -732,10 +735,9 @@ pub fn extract_vector_mvt(
                     let extracted = grid.try_contours(&levels, MAX_CONTOUR_VERTICES)?;
                     for (idx, lvl) in extracted.into_iter().enumerate() {
                         if !lvl.lines.is_empty() {
-                            layer.push_lines_in_bbox(
+                            world.push(
                                 Some((idx + 1) as u64),
-                                &lvl.lines,
-                                unbuffered_tile_bounds,
+                                &lvl,
                                 [("elevation", MvtValue::Double(lvl.level))],
                             );
                         }
@@ -748,10 +750,9 @@ pub fn extract_vector_mvt(
                     let bands = grid.try_isobands(&breaks, MAX_CONTOUR_VERTICES)?;
                     for (idx, band) in bands.into_iter().enumerate() {
                         if !band.polygons.is_empty() {
-                            layer.push_polygons_in_bbox(
+                            world.push(
                                 Some((idx + 1) as u64),
-                                &band.polygons,
-                                unbuffered_tile_bounds,
+                                &band,
                                 [
                                     ("min_elevation", MvtValue::Double(band.lower)),
                                     ("max_elevation", MvtValue::Double(band.upper)),
@@ -766,10 +767,9 @@ pub fn extract_vector_mvt(
                 for (idx, cls) in classes.into_iter().enumerate() {
                     if !cls.polygons.is_empty() {
                         let mvt_val = MvtValue::from(cls.class);
-                        layer.push_polygons_in_bbox(
+                        world.push(
                             Some((idx + 1) as u64),
-                            &cls.polygons,
-                            unbuffered_tile_bounds,
+                            &cls,
                             [("value", mvt_val.clone()), ("class", mvt_val)],
                         );
                     }

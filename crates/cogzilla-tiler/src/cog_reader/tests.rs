@@ -362,8 +362,11 @@ async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guar
 
     // Guard 4: color_formula or non-identity rescale must NOT passthrough.
     let mut formula_plan = auto_plan.clone();
-    formula_plan.color_formula =
-        Some(cogzilla_kernel::ColorFormula::parse("gamma RGB 1.5").unwrap());
+    formula_plan.color_formula = Some(
+        "gamma RGB 1.5"
+            .parse::<cogzilla_kernel::ColorFormula>()
+            .unwrap(),
+    );
     assert!(
         reader
             .try_auto_jpeg_passthrough(&geobox, &formula_plan)

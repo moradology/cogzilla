@@ -897,39 +897,39 @@ pub(crate) fn encode_geotiff_f64_chw_output(
     #[cfg(feature = "writer")]
     {
         let n_px = (geobox.width as usize).saturating_mul(geobox.height as usize);
-    let vals: Vec<f64> = raw
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|c| f64::from_le_bytes(*c))
-        .collect();
-    let bands = if n_px > 0 && vals.len() >= n_px {
-        vals.len() / n_px
-    } else {
-        1
-    };
-    let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
-        width: geobox.width,
-        height: geobox.height,
-        bbox,
-        epsg,
-        return_mask,
-        options,
-    };
-    let aff = geobox.affine;
-    let bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64_affine_with_options(
-        &vals,
-        bands,
-        sample_type,
-        nodata,
-        grid_spec,
-        Some([aff.a, aff.b, aff.c, aff.d, aff.e, aff.f]),
-    );
-    Ok(EncodedOutput {
-        bytes,
-        content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
-        path,
-    })
+        let vals: Vec<f64> = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect();
+        let bands = if n_px > 0 && vals.len() >= n_px {
+            vals.len() / n_px
+        } else {
+            1
+        };
+        let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: geobox.width,
+            height: geobox.height,
+            bbox,
+            epsg,
+            return_mask,
+            options,
+        };
+        let aff = geobox.affine;
+        let bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64_affine_with_options(
+            &vals,
+            bands,
+            sample_type,
+            nodata,
+            grid_spec,
+            Some([aff.a, aff.b, aff.c, aff.d, aff.e, aff.f]),
+        );
+        Ok(EncodedOutput {
+            bytes,
+            content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
+            path,
+        })
     }
 }
 
@@ -1448,24 +1448,19 @@ fn encode_raster_buffer_validated(
         |plane: &[f32], rescale: (f32, f32), colormap: ColormapName, rgba: &mut [u8]| {
             let (lo, hi) = rescale;
             if let Some(ref cmap) = plan.custom_colormap {
-                let colorizer =
-                    cogzilla_kernel::ScalarColorizer::new(rescale, colormap, Some(cmap), None)
-                        .with_palette_alpha(plan.return_mask);
-                for i in 0..n {
-                    let v = plane[i];
-                    if !v.is_finite() || alpha[i] == 0 {
-                        rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
-                    } else {
-                        let c = colorizer.rgba(v);
-                        rgba[i * 4] = c[0];
-                        rgba[i * 4 + 1] = c[1];
-                        rgba[i * 4 + 2] = c[2];
-                        rgba[i * 4 + 3] =
-                            ((u16::from(c[3]) * u16::from(alpha[i]) + 127) / 255) as u8;
-                    }
+                cogzilla_kernel::ScalarColorizer::new(rescale, colormap, Some(cmap), None)
+                    .with_palette_alpha(plan.return_mask)
+                    .colorize_masked_into(&mut rgba[..n * 4], &plane[..n], &alpha[..n]);
+                for (px, &a) in rgba[..n * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&alpha[..n])
+                {
+                    px[3] = ((u16::from(px[3]) * u16::from(a) + 127) / 255) as u8;
                 }
             } else {
-                let lut = colormap.lut().rgb();
+                let lut = colormap.lut().rgb_table();
                 for i in 0..n {
                     let idx = (normalize_rescale(plane[i], lo, hi) * 255.0).round() as usize;
                     let rgb = lut[idx.min(255)];
@@ -1598,6 +1593,12 @@ fn numeric_histogram_from_json(
 #[cfg(feature = "zonal")]
 pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
     let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
+    let scalar = |x: &serde_json::Value| {
+        x.as_u64()
+            .map(StatScalar::U64)
+            .or_else(|| x.as_i64().map(StatScalar::I64))
+            .or_else(|| x.as_f64().map(StatScalar::F64))
+    };
     let count_field = |k: &str| {
         v.get(k)
             .and_then(|x| {
@@ -1643,22 +1644,22 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
             if let Some(rest) = k.strip_prefix("percentile_")
                 && let Ok(p) = rest.parse::<f64>()
             {
-                percentiles.push((p, val.as_f64().map(StatScalar::F64)));
+                percentiles.push((p, scalar(val)));
             }
         }
     }
     percentiles.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     BandStats {
-        min: f("min").map(StatScalar::F64),
-        max: f("max").map(StatScalar::F64),
+        min: v.get("min").and_then(scalar),
+        max: v.get("max").and_then(scalar),
         mean: f("mean"),
         count: count_field("count"),
         sum: f("sum").unwrap_or(0.0),
         std: f("std"),
-        median: f("median").map(StatScalar::F64),
-        majority: f("majority").map(StatScalar::F64),
-        minority: f("minority").map(StatScalar::F64),
+        median: v.get("median").and_then(scalar),
+        majority: v.get("majority").and_then(scalar),
+        minority: v.get("minority").and_then(scalar),
         unique: count_field("unique"),
         valid_percent: f("valid_percent").unwrap_or(0.0),
         masked_pixels: count_field("masked_pixels"),

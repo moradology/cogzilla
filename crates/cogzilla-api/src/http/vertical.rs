@@ -119,7 +119,7 @@ fn pixel_lonlats(crs: &CrsModel, bbox: [f64; 4], w: usize, h: usize) -> Vec<(f64
     (0..h)
         .flat_map(|r| (0..w).map(move |c| (c, r)))
         .map(|(c, r)| {
-            crs.to_lonlat_deg(
+            crs.to_lonlat_deg_raw(
                 bbox[0] + (c as f64 + 0.5) * sx,
                 bbox[3] - (r as f64 + 0.5) * sy,
             )

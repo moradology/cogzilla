@@ -649,7 +649,7 @@ mod review_fixes {
         );
         let m = strict.attach_for(nad27, &gk, None, inside).unwrap();
         check_analytic(m.shift_grid().unwrap());
-        let (lon, _) = m.to_lonlat_deg(-120.0, 40.0);
+        let (lon, _) = m.to_lonlat_deg_raw(-120.0, 40.0);
         assert!(
             lon.is_nan(),
             "no Helmert fallback outside the grid in strict mode"

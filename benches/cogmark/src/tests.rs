@@ -105,6 +105,7 @@ async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
         scales_f64: vec![1.0; 3],
         offsets_f64: vec![0.0; 3],
         band_metadata: vec![Vec::new(); 3],
+        band_color_interp: vec![None; 3],
         band_descriptions: vec![String::new(); 3],
         color_map: None,
         ifds: vec![ifd].into(),

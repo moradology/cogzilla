@@ -1854,7 +1854,11 @@ fn mosaic_terrain_color_formula_runs_before_nodata_height_fill() {
         },
         TilerOutputFormat::Raster(OutputFormat::RawRgba),
     );
-    plan.color_formula = Some(cogzilla_kernel::ColorFormula::parse("Gamma RGB 2.0").unwrap());
+    plan.color_formula = Some(
+        "Gamma RGB 2.0"
+            .parse::<cogzilla_kernel::ColorFormula>()
+            .unwrap(),
+    );
 
     let out = encode_mosaic_composited_buffer(
         &buf,
@@ -2653,13 +2657,16 @@ async fn mosaic_reader_rejects_post_selection_arity_mismatch_3395() {
     use cogzilla_kernel::SpectralExpr;
 
     let bounds = [-10.0, 40.0, -9.0, 41.0];
-    let tif = GeoTiffBuilder::new(2, 1)
-        .bounds(bounds)
-        .build_raw(2, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+    let tif = GeoTiffBuilder::new(2, 1).bounds(bounds).build_raw(
+        2,
+        GeoTiffSample::F32,
+        GeoTiffLayout::Chunky,
+        |buf| {
             for v in [1.0_f32, 2.0, 3.0, 4.0] {
                 buf.extend_from_slice(&v.to_le_bytes());
             }
-        });
+        },
+    );
     let store = MemoryByteStore::new();
     store.insert("mem://two_band.tif", tif);
     let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
@@ -2671,7 +2678,11 @@ async fn mosaic_reader_rejects_post_selection_arity_mismatch_3395() {
     let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2, 1).unwrap();
 
     // Count collapses to 1 band; 2-band Spectral must fail early with BadRequest, not all-NaN.
-    for method in [Selection::Count, Selection::LastBandHigh, Selection::LastBandLow] {
+    for method in [
+        Selection::Count,
+        Selection::LastBandHigh,
+        Selection::LastBandLow,
+    ] {
         let reader = MosaicReader::new(
             Arc::clone(&ctx),
             Arc::clone(&cat),

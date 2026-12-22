@@ -9,7 +9,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use cogzilla_codec::jxl::decode_jxl_tile;
-use cogzilla_codec::jxl_encode::{JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes};
+use cogzilla_codec::jxl_encode::{AlphaMode, JxlPlanes, JxlQuality, encode_jxl_planes};
 use cogzilla_codec::slab::BandData;
 use cogzilla_codec::{BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor};
 use cogzilla_kernel::OutputFormat;
@@ -223,8 +223,8 @@ fn main() {
                 JxlPlanes::U16(&[&u16_dem]),
                 W,
                 H,
-                JxlBitDepth::Uint16,
-                JxlEncodeOptions::lossless(),
+                AlphaMode::None,
+                JxlQuality::Lossless,
             )
             .unwrap();
             jxl_bytes.len()
@@ -285,8 +285,8 @@ fn main() {
                 JxlPlanes::U16(&refs),
                 W,
                 H,
-                JxlBitDepth::Uint16,
-                JxlEncodeOptions::lossless(),
+                AlphaMode::None,
+                JxlQuality::Lossless,
             )
             .unwrap();
             jxl_bytes.len()
@@ -357,8 +357,8 @@ fn main() {
                 JxlPlanes::F32(&[&plane]),
                 W,
                 H,
-                JxlBitDepth::Float32,
-                JxlEncodeOptions::lossless(),
+                AlphaMode::None,
+                JxlQuality::Lossless,
             )
             .unwrap();
             jxl_bytes.len()

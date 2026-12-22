@@ -1784,7 +1784,7 @@ impl GpuBackend {
         let Some(custom) = custom_lut else {
             // Match TiTiler / rio-tiler CPU rule: apply `color_formula` to the rescaled
             // grayscale byte `[i, i, i]` BEFORE looking up the built-in colormap.
-            let base = *colormap.lut().rgb();
+            let base = *colormap.lut().rgb_table();
             let Some(cf) = color_formula else {
                 return Some(base);
             };
@@ -1801,7 +1801,7 @@ impl GpuBackend {
         if !lut.rgba_u32().iter().all(|&p| (p >> 24) == 255) {
             return None;
         }
-        let mut rgb = *lut.rgb();
+        let mut rgb = *lut.rgb_table();
         if let Some(cf) = color_formula {
             cf.apply_rgb(&mut rgb);
         }

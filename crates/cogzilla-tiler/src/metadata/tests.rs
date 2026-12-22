@@ -117,6 +117,29 @@ fn uncompressed_ycbcr_1x1_advertises_honest_rgb_colorinterp_1698() {
 }
 
 #[test]
+fn cog_info_separates_colorinterp_role_from_band_metadata() {
+    let mut cog_idx = (*synthetic_cog(9004, false, GeoKeys::default()).index).clone();
+    // A role-less `COLORINTERP` item is ordinary metadata; only `role="colorinterp"` sets the
+    // colour interpretation, and GDAL maps a name it does not know to Undefined while keeping
+    // the raw value as `COLOR_INTERPRETATION` metadata.
+    cog_idx.band_metadata = vec![vec![
+        ("COLORINTERP".to_string(), "Red".to_string()),
+        ("STATISTICS_MINIMUM".to_string(), "0".to_string()),
+    ]];
+    cog_idx.band_color_interp = vec![Some("Thermal".to_string())];
+    let cog = OpenedCog::from_index(9004, "mem://colorinterp.tif", cog_idx);
+    let ctx = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
+    let val = build_cog_info_with_ortho(&ctx, &cog, &crate::ortho::OrthoOptions::default())
+        .expect("build_cog_info");
+    let b1_meta = val["band_metadata"][0][1].as_object().expect("b1 metadata");
+    let tag = |k: &str| b1_meta.get(k).and_then(|v| v.as_str());
+    assert_eq!(tag("COLORINTERP"), Some("Red"));
+    assert_eq!(tag("STATISTICS_MINIMUM"), Some("0"));
+    assert_eq!(tag("COLOR_INTERPRETATION"), Some("Thermal"));
+    assert_eq!(val["colorinterp"][0].as_str(), Some("undefined"));
+}
+
+#[test]
 fn scalar_nodata_preserves_64bit_integers_3304() {
     use cogzilla_raster::ScalarValue;
 
@@ -207,7 +230,7 @@ fn validate_gdal_ghost_header() {
         edited[at..at + 4].copy_from_slice(b"YES\n");
         let index = cogzilla_tiff::parse_cog(&edited).unwrap();
         check_validation(index, Some("KNOWN_INCOMPATIBLE_EDITION=YES"));
-        let header = cogzilla_tiff::HeaderBytes::with_chunk(0, edited);
+        let header = cogzilla_tiff::HeaderBytes::with_chunk(0, edited).unwrap();
         let cogzilla_tiff::HeaderParse::Complete(index) = header.parse().unwrap() else {
             panic!("complete fixture");
         };

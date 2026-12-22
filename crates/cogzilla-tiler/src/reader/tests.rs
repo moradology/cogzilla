@@ -729,6 +729,25 @@ fn json_to_band_stats_preserves_fractional_and_integer_histograms() {
 
 #[test]
 #[cfg(feature = "zonal")]
+fn json_to_band_stats_preserves_wide_integer_scalars() {
+    let lo = i64::MIN + 1;
+    let hi = u64::MAX;
+    let input = serde_json::json!({
+        "min": lo,
+        "max": hi,
+        "majority": hi,
+        "percentile_2": lo,
+        "categories": {lo.to_string(): 1, hi.to_string(): 2},
+        "histogram": [[1, 2], [lo, hi]]
+    });
+    let output = json_to_band_stats(&input).to_json();
+    for (key, value) in input.as_object().unwrap() {
+        assert_eq!(&output[key], value, "{key}");
+    }
+}
+
+#[test]
+#[cfg(feature = "zonal")]
 fn json_to_band_stats_rejects_invalid_histogram_counts_and_edges() {
     for histogram in [
         serde_json::json!([[1, null], [0.0, 1.0, 2.0]]),

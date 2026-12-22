@@ -130,7 +130,7 @@ pub fn grid_extent_wgs84_mercator(
 ) -> ([f64; 4], Option<[f64; 4]>, i64, i64) {
     let lonlat: Vec<(f64, f64)> = edge_pts
         .iter()
-        .map(|&(x, y)| crs.to_lonlat_deg(x, y))
+        .map(|&(x, y)| crs.to_lonlat_deg_raw(x, y))
         .collect();
     let span = |pts: &[(f64, f64)]| -> Option<[f64; 4]> {
         if pts.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
@@ -334,7 +334,7 @@ pub fn wants_planes_mosaic(
 /// Whether planes band math can parse every expression of the request.
 pub fn planes_read_all_exprs(expr_raw: Option<&String>, assets: &[AssetSpec]) -> bool {
     let reads =
-        |e: &String| Program::parse(e, usize::from(u16::MAX)).is_ok_and(|p| p.arithmetic_only());
+        |e: &String| Program::compile(e, usize::from(u16::MAX)).is_ok_and(|p| p.arithmetic_only());
     expr_raw.is_none_or(reads)
         && assets
             .iter()
@@ -597,7 +597,7 @@ pub fn coords_in_degrees(
     let (lon, lat) = if coord_crs_3857 {
         mercator_to_lonlat_deg(x, y)
     } else if let Some(crs) = coord_crs {
-        crs.to_lonlat_deg(x, y)
+        crs.to_lonlat_deg_raw(x, y)
     } else if let Some(raw) = raw_coord_crs {
         let (crs, epsg) = parse_crs(raw).ok_or_else(|| {
             TilerError::BadRequest(format!(
@@ -608,7 +608,7 @@ pub fn coords_in_degrees(
         if epsg == 4326 {
             (x, y)
         } else {
-            crs.to_lonlat_deg(x, y)
+            crs.to_lonlat_deg_raw(x, y)
         }
     } else {
         (x, y)

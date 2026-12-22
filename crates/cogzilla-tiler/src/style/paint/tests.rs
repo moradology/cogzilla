@@ -90,7 +90,7 @@ fn grey_without_a_colour_map_is_the_byte_itself() {
     // And what the kernel's grey table holds, which draws the same band on its own road.
     let table = ColormapName::Grayscale.lut();
     for level in 0..256 {
-        assert_eq!(usize::from(table.rgb()[level][0]), level);
+        assert_eq!(usize::from(table.rgb_table()[level][0]), level);
         assert_eq!(rgba[level * 4], level as u8);
     }
 }
@@ -109,9 +109,9 @@ fn one_band_goes_through_the_colour_map_and_is_opaque_where_it_has_a_value() {
     );
     let colour = |level: usize| {
         [
-            table.rgb()[level][0],
-            table.rgb()[level][1],
-            table.rgb()[level][2],
+            table.rgb_table()[level][0],
+            table.rgb_table()[level][1],
+            table.rgb_table()[level][2],
             255,
         ]
     };
@@ -159,7 +159,7 @@ fn a_pixel_is_transparent_only_where_no_band_has_a_value() {
 
 #[test]
 fn a_colour_formula_works_on_the_byte_before_the_colour_map() {
-    let formula = ColorFormula::parse("gamma rgb 2").unwrap();
+    let formula = "gamma rgb 2".parse::<ColorFormula>().unwrap();
     let levels = formula_levels(&formula);
     assert_eq!(levels[0], 0);
     assert_eq!(levels[255], 255);
@@ -175,9 +175,9 @@ fn a_colour_formula_works_on_the_byte_before_the_colour_map() {
     assert_eq!(
         viridis.rgba_through(&values, 2, &levels),
         [
-            table.rgb()[through][0],
-            table.rgb()[through][1],
-            table.rgb()[through][2],
+            table.rgb_table()[through][0],
+            table.rgb_table()[through][1],
+            table.rgb_table()[through][2],
             255,
             0,
             0,
@@ -322,7 +322,7 @@ fn plainly(paint: &Paint, selected: &Selected, pixels: usize) -> Vec<u8> {
                 if v.is_finite() {
                     let level = rescale_byte(*v, min, max);
                     match lut {
-                        Some(lut) => px[..3].copy_from_slice(&lut.rgb()[usize::from(level)]),
+                        Some(lut) => px[..3].copy_from_slice(&lut.rgb_table()[usize::from(level)]),
                         None => px[..3].fill(level),
                     }
                     px[3] = 255;
@@ -500,7 +500,7 @@ fn an_infinity_is_no_value_in_every_paint() {
                     match colormap {
                         ColormapName::Grayscale => [level, level, level, 255],
                         _ => {
-                            let [r, g, b] = colormap.lut().rgb()[usize::from(level)];
+                            let [r, g, b] = colormap.lut().rgb_table()[usize::from(level)];
                             [r, g, b, 255]
                         }
                     }
@@ -576,7 +576,9 @@ fn paint_selected_terrain_nodata_height_not_mutated_by_color_formula() {
         algorithm: alg,
         math: None,
     };
-    let formula = ColorFormula::parse("Gamma RGB 2.0").expect("valid formula");
+    let formula = "Gamma RGB 2.0"
+        .parse::<ColorFormula>()
+        .expect("valid formula");
     let selected = Selected {
         bands: 1,
         values: vec![100.0_f32, f32::NAN],

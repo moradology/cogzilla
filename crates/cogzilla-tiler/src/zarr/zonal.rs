@@ -252,7 +252,7 @@ pub(super) fn zarr_pixel_to_lonlat(geo: &ZarrGeo, px: f64, py: f64) -> (f64, f64
     if !(sx.is_finite() && sy.is_finite()) {
         return (f64::NAN, f64::NAN);
     }
-    geo.crs.model.to_lonlat_deg(sx, sy)
+    geo.crs.model.to_lonlat_deg_raw(sx, sy)
 }
 
 /// An identity (pixel == grid coordinate) planar exactcover grid of the dataset's size.

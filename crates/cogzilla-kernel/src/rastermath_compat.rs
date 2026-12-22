@@ -18,8 +18,7 @@ pub mod expr_vm {
     pub const DIV_EPSILON: f32 = rastermath::Program::DIV_EPSILON;
     pub use rastermath::wire::{self, GPU_MAX_BANDS, GPU_MAX_OPS, Op};
     pub use rastermath::{
-        Arithmetic, Backend, Band, CompileError, CompileErrorKind, CompileOptions, EvalError,
-        GpuUnsupported, Limit, OpBudget, PointwiseProgram, Precision, Program, RowScratch,
-        SpatialProgram,
+        Band, CompileError, CompileErrorKind, CompileOptions, EvalError, GpuUnsupported, Limit,
+        PlaneSize, PointwiseProgram, Program, RowScratch, SpatialProgram,
     };
 }

@@ -498,7 +498,7 @@ async fn handle_point(
     let (lon, lat) = pq
         .coord_crs
         .as_ref()
-        .map_or((px, py), |c| c.to_lonlat_deg(px, py));
+        .map_or((px, py), |c| c.to_lonlat_deg_raw(px, py));
     let Some(norm_lon) = cogzilla_tiler::normalize_geographic_lon(lon)
         .filter(|_| lat.is_finite() && lat.abs() <= cogzilla_tiler::WEB_MERCATOR_MAX_LAT)
     else {

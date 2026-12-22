@@ -310,7 +310,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
                 crs: format!("EPSG:{epsg}"),
                 detail: e.to_string(),
             })?;
-        let (lon, lat) = src_crs.to_lonlat_deg(px, py);
+        let (lon, lat) = src_crs.to_lonlat_deg_raw(px, py);
         let norm = normalize_geographic_lon(lon).ok_or_else(|| ZarrError::OutOfBounds {
             detail: format!("longitude {px} out of range"),
         })?;

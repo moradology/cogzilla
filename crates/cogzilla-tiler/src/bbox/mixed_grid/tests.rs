@@ -47,7 +47,7 @@ async fn setup_mixed_cogs() -> (
 #[tokio::test]
 async fn tpi_radius_uses_ground_metres_in_web_mercator() {
     let crs = CrsModel::WEB_MERCATOR;
-    let (_, y) = crs.from_lonlat_deg(0., 60.);
+    let (_, y) = crs.from_lonlat_deg_raw(0., 60.);
     let store = MemoryByteStore::new();
     store.insert(
         "mem://tpi",

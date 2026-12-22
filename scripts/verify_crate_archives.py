@@ -288,9 +288,9 @@ edition = "2024"
     (downstream_dir / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
 
     main_rs = r"""use cogzilla_codec::{compress_zlib, decode_tile};
-use cogzilla_kernel::colormap_catalog::{catalog_lut, lookup_catalog_index};
+use cogzilla_kernel::parse_catalog_name;
 use cogzilla_pmtiles::{tile_id_to_zxy, zxy_to_tile_id};
-use cogzilla_proj::{CrsModel, lookup_epsg};
+use cogzilla_proj::{CrsModel, epsg_codes};
 use cogzilla_raster::{Affine2D, Bounds, SampleType};
 use cogzilla_tiff::geotiff::encode_geotiff_rgba;
 use cogzilla_tiff::parse_cog;
@@ -311,22 +311,23 @@ fn main() {
     assert!(!compressed.is_empty());
 
     // 3. cogzilla-proj: embedded PROJ-derived EPSG table + CRS transform
-    let utm = lookup_epsg(32610).expect("EPSG:32610 present in bundled table");
-    assert_eq!(utm.code, 32610);
+    assert!(
+        epsg_codes().any(|c| c == 32610),
+        "EPSG:32610 present in bundled table"
+    );
     let model = CrsModel::from_epsg(32610).expect("CrsModel::from_epsg(32610)");
-    let (lon, lat) = model.to_lonlat_deg(551_000.0, 4_180_000.0);
+    let (lon, lat) = model.to_lonlat_deg_raw(551_000.0, 4_180_000.0);
     assert!((-123.0..=-122.0).contains(&lon) && (37.0..=38.5).contains(&lat));
 
     // 4. cogzilla-tms: embedded morecantile-derived OGC TileMatrixSet 2.0 table
     let tms = lookup_tms_or_err("WebMercatorQuad").expect("WebMercatorQuad TMS");
     let (ox, oy, span_x, span_y) =
-        tile_origin_span(&tms.matrices[0], 0, 0).expect("zoom 0 tile span");
+        tile_origin_span(tms.matrix(0).expect("zoom 0 matrix"), 0, 0).expect("zoom 0 tile span");
     assert!(span_x > 0.0 && span_y > 0.0 && ox < 0.0 && oy > 0.0);
 
     // 5. cogzilla-kernel: embedded colormaps_all.bin catalog
-    let idx = lookup_catalog_index("viridis").expect("viridis colormap in bundled catalog");
-    let lut = catalog_lut(idx);
-    assert_eq!(lut.rgb.len(), 256);
+    let cmap = parse_catalog_name("viridis").expect("viridis colormap in bundled catalog");
+    assert_eq!(cmap.lut().rgb_table().len(), 256);
 
     // 6. cogzilla-tiff: encode GeoTIFF RGBA and round-trip parse_cog + decode_tile
     let rgba = [100u8, 150, 200, 255].repeat(16 * 16);

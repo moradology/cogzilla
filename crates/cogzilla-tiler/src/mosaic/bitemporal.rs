@@ -580,7 +580,7 @@ pub(crate) fn eval_temporal_window_point(
         }
     }
     let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, asset_names)?;
-    let prog = cogzilla_kernel::point_expr::NumexprProgram::parse(&rewritten, stacked_row.len())
+    let prog = cogzilla_kernel::point_expr::NumexprProgram::compile(&rewritten, stacked_row.len())
         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     let orig_parts: Vec<String> = expression_parts(expr_raw).map(str::to_string).collect();
     let mut out_vals = Vec::with_capacity(prog.outputs().len());

@@ -22,7 +22,7 @@ pub struct GridIfd {
 /// Returns [`TiffError::NeedMoreBytes`] when `bytes` stops short of the metadata, so callers
 /// reading over a network can retry with a longer prefix.
 pub fn parse_grid_ifds(bytes: &[u8]) -> Result<Vec<GridIfd>, TiffError> {
-    cog_header::parse_grids(bytes, &cog_header::ParseLimits::default())
+    cog_header::parse_grids(bytes, cog_header::ParseLimits::default())
         .map_err(tiff_error)?
         .into_iter()
         .map(|g| {

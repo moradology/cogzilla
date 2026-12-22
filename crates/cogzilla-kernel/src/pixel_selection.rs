@@ -566,7 +566,7 @@ impl<T: Sample> Fold<T> {
                             method.name()
                         )));
                     };
-                    let program = crate::point_expr::NumexprProgram::parse(expr_str, score_bands)
+                    let program = crate::point_expr::NumexprProgram::compile(expr_str, score_bands)
                         .map_err(|e| PixelSelectionError(e.to_string()))?;
                     if program.outputs().len() != 1 {
                         return Err(PixelSelectionError(

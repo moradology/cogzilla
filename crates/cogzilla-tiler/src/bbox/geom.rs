@@ -780,12 +780,12 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
                 }
                 cogzilla_proj::CrsModel::WGS84 => {
                     let lon = if x > 180.0 { x - 360.0 } else { x };
-                    crs.from_lonlat_deg(lon, y)
+                    crs.from_lonlat_deg_raw(lon, y)
                 }
                 _ => {
-                    let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
+                    let (lon, lat) = dst_crs.to_lonlat_deg_raw(x, y);
                     if lon.is_finite() && lat.is_finite() {
-                        crs.from_lonlat_deg(lon, lat)
+                        crs.from_lonlat_deg_raw(lon, lat)
                     } else {
                         (f64::NAN, f64::NAN)
                     }
@@ -827,7 +827,7 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
                 .to_unwrapped_bounds()
                 .to_array();
             let (mut rcx_raw, rcy_raw) =
-                dst_crs.from_lonlat_deg(0.5 * (rb[0] + rb[2]), 0.5 * (rb[1] + rb[3]));
+                dst_crs.from_lonlat_deg_raw(0.5 * (rb[0] + rb[2]), 0.5 * (rb[1] + rb[3]));
             if dst_crs.is_geographic() && rcx_raw < bbox[0] && rcx_raw + 360.0 <= bbox[2] {
                 rcx_raw += 360.0;
             }
@@ -1117,7 +1117,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                         let (lon_deg, lat_deg) = match *dst_crs {
                             CrsModel::WEB_MERCATOR => cogzilla_proj::mercator_to_lonlat_deg(x, y),
                             CrsModel::WGS84 => (x, y),
-                            _ => dst_crs.to_lonlat_deg(x, y),
+                            _ => dst_crs.to_lonlat_deg_raw(x, y),
                         };
                         if !lon_deg.is_finite() || !lat_deg.is_finite() {
                             return true;

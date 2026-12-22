@@ -541,9 +541,7 @@ fn try_encode_scientific_jxl_from_staged(
     nodata: Option<&str>,
 ) -> Result<Bytes, TilerError> {
     use cogzilla_codec::CodecError;
-    use cogzilla_codec::jxl_encode::{
-        AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
-    };
+    use cogzilla_codec::jxl_encode::{AlphaMode, JxlPlanes, JxlQuality, encode_jxl_planes};
 
     let jxl_err = |msg: String| TilerError::Io(CodecError::Jxl(msg).into());
     let map_codec = |e: CodecError| TilerError::Io(e.into());
@@ -582,7 +580,6 @@ fn try_encode_scientific_jxl_from_staged(
                     integer(&vals[..n_bands * n_px], alpha_src)
                 }
                 ScientificJxlKind::Float32 => {
-                    let mut opts = JxlEncodeOptions::lossless();
                     if has_alpha_plane {
                         let (data_vals, alpha_vals) = vals.split_at_mut(n_bands * n_px);
                         let mut any_non_opaque = false;
@@ -604,25 +601,30 @@ fn try_encode_scientific_jxl_from_staged(
                             }
                             *av = a;
                         }
-                        let total_planes = if any_non_opaque {
-                            opts = opts.with_alpha(AlphaMode::Trailing);
-                            n_bands + 1
+                        let (alpha, total_planes) = if any_non_opaque {
+                            (AlphaMode::Trailing, n_bands + 1)
                         } else {
-                            n_bands
+                            (AlphaMode::None, n_bands)
                         };
                         let refs: Vec<&[f32]> = (0..total_planes)
                             .map(|b| &vals[b * n_px..(b + 1) * n_px])
                             .collect();
-                        encode_jxl_planes(JxlPlanes::F32(&refs), w, h, JxlBitDepth::Float32, opts)
+                        encode_jxl_planes(JxlPlanes::F32(&refs), w, h, alpha, JxlQuality::Lossless)
                             .map(Bytes::from)
                             .map_err(map_codec)
                     } else {
                         let refs: Vec<&[f32]> = (0..n_bands)
                             .map(|b| &vals[b * n_px..(b + 1) * n_px])
                             .collect();
-                        encode_jxl_planes(JxlPlanes::F32(&refs), w, h, JxlBitDepth::Float32, opts)
-                            .map(Bytes::from)
-                            .map_err(map_codec)
+                        encode_jxl_planes(
+                            JxlPlanes::F32(&refs),
+                            w,
+                            h,
+                            AlphaMode::None,
+                            JxlQuality::Lossless,
+                        )
+                        .map(Bytes::from)
+                        .map_err(map_codec)
                     }
                 }
             }
@@ -655,8 +657,8 @@ fn try_encode_scientific_jxl_from_staged(
                         JxlPlanes::F32(&refs),
                         w,
                         h,
-                        JxlBitDepth::Float32,
-                        JxlEncodeOptions::lossless(),
+                        AlphaMode::None,
+                        JxlQuality::Lossless,
                     )
                     .map(Bytes::from)
                     .map_err(map_codec)

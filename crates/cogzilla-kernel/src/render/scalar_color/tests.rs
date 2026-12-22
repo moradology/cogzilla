@@ -32,15 +32,30 @@ fn non_finite_transparency_and_degenerate_or_inverted_rescale() {
     assert_eq!(&rgba[8..12], &[0, 0, 0, 0], "-Inf");
     assert_eq!(
         &rgba[12..16],
-        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+        &[
+            lut.rgb_table()[0][0],
+            lut.rgb_table()[0][1],
+            lut.rgb_table()[0][2],
+            255
+        ]
     );
     assert_eq!(
         &rgba[16..20],
-        &[lut.rgb()[127][0], lut.rgb()[127][1], lut.rgb()[127][2], 255]
+        &[
+            lut.rgb_table()[127][0],
+            lut.rgb_table()[127][1],
+            lut.rgb_table()[127][2],
+            255
+        ]
     );
     assert_eq!(
         &rgba[20..24],
-        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
+        &[
+            lut.rgb_table()[255][0],
+            lut.rgb_table()[255][1],
+            lut.rgb_table()[255][2],
+            255
+        ]
     );
 
     // Degenerate rescale (min == max): all finite values collapse to index 0.
@@ -130,16 +145,16 @@ fn custom_discrete_interval_and_linear_colormaps() {
 
 #[test]
 fn color_formula_ordering_named_vs_custom_and_per_pixel_parity() {
-    let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
+    let cf = "Gamma RGB 2.0".parse::<ColorFormula>().unwrap();
     let levels = formula_levels(&cf);
     let plane = [0.0, 50.0, 100.0, f32::NAN];
 
     // Named non-gray colormap: formula applies to grey level BEFORE Viridis LUT lookup.
     let named =
         colorize_f32_plane_rgba(&plane, (0.0, 100.0), ColormapName::Viridis, None, Some(&cf));
-    let expected_mid = ColormapName::Viridis.lut().rgb()[usize::from(levels[127])];
+    let expected_mid = ColormapName::Viridis.lut().rgb_table()[usize::from(levels[127])];
     let post_lut_mid = {
-        let raw = ColormapName::Viridis.lut().rgb()[127];
+        let raw = ColormapName::Viridis.lut().rgb_table()[127];
         cf.apply(raw)
     };
     assert_ne!(expected_mid, post_lut_mid);

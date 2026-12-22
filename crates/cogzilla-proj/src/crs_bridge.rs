@@ -8,8 +8,8 @@ use pure_proj::{CrsError, CrsModel};
 pub fn crs_model_from_crs(crs: &Crs) -> Result<CrsModel, CrsError> {
     match crs {
         Crs::Epsg(code) => CrsModel::from_epsg(*code),
-        Crs::Wkt(wkt) => CrsModel::from_wkt(wkt).map(|(model, _)| model),
-        Crs::Proj4(proj) => CrsModel::from_user_str(proj).map(|(model, _)| model),
+        Crs::Wkt(wkt) => CrsModel::from_wkt(wkt),
+        Crs::Proj4(proj) => CrsModel::from_user_str(proj),
     }
 }
 

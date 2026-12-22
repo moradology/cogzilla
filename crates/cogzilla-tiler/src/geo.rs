@@ -24,7 +24,7 @@ pub(crate) fn full_grid_bbox(ifd: &cogzilla_tiff::IfdMeta, bbox: [f64; 4]) -> bo
 /// Parse a user CRS string (`EPSG:32610`, `CRS84`, URN, OGC URL, PROJ4 fragment, ...) into
 /// `(CrsModel, authority_code)`, returning a human-readable error message on failure.
 pub fn parse_coord_crs_with_epsg(raw: &str) -> Result<(CrsModel, u32), String> {
-    match CrsModel::from_user_str(raw) {
+    match CrsModel::from_user_str_with_authority(raw) {
         Ok((model, Some(code))) => Ok((model, code)),
         Ok((_, None)) => Err(format!("CRS {raw:?} has no authority code")),
         Err(e) => Err(e.to_string()),
@@ -106,7 +106,7 @@ pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f
             acc.push_point(Some((x1, y1)));
             continue;
         }
-        let project = |dx, dy| Some(dst.from_lonlat_deg(west + dx, s + dy));
+        let project = |dx, dy| Some(dst.from_lonlat_deg_raw(west + dx, s + dy));
         let (width, height) = (east - west, n - s);
         acc.walk_edges(width, height, 16, project);
         for iy in 1..8 {
@@ -190,7 +190,7 @@ pub(crate) fn raw_coord_to_wgs84(
         None => (x, y),
         Some(crs) if crs.is_wgs84_degrees() => (x, y),
         Some(crs) if *crs == CrsModel::WEB_MERCATOR => mercator_to_lonlat_deg(x, y),
-        Some(crs) => crs.to_lonlat_deg(x, y),
+        Some(crs) => crs.to_lonlat_deg_raw(x, y),
     };
     if !lon.is_finite() || !lat.is_finite() {
         return Err(TilerError::BadRequest(
@@ -262,7 +262,7 @@ pub(crate) fn unproject_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Option<
         (x0, my),
         (x1, my),
     ];
-    let (center_lon, center_lat) = crs.to_lonlat_deg(mx, my);
+    let (center_lon, center_lat) = crs.to_lonlat_deg_raw(mx, my);
     let mut ref_lon = if center_lon.is_finite() && center_lat.is_finite() {
         Some(center_lon)
     } else {
@@ -273,7 +273,7 @@ pub(crate) fn unproject_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Option<
     let mut max_lon = f64::NEG_INFINITY;
     let mut max_lat = f64::NEG_INFINITY;
     for (x, y) in pts {
-        let (lo, la) = crs.to_lonlat_deg(x, y);
+        let (lo, la) = crs.to_lonlat_deg_raw(x, y);
         if lo.is_finite() && la.is_finite() {
             let r = *ref_lon.get_or_insert(lo);
             let mut delta = lo - r;
@@ -305,13 +305,13 @@ pub(crate) fn unproject_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Option<
         let (bx0, bx1) = (x0.min(x1), x0.max(x1));
         let (by0, by1) = (y0.min(y1), y0.max(y1));
         for pole_lat in [90.0_f64, -90.0_f64] {
-            let (px, py) = crs.from_lonlat_deg(0.0, pole_lat);
+            let (px, py) = crs.from_lonlat_deg_raw(0.0, pole_lat);
             if !px.is_finite() || !py.is_finite() {
                 continue;
             }
             // Polar stereographic latitude varies monotonically with distance to the pole.
             if matches!(crs.projection(), Projection::PolarStereographic(_)) {
-                let (_, lat) = crs.to_lonlat_deg(px.clamp(bx0, bx1), py.clamp(by0, by1));
+                let (_, lat) = crs.to_lonlat_deg_raw(px.clamp(bx0, bx1), py.clamp(by0, by1));
                 if lat.is_finite() {
                     min_lat = min_lat.min(lat);
                     max_lat = max_lat.max(lat);
@@ -414,11 +414,11 @@ pub fn tile_box_intersects_cog(
     ];
     for (col, row) in anchors {
         let (sx, sy) = full.pixel_to_crs_pt(col, row);
-        let (lon, lat) = src_crs.to_lonlat_deg(sx, sy);
+        let (lon, lat) = src_crs.to_lonlat_deg_raw(sx, sy);
         if !lon.is_finite() || !lat.is_finite() {
             continue;
         }
-        let (dx, dy) = dst_crs.from_lonlat_deg(lon, lat);
+        let (dx, dy) = dst_crs.from_lonlat_deg_raw(lon, lat);
         if dx.is_finite() && dy.is_finite() && dx >= tx0 && dx <= tx1 && dy >= ty0 && dy <= ty1 {
             return true;
         }
@@ -604,8 +604,8 @@ pub(crate) fn grid_bbox_dims_in_crs_f64(
         {
             return dims;
         }
-        let (lon0, mut lat0) = src_crs.to_lonlat_deg(sx0, sy0);
-        let (lon1, mut lat1) = src_crs.to_lonlat_deg(sx1, sy1);
+        let (lon0, mut lat0) = src_crs.to_lonlat_deg_raw(sx0, sy0);
+        let (lon1, mut lat1) = src_crs.to_lonlat_deg_raw(sx1, sy1);
         let mut eff_h = height as f64;
         if src_crs.is_geographic()
             && dst_crs.is_web_mercator()
@@ -623,8 +623,8 @@ pub(crate) fn grid_bbox_dims_in_crs_f64(
             );
             eff_h = (eff_h * ((lat1 - lat0).abs() / orig_span)).max(1.0);
         }
-        let (dx0, dy0) = dst_crs.from_lonlat_deg(lon0, lat0);
-        let (dx1, dy1) = dst_crs.from_lonlat_deg(lon1, lat1);
+        let (dx0, dy0) = dst_crs.from_lonlat_deg_raw(lon0, lat0);
+        let (dx1, dy1) = dst_crs.from_lonlat_deg_raw(lon1, lat1);
         if dx0.is_finite() && dy0.is_finite() && dx1.is_finite() && dy1.is_finite() {
             let src_diag_crs = (sx1 - sx0).hypot(sy1 - sy0);
             let same_crs = src_diag_crs > 0.0
@@ -639,7 +639,7 @@ pub(crate) fn grid_bbox_dims_in_crs_f64(
                 dx1 - dx0
             };
             if dst_crs.is_geographic() && ddx.abs() > 180.0 {
-                let (lon_mid, _) = src_crs.to_lonlat_deg(0.5 * (sx0 + sx1), 0.5 * (sy0 + sy1));
+                let (lon_mid, _) = src_crs.to_lonlat_deg_raw(0.5 * (sx0 + sx1), 0.5 * (sy0 + sy1));
                 if (lon_mid - 0.5 * (lon0 + lon1)).abs() > 90.0 {
                     ddx = if ddx > 0.0 { ddx - 360.0 } else { ddx + 360.0 };
                 }
@@ -678,7 +678,7 @@ pub(crate) fn grid_bbox_dims_in_crs_f64(
     };
     let lon_domain = src_crs.lon_domain(affine, width);
     for (lon, lat) in pts {
-        let (sx, sy) = src_crs.from_lonlat_deg(lon, lat);
+        let (sx, sy) = src_crs.from_lonlat_deg_raw(lon, lat);
         let sx = lon_domain.wrap(sx);
         if sx.is_finite() && sy.is_finite() {
             let (col, row) = crs_to_px.forward(sx, sy);
@@ -929,12 +929,12 @@ pub(crate) fn dst_to_src_crs(
             } else {
                 x
             };
-            src_crs.from_lonlat_deg(lon, y)
+            src_crs.from_lonlat_deg_raw(lon, y)
         }
         _ => {
-            let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
+            let (lon, lat) = dst_crs.to_lonlat_deg_raw(x, y);
             if lon.is_finite() && lat.is_finite() {
-                src_crs.from_lonlat_deg(lon, lat)
+                src_crs.from_lonlat_deg_raw(lon, lat)
             } else {
                 (f64::NAN, f64::NAN)
             }

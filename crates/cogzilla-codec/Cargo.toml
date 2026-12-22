@@ -21,7 +21,7 @@ all-pure = ["deflate", "zstd", "brotli", "jpeg", "webp", "jxl", "lerc"]
 jxl-encode = ["dep:jxlite"]
 c-codecs = ["dep:libdeflater", "dep:zstd-sys", "dep:libwebp-sys", "pnjet/c-codecs"]
 deflate = ["dep:flate2"]
-zstd = ["dep:ruzstd"]
+zstd = ["dep:blosc-decode"]
 brotli = ["dep:brotli"]
 jpeg = ["dep:zune-jpeg"]
 webp = ["dep:image-webp"]
@@ -44,7 +44,7 @@ lerc-reader = { workspace = true, optional = true }
 jxl-oxide = { workspace = true, optional = true }
 jxl-render = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
-ruzstd = { workspace = true, optional = true }
+blosc-decode = { workspace = true, optional = true }
 image-webp = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

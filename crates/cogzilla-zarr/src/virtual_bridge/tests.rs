@@ -499,8 +499,8 @@ async fn icechunk_manifest_validator_survives_bridge_and_window_decode() {
         pixels
     );
     let spans = [
-        zv::ByteRange::new(2, 2).unwrap(),
-        zv::ByteRange::new(0, 2).unwrap(),
+        zv::ByteRange::from_offset_len(2, 2).unwrap(),
+        zv::ByteRange::from_offset_len(0, 2).unwrap(),
     ];
     let parts = direct
         .get_ranges(key, &spans, pinned)
@@ -546,6 +546,28 @@ async fn icechunk_manifest_validator_survives_bridge_and_window_decode() {
             .kind(),
         ErrorKind::SourceChanged
     );
+    let capped = GetOptions::default().with_max_bytes(2);
+    let parts = transport
+        .get_external_ranges(&auth, &spans, capped)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parts[0].as_ref(), &blob[2..4]);
+    assert_eq!(parts[1].as_ref(), &blob[..2]);
+    for (opts, kind) in [
+        (capped.with_max_bytes(1), ErrorKind::LimitExceeded),
+        (timestamp(modified - 1), ErrorKind::SourceChanged),
+        (pinned.with_if_match("other"), ErrorKind::SourceChanged),
+    ] {
+        assert_eq!(
+            transport
+                .get_external_ranges(&auth, &spans, opts)
+                .await
+                .unwrap_err()
+                .kind(),
+            kind
+        );
+    }
     let reads = [
         (pinned, &blob[..]),
         (pinned.with_bounded_range(2, 4).unwrap(), &blob[2..6]),

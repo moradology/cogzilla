@@ -543,12 +543,13 @@ impl ExactGeomContext {
         let vals = expr_bufs
             .into_iter()
             .map(|(desc, expr_px)| {
-                let expr_opts = StatsOptions {
-                    hist_dtype: opts
-                        .hist_dtype
-                        .or(Some(HistDtype::for_expression(desc, band_dtype))),
-                    ..opts.clone()
-                };
+                let expr_opts =
+                    StatsOptions {
+                        hist_dtype: opts.hist_dtype.or(Some(
+                            crate::statistics::expression_hist_dtype(desc, band_dtype),
+                        )),
+                        ..opts.clone()
+                    };
                 self.stats_for_plane(&expr_px, desc, &expr_opts)
             })
             .collect::<Result<Vec<_>, _>>()?;

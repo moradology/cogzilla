@@ -13,7 +13,7 @@ enforced_by:
 
 ## Invariant
 
-The [cog-header parser](https://github.com/moradology/cog-header/blob/main/src/parser.rs) parses untrusted TIFF/BigTIFF headers both from contiguous buffers (`parse_cog`) and sparse HTTP range fetches (`parse_cog_sparse*`). Two invariants guard against OOM/amplification attacks and silent multi-page corruption:
+The [cog-header parser](https://github.com/moradology/cog-header/blob/main/src/parser.rs) parses untrusted TIFF/BigTIFF headers both from contiguous buffers (`parse_cog`) and sparse HTTP range fetches (`HeaderBytes::parse`). Two invariants guard against OOM/amplification attacks and silent multi-page corruption:
 
 1. **Validate field types, duplicate tags, and output-size bounds before allocating or fetching out-of-line ranges:**
    - Every IFD entry count is checked with saturating/checked arithmetic and capped (`MAX_IFD_ENTRIES = 65_536`) so BigTIFF `num_entries` values like `1 << 62` cannot wrap `num_entries * 20` or abort in `Vec::with_capacity`.
