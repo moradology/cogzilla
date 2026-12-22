@@ -3,8 +3,8 @@
 use crate::ByteOrder;
 
 use super::{
-    BandStatAcc, ReconstructTileSpec, finalize_deltiff_stats, map_deltiff_err, read_word,
-    reconstruct_words, validate_tile_buf,
+    BandStatAcc, ReconstructTileSpec, finalize_deltiff_stats, map_deltiff_err, per_byte_order,
+    read_word, reconstruct_words, validate_tile_buf,
 };
 #[cfg(test)]
 use super::{check_val, check_val_f64, finalize_stats};
@@ -40,15 +40,15 @@ pub fn reconstruct_predictor1(
         bands_in_tile,
         byte_order,
     };
-    reconstruct_words(
+    per_byte_order!(tile.byte_order, |BO| reconstruct_words(
         raw,
         tile,
         false,
         finite_nodata,
-        |bytes| read_word!(f32, bytes, byte_order),
+        |bytes| read_word!(f32, bytes, BO),
         |_, v| v,
         |v| v,
-    )
+    ))
 }
 
 /// Unpack packed unsigned samples (`unpack(row, sample_index)`) from rows of `row_bytes` bytes
@@ -244,15 +244,15 @@ pub(super) fn reconstruct_f16_words(
     horizontal_diff: bool,
     nodata: Option<f32>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    reconstruct_words(
+    per_byte_order!(tile.byte_order, |BO| reconstruct_words(
         raw,
         tile,
         horizontal_diff,
         nodata.filter(|v| !v.is_nan()).map(quantize_f16_nodata),
-        |bytes| read_word!(u16, bytes, tile.byte_order),
+        |bytes| read_word!(u16, bytes, BO),
         u16::wrapping_add,
         f16_to_f32,
-    )
+    ))
 }
 
 /// Zero-copy `float64` (`Predictor::None`) decode directly into exact `BandData::F64`.
@@ -281,15 +281,15 @@ pub(super) fn reconstruct_f64_words(
     horizontal_diff: bool,
     nodata: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    reconstruct_words(
+    per_byte_order!(tile.byte_order, |BO| reconstruct_words(
         raw,
         tile,
         horizontal_diff,
         nodata.filter(|v| !v.is_nan()),
-        |bytes| read_word!(u64, bytes, tile.byte_order),
+        |bytes| read_word!(u64, bytes, BO),
         u64::wrapping_add,
         f64::from_bits,
-    )
+    ))
 }
 
 #[cfg(test)]

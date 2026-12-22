@@ -2,8 +2,8 @@
 
 use super::{
     BandStatAcc, ReconstructTileSpec, complex_le_bytes, deltiff_p2_decode_in_place,
-    finalize_deltiff_stats, finalize_stats, map_deltiff_err, map_deltiff_err_at, read_word,
-    reconstruct_complex_words, reconstruct_words, validate_tile_buf,
+    finalize_deltiff_stats, finalize_stats, map_deltiff_err, map_deltiff_err_at, per_byte_order,
+    read_word, reconstruct_complex_words, reconstruct_words, validate_tile_buf,
 };
 use crate::ByteOrder;
 use crate::CodecError;
@@ -52,15 +52,15 @@ pub fn reconstruct_predictor2(
         bands_in_tile,
         byte_order,
     };
-    reconstruct_words(
+    per_byte_order!(tile.byte_order, |BO| reconstruct_words(
         raw,
         tile,
         true,
         finite_nodata,
-        |bytes| read_word!(u32, bytes, byte_order),
+        |bytes| read_word!(u32, bytes, BO),
         u32::wrapping_add,
         f32::from_bits,
-    )
+    ))
 }
 
 /// Reconstruct `uint16` Predictor 1 (None) or Predictor 2 (16-bit horizontal diff, Landsat C2)
@@ -199,7 +199,7 @@ pub fn reconstruct_u16(
     }
 
     // General path (Predictor 1, Big-Endian, or multi-band chunky u16) -> compact U16
-    Ok(reconstruct_compact_int(
+    Ok(per_byte_order!(byte_order, |BO| reconstruct_compact_int(
         raw,
         tile_w,
         tile_h,
@@ -208,11 +208,11 @@ pub fn reconstruct_u16(
         nd_u16,
         u16::MAX,
         u16::MIN,
-        |bytes| read_word!(u16, bytes, byte_order),
+        |bytes| read_word!(u16, bytes, BO),
         u16::wrapping_add,
         |v| v as f32,
         |data, nodata| BandData::U16 { data, nodata },
-    ))
+    )))
 }
 
 #[inline(always)]
@@ -247,8 +247,8 @@ fn reconstruct_compact_int<const N: usize, T: Copy + Default + Ord>(
             let dst = &mut slab[y * w..(y + 1) * w];
             let mut s = *stat;
             let mut acc = T::default();
-            for (out, pixel) in dst.iter_mut().zip(row.chunks_exact(bands_in_tile)) {
-                let sample = from_bytes(pixel[b]);
+            for (x, out) in dst.iter_mut().enumerate() {
+                let sample = from_bytes(row[x * bands_in_tile + b]);
                 let val = if horizontal_diff {
                     acc = wrapping_add(acc, sample);
                     acc
@@ -290,24 +290,15 @@ pub fn reconstruct_i16(
         bands_in_tile,
         byte_order,
     };
-    macro_rules! words {
-        ($from_bytes:expr) => {
-            reconstruct_words(
-                raw,
-                tile,
-                horizontal_diff,
-                nodata.filter(|v| !v.is_nan()),
-                $from_bytes,
-                i16::wrapping_add,
-                f32::from,
-            )
-        };
-    }
-    // One loop per byte order: a swap chosen inside the shared loop costs 8% on big-endian tiles.
-    match byte_order {
-        ByteOrder::Little => words!(i16::from_le_bytes),
-        ByteOrder::Big => words!(i16::from_be_bytes),
-    }
+    per_byte_order!(tile.byte_order, |BO| reconstruct_words(
+        raw,
+        tile,
+        horizontal_diff,
+        nodata.filter(|v| !v.is_nan()),
+        |bytes| read_word!(i16, bytes, BO),
+        i16::wrapping_add,
+        f32::from,
+    ))
 }
 
 /// Reconstruct `int8` Predictor 1 or Predictor 2 -> `AlignedF32Slab`.
@@ -344,12 +335,12 @@ pub fn reconstruct_int32(
     horizontal_diff: bool,
     nodata: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    reconstruct_words(
+    per_byte_order!(tile.byte_order, |BO| reconstruct_words(
         raw,
         tile,
         horizontal_diff,
         nodata.filter(|v| !v.is_nan()),
-        |bytes| read_word!(u32, bytes, tile.byte_order),
+        |bytes| read_word!(u32, bytes, BO),
         u32::wrapping_add,
         |bits| {
             if signed {
@@ -358,7 +349,7 @@ pub fn reconstruct_int32(
                 bits as f64
             }
         },
-    )
+    ))
 }
 
 /// Reconstruct 64-bit unsigned (`Uint64`) or signed (`Int64`) integer tiles into exact
@@ -381,7 +372,7 @@ pub fn reconstruct_int64_exact(
     validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 8)?;
     macro_rules! exact_bands {
         ($t:ident, $variant:ident, $nodata:expr) => {
-            reconstruct_compact_int(
+            per_byte_order!(byte_order, |BO| reconstruct_compact_int(
                 raw,
                 tile_w,
                 tile_h,
@@ -390,7 +381,7 @@ pub fn reconstruct_int64_exact(
                 $nodata,
                 $t::MAX,
                 $t::MIN,
-                |bytes| read_word!($t, bytes, byte_order),
+                |bytes| read_word!($t, bytes, BO),
                 $t::wrapping_add,
                 |v| (v as f32).clamp(f32::MIN, f32::MAX),
                 |data, nodata| BandData::$variant {
@@ -398,7 +389,7 @@ pub fn reconstruct_int64_exact(
                     nodata,
                     valid: None,
                 },
-            )
+            ))
         };
     }
     Ok(if signed {
@@ -433,30 +424,29 @@ pub fn reconstruct_complex_int(
     horizontal_diff: bool,
     nodata_f64: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let bo = tile.byte_order;
     let nd = nodata_f64.filter(|v| !v.is_nan());
     if is_i32 {
-        reconstruct_complex_words(
+        per_byte_order!(tile.byte_order, |BO| reconstruct_complex_words(
             raw,
             tile,
             horizontal_diff,
             nd,
             false,
-            |bytes| u64::from_le_bytes(complex_le_bytes(bytes, bo, horizontal_diff)),
+            |bytes| u64::from_le_bytes(complex_le_bytes(bytes, BO, horizontal_diff)),
             u64::wrapping_add,
             |word| (f64::from(word as i32), f64::from((word >> 32) as i32)),
-        )
+        ))
     } else {
-        reconstruct_complex_words(
+        per_byte_order!(tile.byte_order, |BO| reconstruct_complex_words(
             raw,
             tile,
             horizontal_diff,
             nd.map(|v| v as f32),
             false,
-            |bytes| u32::from_le_bytes(complex_le_bytes(bytes, bo, horizontal_diff)),
+            |bytes| u32::from_le_bytes(complex_le_bytes(bytes, BO, horizontal_diff)),
             u32::wrapping_add,
             |word| (f32::from(word as i16), f32::from((word >> 16) as i16)),
-        )
+        ))
     }
 }
 

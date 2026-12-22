@@ -132,14 +132,6 @@ pub(super) struct BandStatAcc<T> {
     pub max: T,
 }
 
-/// Out of line because new extrema are rare: inlined, `min` and `max` become a compare-and-select
-/// chain that every sample waits for.
-#[cold]
-#[inline(never)]
-fn widen_range<T: Copy + PartialOrd>(v: T, min: T, max: T) -> (T, T) {
-    (if v < min { v } else { min }, if v > max { v } else { max })
-}
-
 impl<T: Copy + PartialOrd> BandStatAcc<T> {
     /// Empty accumulator whose running `min`/`max` start at `init_min`/`init_max`.
     pub(super) const fn new(init_min: T, init_max: T) -> Self {
@@ -157,8 +149,11 @@ impl<T: Copy + PartialOrd> BandStatAcc<T> {
             self.any_nodata = true;
         } else {
             self.any_valid = true;
-            if v < self.min || v > self.max {
-                (self.min, self.max) = widen_range(v, self.min, self.max);
+            if v < self.min {
+                self.min = v;
+            }
+            if v > self.max {
+                self.max = v;
             }
         }
     }
@@ -235,8 +230,11 @@ macro_rules! float_sample {
             } else {
                 *any_valid = true;
                 let amp = re_raw.hypot(im_raw);
-                if amp < *min_amp || amp > *max_amp {
-                    (*min_amp, *max_amp) = widen_range(amp, *min_amp, *max_amp);
+                if amp < *min_amp {
+                    *min_amp = amp;
+                }
+                if amp > *max_amp {
+                    *max_amp = amp;
                 }
                 (re_raw, im_raw)
             }
@@ -346,6 +344,24 @@ macro_rules! read_word {
 }
 use read_word;
 
+/// Evaluate `$call` with `$bo` bound to the constant byte order, so each order gets its own loop. A
+/// swap chosen per sample inside a shared loop slows most sample types.
+macro_rules! per_byte_order {
+    ($byte_order:expr, |$bo:ident| $call:expr) => {
+        match $byte_order {
+            ByteOrder::Little => {
+                const $bo: ByteOrder = ByteOrder::Little;
+                $call
+            }
+            ByteOrder::Big => {
+                const $bo: ByteOrder = ByteOrder::Big;
+                $call
+            }
+        }
+    };
+}
+use per_byte_order;
+
 /// Planar float bands from interleaved `N`-byte samples: `from_bytes` words, summed along each row
 /// when `horizontal_diff`, then converted by `to_float`.
 #[inline(always)]
@@ -420,16 +436,16 @@ fn reconstruct_complex_words<const N: usize, T: Copy + Default, F: FloatSample>(
         // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
         for b in 0..bands_in_tile {
             let mut acc = T::default();
-            let pixels = row.chunks_exact(bands_in_tile).map(|pixel| {
-                let sample = from_bytes(pixel[b]);
+            let pixel = |x| {
+                let sample = from_bytes(row[x * bands_in_tile + b]);
                 components(if horizontal_diff {
                     acc = wrapping_add(acc, sample);
                     acc
                 } else {
                     sample
                 })
-            });
-            bands.fill_row(b, y, finite_nodata, preserve_components, pixels);
+            };
+            bands.fill_row(b, y, finite_nodata, preserve_components, pixel);
         }
     }
     Ok(bands.finish())
@@ -452,7 +468,7 @@ impl<F: FloatSample> ComplexBands<F> {
         }
     }
 
-    /// Fill row `y` of band `b` with `samples`. `preserve_components` keeps the samples as
+    /// Fill row `y` of band `b` with `sample(x)`. `preserve_components` keeps the samples as
     /// stored while the statistics still skip nodata.
     #[inline(always)]
     fn fill_row(
@@ -461,14 +477,15 @@ impl<F: FloatSample> ComplexBands<F> {
         y: usize,
         finite_nodata: Option<F>,
         preserve_components: bool,
-        samples: impl Iterator<Item = (F, F)>,
+        mut sample: impl FnMut(usize) -> (F, F),
     ) {
         let w = self.tile.tile_w as usize;
         let (re, im, stat) = &mut self.bands[b];
         let re_row = &mut re[y * w..(y + 1) * w];
         let im_row = &mut im[y * w..(y + 1) * w];
         let mut s = *stat;
-        for ((re_out, im_out), (re, im)) in re_row.iter_mut().zip(im_row).zip(samples) {
+        for (x, (re_out, im_out)) in re_row.iter_mut().zip(im_row).enumerate() {
+            let (re, im) = sample(x);
             let normalized = F::check_complex(re, im, finite_nodata, &mut s);
             (*re_out, *im_out) = if preserve_components {
                 (re, im)
@@ -502,14 +519,9 @@ fn fill_row<F: FloatSample>(
 ) {
     let mut s = *stat;
     for (out, sample) in dst.iter_mut().zip(samples) {
-        // A value inside the current range is valid and changes no statistic.
-        *out = if sample >= s.min && sample <= s.max && finite_nodata != Some(sample) {
-            sample
-        } else {
-            let (v, is_nd) = sample.check(finite_nodata);
-            s.record(v, is_nd);
-            v
-        };
+        let (v, is_nd) = sample.check(finite_nodata);
+        *out = v;
+        s.record(v, is_nd);
     }
     *stat = s;
 }

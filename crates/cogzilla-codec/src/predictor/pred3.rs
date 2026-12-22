@@ -7,7 +7,7 @@ use super::pred1::{f16_to_f32, quantize_f16_nodata, reconstruct_f16_words, recon
 use super::{
     BandStatAcc, ComplexBands, FloatSample, ReconstructTileSpec, complex_le_bytes,
     deltiff_prefix_sum_row, fill_row, finalize_deltiff_stats, float_bands, map_deltiff_err,
-    map_deltiff_err_at, reconstruct_complex_words, validate_tile_buf,
+    map_deltiff_err_at, per_byte_order, reconstruct_complex_words, validate_tile_buf,
 };
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
@@ -85,11 +85,11 @@ pub fn reconstruct_predictor3(
         .collect())
 }
 
-/// The `N` byte planes of one row, most significant first. Slicing each to the same length leaves
-/// one bounds check per sample.
+/// The `N` byte planes of one row, least significant first so joining them needs no byte swap, which
+/// wasm lacks. Slicing each to the same length leaves one bounds check per sample.
 #[inline(always)]
 fn byte_planes<const N: usize>(row: &[u8], samples_per_row: usize) -> [&[u8]; N] {
-    std::array::from_fn(|k| &row[k * samples_per_row..][..samples_per_row])
+    std::array::from_fn(|k| &row[(N - 1 - k) * samples_per_row..][..samples_per_row])
 }
 
 /// Undo byte-plane Predictor 3 row by row; `from_planes(planes, index)` joins one sample's bytes.
@@ -148,7 +148,7 @@ pub fn reconstruct_f16(
             raw,
             tile,
             nodata.filter(|v| !v.is_nan()).map(quantize_f16_nodata),
-            |planes, i| f16_to_f32(u16::from_be_bytes(planes.map(|p| p[i]))),
+            |planes, i| f16_to_f32(u16::from_le_bytes(planes.map(|p| p[i]))),
         ),
     }
 }
@@ -174,7 +174,7 @@ pub fn reconstruct_f64(
         crate::Predictor::HorizontalInt => reconstruct_f64_words(raw, tile, true, nodata),
         crate::Predictor::FloatingPoint => {
             reconstruct_float_planes(raw, tile, nodata.filter(|v| !v.is_nan()), |planes, i| {
-                f64::from_be_bytes(planes.map(|p| p[i]))
+                f64::from_le_bytes(planes.map(|p| p[i]))
             })
         }
     }
@@ -211,11 +211,11 @@ fn reconstruct_complex_planes<const N: usize, F: FloatSample>(
         let planes = byte_planes(row, samples_per_row);
         // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
         for b in 0..bands_in_tile {
-            let pixels = (0..tile_w as usize).map(|x| {
+            let pixel = |x| {
                 let idx_re = (x * bands_in_tile + b) * 2;
                 (from_planes(planes, idx_re), from_planes(planes, idx_re + 1))
-            });
-            bands.fill_row(b, y, finite_nodata, preserve_components, pixels);
+            };
+            bands.fill_row(b, y, finite_nodata, preserve_components, pixel);
         }
     }
     Ok(bands.finish())
@@ -244,7 +244,6 @@ pub(crate) fn reconstruct_complex_float_impl(
     nodata_f64: Option<f64>,
     preserve_components: bool,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let bo = tile.byte_order;
     let nd = nodata_f64.filter(|v| !v.is_nan());
     let nd_f32 = nd.map(|v| v as f32);
     let horizontal = match predictor {
@@ -256,37 +255,37 @@ pub(crate) fn reconstruct_complex_float_impl(
             })?;
             return if is_f64 {
                 reconstruct_complex_planes(buf, tile, nd, preserve_components, |planes, i| {
-                    f64::from_be_bytes(planes.map(|p| p[i]))
+                    f64::from_le_bytes(planes.map(|p| p[i]))
                 })
             } else {
                 reconstruct_complex_planes(buf, tile, nd_f32, preserve_components, |planes, i| {
-                    f32::from_be_bytes(planes.map(|p| p[i]))
+                    f32::from_le_bytes(planes.map(|p| p[i]))
                 })
             };
         }
     };
     if is_f64 {
-        reconstruct_complex_words(
+        per_byte_order!(tile.byte_order, |BO| reconstruct_complex_words(
             raw,
             tile,
             horizontal,
             nd,
             preserve_components,
-            |bytes| u128::from_le_bytes(complex_le_bytes(bytes, bo, horizontal)),
+            |bytes| u128::from_le_bytes(complex_le_bytes(bytes, BO, horizontal)),
             u128::wrapping_add,
             |w| (f64::from_bits(w as u64), f64::from_bits((w >> 64) as u64)),
-        )
+        ))
     } else {
-        reconstruct_complex_words(
+        per_byte_order!(tile.byte_order, |BO| reconstruct_complex_words(
             raw,
             tile,
             horizontal,
             nd_f32,
             preserve_components,
-            |bytes| u64::from_le_bytes(complex_le_bytes(bytes, bo, horizontal)),
+            |bytes| u64::from_le_bytes(complex_le_bytes(bytes, BO, horizontal)),
             u64::wrapping_add,
             |w| (f32::from_bits(w as u32), f32::from_bits((w >> 32) as u32)),
-        )
+        ))
     }
 }
 
