@@ -577,31 +577,30 @@ impl CogIndex {
         target_rx: f64,
         target_ry: f64,
     ) -> usize {
-        if !target_rx.is_finite() || !target_ry.is_finite() || target_rx <= 0.0 || target_ry <= 0.0
-        {
-            return self.ifds.len().saturating_sub(1);
-        }
         let full = self.full_res();
         let bw = f64::from(full.width.max(1));
         let bh = f64::from(full.height.max(1));
-        let mut best = 0usize;
-        for (i, ifd) in self.ifds.iter().enumerate().skip(1) {
+        self.coarsest_ifd_within(target_rx, target_ry, |ifd| {
             let rx = base_rx * (bw / f64::from(ifd.width.max(1)));
             let ry = base_ry * (bh / f64::from(ifd.height.max(1)));
-            let x_ok = full.width <= 1 || rx <= target_rx * 1.05;
-            let y_ok = full.height <= 1 || ry <= target_ry * 1.05;
-            if x_ok && y_ok {
-                best = i;
-            } else {
-                break;
-            }
-        }
-        best
+            (rx, ry)
+        })
     }
 
     /// Select the best overview IFD for a target pixel resolution `(target_rx, target_ry)` in source CRS.
     /// General map requests allow up to 5% oversampling per non-degenerate axis (#3285).
     pub fn select_ifd(&self, target_rx: f64, target_ry: f64) -> usize {
+        self.coarsest_ifd_within(target_rx, target_ry, IfdMeta::pixel_resolution)
+    }
+
+    /// Last IFD of the leading run whose `resolution` stays within 5% of the target on every
+    /// non-degenerate axis; the smallest overview when the target is not a positive size.
+    fn coarsest_ifd_within(
+        &self,
+        target_rx: f64,
+        target_ry: f64,
+        resolution: impl Fn(&IfdMeta) -> (f64, f64),
+    ) -> usize {
         if !target_rx.is_finite() || !target_ry.is_finite() || target_rx <= 0.0 || target_ry <= 0.0
         {
             return self.ifds.len().saturating_sub(1);
@@ -609,7 +608,7 @@ impl CogIndex {
         let full = self.full_res();
         let mut best = 0usize;
         for (i, ifd) in self.ifds.iter().enumerate().skip(1) {
-            let (rx, ry) = ifd.pixel_resolution();
+            let (rx, ry) = resolution(ifd);
             let x_ok = full.width <= 1 || rx <= target_rx * 1.05;
             let y_ok = full.height <= 1 || ry <= target_ry * 1.05;
             if x_ok && y_ok {

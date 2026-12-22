@@ -2,33 +2,8 @@ use crate::{Compression, PlanarConfig, Predictor, parse_cog};
 use bytes::BufMut;
 use cogzilla_raster::SampleType;
 
+use super::writer_tests::test_encode_npy_header;
 use super::*;
-
-fn test_encode_npy_header(descr: &str, shape: &[usize]) -> Vec<u8> {
-    let mut s = String::from("(");
-    for (i, d) in shape.iter().enumerate() {
-        if i > 0 {
-            s.push_str(", ");
-        }
-        s.push_str(&d.to_string());
-    }
-    if shape.len() == 1 {
-        s.push(',');
-    }
-    s.push(')');
-    let mut dict = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {s}, }}");
-    let total_unpadded = 10 + dict.len() + 1;
-    let pad = (64 - (total_unpadded % 64)) % 64;
-    for _ in 0..pad {
-        dict.push(' ');
-    }
-    dict.push('\n');
-    let mut out = Vec::with_capacity(10 + dict.len());
-    out.extend_from_slice(b"\x93NUMPY\x01\x00");
-    out.extend_from_slice(&(dict.len() as u16).to_le_bytes());
-    out.extend_from_slice(dict.as_bytes());
-    out
-}
 
 fn walk_ifd_tags_ascending(file: &[u8]) -> (bool, Vec<(u16, Vec<u16>)>) {
     let u16_at = |at: usize| u16::from_le_bytes([file[at], file[at + 1]]);

@@ -29,7 +29,7 @@ fn f32_overview_negative_zeros_average_to_positive_zero() {
     assert_eq!(raw, 0.0f32.to_le_bytes());
 }
 
-fn test_encode_npy_header(descr: &str, shape: &[usize]) -> Vec<u8> {
+pub(super) fn test_encode_npy_header(descr: &str, shape: &[usize]) -> Vec<u8> {
     let mut s = String::from("(");
     for (i, d) in shape.iter().enumerate() {
         if i > 0 {
