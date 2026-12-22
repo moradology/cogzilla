@@ -520,34 +520,24 @@ impl std::fmt::Debug for JpegDctPipeline {
 impl JpegDctPipeline {
     /// Compile `jpeg_dct.wgsl` and its bind-group layout on `device`.
     pub fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cogzilla-jpeg-dct-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::JPEG_DCT_WGSL.into()),
-        });
-
-        use crate::wgpu_util::{bgl_storage_ro, bgl_storage_rw, bgl_uniform};
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cogzilla-jpeg-bgl"),
-            entries: &[
-                bgl_uniform(0),
-                bgl_storage_ro(1),
-                bgl_storage_ro(2),
-                bgl_storage_rw(3),
+        let (shader, bgl, pl) = crate::wgpu_util::create_shader_and_layouts(
+            device,
+            [
+                "cogzilla-jpeg-dct-wgsl",
+                "cogzilla-jpeg-bgl",
+                "cogzilla-jpeg-pl",
             ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cogzilla-jpeg-pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cogzilla-jpeg-fdct"),
-            layout: Some(&pl),
-            module: &shader,
-            entry_point: Some("jpeg_mcu_420_fdct"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+            crate::shaders::JPEG_DCT_WGSL,
+            2,
+            1,
+        );
+        let pipeline = crate::wgpu_util::create_compute_pipeline(
+            device,
+            "cogzilla-jpeg-fdct",
+            &pl,
+            &shader,
+            "jpeg_mcu_420_fdct",
+        );
         Self { bgl, pipeline }
     }
 }
