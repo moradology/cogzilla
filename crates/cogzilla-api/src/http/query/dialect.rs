@@ -60,12 +60,7 @@ impl QueryDialect {
 
 /// Parameter-specific titiler-pgstac resampling allowlist (declared in [`super::spec`]).
 #[cfg(any(feature = "pgstac", test))]
-pub(in crate::http) fn parse_resample_mode_strict(
-    parameter: &str,
-    method: &str,
-) -> Option<ResampleMode> {
-    super::spec::parse_strict(parameter, method)
-}
+pub(in crate::http) use super::spec::parse_strict as parse_resample_mode_strict;
 
 /// Scope for strict titiler-pgstac render query validation.
 #[cfg(feature = "pgstac")]

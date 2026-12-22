@@ -1,12 +1,6 @@
 use super::*;
+use crate::http::test_support::pairs;
 use crate::pgstac_http::query_params::ParamError;
-
-fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-    items
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-        .collect()
-}
 
 #[test]
 fn readable_assets_filters_types_and_uses_jsonb_key_order() {

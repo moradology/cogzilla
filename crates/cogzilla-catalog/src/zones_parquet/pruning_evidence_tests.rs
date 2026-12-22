@@ -6,10 +6,10 @@ use crate::parquet_fixture::writer::{
     encode_wkb_point, write_geoparquet,
 };
 use crate::parquet_fixture::{
-    FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
+    FixtureColumnOrders, FixtureSchema, FixtureValues, ParquetFixtureBuilder,
 };
 use cogzilla_io::MemoryByteStore;
-use parqour::{CompressionCodec, Encoding, Repetition};
+use parqour::{CompressionCodec, Repetition};
 
 fn encode_wkb_rect(bb: [f64; 4]) -> Vec<u8> {
     encode_wkb_bbox_polygon(bb)
@@ -22,76 +22,28 @@ fn build_custom_zonal_geoparquet(
     undefined_column_orders: bool,
 ) -> Vec<u8> {
     let mut fb = ParquetFixtureBuilder::new();
-    let push_plain = |fb: &mut ParquetFixtureBuilder,
-                      chunks: &mut Vec<FixtureChunk>,
-                      pt: PhysicalType,
-                      path: &[&str],
-                      raw: &[u8],
-                      min_max: Option<(Vec<u8>, Vec<u8>)>| {
-        let (pg, uncomp, comp) =
-            crate::parquet_fixture::writer::wrap_data_page_v1(raw.len(), raw, 1, Encoding::Plain);
-        let offset = fb.write_page_bytes(&pg);
-        let (min_value, max_value) = match min_max {
-            Some((mn, mx)) => (Some(mn), Some(mx)),
-            None => (None, None),
-        };
-        chunks.push(FixtureChunk {
-            pt,
-            path: path.iter().map(|s| (*s).to_string()).collect(),
-            codec: CompressionCodec::Uncompressed,
-            encoding: Encoding::Plain,
-            offset,
-            uncomp,
-            comp,
-            num_values: 1,
-            min_value,
-            max_value,
-            null_count: Some(0),
-        });
-    };
+    let codec = CompressionCodec::Uncompressed;
     for &(bbox_val, geom_bb, id, emit_stats) in rows_per_rg {
         let rg_start = fb.len();
         let mut chunks = Vec::new();
         let wkb = encode_wkb_rect(geom_bb);
-        let mut graw = Vec::with_capacity(4 + wkb.len());
-        graw.extend_from_slice(&(wkb.len() as u32).to_le_bytes());
-        graw.extend_from_slice(&wkb);
-        push_plain(
-            &mut fb,
-            &mut chunks,
-            PhysicalType::ByteArray,
-            &["geometry"],
-            &graw,
-            None,
-        );
-        for (name, v) in [
-            ("xmin", bbox_val[0]),
-            ("ymin", bbox_val[1]),
-            ("xmax", bbox_val[2]),
-            ("ymax", bbox_val[3]),
-        ] {
-            let raw = v.to_le_bytes();
-            let mm = emit_stats.then(|| (raw.to_vec(), raw.to_vec()));
-            push_plain(
-                &mut fb,
-                &mut chunks,
-                PhysicalType::Double,
-                &["bbox", name],
-                &raw,
-                mm,
-            );
+        let geometry = FixtureValues::Bytes(vec![Some(&wkb)]);
+        fb.push_column(&mut chunks, codec, &["geometry"], &geometry, None)
+            .without_min_max();
+        fb.push_bbox_columns(&mut chunks, codec, &[bbox_val]);
+        if !emit_stats {
+            for c in &mut chunks {
+                c.without_min_max();
+            }
         }
-        let mut iraw = Vec::with_capacity(4 + id.len());
-        iraw.extend_from_slice(&(id.len() as u32).to_le_bytes());
-        iraw.extend_from_slice(id.as_bytes());
-        push_plain(
-            &mut fb,
+        fb.push_column(
             &mut chunks,
-            PhysicalType::ByteArray,
+            codec,
             &["id"],
-            &iraw,
+            &FixtureValues::strs([id]),
             None,
-        );
+        )
+        .without_min_max();
         fb.push_row_group(rg_start, 1, 128, chunks);
     }
     fb.set_schema(vec![
@@ -620,14 +572,7 @@ async fn plain_parquet_defers_bbox_filter_for_embedded_ewkb_projected_srid_1706(
             bbox: None,
             props,
         };
-        let cfg = GeoParquetBuildConfig {
-            geom_col: "geometry",
-            geo_json: None,
-            include_bbox_cols: false,
-            codec: CompressionCodec::Uncompressed,
-            use_dict_v2_for_geom: false,
-            pad_between_row_groups: 0,
-        };
+        let cfg = GeoParquetBuildConfig::default();
         let (bytes, _) = build_geoparquet(
             &[vec![row]],
             &[("cls", TestColKind::Int32 { signed: true })],

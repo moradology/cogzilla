@@ -130,10 +130,7 @@ impl ByteStore for WasmByteStore {
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(slice_local_range(&local, offset, len));
             }
-            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
-            #[cfg(not(feature = "zarr"))]
-            let reval_key = "";
             let fut = store.backend.inner.get_range_validated(
                 &uri_owned,
                 offset,
@@ -159,10 +156,7 @@ impl ByteStore for WasmByteStore {
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(Some(slice_local_suffix(&local, suffix_len)));
             }
-            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0s:{suffix_len}");
-            #[cfg(not(feature = "zarr"))]
-            let reval_key = "";
             let fut = store.backend.inner.get_suffix(&uri_owned, suffix_len);
             store
                 .run_host_fetch(&uri_owned, &reval_key, fut, |res| {
@@ -185,10 +179,7 @@ impl ByteStore for WasmByteStore {
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(Some(local.len() as u64));
             }
-            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0size");
-            #[cfg(not(feature = "zarr"))]
-            let reval_key = "";
             let fut = store.backend.inner.get_size(&uri_owned);
             store
                 .run_host_fetch(&uri_owned, &reval_key, fut, |_| (0, true))

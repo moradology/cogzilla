@@ -5,7 +5,7 @@
 
 use crate::common;
 use cogzilla_zarr::fixture::ZarrFixtureBuilder;
-use common::{TempDir, get, get_ok_json, parse_npy, post_json, test_engine};
+use common::{TempDir, get_ok_bytes, get_ok_json, parse_npy, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::json;
 use std::path::Path;
@@ -48,21 +48,6 @@ fn write_v3_int16_cube(dir: &Path, scale_factor: f64, add_offset: f64) {
 fn decode_npy_f64(bytes: &[u8]) -> (String, Vec<f64>) {
     let npy = parse_npy(bytes);
     (npy.header.to_string(), npy.as_f64())
-}
-
-async fn get_ok_bytes(
-    engine: &std::sync::Arc<cogzilla_server::engine::TileEngine>,
-    uri: &str,
-) -> bytes::Bytes {
-    let r = get(engine, uri).await;
-    assert_eq!(
-        r.status,
-        StatusCode::OK,
-        "GET {uri} failed ({}): {}",
-        r.status,
-        String::from_utf8_lossy(&r.body)
-    );
-    r.body
 }
 
 async fn assert_all_routes_match_f64(dir_name: &str, scale_factor: f64, add_offset: f64) {

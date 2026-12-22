@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use cogzilla_catalog::cql2::parse_rfc3339_to_utc_ns;
 use cogzilla_catalog::geoparquet::test_fixtures::{
-    RichStacRow, build_custom_stac_geoparquet, build_rich_stac_geoparquet,
+    build_custom_stac_geoparquet, build_rich_stac_geoparquet,
 };
+use cogzilla_catalog::parquet_fixture::StacFixtureRow;
 use common::{
     MockHttpRangeServer, center_f32_pixel, get, get_ok_json, mk_single_band_tif, post_json,
     post_json_raw, run_on_large_stack,
@@ -182,13 +183,13 @@ async fn partitioned_mosaic_full_route_parity_multi_asset_and_cql2_e2e_impl() {
     let base = srv.base_url.clone();
 
     let (part_may, _) = build_rich_stac_geoparquet(
-        &[vec![RichStacRow {
+        &[vec![StacFixtureRow {
             id: "may_item",
             collection: "s2",
             bbox: [-8.0, -8.0, 8.0, 8.0],
-            datetime_ms: ts_may as i64,
-            cloud_cover: 2.0,
-            platform: "sentinel-2b",
+            datetime_ms: Some(ts_may as i64),
+            cloud_cover: Some(2.0),
+            platform: Some("sentinel-2b"),
             red_href: &format!("{base}/may_red.tif"),
             nir_href: &format!("{base}/may_nir.tif"),
         }]],
@@ -196,34 +197,34 @@ async fn partitioned_mosaic_full_route_parity_multi_asset_and_cql2_e2e_impl() {
     );
     let (part_jun, jun_spans) = build_rich_stac_geoparquet(
         &[
-            vec![RichStacRow {
+            vec![StacFixtureRow {
                 id: "jun_cloudy",
                 collection: "s2",
                 bbox: [-8.0, -8.0, 8.0, 8.0],
-                datetime_ms: ts_jun1 as i64,
-                cloud_cover: 60.0,
-                platform: "sentinel-2b",
+                datetime_ms: Some(ts_jun1 as i64),
+                cloud_cover: Some(60.0),
+                platform: Some("sentinel-2b"),
                 red_href: &format!("{base}/cloudy_red.tif"),
                 nir_href: &format!("{base}/cloudy_nir.tif"),
             }],
             vec![
-                RichStacRow {
+                StacFixtureRow {
                     id: "jun_clear_1",
                     collection: "s2",
                     bbox: [-8.0, -8.0, 8.0, 8.0],
-                    datetime_ms: ts_jun2 as i64,
-                    cloud_cover: 5.0,
-                    platform: "sentinel-2b",
+                    datetime_ms: Some(ts_jun2 as i64),
+                    cloud_cover: Some(5.0),
+                    platform: Some("sentinel-2b"),
                     red_href: &format!("{base}/clear_red.tif"),
                     nir_href: &format!("{base}/clear_nir.tif"),
                 },
-                RichStacRow {
+                StacFixtureRow {
                     id: "jun_clear_2",
                     collection: "s2",
                     bbox: [-8.0, -8.0, 8.0, 8.0],
-                    datetime_ms: ts_jun2 as i64,
-                    cloud_cover: 9.0,
-                    platform: "sentinel-2b",
+                    datetime_ms: Some(ts_jun2 as i64),
+                    cloud_cover: Some(9.0),
+                    platform: Some("sentinel-2b"),
                     red_href: &format!("{base}/clear2_red.tif"),
                     nir_href: &format!("{base}/clear2_nir.tif"),
                 },

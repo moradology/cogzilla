@@ -388,12 +388,11 @@ async fn geoparquet_wkb_all_types_id_coercion_pruning_and_geoarrow_501() {
             ("meta", TestColKind::Json),
         ],
         &GeoParquetBuildConfig {
-            geom_col: "geometry",
             geo_json: Some(geo_json),
             include_bbox_cols: true,
             codec: CompressionCodec::Zstd,
             use_dict_v2_for_geom: true,
-            pad_between_row_groups: 0,
+            ..Default::default()
         },
     );
     let pq_tmp = std::env::temp_dir().join(format!("zones_test_{}.parquet", std::process::id()));
@@ -429,12 +428,8 @@ async fn geoparquet_wkb_all_types_id_coercion_pruning_and_geoarrow_501() {
         }]],
         &[],
         &GeoParquetBuildConfig {
-            geom_col: "geometry",
             geo_json: Some(geoarrow_json),
-            include_bbox_cols: false,
-            codec: CompressionCodec::Uncompressed,
-            use_dict_v2_for_geom: false,
-            pad_between_row_groups: 0,
+            ..Default::default()
         },
     );
     let ga_tmp = std::env::temp_dir().join(format!("zones_ga_{}.parquet", std::process::id()));
@@ -475,12 +470,8 @@ async fn geoparquet_wkb_all_types_id_coercion_pruning_and_geoarrow_501() {
             ("area", TestColKind::Double),
         ],
         &GeoParquetBuildConfig {
-            geom_col: "geometry",
-            geo_json: None,
-            include_bbox_cols: false,
             codec: CompressionCodec::Snappy,
-            use_dict_v2_for_geom: false,
-            pad_between_row_groups: 0,
+            ..Default::default()
         },
     );
     let extless_tmp = std::env::temp_dir().join(format!("zones_extless_{}", std::process::id()));
@@ -523,7 +514,6 @@ async fn memory_byte_store_reads_fgb_and_geoparquet_zones() {
         GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
     };
     use cogzilla_io::MemoryByteStore;
-    use parqour::CompressionCodec;
 
     let store = MemoryByteStore::new();
 
@@ -591,12 +581,8 @@ async fn memory_byte_store_reads_fgb_and_geoparquet_zones() {
         }]],
         &[("id", TestColKind::Int32 { signed: true })],
         &GeoParquetBuildConfig {
-            geom_col: "geometry",
-            geo_json: None,
             include_bbox_cols: true,
-            codec: CompressionCodec::Uncompressed,
-            use_dict_v2_for_geom: false,
-            pad_between_row_groups: 0,
+            ..Default::default()
         },
     );
     store.insert("mem://zones/test.parquet", pq_bytes);

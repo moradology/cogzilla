@@ -15,14 +15,16 @@
 pub mod fixture;
 pub mod pages;
 pub mod raw_writer;
+pub mod stac;
 pub mod thrift;
 pub mod writer;
 
 pub use fixture::*;
 pub use pages::{
-    encode_rle_bits, encode_uleb128, encode_v1_def_levels, encode_zigzag_i64, wrap_data_page_v1,
-    wrap_data_page_v2, wrap_dict_page, wrap_footer,
+    encode_bit_packed_bits, encode_rle_bits, encode_uleb128, encode_v1_def_levels,
+    encode_zigzag_i64, wrap_data_page_v1, wrap_data_page_v2, wrap_dict_page, wrap_footer,
 };
+pub use stac::*;
 
 /// Parquet file magic (`PAR1`), at both ends of every file.
 pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";

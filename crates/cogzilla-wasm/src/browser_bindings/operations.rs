@@ -12,12 +12,7 @@ pub(super) async fn zarr_op(
 ) -> Result<JsValue, JsValue> {
     match op {
         ZarrOp::Open(variable, json, reload) => {
-            let sel: Vec<String> = if json.trim().is_empty() {
-                vec![]
-            } else {
-                serde_json::from_str(&json)
-                    .map_err(|e| invalid(format!("invalid sel_json: {e}")))?
-            };
+            let sel: Vec<String> = parse_json_or_default(&json, "sel_json")?;
             serialize_to_js(
                 &eng.open_zarr_with_reload(&url, &variable, &sel, reload)
                     .await
@@ -40,12 +35,7 @@ pub(super) async fn zarr_op(
                 }
                 ZarrOptions::Handle(h) => eng.render_zarr_tile_with_handle(&url, z, x, y, h).await,
                 ZarrOptions::Json(json) => {
-                    let opts = if json.trim().is_empty() {
-                        Default::default()
-                    } else {
-                        serde_json::from_str(&json)
-                            .map_err(|e| invalid(format!("invalid options_json: {e}")))?
-                    };
+                    let opts = parse_json_or_default(&json, "options_json")?;
                     if rgba {
                         eng.render_zarr_tile_rgba(&url, z, x, y, &opts).await
                     } else {
@@ -86,12 +76,7 @@ pub(super) async fn export_op(
 ) -> Result<js_sys::Uint8Array, JsValue> {
     let bytes = match op {
         ExportOp::Crop(url, json, progress) => {
-            let req: CogExportRequest = if json.trim().is_empty() {
-                Default::default()
-            } else {
-                serde_json::from_str(&json)
-                    .map_err(|e| invalid(format!("invalid request_json: {e}")))?
-            };
+            let req: CogExportRequest = parse_json_or_default(&json, "request_json")?;
             eng.export_cog_with_progress(&url, &req, |stage, frac| {
                 if let Some(cb) = &progress {
                     let _ = cb.call2(&JsValue::NULL, &stage.into(), &f64::from(frac).into());

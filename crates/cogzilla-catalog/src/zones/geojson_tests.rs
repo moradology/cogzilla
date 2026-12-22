@@ -153,7 +153,7 @@ async fn geoparquet_zones_rejects_20000_deep_schema_with_invalid_zone_and_stays_
     use crate::parquet_fixture::PARQUET_MAGIC;
     use crate::parquet_fixture::thrift::{CompactType, CompactWriter};
     use cogzilla_io::MemoryByteStore;
-    use parqour::{CompressionCodec, PhysicalType, Repetition};
+    use parqour::{PhysicalType, Repetition};
 
     use crate::zones_parquet::test_parquet_builder::{
         GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
@@ -217,12 +217,8 @@ async fn geoparquet_zones_rejects_20000_deep_schema_with_invalid_zone_and_stays_
         }]],
         &[("id", TestColKind::Int32 { signed: true })],
         &GeoParquetBuildConfig {
-            geom_col: "geometry",
-            geo_json: None,
             include_bbox_cols: true,
-            codec: CompressionCodec::Uncompressed,
-            use_dict_v2_for_geom: false,
-            pad_between_row_groups: 0,
+            ..Default::default()
         },
     );
     store.insert("mem://zones/ok.parquet", ok_pq);

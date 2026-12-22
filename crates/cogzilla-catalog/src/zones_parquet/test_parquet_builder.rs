@@ -260,6 +260,19 @@ pub struct GeoParquetBuildConfig<'a> {
     pub pad_between_row_groups: usize,
 }
 
+impl Default for GeoParquetBuildConfig<'_> {
+    fn default() -> Self {
+        Self {
+            geom_col: "geometry",
+            geo_json: None,
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        }
+    }
+}
+
 /// Build a valid GeoParquet file with multiple RowGroups and optional `bbox` struct columns,
 /// returning `(file_bytes, row_group_byte_ranges)`.
 pub fn build_geoparquet(

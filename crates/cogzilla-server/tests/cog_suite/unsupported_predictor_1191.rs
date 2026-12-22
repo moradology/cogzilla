@@ -1,9 +1,9 @@
 //! End-to-end regression tests for #1191:
 //! - Patching tag 317 (Predictor) to Predictor 3 (floating-point) on integer COGs
-//!   (`uint8`, `uint16`, `int32`) must fail on open with HTTP 400 and an error message
+//!   (`uint8`, `uint16`, `int32`) must fail on open with HTTP 501 and an error message
 //!   naming both the predictor and the sample type.
 //! - Patching tag 317 (Predictor) to Predictor 2 (horizontal differencing) on 1-, 4-,
-//!   and 12-bit COGs must fail on open with HTTP 400 and an error message naming both
+//!   and 12-bit COGs must fail on open with HTTP 501 and an error message naming both
 //!   the predictor and the bit depth / sample type.
 //! - Valid Predictor 2 on `uint8`, `uint16`, `int32` and valid Predictor 3 on `float32`,
 //!   `float64` must continue to return HTTP 200 cleanly.
@@ -46,6 +46,32 @@ fn build_deflate_cog(bps: u16, sample_format: u16, predictor: u16, raw_tile: &[u
         .build()
 }
 
+/// Every `/cog/{route}` on `path` must answer 501 with a body naming all of `needles`.
+async fn assert_rejected(
+    engine: &std::sync::Arc<cogzilla_server::engine::TileEngine>,
+    path: &std::path::Path,
+    routes: &[&str],
+    needles: &[&str],
+) {
+    for route in routes {
+        let req_path = format!("/cog/{route}?url={}", path.to_string_lossy());
+        let resp = get(engine, &req_path).await;
+        let body = String::from_utf8_lossy(&resp.body);
+        assert_eq!(
+            resp.status,
+            StatusCode::NOT_IMPLEMENTED,
+            "expected 501 on {req_path}, got {} ({body})",
+            resp.status
+        );
+        for needle in needles {
+            assert!(
+                body.contains(needle),
+                "error body on {req_path} must name {needle}, got: {body}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn predictor_3_on_integer_cogs_is_rejected_on_open() {
     let tmp = TempDir::new("pred3_int_1191");
@@ -63,28 +89,13 @@ async fn predictor_3_on_integer_cogs_is_rejected_on_open() {
         patch_tiff_predictor(&mut tiff, 3);
         let path = tmp.join(name);
         std::fs::write(&path, &tiff).unwrap();
-        let url = path.to_string_lossy();
-
-        for req_path in [
-            format!("/cog/info?url={url}"),
-            format!("/cog/tiles/WebMercatorQuad/4/8/7.png?url={url}"),
-            format!("/cog/point/5,5?url={url}"),
-            format!("/cog/statistics?url={url}"),
-        ] {
-            let resp = get(&engine, &req_path).await;
-            assert_eq!(
-                resp.status,
-                StatusCode::NOT_IMPLEMENTED,
-                "expected 501 for {name} on {req_path}, got {} ({})",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            );
-            let body = String::from_utf8_lossy(&resp.body);
-            assert!(
-                body.contains("predictor 3") && body.contains(expected_type),
-                "error body for {name} on {req_path} must name predictor 3 and {expected_type}, got: {body}"
-            );
-        }
+        let routes = [
+            "info",
+            "tiles/WebMercatorQuad/4/8/7.png",
+            "point/5,5",
+            "statistics",
+        ];
+        assert_rejected(&engine, &path, &routes, &["predictor 3", expected_type]).await;
     }
 }
 
@@ -105,29 +116,9 @@ async fn predictor_2_on_subbyte_and_12bit_cogs_is_rejected_on_open() {
         patch_tiff_predictor(&mut tiff, 2);
         let path = tmp.join(name);
         std::fs::write(&path, &tiff).unwrap();
-        let url = path.to_string_lossy();
-
-        for req_path in [
-            format!("/cog/info?url={url}"),
-            format!("/cog/tiles/WebMercatorQuad/4/8/7.png?url={url}"),
-            format!("/cog/point/5,5?url={url}"),
-        ] {
-            let resp = get(&engine, &req_path).await;
-            assert_eq!(
-                resp.status,
-                StatusCode::NOT_IMPLEMENTED,
-                "expected 501 for {name} on {req_path}, got {} ({})",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            );
-            let body = String::from_utf8_lossy(&resp.body);
-            assert!(
-                body.contains("predictor 2")
-                    && body.contains(expected_type)
-                    && body.contains(expected_bits),
-                "error body for {name} on {req_path} must name predictor 2, {expected_type}, and {expected_bits}, got: {body}"
-            );
-        }
+        let routes = ["info", "tiles/WebMercatorQuad/4/8/7.png", "point/5,5"];
+        let needles = ["predictor 2", expected_type, expected_bits];
+        assert_rejected(&engine, &path, &routes, &needles).await;
     }
 }
 

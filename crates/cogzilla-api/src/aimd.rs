@@ -924,11 +924,11 @@ impl AimdLimiter {
     }
 
     /// Record an overload signal for a specific [`WorkloadClass`].
+    #[deprecated(note = "use `record_overload`, which backs off every class")]
     pub fn record_overload_class(&self, class: WorkloadClass) {
-        if !self.enabled {
-            return;
+        if self.enabled {
+            self.window(class).decrease_limit(self.epoch);
         }
-        self.window(class).decrease_limit(self.epoch);
     }
 
     fn release(&self, class: WorkloadClass, local_work: Duration, record_rtt: bool) {

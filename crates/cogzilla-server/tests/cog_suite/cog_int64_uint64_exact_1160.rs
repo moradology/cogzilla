@@ -124,177 +124,124 @@ fn decode_geotiff_i64_pixels(tif: &[u8]) -> (Vec<i64>, Option<Vec<u8>>) {
     })
 }
 
-#[tokio::test]
-async fn cog_uint64_preview_and_bbox_npy_and_tif_are_bit_exact_issue_1160() {
-    let tmp = TempDir::new("cog_uint64_exact_1160");
-    let expected: [u64; 6] = [
+macro_rules! bit_exact_test {
+    ($test:ident, $ty:ident, $descr:literal, $write:ident, $decode:ident, $expected:expr) => {
+        #[tokio::test]
+        async fn $test() {
+            let tmp = TempDir::new(stringify!($test));
+            let expected: [$ty; 6] = $expected;
+
+            let configs = [
+                ("uncompressed.tif", GeoTiffWriteOptions::default()),
+                (
+                    "deflate_pred2.tif",
+                    GeoTiffWriteOptions {
+                        compression: Compression::Deflate,
+                        predictor: Some(Predictor::HorizontalInt),
+                        ..GeoTiffWriteOptions::default()
+                    },
+                ),
+            ];
+
+            let engine = test_engine();
+            for (name, opts) in configs {
+                let path = tmp.path().join(name);
+                $write(&path, 3, 2, &expected, None, opts);
+                let url = path.to_string_lossy();
+
+                for route in [
+                    format!("/cog/preview/3x2.npy?url={url}&resampling=nearest"),
+                    format!("/cog/preview/3x2.npy?url={url}&resampling=nearest&return_mask=false"),
+                    format!("/cog/bbox/0,0,3,2/3x2.npy?url={url}&resampling=nearest"),
+                ] {
+                    let resp = get(&engine, &route).await;
+                    assert_eq!(resp.status, StatusCode::OK, "route={route}");
+                    let npy = parse_npy(&resp.body);
+                    assert_eq!(npy.descr, $descr, "route={route}");
+                    let with_mask = !route.contains("return_mask=false");
+                    assert_eq!(
+                        npy.shape,
+                        vec![if with_mask { 2 } else { 1 }, 2, 3],
+                        "route={route}"
+                    );
+                    let got: Vec<$ty> = npy.body[..48]
+                        .chunks_exact(8)
+                        .map(|c| $ty::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    assert_eq!(
+                        got,
+                        expected,
+                        "npy {} values must be bit-exact ({route})",
+                        stringify!($ty)
+                    );
+                    if with_mask {
+                        let mask: Vec<$ty> = npy.body[48..96]
+                            .chunks_exact(8)
+                            .map(|c| $ty::from_le_bytes(c.try_into().unwrap()))
+                            .collect();
+                        assert_eq!(mask, vec![$ty::MAX; 6], "mask plane ({route})");
+                    }
+                }
+
+                for route in [
+                    format!("/cog/preview/3x2.tif?url={url}&resampling=nearest"),
+                    format!("/cog/preview/3x2.tif?url={url}&resampling=nearest&return_mask=false"),
+                    format!("/cog/bbox/0,0,3,2/3x2.tif?url={url}&resampling=nearest"),
+                ] {
+                    let resp = get(&engine, &route).await;
+                    assert_eq!(resp.status, StatusCode::OK, "route={route}");
+                    let (got, mask) = $decode(&resp.body);
+                    assert_eq!(
+                        got,
+                        expected,
+                        "tif {} values must be bit-exact ({route})",
+                        stringify!($ty)
+                    );
+                    if !route.contains("return_mask=false") {
+                        assert_eq!(mask, Some(vec![255; 6]), "tif internal mask ({route})");
+                    } else {
+                        assert_eq!(
+                            mask, None,
+                            "tif return_mask=false has no mask IFD ({route})"
+                        );
+                    }
+                }
+            }
+        }
+    };
+}
+
+bit_exact_test!(
+    cog_uint64_preview_and_bbox_npy_and_tif_are_bit_exact_issue_1160,
+    u64,
+    "<u8",
+    write_u64_geotiff,
+    decode_geotiff_u64_pixels,
+    [
         9_007_199_254_740_993,
         9_007_199_254_740_995,
         9_007_199_254_740_997,
         u64::MAX - 1,
         u64::MAX,
         0,
-    ];
+    ]
+);
 
-    let configs = [
-        ("uncompressed.tif", GeoTiffWriteOptions::default()),
-        (
-            "deflate_pred2.tif",
-            GeoTiffWriteOptions {
-                compression: Compression::Deflate,
-                predictor: Some(Predictor::HorizontalInt),
-                ..GeoTiffWriteOptions::default()
-            },
-        ),
-    ];
-
-    let engine = test_engine();
-    for (name, opts) in configs {
-        let path = tmp.path().join(name);
-        write_u64_geotiff(&path, 3, 2, &expected, None, opts);
-        let url = path.to_string_lossy();
-
-        for route in [
-            format!("/cog/preview/3x2.npy?url={url}&resampling=nearest"),
-            format!("/cog/preview/3x2.npy?url={url}&resampling=nearest&return_mask=false"),
-            format!("/cog/bbox/0,0,3,2/3x2.npy?url={url}&resampling=nearest"),
-        ] {
-            let resp = get(&engine, &route).await;
-            assert_eq!(resp.status, StatusCode::OK, "route={route}");
-            let npy = parse_npy(&resp.body);
-            assert_eq!(npy.descr, "<u8", "route={route}");
-            let with_mask = !route.contains("return_mask=false");
-            assert_eq!(
-                npy.shape,
-                vec![if with_mask { 2 } else { 1 }, 2, 3],
-                "route={route}"
-            );
-            let got: Vec<u64> = npy.body[..48]
-                .chunks_exact(8)
-                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            assert_eq!(
-                got, expected,
-                "npy uint64 values must be bit-exact ({route})"
-            );
-            if with_mask {
-                let mask: Vec<u64> = npy.body[48..96]
-                    .chunks_exact(8)
-                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-                    .collect();
-                assert_eq!(mask, vec![u64::MAX; 6], "mask plane ({route})");
-            }
-        }
-
-        for route in [
-            format!("/cog/preview/3x2.tif?url={url}&resampling=nearest"),
-            format!("/cog/preview/3x2.tif?url={url}&resampling=nearest&return_mask=false"),
-            format!("/cog/bbox/0,0,3,2/3x2.tif?url={url}&resampling=nearest"),
-        ] {
-            let resp = get(&engine, &route).await;
-            assert_eq!(resp.status, StatusCode::OK, "route={route}");
-            let (got, mask) = decode_geotiff_u64_pixels(&resp.body);
-            assert_eq!(
-                got, expected,
-                "tif uint64 values must be bit-exact ({route})"
-            );
-            if !route.contains("return_mask=false") {
-                assert_eq!(mask, Some(vec![255; 6]), "tif internal mask ({route})");
-            } else {
-                assert_eq!(
-                    mask, None,
-                    "tif return_mask=false has no mask IFD ({route})"
-                );
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn cog_int64_preview_and_bbox_npy_and_tif_are_bit_exact_issue_1160() {
-    let tmp = TempDir::new("cog_int64_exact_1160");
-    let expected: [i64; 6] = [
+bit_exact_test!(
+    cog_int64_preview_and_bbox_npy_and_tif_are_bit_exact_issue_1160,
+    i64,
+    "<i8",
+    write_i64_geotiff,
+    decode_geotiff_i64_pixels,
+    [
         -9_007_199_254_740_993,
         -9_007_199_254_740_995,
         9_007_199_254_740_993,
         i64::MIN + 1,
         i64::MAX - 1,
         0,
-    ];
-
-    let configs = [
-        ("uncompressed.tif", GeoTiffWriteOptions::default()),
-        (
-            "deflate_pred2.tif",
-            GeoTiffWriteOptions {
-                compression: Compression::Deflate,
-                predictor: Some(Predictor::HorizontalInt),
-                ..GeoTiffWriteOptions::default()
-            },
-        ),
-    ];
-
-    let engine = test_engine();
-    for (name, opts) in configs {
-        let path = tmp.path().join(name);
-        write_i64_geotiff(&path, 3, 2, &expected, None, opts);
-        let url = path.to_string_lossy();
-
-        for route in [
-            format!("/cog/preview/3x2.npy?url={url}&resampling=nearest"),
-            format!("/cog/preview/3x2.npy?url={url}&resampling=nearest&return_mask=false"),
-            format!("/cog/bbox/0,0,3,2/3x2.npy?url={url}&resampling=nearest"),
-        ] {
-            let resp = get(&engine, &route).await;
-            assert_eq!(resp.status, StatusCode::OK, "route={route}");
-            let npy = parse_npy(&resp.body);
-            assert_eq!(npy.descr, "<i8", "route={route}");
-            let with_mask = !route.contains("return_mask=false");
-            assert_eq!(
-                npy.shape,
-                vec![if with_mask { 2 } else { 1 }, 2, 3],
-                "route={route}"
-            );
-            let got: Vec<i64> = npy.body[..48]
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            assert_eq!(
-                got, expected,
-                "npy int64 values must be bit-exact ({route})"
-            );
-            if with_mask {
-                let mask: Vec<i64> = npy.body[48..96]
-                    .chunks_exact(8)
-                    .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-                    .collect();
-                assert_eq!(mask, vec![i64::MAX; 6], "mask plane ({route})");
-            }
-        }
-
-        for route in [
-            format!("/cog/preview/3x2.tif?url={url}&resampling=nearest"),
-            format!("/cog/preview/3x2.tif?url={url}&resampling=nearest&return_mask=false"),
-            format!("/cog/bbox/0,0,3,2/3x2.tif?url={url}&resampling=nearest"),
-        ] {
-            let resp = get(&engine, &route).await;
-            assert_eq!(resp.status, StatusCode::OK, "route={route}");
-            let (got, mask) = decode_geotiff_i64_pixels(&resp.body);
-            assert_eq!(
-                got, expected,
-                "tif int64 values must be bit-exact ({route})"
-            );
-            if !route.contains("return_mask=false") {
-                assert_eq!(mask, Some(vec![255; 6]), "tif internal mask ({route})");
-            } else {
-                assert_eq!(
-                    mask, None,
-                    "tif return_mask=false has no mask IFD ({route})"
-                );
-            }
-        }
-    }
-}
+    ]
+);
 
 #[tokio::test]
 async fn cog_int64_and_uint64_exact_nodata_above_2_pow_53_issue_1160() {

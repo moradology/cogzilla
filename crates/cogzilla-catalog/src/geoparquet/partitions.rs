@@ -74,9 +74,7 @@ pub(super) fn check_child_uri_allowed(
     Ok(())
 }
 
-pub(super) fn uri_is_remote(uri: &str) -> bool {
-    cogzilla_io::is_remote_uri(uri)
-}
+pub(super) use cogzilla_io::is_remote_uri as uri_is_remote;
 
 pub(super) fn resolve_child_uri(base_uri: &str, child: &str) -> String {
     let trimmed = child.trim();

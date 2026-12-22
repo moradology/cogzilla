@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 use cogzilla_io::CogStore;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat, ResampleMode};
-use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{RenderStyle, TileEngine, TileRequest};
 use cogzilla_server::stats::{PolygonMask, StatsOptions};
 use cogzilla_tiler::ExprProgram;
@@ -28,83 +27,43 @@ use cogzilla_tiler::bbox::{
 use cogzilla_tiler::ortho::OrthoOptions;
 use cogzilla_tiler::zonal_ext::compute_native_exact_polygon_stats;
 
-fn build_cog_bytes(w: u32, h: u32, all_nan: bool, seed: f32) -> Vec<u8> {
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-        write_geotiff_tiled_with_options,
-    };
-    let tw = 512.min(w);
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: 3,
-        sample: GeoTiffSample::F32,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::Rgb,
-        extra_samples: &[],
-        nodata: None,
-        bbox: [-10.0, 35.0, -8.0, 37.0],
-        epsg: 4326,
-    };
-    let opts = GeoTiffWriteOptions {
-        tile_size: Some(tw),
-        ..GeoTiffWriteOptions::default()
-    };
-    write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, tile_buf| {
-        for py in 0..tw {
-            let gy = ty * tw + py;
-            for px in 0..tw {
-                let gx = tx * tw + px;
-                let v = if all_nan {
-                    f32::NAN
-                } else {
-                    let fx = gx as f32 / w as f32;
-                    let fy = gy as f32 / h as f32;
-                    match band {
-                        0 => 1000.0 + 800.0 * (fx * 12.0 + seed).sin(),
-                        1 => 600.0 + 400.0 * (fy * 9.0 + seed).cos(),
-                        _ => 400.0 + 250.0 * ((fx + fy) * 7.0 + seed).sin(),
-                    }
-                };
-                let off = ((py * tw + px) * 4) as usize;
-                tile_buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
+mod common;
+use common::{build_cog_bytes, pct, tile_pool};
+
+const RGB: RenderStyle = RenderStyle::Rgb {
+    require_all_valid: false,
+    bands_1based: [1, 2, 3],
+    rescale_min: [0.0; 3],
+    rescale_max: [2000.0; 3],
+};
+
+/// Render 4096² RGB Lanczos3 JPEGs back to back until `deadline`, counting them in `done`.
+async fn flood_4096_bboxes(
+    engine: Arc<TileEngine>,
+    cog: Arc<cogzilla_io::OpenedCog>,
+    bbox: [f64; 4],
+    deadline: Instant,
+    done: Arc<AtomicUsize>,
+) {
+    let cogs = [cog];
+    while Instant::now() < deadline {
+        let format = OutputFormat::Jpeg { quality: 85 };
+        let req =
+            BboxRenderRequest::new(bbox, 4096, 4096, &RGB, format).resample(ResampleMode::Lanczos);
+        let jpeg = render_bbox_with_request(&engine.tiler, &cogs, &req)
+            .await
+            .expect("4096^2 bbox ok");
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        done.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn torture_cog_bytes(size: u32, seed: f32) -> Vec<u8> {
+    build_cog_bytes(size, size, |band, fx, fy| match band {
+        0 => 1000.0 + 800.0 * (fx * 12.0 + seed).sin(),
+        1 => 600.0 + 400.0 * (fy * 9.0 + seed).cos(),
+        _ => 400.0 + 250.0 * ((fx + fy) * 7.0 + seed).sin(),
     })
-    .to_vec()
-}
-
-fn tile_xy_for_lonlat(z: u8, lon: f64, lat: f64) -> TileCoord {
-    let n = (1u64 << z) as f64;
-    let x = ((lon + 180.0) / 360.0 * n).floor().clamp(0.0, n - 1.0) as u32;
-    let lat_rad = lat.to_radians();
-    let y = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0 * n)
-        .floor()
-        .clamp(0.0, n - 1.0) as u32;
-    TileCoord::new(z, x, y)
-}
-
-fn build_tile_pool() -> Vec<TileCoord> {
-    let mut pool = Vec::new();
-    for z in 9u8..=12u8 {
-        let t0 = tile_xy_for_lonlat(z, -9.85, 36.85);
-        let t1 = tile_xy_for_lonlat(z, -8.15, 35.15);
-        for y in t0.y..=t1.y {
-            for x in t0.x..=t1.x {
-                pool.push(TileCoord::new(z, x, y));
-            }
-        }
-    }
-    pool
-}
-
-fn pct(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((p / 100.0) * (sorted.len() - 1) as f64).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
 }
 
 #[tokio::main]
@@ -113,8 +72,8 @@ async fn main() {
     let _ = std::fs::create_dir_all(&tmp_dir);
     let main_tif = tmp_dir.join("main_2048.tif");
     let nan_tif = tmp_dir.join("all_nan_1024.tif");
-    std::fs::write(&main_tif, build_cog_bytes(2048, 2048, false, 0.0)).unwrap();
-    std::fs::write(&nan_tif, build_cog_bytes(1024, 1024, true, 0.0)).unwrap();
+    std::fs::write(&main_tif, torture_cog_bytes(2048, 0.0)).unwrap();
+    std::fs::write(&nan_tif, build_cog_bytes(1024, 1024, |_, _, _| f32::NAN)).unwrap();
 
     let store = Arc::new(CogStore::new(512 * 1024 * 1024));
     let main_cog = store.register_local("main", &main_tif).unwrap();
@@ -132,7 +91,7 @@ async fn main() {
         gpu.policy.profile.dispatch_floor_us
     );
 
-    let pool = Arc::new(build_tile_pool());
+    let pool = Arc::new(tile_pool(9..=12));
     let ndvi_prog = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();
     let sub_bbox = [-9.7, 35.3, -8.3, 36.7];
 
@@ -245,12 +204,7 @@ async fn main() {
                     let req = TileRequest {
                         tile,
                         tile_size: 512,
-                        bands: RenderStyle::Rgb {
-                            require_all_valid: false,
-                            bands_1based: [1, 2, 3],
-                            rescale_min: [0.0; 3],
-                            rescale_max: [2000.0; 3],
-                        },
+                        bands: RGB,
                         resample: ResampleMode::Lanczos,
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
@@ -301,7 +255,7 @@ async fn main() {
         let mut cogs = Vec::new();
         for c in 0..12usize {
             let p = tmp_dir.join(format!("thrash_{c}.tif"));
-            std::fs::write(&p, build_cog_bytes(1024, 1024, false, c as f32 * 0.3)).unwrap();
+            std::fs::write(&p, torture_cog_bytes(1024, c as f32 * 0.3)).unwrap();
             cogs.push(store.register_local(format!("thrash_{c}"), &p).unwrap());
         }
         let cogs = Arc::new(cogs);
@@ -321,12 +275,7 @@ async fn main() {
                     let req = TileRequest {
                         tile,
                         tile_size: 512,
-                        bands: RenderStyle::Rgb {
-                            require_all_valid: false,
-                            bands_1based: [1, 2, 3],
-                            rescale_min: [0.0; 3],
-                            rescale_max: [2000.0; 3],
-                        },
+                        bands: RGB,
                         resample: ResampleMode::Lanczos,
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
@@ -375,12 +324,7 @@ async fn main() {
                         0 => TileRequest {
                             tile,
                             tile_size: 512,
-                            bands: RenderStyle::Rgb {
-                                require_all_valid: false,
-                                bands_1based: [1, 2, 3],
-                                rescale_min: [0.0; 3],
-                                rescale_max: [2000.0; 3],
-                            },
+                            bands: RGB,
                             resample: ResampleMode::Lanczos,
                             format: OutputFormat::Jpeg { quality: 85 },
                             unscale: false,
@@ -471,12 +415,7 @@ async fn main() {
                     let req = TileRequest {
                         tile: pool[i % pool.len()],
                         tile_size: 512,
-                        bands: RenderStyle::Rgb {
-                            require_all_valid: false,
-                            bands_1based: [1, 2, 3],
-                            rescale_min: [0.0; 3],
-                            rescale_max: [2000.0; 3],
-                        },
+                        bands: RGB,
                         resample: ResampleMode::Lanczos,
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
@@ -493,35 +432,13 @@ async fn main() {
 
         // 4 concurrent 4096x4096 RGB Lanczos3 JPEG bbox workers
         for _ in 0..4usize {
-            let eng = Arc::clone(&engine);
-            let cog = Arc::clone(&main_cog);
-            let bbox4k_n = Arc::clone(&bbox4k_n);
-            hs.push(tokio::spawn(async move {
-                let cogs = [cog];
-                while Instant::now() < deadline {
-                    let b = render_bbox_with_request(
-                        &eng.tiler,
-                        &cogs,
-                        &BboxRenderRequest::new(
-                            sub_bbox,
-                            4096,
-                            4096,
-                            &RenderStyle::Rgb {
-                                require_all_valid: false,
-                                bands_1based: [1, 2, 3],
-                                rescale_min: [0.0; 3],
-                                rescale_max: [2000.0; 3],
-                            },
-                            OutputFormat::Jpeg { quality: 85 },
-                        )
-                        .resample(ResampleMode::Lanczos),
-                    )
-                    .await
-                    .expect("chaos 4096^2 bbox ok");
-                    assert!(b.starts_with(&[0xff, 0xd8]));
-                    bbox4k_n.fetch_add(1, Ordering::Relaxed);
-                }
-            }));
+            hs.push(tokio::spawn(flood_4096_bboxes(
+                Arc::clone(&engine),
+                Arc::clone(&main_cog),
+                sub_bbox,
+                deadline,
+                Arc::clone(&bbox4k_n),
+            )));
         }
 
         // 4 concurrent 2048² exact weighted polygon zonal workers (with 2 expressions)
@@ -658,12 +575,7 @@ async fn main() {
                     let req = TileRequest {
                         tile: pool[(i * 17) % pool.len()],
                         tile_size: 256,
-                        bands: RenderStyle::Rgb {
-                            require_all_valid: false,
-                            bands_1based: [1, 2, 3],
-                            rescale_min: [0.0; 3],
-                            rescale_max: [2000.0; 3],
-                        },
+                        bands: RGB,
                         resample: ResampleMode::Lanczos,
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
@@ -681,35 +593,13 @@ async fn main() {
         }
         let mut big_hs = Vec::with_capacity(8);
         for _ in 0..8usize {
-            let eng = Arc::clone(&engine);
-            let cog = Arc::clone(&main_cog);
-            let bbox4k_ok = Arc::clone(&bbox4k_ok);
-            big_hs.push(tokio::spawn(async move {
-                let cogs = [cog];
-                while Instant::now() < deadline {
-                    let b = render_bbox_with_request(
-                        &eng.tiler,
-                        &cogs,
-                        &BboxRenderRequest::new(
-                            sub_bbox,
-                            4096,
-                            4096,
-                            &RenderStyle::Rgb {
-                                require_all_valid: false,
-                                bands_1based: [1, 2, 3],
-                                rescale_min: [0.0; 3],
-                                rescale_max: [2000.0; 3],
-                            },
-                            OutputFormat::Jpeg { quality: 85 },
-                        )
-                        .resample(ResampleMode::Lanczos),
-                    )
-                    .await
-                    .expect("8x 4096^2 bbox ok");
-                    assert!(b.starts_with(&[0xff, 0xd8]));
-                    bbox4k_ok.fetch_add(1, Ordering::Relaxed);
-                }
-            }));
+            big_hs.push(tokio::spawn(flood_4096_bboxes(
+                Arc::clone(&engine),
+                Arc::clone(&main_cog),
+                sub_bbox,
+                deadline,
+                Arc::clone(&bbox4k_ok),
+            )));
         }
         let mut all = Vec::new();
         for h in tile_hs {

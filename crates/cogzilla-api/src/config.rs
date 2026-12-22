@@ -1257,37 +1257,28 @@ fn detect_linux_cgroup_mem_limit() -> Option<u64> {
             let _hier = parts.next();
             let controllers = parts.next().unwrap_or("");
             let rel = parts.next().unwrap_or("").trim_start_matches('/');
-            if controllers.is_empty() {
-                // cgroup v2 unified hierarchy: walk from process cgroup up to mount root.
-                let base = std::path::Path::new("/sys/fs/cgroup");
-                let mut cur = if rel.is_empty() {
-                    base.to_path_buf()
-                } else {
-                    base.join(rel)
-                };
-                loop {
-                    if let Some(v) = parse_cgroup_limit_file(&cur.join("memory.max")) {
-                        record(&mut tightest, v);
-                    }
-                    if cur == base || !cur.pop() {
-                        break;
-                    }
-                }
+            let (base, file) = if controllers.is_empty() {
+                // cgroup v2 unified hierarchy.
+                ("/sys/fs/cgroup", "memory.max")
             } else if controllers.split(',').any(|c| c == "memory") {
-                // cgroup v1 memory controller: walk from process cgroup up to mount root.
-                let base = std::path::Path::new("/sys/fs/cgroup/memory");
-                let mut cur = if rel.is_empty() {
-                    base.to_path_buf()
-                } else {
-                    base.join(rel)
-                };
-                loop {
-                    if let Some(v) = parse_cgroup_limit_file(&cur.join("memory.limit_in_bytes")) {
-                        record(&mut tightest, v);
-                    }
-                    if cur == base || !cur.pop() {
-                        break;
-                    }
+                // cgroup v1 memory controller.
+                ("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
+            } else {
+                continue;
+            };
+            // Walk from process cgroup up to mount root.
+            let base = std::path::Path::new(base);
+            let mut cur = if rel.is_empty() {
+                base.to_path_buf()
+            } else {
+                base.join(rel)
+            };
+            loop {
+                if let Some(v) = parse_cgroup_limit_file(&cur.join(file)) {
+                    record(&mut tightest, v);
+                }
+                if cur == base || !cur.pop() {
+                    break;
                 }
             }
         }

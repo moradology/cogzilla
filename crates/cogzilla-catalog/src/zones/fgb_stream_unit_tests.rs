@@ -22,11 +22,18 @@ fn default_cols() -> &'static [(&'static str, ColumnType)] {
     &[("id", ColumnType::Int), ("label", ColumnType::String)]
 }
 
+async fn open_fgb(
+    bytes: Vec<u8>,
+    max_zones_bytes: u64,
+) -> Result<FgbZoneSource<MemoryByteStore>, IoError> {
+    let store = MemoryByteStore::new();
+    store.insert("mem://zones.fgb", bytes);
+    FgbZoneSource::open_with_store(store, "mem://zones.fgb", max_zones_bytes).await
+}
+
 #[tokio::test]
 async fn fgb_source_rejects_bad_magic_bytes() {
-    let store = MemoryByteStore::new();
-    store.insert("mem://bad.fgb", b"NOT_A_FLATGEOBUF_FILE".to_vec());
-    let err = FgbZoneSource::open_with_store(store, "mem://bad.fgb", 1024 * 1024)
+    let err = open_fgb(b"NOT_A_FLATGEOBUF_FILE".to_vec(), 1024 * 1024)
         .await
         .unwrap_err();
     assert!(matches!(err, IoError::InvalidZone(_)));
@@ -44,9 +51,7 @@ async fn fgb_source_rejects_parquet_uri() {
 
 #[tokio::test]
 async fn fgb_source_rejects_par1_magic_bytes() {
-    let store = MemoryByteStore::new();
-    store.insert("mem://disguised.fgb", b"PAR1xxxxxxxxxxxx".to_vec());
-    let err = FgbZoneSource::open_with_store(store, "mem://disguised.fgb", 1024 * 1024)
+    let err = open_fgb(b"PAR1xxxxxxxxxxxx".to_vec(), 1024 * 1024)
         .await
         .unwrap_err();
     assert!(matches!(err, IoError::InvalidZone(_)));
@@ -61,11 +66,7 @@ async fn fgb_source_rejects_max_zones_bytes_below_12() {
         None,
         16,
     );
-    let store = MemoryByteStore::new();
-    store.insert("mem://small_cap.fgb", fgb);
-    let err = FgbZoneSource::open_with_store(store, "mem://small_cap.fgb", 11)
-        .await
-        .unwrap_err();
+    let err = open_fgb(fgb, 11).await.unwrap_err();
     assert!(matches!(err, IoError::InvalidZone(_)));
 }
 
@@ -76,11 +77,7 @@ async fn fgb_source_rejects_invalid_header_size_below_4() {
     raw.push(0x01);
     raw.extend_from_slice(&2u32.to_le_bytes()); // header_size = 2 < 4
     raw.extend_from_slice(&[0u8; 16]);
-    let store = MemoryByteStore::new();
-    store.insert("mem://bad_hdr_sz.fgb", raw);
-    let err = FgbZoneSource::open_with_store(store, "mem://bad_hdr_sz.fgb", 1024 * 1024)
-        .await
-        .unwrap_err();
+    let err = open_fgb(raw, 1024 * 1024).await.unwrap_err();
     assert!(matches!(err, IoError::InvalidZone(_)));
 }
 
@@ -93,12 +90,8 @@ async fn fgb_source_rejects_header_exceeding_max_zones_bytes() {
         None,
         16,
     );
-    let store = MemoryByteStore::new();
-    store.insert("mem://hdr_cap.fgb", fgb);
     // Cap is >= 12 so initial sniff runs, but smaller than 12 + header_size.
-    let err = FgbZoneSource::open_with_store(store, "mem://hdr_cap.fgb", 20)
-        .await
-        .unwrap_err();
+    let err = open_fgb(fgb, 20).await.unwrap_err();
     assert!(matches!(err, IoError::InvalidZone(_)));
 }
 
@@ -111,11 +104,7 @@ async fn fgb_source_column_projection_retains_only_requested_columns() {
         None,
         16,
     );
-    let store = MemoryByteStore::new();
-    store.insert("mem://proj.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://proj.fgb", 1024 * 1024)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 1024 * 1024).await.unwrap();
     let mut stream = src
         .prepare_query_with_columns(None, Some("id"), Some(&["label".to_string()]), 10)
         .await
@@ -139,11 +128,7 @@ async fn fgb_source_rejects_unknown_column_in_projection() {
         None,
         16,
     );
-    let store = MemoryByteStore::new();
-    store.insert("mem://bad_col.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://bad_col.fgb", 1024 * 1024)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 1024 * 1024).await.unwrap();
     let err = src
         .prepare_query_with_columns(None, None, Some(&["nonexistent".to_string()]), 10)
         .await
@@ -187,11 +172,7 @@ async fn fgb_source_boundary_touching_bbox_keeps_feature() {
         None,
         16,
     );
-    let store = MemoryByteStore::new();
-    store.insert("mem://touch.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://touch.fgb", 1024 * 1024)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 1024 * 1024).await.unwrap();
     // Shares exact corner (1.0, 1.0) with feature 1.
     let mut stream = src
         .prepare_query(Some([1.0, 1.0, 2.0, 2.0]), Some("id"), 10)
@@ -210,11 +191,7 @@ async fn fgb_source_indexed_max_features_exceeded_returns_invalid_zone() {
         unit_square_feature(4.0, 0.0, 3, "c"),
     ];
     let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 16);
-    let store = MemoryByteStore::new();
-    store.insert("mem://max_feats.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://max_feats.fgb", 1024 * 1024)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 1024 * 1024).await.unwrap();
     let err = src.prepare_query(None, Some("id"), 2).await.unwrap_err();
     assert!(matches!(err, IoError::InvalidZone(_)));
 }
@@ -226,11 +203,7 @@ async fn fgb_source_indexed_max_features_exact_match_succeeds() {
         unit_square_feature(2.0, 0.0, 2, "b"),
     ];
     let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 16);
-    let store = MemoryByteStore::new();
-    store.insert("mem://exact_max.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://exact_max.fgb", 1024 * 1024)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 1024 * 1024).await.unwrap();
     let mut stream = src.prepare_query(None, Some("id"), 2).await.unwrap();
     let batch = stream.next_batch().await.unwrap().unwrap();
     assert_eq!(batch.len(), 2);
@@ -239,11 +212,7 @@ async fn fgb_source_indexed_max_features_exact_match_succeeds() {
 #[tokio::test]
 async fn fgb_source_empty_file_yields_none() {
     let fgb = build_polygon_fgb(&[], default_cols(), Some(4326), None, 16);
-    let store = MemoryByteStore::new();
-    store.insert("mem://empty.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://empty.fgb", 1024 * 1024)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 1024 * 1024).await.unwrap();
     assert_eq!(src.header().features_count, 0);
     let mut stream = src.prepare_query(None, Some("id"), 10).await.unwrap();
     assert!(stream.next_batch().await.unwrap().is_none());
@@ -255,11 +224,7 @@ async fn fgb_source_indexed_streams_multiple_batches_above_64_features() {
         .map(|i| unit_square_feature((i as f64) * 2.0, 0.0, i as i64, "cell"))
         .collect();
     let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 16);
-    let store = MemoryByteStore::new();
-    store.insert("mem://batch70.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://batch70.fgb", 1024 * 1024)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 1024 * 1024).await.unwrap();
     let mut stream = src.prepare_query(None, Some("id"), 0).await.unwrap();
     assert_eq!(stream.matched_count_hint(), Some(70));
     let b1 = stream.next_batch().await.unwrap().unwrap();
@@ -277,11 +242,7 @@ async fn fgb_source_unindexed_bbox_filter_skips_disjoint_features() {
         unit_square_feature(1.0, 0.0, 30, "touch"),
     ];
     let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 0);
-    let store = MemoryByteStore::new();
-    store.insert("mem://unindexed_bbox.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://unindexed_bbox.fgb", 1024 * 1024)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 1024 * 1024).await.unwrap();
     let mut stream = src
         .prepare_query(Some([0.5, 0.5, 1.0, 1.0]), Some("id"), 10)
         .await
@@ -310,11 +271,7 @@ async fn fgb_source_unindexed_filtered_oversized_feature_keeps_streaming() {
         unit_square_feature(0.0, 0.0, 3, "b"),
     ];
     let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 0);
-    let store = MemoryByteStore::new();
-    store.insert("mem://oversized.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://oversized.fgb", 4 << 20)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 4 << 20).await.unwrap();
     let mut stream = src
         .prepare_query(Some([-1.0, -1.0, 2.0, 2.0]), Some("id"), 0)
         .await
@@ -332,11 +289,7 @@ async fn fgb_source_unindexed_max_features_exceeded_returns_invalid_zone() {
         unit_square_feature(2.0, 0.0, 2, "b"),
     ];
     let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 0);
-    let store = MemoryByteStore::new();
-    store.insert("mem://unindexed_max.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://unindexed_max.fgb", 1024 * 1024)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 1024 * 1024).await.unwrap();
     let mut stream = src.prepare_query(None, Some("id"), 1).await.unwrap();
     assert!(matches!(
         stream.next_batch().await,
@@ -367,11 +320,7 @@ async fn fgb_source_polygon_with_hole_roundtrips_through_stream() {
         None,
         16,
     );
-    let store = MemoryByteStore::new();
-    store.insert("mem://hole.fgb", fgb);
-    let src = FgbZoneSource::open_with_store(store, "mem://hole.fgb", 1024 * 1024)
-        .await
-        .unwrap();
+    let src = open_fgb(fgb, 1024 * 1024).await.unwrap();
     let mut stream = src.prepare_query(None, Some("id"), 10).await.unwrap();
     let batch = stream.next_batch().await.unwrap().unwrap();
     assert_eq!(
