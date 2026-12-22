@@ -10,8 +10,8 @@ use bytes::BufMut;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
-use cogzilla_tiff::{IfdMeta, MaskIfdMeta, PlanarConfig, parse_cog};
-use common::{TempDir, get, test_engine};
+use cogzilla_tiff::{IfdMeta, PlanarConfig, parse_cog};
+use common::{TempDir, decode_mask_ifd, get, test_engine};
 use hyper::StatusCode;
 
 /// Decode every pixel of a 1-band IFD (stripped or tiled, uncompressed or compressed) as `f64`.
@@ -36,41 +36,6 @@ fn decode_single_band_f64(file: &[u8], ifd: &IfdMeta) -> Vec<f64> {
                 for rx in 0..vw {
                     let src_i = ry * (ifd.tile_width as usize) + rx;
                     out[(y0 + ry) * w + (x0 + rx)] = decoded.bands[0].data.get_f64(src_i);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Decode a full internal mask IFD (stripped or tiled) into row-major `0`/`255` bytes.
-fn decode_mask_ifd(file: &[u8], mask: &MaskIfdMeta) -> Vec<u8> {
-    let w = mask.width as usize;
-    let h = mask.height as usize;
-    let mut out = vec![0u8; w * h];
-    for ty in 0..mask.tiles_down {
-        for tx in 0..mask.tiles_across {
-            let idx = (ty as usize) * (mask.tiles_across as usize) + (tx as usize);
-            let off = mask.tile_offsets[idx] as usize;
-            let cnt = mask.tile_byte_counts[idx] as usize;
-            let y0 = (ty as usize) * (mask.tile_height as usize);
-            let x0 = (tx as usize) * (mask.tile_width as usize);
-            let vh = h.saturating_sub(y0).min(mask.tile_height as usize);
-            let vw = w.saturating_sub(x0).min(mask.tile_width as usize);
-            let actual_rows = if mask.is_stripped {
-                vh as u32
-            } else {
-                mask.tile_height
-            };
-            let decoded = cogzilla_codec::decode_mask_tile_rows(
-                &file[off..off + cnt],
-                &mask.layout,
-                actual_rows,
-            )
-            .expect("decode mask tile");
-            for ry in 0..vh {
-                for rx in 0..vw {
-                    out[(y0 + ry) * w + (x0 + rx)] = decoded[ry * (mask.tile_width as usize) + rx];
                 }
             }
         }

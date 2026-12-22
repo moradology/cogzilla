@@ -138,6 +138,19 @@ pub async fn get(engine: &Arc<TileEngine>, uri: &str) -> TestResp {
     send(engine, "GET", uri, &[], None).await
 }
 
+/// Body of a `GET` that must answer 200.
+pub async fn get_ok_bytes(engine: &Arc<TileEngine>, uri: &str) -> Bytes {
+    let r = get(engine, uri).await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "GET {uri} failed ({}): {}",
+        r.status,
+        String::from_utf8_lossy(&r.body)
+    );
+    r.body
+}
+
 pub async fn get_hdrs(engine: &Arc<TileEngine>, uri: &str, headers: &[(&str, &str)]) -> TestResp {
     send(engine, "GET", uri, headers, None).await
 }

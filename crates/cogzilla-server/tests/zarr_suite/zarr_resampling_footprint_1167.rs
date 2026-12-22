@@ -7,8 +7,7 @@
 
 use crate::common;
 use cogzilla_zarr::fixture::ZarrFixtureBuilder;
-use common::{TempDir, get, parse_npy, test_engine};
-use hyper::StatusCode;
+use common::{TempDir, get_ok_bytes, parse_npy, test_engine};
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
@@ -110,21 +109,6 @@ fn decode_npy_i32(bytes: &[u8]) -> (String, Vec<i32>) {
 fn decode_npy_f64(bytes: &[u8]) -> (String, Vec<f64>) {
     let npy = parse_npy(bytes);
     (npy.header.to_string(), npy.as_f64())
-}
-
-async fn get_ok_bytes(
-    engine: &std::sync::Arc<cogzilla_server::engine::TileEngine>,
-    uri: &str,
-) -> bytes::Bytes {
-    let r = get(engine, uri).await;
-    assert_eq!(
-        r.status,
-        StatusCode::OK,
-        "GET {uri} failed ({}): {}",
-        r.status,
-        String::from_utf8_lossy(&r.body)
-    );
-    r.body
 }
 
 /// 1. 4x4 block `/zarr/bbox` on `float32`:

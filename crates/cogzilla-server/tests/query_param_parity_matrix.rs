@@ -20,25 +20,13 @@ use std::sync::Arc;
 use cogzilla_kernel::png_fast::encode_filtered_png;
 use cogzilla_pmtiles::{PmTilesBuilder, TileType};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
+use cogzilla_rt::text::percent_encode_component as enc;
 use common::{
     GeoTiffBuilder, Grid4326, TempDir, decode_png_rgba, get, post_json, quadkey, run_with_stack,
     test_engine, write_stac_item_json, write_zarr_v3_f32_4326,
 };
 use hyper::StatusCode;
 use serde_json::json;
-
-fn enc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
 
 fn png_dims(bytes: &[u8]) -> (u32, u32) {
     assert!(
