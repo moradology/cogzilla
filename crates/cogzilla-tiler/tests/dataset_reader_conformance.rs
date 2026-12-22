@@ -29,8 +29,9 @@ use cogzilla_tiler::{
     TilerContext, TilerError, TilerOutputFormat,
 };
 use cogzilla_tms::GeoBox;
-use common::{band_style, scene_entry};
-
+use common::band_style;
+#[cfg(feature = "mosaic")]
+use common::scene_entry;
 #[cfg(feature = "zonal")]
 use common::stat_count_to_f64;
 #[cfg(feature = "zarr")]

@@ -7,6 +7,7 @@ use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneValue};
 use std::collections::BTreeMap;
 
 /// [`MosaicFoldStatsParams`] with this suite's usual settings; override fields with struct update syntax.
+#[cfg(feature = "mosaic")]
 fn fold_params<'a>(
     pm: &'a PolygonMask,
     max_fold_bytes: usize,

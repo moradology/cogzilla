@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "mosaic")]
 use crate::test_support::scene_entry;
 use std::sync::Arc;
 
