@@ -649,6 +649,12 @@ impl std::fmt::Debug for TileEngine {
     }
 }
 
+fn sorted_keys<V>(map: &DashMap<String, V, ahash::RandomState>) -> Vec<String> {
+    let mut names: Vec<String> = map.iter().map(|r| r.key().clone()).collect();
+    names.sort();
+    names
+}
+
 impl TileEngine {
     pub fn new(cache_max_bytes: usize) -> Self {
         Self::with_store(Arc::new(CogStore::new(cache_max_bytes)))
@@ -787,13 +793,7 @@ impl TileEngine {
 
     /// Sorted list of registered custom colormap names.
     pub fn custom_colormap_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .custom_colormaps
-            .iter()
-            .map(|r| r.key().clone())
-            .collect();
-        names.sort();
-        names
+        sorted_keys(&self.custom_colormaps)
     }
 
     /// Register a pluggable CPU pixel [`cogzilla_tiler::CustomAlgorithm`] under `name`
@@ -864,13 +864,7 @@ impl TileEngine {
 
     /// Sorted list of registered custom algorithm names.
     pub fn custom_algorithm_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .custom_algorithms
-            .iter()
-            .map(|r| r.key().clone())
-            .collect();
-        names.sort();
-        names
+        sorted_keys(&self.custom_algorithms)
     }
 
     /// Register a custom [`cogzilla_tiler::DatasetReader`] under `name`, exposing it via
@@ -929,13 +923,7 @@ impl TileEngine {
 
     /// Sorted list of registered custom dataset names.
     pub fn custom_dataset_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .custom_datasets
-            .iter()
-            .map(|r| r.key().clone())
-            .collect();
-        names.sort();
-        names
+        sorted_keys(&self.custom_datasets)
     }
 
     /// Look up a named dataset as a unified [`cogzilla_tiler::DynDatasetReader`], checking
@@ -1512,26 +1500,6 @@ impl TileEngine {
         approx_bytes: u64,
     ) -> Result<bool, RegisterCatalogError> {
         self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, None, None)
-    }
-
-    /// Dynamically register or replace a GeoParquet spatial catalog via HTTP `POST /mosaic/register`,
-    /// retaining its source URL and options so subsequent requests revalidate through
-    /// [`Self::geoparquet_cache`].
-    pub fn register_dynamic_geoparquet_catalog(
-        &self,
-        name: String,
-        url: String,
-        opts: cogzilla_tiler::GeoparquetOptions,
-        catalog: Arc<dyn SceneCatalog>,
-        approx_bytes: u64,
-    ) -> Result<bool, RegisterCatalogError> {
-        self.register_dynamic_catalog_with_dtype(
-            name,
-            catalog,
-            approx_bytes,
-            Some((url, opts)),
-            None,
-        )
     }
 
     pub(crate) fn register_dynamic_catalog_with_dtype(

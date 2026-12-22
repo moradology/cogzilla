@@ -48,11 +48,15 @@ async fn prepare_render_style(
     pq: &mut ParsedQuery,
     assets: &[StacRasterAsset],
     slot_bands: Option<&[u16]>,
-    ext: &str,
+    ext: Option<&str>,
     auto_fmt: bool,
 ) -> Result<PreparedRenderStyle, TilerError> {
+    let ext = ext
+        .or(pq.format_param.as_deref())
+        .unwrap_or("png")
+        .to_string();
     let db = default_band_count(assets);
-    let (raw_fmt, ct) = parse_pq_ext_format(ext, pq)?;
+    let (raw_fmt, ct) = parse_pq_ext_format(&ext, pq)?;
     let st = widest_sample_type(assets);
     let style = build_resolved_style_for_assets(
         engine,
@@ -235,21 +239,18 @@ pub(super) async fn handle_map(
         .await?;
         normalize_render_bbox(reproject_wgs84_bounds(wb, &dst_crs)?, &dst_crs)?
     };
-    let ((out_w, out_h), ext) = (
-        cogzilla_tiler::plan::dims::bbox_aspect_dims(
-            out_bbox,
-            pq.image_max_size(),
-            pq.width,
-            pq.height,
-        ),
-        pq.format_param.clone().unwrap_or_else(|| "png".into()),
+    let (out_w, out_h) = cogzilla_tiler::plan::dims::bbox_aspect_dims(
+        out_bbox,
+        pq.image_max_size(),
+        pq.width,
+        pq.height,
     );
     let style = prepare_render_style(
         engine,
         &mut pq,
         &r.assets,
         r.slot_bands.as_deref(),
-        &ext,
+        None,
         false,
     )
     .await?;
@@ -336,16 +337,12 @@ pub(super) async fn handle_preview(
             && crate::http::format::FormatRequest::is_auto_request(ext_opt, &pq),
     );
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
-    let ext = ext_opt
-        .or(pq.format_param.as_deref())
-        .unwrap_or("png")
-        .to_string();
     let style = prepare_render_style(
         engine,
         &mut pq,
         &r.assets,
         r.slot_bands.as_deref(),
-        &ext,
+        ext_opt,
         auto_fmt,
     )
     .await?;
@@ -466,16 +463,12 @@ pub(super) async fn handle_bbox(
         r.footprint_mode,
         wgs_bbox,
     )?;
-    let ext = ext_opt
-        .or(pq.format_param.as_deref())
-        .unwrap_or("png")
-        .to_string();
     let style = prepare_render_style(
         engine,
         &mut pq,
         &r.assets,
         r.slot_bands.as_deref(),
-        &ext,
+        ext_opt,
         auto_fmt,
     )
     .await?;
@@ -565,16 +558,12 @@ where
         r.footprint_mode,
         bbox,
     )?;
-    let ext = ext_opt
-        .or(pq.format_param.as_deref())
-        .unwrap_or("png")
-        .to_string();
     let style = prepare_render_style(
         engine,
         &mut pq,
         &r.assets,
         r.slot_bands.as_deref(),
-        &ext,
+        ext_opt,
         auto_fmt,
     )
     .await?;

@@ -124,3 +124,11 @@ pub(crate) async fn send_req(
     let (status, hdrs) = (resp.status(), resp.headers().clone());
     (status, hdrs, resp.into_body())
 }
+
+#[cfg(feature = "pgstac")]
+pub(crate) fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}

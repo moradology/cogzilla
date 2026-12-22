@@ -1,13 +1,7 @@
 use super::*;
+use crate::http::test_support::pairs;
 use crate::pgstac_http::query_params::ParamError;
 use std::collections::BTreeMap;
-
-fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-    items
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-        .collect()
-}
 
 fn sample_record(metadata: Value) -> SearchRecord {
     SearchRecord {

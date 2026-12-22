@@ -1,12 +1,6 @@
 use super::{collection_compiled_search_key, collection_search, collection_search_cache_key};
+use crate::http::test_support::pairs;
 use serde_json::json;
-
-fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-    items
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-        .collect()
-}
 
 #[test]
 fn issue_1196_percent_decoded_delimiters_cannot_collide() {

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use cogzilla_rt::text::percent_encode_component as percent_encode_param;
 use cogzilla_tiler::SampleType;
 use hyper::{Method, StatusCode};
 use serde_json::json;
@@ -64,19 +65,6 @@ fn make_mosaicjson(urls: &[String], bbox: [f64; 4]) -> TempTestFile {
             "tiles": { "": urls }
         }),
     )
-}
-
-fn percent_encode_param(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 #[tokio::test]
