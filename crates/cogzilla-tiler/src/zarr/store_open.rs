@@ -322,7 +322,8 @@ fn maybe_upgrade_kerchunk_parquet_from_bytes<S: ByteStore>(
                 manifest_uri,
                 zmeta_bytes,
             )?
-            .with_key_validator(validator);
+            .with_key_validator(validator)
+            .scope_external_reads();
             pstore.working_mem = match store {
                 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                 ByteStoreZarrAdapter::Local { caches, .. } => Some(caches.working_mem.clone()),
@@ -697,8 +698,8 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                     key: url.to_string(),
                     message: e.to_string(),
                 })??;
-                let kstore =
-                    cogzilla_zarr::KerchunkStore::from_json_bytes(adapter.clone(), url, &bytes)?;
+                let scoped = adapter.with_revision(&ZarrSourceRevision::Root(base_root.clone()));
+                let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(scoped, url, &bytes)?;
                 let h = Arc::new(kstore.open_hierarchy().await?);
                 let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
                 (
@@ -714,8 +715,9 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                 let base_root = ZarrRootRevision::Local {
                     validator: Arc::from(local_store_validator(&root, &h)),
                 };
+                let scoped = adapter.with_revision(&ZarrSourceRevision::Root(base_root.clone()));
                 let (h, vs_opt, reval_opt) =
-                    maybe_upgrade_kerchunk_parquet(&adapter, url, h).await?;
+                    maybe_upgrade_kerchunk_parquet(&scoped, url, h).await?;
                 let source = match vs_opt {
                     Some(vs) => CachedSource::virtual_over_root(vs, reval_opt, base_root),
                     None => CachedSource::LocalRoot(base_root),
@@ -1057,4 +1059,4 @@ pub async fn zarr_validators_hash<S: ByteStore>(
 }
 
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
-mod tests;
+pub(super) mod tests;
