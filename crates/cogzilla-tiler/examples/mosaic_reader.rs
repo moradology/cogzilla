@@ -4,31 +4,17 @@
 
 use std::sync::Arc;
 
-use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiler::{
     ColormapName, DatasetReader, GeoBox, InMemoryCatalog, MemoryByteStore, MosaicQuery,
-    MosaicReader, OutputFormat, PointOpts, RenderPlan, RenderStyle, SampleType, Selection,
+    MosaicReader, OutputFormat, PointOpts, RenderPlan, RenderStyle, Selection,
     TilerContext, TilerOutputFormat, lookup_tms_or_err,
 };
 
 fn make_const_cog(bounds: [f64; 4], val: f32) -> Vec<u8> {
-    let raw: Vec<u8> = (0..16 * 16).flat_map(|_| val.to_le_bytes()).collect();
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width: 16,
-            height: 16,
-            bbox: bounds,
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(16, 16)
+        .bounds(bounds)
+        .build_f32_const(&[val])
 }
 
 #[tokio::main(flavor = "current_thread")]

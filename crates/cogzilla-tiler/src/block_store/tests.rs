@@ -473,30 +473,9 @@ async fn generic_get_raw_block_seeds_raw_cache_on_compressible_miss_3358() {
     );
 }
 
-#[test]
-fn byte_store_block_adapter_delegates_handles_custom_uri() {
-    #[derive(Clone)]
-    struct CustomUriStore(MemoryByteStore);
-
-    impl ByteStore for CustomUriStore {
-        fn store_id(&self) -> u64 {
-            self.0.store_id()
-        }
-
-        fn handles_custom_uri(&self, uri: &str) -> bool {
-            uri.starts_with("custom-scheme://")
-        }
-
-        fn get_range(
-            &self,
-            uri: &str,
-            offset: u64,
-            length: u64,
-        ) -> impl std::future::Future<Output = Result<cogzilla_io::RangeResponse, IoError>>
-        + cogzilla_io::MaybeSend {
-            self.0.get_range(uri, offset, length)
-        }
-
+/// `ByteStore` reads other than ranges, forwarded to the wrapped store.
+macro_rules! delegate_unranged_reads {
+    () => {
         fn get_suffix(
             &self,
             uri: &str,
@@ -523,6 +502,34 @@ fn byte_store_block_adapter_delegates_handles_custom_uri() {
         {
             self.0.get_bytes_capped(uri, max_bytes)
         }
+    };
+}
+
+#[test]
+fn byte_store_block_adapter_delegates_handles_custom_uri() {
+    #[derive(Clone)]
+    struct CustomUriStore(MemoryByteStore);
+
+    impl ByteStore for CustomUriStore {
+        fn store_id(&self) -> u64 {
+            self.0.store_id()
+        }
+
+        fn handles_custom_uri(&self, uri: &str) -> bool {
+            uri.starts_with("custom-scheme://")
+        }
+
+        fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            length: u64,
+        ) -> impl std::future::Future<Output = Result<cogzilla_io::RangeResponse, IoError>>
+        + cogzilla_io::MaybeSend {
+            self.0.get_range(uri, offset, length)
+        }
+
+        delegate_unranged_reads!();
     }
 
     let adapter = ByteStoreBlockAdapter(CustomUriStore(MemoryByteStore::new()));
@@ -576,32 +583,7 @@ async fn byte_store_block_adapter_and_arc_delegate_typed_byte_ranges() {
             })
         }
 
-        fn get_suffix(
-            &self,
-            uri: &str,
-            length: u64,
-        ) -> impl std::future::Future<
-            Output = Result<Option<cogzilla_io::RangeResponse>, IoError>,
-        > + cogzilla_io::MaybeSend {
-            self.0.get_suffix(uri, length)
-        }
-
-        fn get_size(
-            &self,
-            uri: &str,
-        ) -> impl std::future::Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
-        {
-            self.0.get_size(uri)
-        }
-
-        fn get_bytes_capped(
-            &self,
-            uri: &str,
-            max_bytes: usize,
-        ) -> impl std::future::Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend
-        {
-            self.0.get_bytes_capped(uri, max_bytes)
-        }
+        delegate_unranged_reads!();
     }
 
     let range = cogzilla_io::ByteRange::from_start_end(0, 4).unwrap();
