@@ -1391,8 +1391,7 @@ fn map_v3_validation_error(err: zarr_virtual::Error) -> ZarrError {
     ZarrError::from(err)
 }
 
-/// Parse and validate `chunk_key_encoding.configuration.separator` for Zarr v3 `"default"` and
-/// `"v2"` encodings. Only exact `"/"` and `"."` are permitted per the Zarr v3 specification.
+/// Read the `name` of a Zarr v3 extension object such as `chunk_grid`.
 fn v3_extension_name<'a>(ext: &'a Value, field: &'static str) -> Result<&'a str, ZarrError> {
     match ext.get("name") {
         None => Err(ZarrError::MissingField { field }),
@@ -1404,6 +1403,8 @@ fn v3_extension_name<'a>(ext: &'a Value, field: &'static str) -> Result<&'a str,
     }
 }
 
+/// Parse and validate `chunk_key_encoding.configuration.separator` for Zarr v3 `"default"` and
+/// `"v2"` encodings. Only exact `"/"` and `"."` are permitted per the Zarr v3 specification.
 fn parse_v3_separator(enc: &Value, default: char) -> Result<char, ZarrError> {
     let Some(cfg) = enc.get("configuration") else {
         return Ok(default);

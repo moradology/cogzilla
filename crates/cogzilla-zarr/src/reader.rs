@@ -700,7 +700,7 @@ macro_rules! chunk_read_setters {
         ///
         /// When `Some(nd)`, `nd` is masked **in addition to** the metadata nodata sentinels
         /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for physically written
-        /// samples. Unwritten/absent chunks remain masked regardless of this override.
+        /// samples. It never unmasks a chunk that is absent from the store.
         pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
             self.nodata_override = nodata_override;
             self.nodata_scalar = nodata_override.map(ScalarValue::F64);
@@ -722,6 +722,7 @@ macro_rules! chunk_read_setters {
         }
     };
 }
+
 /// Request parameters for reading a spatial pixel window `[x0..x1, y0..y1]` of a Zarr array.
 ///
 /// Replaces the positional parameter ladders of `read_chunk_window*` with a self-documenting
