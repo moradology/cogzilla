@@ -1547,9 +1547,9 @@ dependencies = [
 
 [[package]]
 name = "exactcover"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "316351c85dd6c56e42e6bcddccc4a7b353376147fc2d1dd1b63eae91f2695998"
+checksum = "ecb51b7b48877f857091316445fc95ed57948a57ef03dbc1b732cd02e5022efc"
 dependencies = [
  "pure-proj-core",
  "serde_json",

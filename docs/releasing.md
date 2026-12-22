@@ -59,7 +59,7 @@ The release scope is declared explicitly in root [`Cargo.toml`](../Cargo.toml) u
 
 ### Before bumping the workspace
 
-Check the extracted `moradology/*` dependencies in `[workspace.dependencies]` and `Cargo.lock`. All 15 resolve from crates.io (`blosc-decode` `0.3`, `cmaps` `0.3`, `cog-header` `0.5`, `deltiff` `0.4`, `exactcover` `0.3.3`, `isoline` `0.2`, `jxlite` `0.4`, `parqour` `0.2.1`, `pnjet` `0.2`, `pure-proj` / `pure-proj-core` / `pure-proj-sensor` `0.2`, `rastermath` `0.3`, `tifflzw` `0.1.2`, `zarr-virtual` `0.3`). There are no Git revision pins to replace.
+Check the extracted `moradology/*` dependencies in `[workspace.dependencies]` and `Cargo.lock`. All 15 resolve from crates.io (`blosc-decode` `0.3`, `cmaps` `0.3`, `cog-header` `0.5`, `deltiff` `0.4`, `exactcover` `0.3.4`, `isoline` `0.2`, `jxlite` `0.4`, `parqour` `0.2.1`, `pnjet` `0.2`, `pure-proj` / `pure-proj-core` / `pure-proj-sensor` `0.2`, `rastermath` `0.3`, `tifflzw` `0.1.2`, `zarr-virtual` `0.3`). There are no Git revision pins to replace.
 
 If the release needs unreleased changes in one of those crates, publish it from its own repository first. Wait for the version to appear in the crates.io index, update the workspace requirement to cover the minimum version needed, and refresh `Cargo.lock`. Confirm `cargo metadata --locked --format-version 1` resolves the intended registry versions before tagging. Cogzilla's waves only publish workspace members.
 

@@ -150,7 +150,7 @@ pnjet = { version = "0.2.2", default-features = false }
 pure-proj = "0.2.2"
 pure-proj-core = { version = "0.2", features = ["std"] }
 pure-proj-sensor = { version = "0.2", features = ["std"] }
-exactcover = { version = "0.3.3", default-features = false }
+exactcover = { version = "0.3.4", default-features = false }
 rastermath = "0.3.1"
 parqour = { version = "0.2.1", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
