@@ -11,10 +11,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cogzilla_catalog::{
-    CatalogError, CatalogQuery, CatalogScene, InMemoryCatalog, SceneCatalog, SceneEntry,
-    wgs84_bbox_to_3857,
-};
+use cogzilla_catalog::{InMemoryCatalog, SceneCatalog, wgs84_bbox_to_3857};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};

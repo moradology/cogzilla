@@ -62,8 +62,7 @@ fn rgb_rescale_matches_scalar_on_planes_and_sampled_pixels() {
         let rgb = rgb_style([1; 3], [min; 3], [max; 3]);
         let gray = band_style(1, (min, max), ColormapName::Grayscale);
         for coords in [identity_separable(2, 2), identity_exact2d(2, 2)] {
-            let sampler =
-                BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &coords, &tiles));
+            let sampler = BboxSampler::new(sampler_params(2, 2, 2, 2, &coords, &tiles));
             let render = |style| {
                 render_cpu_rgba(
                     &sampler,
@@ -105,8 +104,7 @@ fn render_cpu_raw_f32_single_multi_rgb_and_vector_styles() {
 
     // Separable hits plane_of fast path; Exact2D exercises fallback loop.
     for coord_map in [identity_separable(2, 2), identity_exact2d(2, 2)] {
-        let sampler =
-            BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &coord_map, &tiles));
+        let sampler = BboxSampler::new(sampler_params(2, 2, 2, 2, &coord_map, &tiles));
 
         let single = band_style(1, (0.0, 10.0), ColormapName::Grayscale);
         let vals = bytes_to_f32s(&render_cpu_raw_f32(&sampler, &single, None).unwrap());
@@ -157,7 +155,7 @@ fn render_cpu_raw_f32_dem_scalar_shaded_and_terrain_with_math() {
     let elev = make_f32_band(2, 2, &[100.0, 110.0, 120.0, f32::NAN]);
     let tiles = make_tile(vec![elev]);
     let coord_map = identity_separable(2, 2);
-    let sampler = BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &coord_map, &tiles));
+    let sampler = BboxSampler::new(sampler_params(2, 2, 2, 2, &coord_map, &tiles));
 
     // Scalar DEM (Slope) -> 1 plane
     let dem_scalar = RenderStyle::Dem {
@@ -208,7 +206,7 @@ fn render_cpu_raw_f32_dem_scalar_shaded_and_terrain_with_math() {
     assert!(t_vals[11].to_bits() == mb.to_bits() || (t_vals[11].is_nan() && mb.is_nan()));
 
     // Terrain with math (b1 * 2.0) on a fresh sampler (dem_math_cell is cached per sampler)
-    let sampler_tm = BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &coord_map, &tiles));
+    let sampler_tm = BboxSampler::new(sampler_params(2, 2, 2, 2, &coord_map, &tiles));
     let terrain_math = RenderStyle::Terrain {
         band_1based: 1,
         algorithm: alg,
@@ -231,7 +229,7 @@ fn render_cpu_raw_f32_expr_spectral_lupton_sar_speckle_pansharpen_and_complex() 
     let b4 = make_f32_band(2, 2, &[40.0, 50.0, 60.0, 70.0]);
     let tiles = make_tile(vec![b1, b2, b3, b4]);
     let coord_map = identity_separable(2, 2);
-    let sampler = BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &coord_map, &tiles));
+    let sampler = BboxSampler::new(sampler_params(2, 2, 2, 2, &coord_map, &tiles));
 
     // ExprVm
     let evm = RenderStyle::ExprVm {
@@ -341,9 +339,7 @@ fn render_cpu_raw_f32_expr_spectral_lupton_sar_speckle_pansharpen_and_complex() 
     let c1 = make_complex_band(2, 2, &[3.0, 0.0, 3.0, 0.0], &[4.0, 5.0, 4.0, 5.0]);
     let c2 = make_complex_band(2, 2, &[3.0, 0.0, 3.0, 0.0], &[4.0, 5.0, 4.0, 5.0]);
     let c_tiles = make_tile(vec![c1, c2]);
-    let c_sampler = BboxSampler::new(sampler_params(
-        2, 2, 2 as u32, 2 as u32, &coord_map, &c_tiles,
-    ));
+    let c_sampler = BboxSampler::new(sampler_params(2, 2, 2, 2, &coord_map, &c_tiles));
 
     let c_style = RenderStyle::Complex {
         band_1based: 1,
@@ -373,7 +369,7 @@ fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
 
     // 1. Separable (plane_of path) basic grayscale + NaN transparency
     let sep = identity_separable(2, 2);
-    let sampler = BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &sep, &tiles));
+    let sampler = BboxSampler::new(sampler_params(2, 2, 2, 2, &sep, &tiles));
     let raw = render_cpu_rgba(
         &sampler,
         &style,
@@ -394,7 +390,7 @@ fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
         u_map: vec![0.0, f32::NAN, 0.0, 1.0],
         v_map: vec![0.0, 0.0, 1.0, 1.0],
     };
-    let exact_sampler = BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &exact, &tiles));
+    let exact_sampler = BboxSampler::new(sampler_params(2, 2, 2, 2, &exact, &tiles));
     let exact_raw = render_cpu_rgba(
         &exact_sampler,
         &style,
@@ -473,8 +469,8 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
     // Both Separable (plane_of) and Exact2D (fallback) produce identical RGB RGBA bytes.
     let sep = identity_separable(2, 2);
     let ex = identity_exact2d(2, 2);
-    let s_sep = BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &sep, &tiles));
-    let s_ex = BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &ex, &tiles));
+    let s_sep = BboxSampler::new(sampler_params(2, 2, 2, 2, &sep, &tiles));
+    let s_ex = BboxSampler::new(sampler_params(2, 2, 2, 2, &ex, &tiles));
     let r_sep =
         render_cpu_rgba(&s_sep, &rgb, OutputFormat::RawRgba, true, None, None, None).unwrap();
     let r_ex = render_cpu_rgba(&s_ex, &rgb, OutputFormat::RawRgba, true, None, None, None).unwrap();
@@ -803,7 +799,7 @@ fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
     let c2 = make_complex_band(2, 2, &[3.0; 4], &[4.0; 4]);
     let c_tiles = make_tile(vec![c1, c2]);
     let c_sep = identity_separable(2, 2);
-    let c_sampler = BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &c_sep, &c_tiles));
+    let c_sampler = BboxSampler::new(sampler_params(2, 2, 2, 2, &c_sep, &c_tiles));
 
     let c_rgba = render_cpu_rgba(
         &c_sampler,
@@ -1026,7 +1022,7 @@ fn unmasked_palette_preserves_color_at_zero_and_partial_alpha() {
     let palette = CustomColormapLookup::from_rgba_palette(&[[12, 34, 56, 0], [21, 43, 65, 128]]);
     let style = band_style(1, (0., 255.), ColormapName::Grayscale);
     for map in [identity_separable(3, 1), identity_exact2d(3, 1)] {
-        let sampler = BboxSampler::new(sampler_params(3, 1, 3 as u32, 1 as u32, &map, &tiles));
+        let sampler = BboxSampler::new(sampler_params(3, 1, 3, 1, &map, &tiles));
         let render = |mask| {
             render_cpu_rgba(
                 &sampler,
@@ -1068,7 +1064,7 @@ fn rgb_and_expr_rgb_preserve_u8_endpoints() {
         },
     }]);
     let map = identity_separable(4, 1);
-    let sampler = BboxSampler::new(sampler_params(4, 1, 4 as u32, 1 as u32, &map, &tiles));
+    let sampler = BboxSampler::new(sampler_params(4, 1, 4, 1, &map, &tiles));
     for style in [
         rgb_style([1; 3], [27.; 3], [234.; 3]),
         RenderStyle::ExprRgb {
@@ -1105,7 +1101,7 @@ fn multi_expr_partial_nodata_3147() {
         make_f32_band(2, 2, &[5.; 4]),
     ]);
     let map = identity_separable(2, 2);
-    let sampler = BboxSampler::new(sampler_params(2, 2, 2 as u32, 2 as u32, &map, &tiles));
+    let sampler = BboxSampler::new(sampler_params(2, 2, 2, 2, &map, &tiles));
     let compile = |s: &str| ExprProgram::compile(s).unwrap();
     let style = RenderStyle::ExprMulti {
         progs: vec![compile("b1"), compile("b2")],

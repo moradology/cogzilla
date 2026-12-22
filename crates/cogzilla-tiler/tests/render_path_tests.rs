@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cogzilla_catalog::{CatalogError, CatalogQuery, CatalogScene, InMemoryCatalog, SceneEntry};
+use cogzilla_catalog::InMemoryCatalog;
 use cogzilla_io::{MemoryByteStore, OpenedCog};
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat};
