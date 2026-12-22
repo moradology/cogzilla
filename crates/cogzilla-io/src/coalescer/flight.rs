@@ -1,28 +1,58 @@
-//! One dispatched wire span. Attachment, prefix publication, and the decision
-//! to abort the last waiter share one lock. No lock is held over network I/O.
-use super::{PendingItem, RangeSliceMode, source_display_uri};
+//! Waiters of one remote span, and prefix publication while its body is still arriving.
+use super::batching::{Flight, SpanState, Waiter};
+use super::{BatchKind, BatchTarget, GenerationKey, source_display_uri};
 use crate::backend::{CogSource, IoError, RangeResponse, RemoteValidator, TileByteReq};
 use crate::range_classify::{SpanExtent, SpanProtocol};
 use crate::retry::PartialBody;
 use bytes::{Bytes, BytesMut};
-use futures_util::task::AtomicWaker;
-use parking_lot::Mutex;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
-pub(super) struct SpanFlight {
-    start: u64,
-    end: u64,
-    pub(super) validator: Option<RemoteValidator>,
-    cancellation: AtomicWaker,
-    state: Mutex<FlightState>,
-}
+pub(super) type SpanFlight = Flight<FlightState>;
+pub(super) type PendingItem = Waiter<FlightState>;
 
-struct FlightState {
+pub(super) struct FlightState {
     waiters: Vec<PendingItem>,
     bytes: BytesMut,
     slices: ahash::AHashMap<(u64, u32), Bytes>,
     protocol: SpanProtocol,
+}
+
+impl SpanState for FlightState {
+    type ObjectKey = GenerationKey;
+    type Kind = BatchKind;
+    type Target = BatchTarget;
+    type Reply = Result<Bytes, Arc<IoError>>;
+
+    fn new(start: u64, validator: Option<&RemoteValidator>, waiters: Vec<PendingItem>) -> Self {
+        Self {
+            waiters,
+            bytes: BytesMut::new(),
+            slices: ahash::AHashMap::new(),
+            protocol: SpanProtocol::new(start, validator),
+        }
+    }
+
+    fn waiters(&mut self) -> &mut Vec<PendingItem> {
+        &mut self.waiters
+    }
+
+    fn is_closed(&self) -> bool {
+        self.protocol.is_closed()
+    }
+
+    fn close(&mut self) {
+        self.protocol.close();
+    }
+
+    fn deliver_ready(&mut self, start: u64, item: PendingItem) -> Option<PendingItem> {
+        let Some(slice) = self.ready_slice(start, item.offset, item.len) else {
+            return Some(item);
+        };
+        if item.tx.send(Ok(slice)).is_ok() {
+            self.protocol.mark_prefix_delivered();
+        }
+        None
+    }
 }
 
 impl FlightState {
@@ -43,70 +73,6 @@ impl FlightState {
 }
 
 impl SpanFlight {
-    pub(super) fn new(
-        start: u64,
-        end: u64,
-        validator: Option<RemoteValidator>,
-        waiters: Vec<PendingItem>,
-    ) -> Self {
-        let protocol = SpanProtocol::new(start, validator.as_ref());
-        Self {
-            start,
-            end,
-            validator,
-            cancellation: Default::default(),
-            state: Mutex::new(FlightState {
-                waiters,
-                bytes: BytesMut::new(),
-                slices: ahash::AHashMap::new(),
-                protocol,
-            }),
-        }
-    }
-
-    pub(super) fn covers(
-        &self,
-        offset: u64,
-        len: u32,
-        validator: Option<&RemoteValidator>,
-    ) -> bool {
-        self.validator.as_ref() == validator
-            && self.start <= offset
-            && offset
-                .checked_add(u64::from(len))
-                .is_some_and(|end| end <= self.end)
-    }
-
-    pub(super) fn attach(&self, item: PendingItem) -> Result<(), PendingItem> {
-        let mut state = self.state.lock();
-        if state.protocol.is_closed() {
-            return Err(item);
-        }
-        if let Some(slice) = state.ready_slice(self.start, item.offset, item.len) {
-            if item.tx.send(Ok(slice)).is_ok() {
-                state.protocol.mark_prefix_delivered();
-            }
-        } else {
-            state.waiters.push(item);
-            self.cancellation.wake();
-        }
-        Ok(())
-    }
-
-    pub(super) fn poll_cancelled(&self, cx: &mut Context<'_>) -> Poll<()> {
-        self.cancellation.register(cx.waker());
-        let mut state = self.state.lock();
-        state
-            .waiters
-            .retain_mut(|item| item.tx.poll_closed(cx).is_pending());
-        if state.waiters.is_empty() {
-            state.protocol.close();
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    }
-
     pub(super) fn finish(&self, source: &CogSource, result: Result<RangeResponse, IoError>) {
         let (waiters, mut slices) = {
             let mut state = self.state.lock();
@@ -131,7 +97,7 @@ impl SpanFlight {
                 let slice = crate::byte_store::slice_coalesced_span_item(
                     &uri, self.start, self.end, req, resp,
                 );
-                if item.mode == RangeSliceMode::Exact
+                if matches!(item.kind, BatchKind::Indexed(_))
                     && !slice.as_ref().is_ok_and(|s| s.len() == item.len as usize)
                 {
                     return Err(Arc::new(IoError::Tiff(

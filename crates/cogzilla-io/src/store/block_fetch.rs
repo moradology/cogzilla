@@ -764,7 +764,7 @@ impl CogStore {
         ctx: &BlockFetchContext<'_>,
         owned: &mut Vec<OwnedBlockSlot>,
         results: &mut [Option<Arc<DecodedTile>>],
-        origin: Option<crate::coalescer::OriginHandle>,
+        origin: Option<Arc<crate::coalescer::batching::OriginState>>,
     ) -> Result<(), IoError> {
         if !ctx.no_sidecar_mask {
             return self
@@ -922,7 +922,7 @@ impl CogStore {
         ctx: &BlockFetchContext<'_>,
         owned: &mut Vec<OwnedBlockSlot>,
         results: &mut [Option<Arc<DecodedTile>>],
-        origin: Option<crate::coalescer::OriginHandle>,
+        origin: Option<Arc<crate::coalescer::batching::OriginState>>,
     ) -> Result<(), IoError> {
         use futures_util::FutureExt;
         use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -1232,7 +1232,7 @@ impl CogStore {
         ctx: &BlockFetchContext<'_>,
         owned: &mut Vec<OwnedBlockSlot>,
         results: &mut [Option<Arc<DecodedTile>>],
-        mut bypass: Option<crate::coalescer::SparseBypassGuard>,
+        mut bypass: Option<crate::coalescer::batching::SparseBypassGuard>,
     ) -> Result<(), IoError> {
         // When an internal `mask_ifd` or `planar_alpha` sidecar is active, batch primary +
         // sidecar byte ranges into ONE `coalesce_ranges` wave so adjacent image/mask pairs
