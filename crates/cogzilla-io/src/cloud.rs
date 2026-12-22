@@ -16,7 +16,7 @@ use crate::limiter::AimdLimiter;
 pub use crate::retry::read_response_capped;
 use crate::s3::{
     CREDENTIAL_FETCH_STAGES, CredentialError, attach_credential_diagnostic, fetch_credential_text,
-    read_bounded_credential_file,
+    is_lower_alphanumeric, is_valid_name, parse_object_uri, read_bounded_credential_file,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -25,54 +25,24 @@ const AZURE_API_VERSION: &str = "2020-10-02";
 
 /// Validate a GCS bucket name (3..=63 chars, `[a-z0-9._-]`, alphanumeric ends, no `..`).
 fn is_valid_gcs_bucket(bucket: &str) -> bool {
-    let bytes = bucket.as_bytes();
-    (3..=63).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
-        && bytes.iter().all(|&b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
-        })
-        && !bucket.contains("..")
+    is_valid_name(bucket, 63, is_lower_alphanumeric, b".-_", "..")
 }
 
 /// Validate an Azure storage account name (3..=24 lowercase ASCII alphanumeric chars).
 fn is_valid_azure_account(account: &str) -> bool {
-    let bytes = account.as_bytes();
-    (3..=24).contains(&bytes.len())
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    (3..=24).contains(&account.len()) && account.bytes().all(is_lower_alphanumeric)
 }
 
 /// Validate an Azure blob container name (3..=63 `[a-z0-9-]`, alphanumeric ends, no `--`,
 /// plus standard system containers `$web`, `$logs`, `$root`).
 fn is_valid_azure_container(container: &str) -> bool {
-    if matches!(container, "$web" | "$logs" | "$root") {
-        return true;
-    }
-    let bytes = container.as_bytes();
-    (3..=63).contains(&bytes.len())
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && (bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !container.contains("--")
+    matches!(container, "$web" | "$logs" | "$root")
+        || is_valid_name(container, 63, is_lower_alphanumeric, b"-", "--")
 }
 
 /// Parse `gs://bucket/key` or `/vsigs/bucket/key` into `(bucket, key)`.
 pub fn parse_gcs_uri(uri: &str) -> Option<(&str, &str)> {
-    let rest = uri
-        .strip_prefix("gs://")
-        .or_else(|| uri.strip_prefix("/vsigs/"))?;
-    let (bucket, key) = rest.split_once('/')?;
-    if !is_valid_gcs_bucket(bucket)
-        || key.is_empty()
-        || key.split(['/', '\\']).any(|seg| seg == "..")
-    {
-        return None;
-    }
-    Some((bucket, key))
+    parse_object_uri(uri, ["gs://", "/vsigs/"], is_valid_gcs_bucket)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

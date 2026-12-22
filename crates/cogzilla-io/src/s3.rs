@@ -931,42 +931,56 @@ pub fn encode_s3_canonical_uri(path: &str) -> String {
 
 /// Validate an S3 bucket name to prevent SSRF host/query injection (`?`, `#`, `@`, `:`, `%`, `..`).
 fn is_valid_s3_bucket(bucket: &str) -> bool {
-    let bytes = bucket.as_bytes();
-    (3..=63).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        && !bucket.contains("..")
+    let is_edge = |b: u8| b.is_ascii_alphanumeric();
+    is_valid_name(bucket, 63, is_edge, b".-_", "..")
 }
 
-/// Parse `s3://bucket/key` or `/vsis3/bucket/key` into `(bucket, key)`.
-pub fn parse_s3_uri(uri: &str) -> Option<(&str, &str)> {
-    let rest = uri
-        .strip_prefix("s3://")
-        .or_else(|| uri.strip_prefix("/vsis3/"))?;
+/// `name` has 3 to `max_len` bytes, all accepted by `is_edge` or listed in `inner`, starts and
+/// ends with one that `is_edge` accepts, and does not contain `forbidden`.
+pub(crate) fn is_valid_name(
+    name: &str,
+    max_len: usize,
+    is_edge: impl Fn(u8) -> bool,
+    inner: &[u8],
+    forbidden: &str,
+) -> bool {
+    let bytes = name.as_bytes();
+    (3..=max_len).contains(&bytes.len())
+        && is_edge(bytes[0])
+        && is_edge(bytes[bytes.len() - 1])
+        && bytes.iter().all(|&b| is_edge(b) || inner.contains(&b))
+        && !name.contains(forbidden)
+}
+
+pub(crate) fn is_lower_alphanumeric(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit()
+}
+
+/// Split `{prefix}bucket/key` for either of `prefixes`, rejecting `..` segments in the key.
+pub(crate) fn parse_object_uri<'a>(
+    uri: &'a str,
+    prefixes: [&str; 2],
+    is_valid_bucket: impl Fn(&str) -> bool,
+) -> Option<(&'a str, &'a str)> {
+    let rest = prefixes
+        .iter()
+        .find_map(|prefix| uri.strip_prefix(prefix))?;
     let (bucket, key) = rest.split_once('/')?;
-    if !is_valid_s3_bucket(bucket)
-        || key.is_empty()
-        || key.split(['/', '\\']).any(|seg| seg == "..")
-    {
+    if !is_valid_bucket(bucket) || key.is_empty() || key.split(['/', '\\']).any(|seg| seg == "..") {
         return None;
     }
     Some((bucket, key))
 }
 
+/// Parse `s3://bucket/key` or `/vsis3/bucket/key` into `(bucket, key)`.
+pub fn parse_s3_uri(uri: &str) -> Option<(&str, &str)> {
+    parse_object_uri(uri, ["s3://", "/vsis3/"], is_valid_s3_bucket)
+}
+
 /// Validate an AWS region identifier (e.g. `us-west-2`, `eu-central-1`) to block SSRF
 /// via spoofed `x-amz-bucket-region` response headers.
 fn is_valid_aws_region(region: &str) -> bool {
-    let bytes = region.as_bytes();
-    (3..=32).contains(&bytes.len())
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && (bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !region.contains("--")
+    is_valid_name(region, 32, is_lower_alphanumeric, b"-", "--")
 }
 
 /// Normalize a host[:port] for SigV4 signing (lowercase + strip default `:443` / `:80`).
