@@ -131,6 +131,12 @@ pub trait ErasedByteStore: MaybeSend + MaybeSync + 'static {
     /// Whether this store handles `uri` via a registered custom scheme or fallback backend.
     fn handles_custom_uri(&self, uri: &str) -> bool;
 
+    /// Forget in-memory state for `uri`; see [`ByteStore::invalidate_source`].
+    fn invalidate_source(&self, _uri: &str) {}
+
+    /// Forget in-memory state for every URI; see [`ByteStore::invalidate_all_sources`].
+    fn invalidate_all_sources(&self) {}
+
     /// Process-unique store identifier.
     fn store_id(&self) -> u64;
 }
@@ -264,6 +270,14 @@ impl<S: ByteStore> ErasedByteStore for S {
         ByteStore::handles_custom_uri(self, uri)
     }
 
+    fn invalidate_source(&self, uri: &str) {
+        ByteStore::invalidate_source(self, uri);
+    }
+
+    fn invalidate_all_sources(&self) {
+        ByteStore::invalidate_all_sources(self);
+    }
+
     fn store_id(&self) -> u64 {
         ByteStore::store_id(self)
     }
@@ -299,7 +313,7 @@ impl std::fmt::Debug for DynByteStore {
 }
 
 impl ByteStore for DynByteStore {
-    forward_byte_store!(as_erased; properties);
+    forward_byte_store!(as_erased; properties, invalidation);
 
     fn get_range(
         &self,

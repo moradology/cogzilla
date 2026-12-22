@@ -120,6 +120,8 @@ impl<S: SpanState> Flight<S> {
 }
 
 /// Active spans of one object generation, registered for as long as a caller or batch holds it.
+/// Removing it from [`SpanBatcher::objects`] starts a new generation: pending batches are keyed by
+/// its address, so later requests can reach neither its batches nor its spans.
 pub(crate) struct ObjectFlights<S: SpanState> {
     batcher: Arc<SpanBatcher<S>>,
     pub(crate) key: S::ObjectKey,

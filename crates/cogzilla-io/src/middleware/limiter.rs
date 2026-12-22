@@ -156,7 +156,7 @@ fn classify_permit_error(permit: AimdPermit<'_>, err: &IoError) {
 }
 
 impl<S: ByteStore> ByteStore for LimitedStore<S> {
-    forward_byte_store!(inner; properties);
+    forward_byte_store!(inner; properties, invalidation);
 
     fn get_range(
         &self,

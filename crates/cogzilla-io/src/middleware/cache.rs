@@ -157,28 +157,6 @@ impl<S> CachedStore<S> {
         self.cache.max_bytes()
     }
 
-    /// Clear all cached ranges, suffixes, and objects.
-    pub fn clear(&self) {
-        let mut generations = self
-            .generations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        generations.clear();
-        self.cache.clear();
-    }
-
-    /// Evict cached entries and retire outstanding reads associated with `uri`.
-    pub fn invalidate_uri(&self, uri: &str) {
-        let prefix = format!("{uri}\0");
-        let mut generations = self
-            .generations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        generations.invalidate(&Arc::from(uri));
-        self.cache.detach_flights(&prefix);
-        self.cache.retain_keys(|k| !k.starts_with(&prefix));
-    }
-
     fn begin_read(&self, uri: &str) -> SourceFetchHandle<Arc<str>> {
         self.generations
             .lock()
@@ -274,6 +252,35 @@ fn suffix_key(uri: &str, suffix_len: u64) -> String {
 #[inline]
 fn object_key(uri: &str) -> String {
     format!("{uri}\0o")
+}
+
+impl<S: ByteStore> CachedStore<S> {
+    /// Clear all cached ranges, suffixes, and objects, and invalidate every URI in the inner store.
+    pub fn clear(&self) {
+        // Inner first; see `ByteStore::invalidate_source`.
+        self.inner.invalidate_all_sources();
+        let mut generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        generations.clear();
+        self.cache.clear();
+    }
+
+    /// Evict cached entries and retire outstanding reads associated with `uri`, here and in the
+    /// inner store.
+    pub fn invalidate_uri(&self, uri: &str) {
+        // Inner first; see `ByteStore::invalidate_source`.
+        self.inner.invalidate_source(uri);
+        let prefix = format!("{uri}\0");
+        let mut generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        generations.invalidate(&Arc::from(uri));
+        self.cache.detach_flights(&prefix);
+        self.cache.retain_keys(|k| !k.starts_with(&prefix));
+    }
 }
 
 impl<S: ByteStore> ByteStore for CachedStore<S> {
@@ -641,6 +648,14 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 )),
             }
         }
+    }
+
+    fn invalidate_source(&self, uri: &str) {
+        self.invalidate_uri(uri);
+    }
+
+    fn invalidate_all_sources(&self) {
+        self.clear();
     }
 
     fn store_id(&self) -> u64 {

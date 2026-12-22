@@ -54,7 +54,7 @@ impl<S> AllowlistStore<S> {
 }
 
 impl<S: ByteStore> ByteStore for AllowlistStore<S> {
-    forward_byte_store!(inner; properties);
+    forward_byte_store!(inner; properties, invalidation);
 
     fn get_range(
         &self,

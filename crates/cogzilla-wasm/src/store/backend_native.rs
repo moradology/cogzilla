@@ -44,6 +44,8 @@ impl Backend {
 
     pub(super) fn invalidate_uri(&self, _uri: &str) {}
 
+    pub(super) fn invalidate_all(&self) {}
+
     pub(super) fn remove_local_blob(&self, _uri: &str) {}
 
     pub(super) fn clear_local_blobs(&self) {}
@@ -106,6 +108,14 @@ impl WasmByteStore {
 }
 
 impl ByteStore for WasmByteStore {
+    fn invalidate_source(&self, uri: &str) {
+        self.invalidate_uri(uri);
+    }
+
+    fn invalidate_all_sources(&self) {
+        self.backend.invalidate_all();
+    }
+
     fn get_range(
         &self,
         uri: &str,
