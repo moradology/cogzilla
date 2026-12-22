@@ -174,6 +174,7 @@ const DEFAULT_BUILDER_CACHE_MB: usize = 256;
 /// - `disk_cache`: disabled (`None`)
 /// - `allowlist`: loaded by [`crate::UrlAllowlist::from_env`]
 /// - `range_coalescing`: defer to `COGZILLA_RANGE_COALESCE_MS` (default 0 ms, off)
+#[derive(Clone)]
 pub struct CogStoreBuilder {
     cache_bytes: usize,
     raw_cache_bytes: Option<usize>,
@@ -208,23 +209,6 @@ impl std::fmt::Debug for CogStoreBuilder {
             )
             .field("fallback_store", &self.fallback_store.is_some())
             .finish()
-    }
-}
-
-impl Clone for CogStoreBuilder {
-    fn clone(&self) -> Self {
-        Self {
-            cache_bytes: self.cache_bytes,
-            raw_cache_bytes: self.raw_cache_bytes,
-            disk_cache: self.disk_cache.clone(),
-            allowlist: self.allowlist.clone(),
-            range_coalescing: self.range_coalescing,
-            custom_ca_pems: self.custom_ca_pems.clone(),
-            upstream_limiter: self.upstream_limiter.clone(),
-            working_mem: self.working_mem.clone(),
-            scheme_stores: self.scheme_stores.clone(),
-            fallback_store: self.fallback_store.clone(),
-        }
     }
 }
 

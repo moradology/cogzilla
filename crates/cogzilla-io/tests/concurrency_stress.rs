@@ -1,10 +1,12 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cogzilla_io::CogStore;
 use cogzilla_io::test_http::{MockHttpServer, MockRequest, MockResponse};
+
+mod common;
+use common::require_fixture;
 
 async fn spawn_range_server<F, Fut>(
     file_bytes: Arc<Vec<u8>>,
@@ -51,33 +53,6 @@ async fn start_mock_range_server(
     .await;
     let url = format!("{}/test.tif", srv.url());
     (srv, url, reqs)
-}
-
-fn require_fixture(rel: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../benches/fixtures")
-        .join(rel);
-    if path.exists() {
-        return Some(path);
-    }
-    let is_ci = matches!(
-        std::env::var("CI").ok().as_deref(),
-        Some("true" | "1" | "TRUE")
-    );
-    let allow_missing = matches!(
-        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES")
-            .ok()
-            .as_deref(),
-        Some("true" | "1" | "TRUE")
-    );
-    if is_ci && !allow_missing {
-        panic!(
-            "CI is set, but required fixture {} is missing (generate with benches/generate_fixtures.py)",
-            path.display()
-        );
-    }
-    eprintln!("skipping: fixture {} not generated", path.display());
-    None
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

@@ -3,7 +3,8 @@ use super::blocks::{
     synthetic_tile_for_ifd, validate_block_request_caps, wait_for_block,
 };
 use super::blocks::{
-    apply_local_sidecar_to_tile, clone_for_decode, record_decode_join, with_local_block_bytes,
+    apply_local_sidecar_to_tile, clone_for_decode, decoded_block_bytes, record_decode_join,
+    with_local_block_bytes,
 };
 use super::builder::run_heavy_cpu_with_sem;
 use super::ranges::MAX_COALESCED_SPAN;
@@ -764,7 +765,7 @@ impl CogStore {
         ctx: &BlockFetchContext<'_>,
         owned: &mut Vec<OwnedBlockSlot>,
         results: &mut [Option<Arc<DecodedTile>>],
-        origin: Option<crate::coalescer::OriginHandle>,
+        origin: Option<Arc<crate::coalescer::batching::OriginState>>,
     ) -> Result<(), IoError> {
         if !ctx.no_sidecar_mask {
             return self
@@ -780,10 +781,7 @@ impl CogStore {
                     raw_cache_epoch: ctx.raw_cache_epoch,
                     dataset_id: ctx.cog.source_id,
                     ifd_idx: ctx.ifd_idx,
-                    decoded_block_bytes: (ctx.ifd.tile_width as usize)
-                        .saturating_mul(ctx.ifd.tile_height as usize)
-                        .saturating_mul(ctx.ifd.samples_per_pixel.max(1) as usize)
-                        .saturating_mul(ctx.ifd.sample_type.bytes_per_sample().max(1)),
+                    decoded_block_bytes: decoded_block_bytes(ctx.ifd),
                     index: ctx.cog.index.clone(),
                     phys_index: phys_idx.clone(),
                 }
@@ -828,9 +826,7 @@ impl CogStore {
             let slice = match slice_res {
                 Ok(s) => s,
                 Err(shared) => {
-                    if matches!(shared.root(), IoError::SourceChanged { .. }) {
-                        self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
-                    }
+                    self.invalidate_if_changed(ctx, &shared);
                     if let Some(g) = item.guard {
                         g.fail(shared.clone());
                     }
@@ -845,16 +841,12 @@ impl CogStore {
                 if decode_set.len() >= ctx.num_workers
                     && let Some(res) = decode_set.join_next().await
                 {
-                    let mut decode_err = None;
-                    record_decode_join(
+                    record_remote_decode(
                         res,
                         results,
-                        &mut decode_err,
+                        &mut fetch_err,
                         "remote coalesced decode task failed",
                     );
-                    if let Some(e) = decode_err {
-                        merge_remote_fetch_error(&mut fetch_err, e);
-                    }
                 }
                 self.spawn_remote_block_decode::<APPLY_MASK>(
                     ctx,
@@ -903,16 +895,12 @@ impl CogStore {
             }
         }
         while let Some(res) = decode_set.join_next().await {
-            let mut decode_err = None;
-            record_decode_join(
+            record_remote_decode(
                 res,
                 results,
-                &mut decode_err,
+                &mut fetch_err,
                 "remote coalesced decode task failed",
             );
-            if let Some(e) = decode_err {
-                merge_remote_fetch_error(&mut fetch_err, e);
-            }
         }
         fetch_err.map_or(Ok(()), Err)
     }
@@ -922,7 +910,7 @@ impl CogStore {
         ctx: &BlockFetchContext<'_>,
         owned: &mut Vec<OwnedBlockSlot>,
         results: &mut [Option<Arc<DecodedTile>>],
-        origin: Option<crate::coalescer::OriginHandle>,
+        origin: Option<Arc<crate::coalescer::batching::OriginState>>,
     ) -> Result<(), IoError> {
         use futures_util::FutureExt;
         use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -1040,9 +1028,7 @@ impl CogStore {
             match result {
                 Ok(tile) => results[slot] = Some(tile),
                 Err(e) => {
-                    if matches!(e.root(), IoError::SourceChanged { .. }) {
-                        self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
-                    }
+                    self.invalidate_if_changed(ctx, &e);
                     merge_remote_fetch_error(&mut error, e);
                 }
             }
@@ -1088,21 +1074,13 @@ impl CogStore {
                                data: bytes::Bytes,
                                fetch_err: &mut Option<IoError>| {
             for item in span.items {
-                let rel_start = (item.offset - span.start) as usize;
-                let rel_end = rel_start.saturating_add(item.len as usize);
-                if rel_end > data.len() {
-                    merge_remote_fetch_error(
-                        fetch_err,
-                        IoError::Tiff(TiffError::NeedMoreBytes {
-                            required: item.offset.saturating_add(item.len as u64),
-                            available: span.start.saturating_add(data.len() as u64),
-                        }),
-                    );
+                let Some(range) = item_range_in_span(span.start, &item, data.len(), fetch_err)
+                else {
                     continue;
-                }
+                };
                 sidecars.record_target(
                     targets[item.slot],
-                    data.slice(rel_start..rel_end),
+                    data.slice(range),
                     Some(&mut primary_bytes),
                 );
             }
@@ -1144,9 +1122,7 @@ impl CogStore {
                 match joined {
                     Ok(Ok((span, data))) => record_span(span, data, &mut fetch_err),
                     Ok(Err(e)) => {
-                        if matches!(e.root(), IoError::SourceChanged { .. }) {
-                            self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
-                        }
+                        self.invalidate_if_changed(ctx, &e);
                         merge_remote_fetch_error(&mut fetch_err, e);
                     }
                     Err(e) => merge_remote_fetch_error(
@@ -1210,20 +1186,32 @@ impl CogStore {
             }
         }
 
-        if let Some(e) = fetch_err {
-            if matches!(e.root(), IoError::SourceChanged { .. }) {
-                self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
-            }
-            let shared = Arc::new(e);
-            for item in owned.drain(..) {
-                if let Some(guard) = item.guard {
-                    guard.fail(shared.clone());
-                }
-            }
-            return Err(IoError::Shared(shared));
+        match fetch_err {
+            Some(e) => Err(self.fail_owned_blocks(ctx, owned, e)),
+            None => Ok(()),
         }
+    }
 
-        Ok(())
+    fn invalidate_if_changed(&self, ctx: &BlockFetchContext<'_>, e: &IoError) {
+        if matches!(e.root(), IoError::SourceChanged { .. }) {
+            self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
+        }
+    }
+
+    /// Broadcast the explicit upstream/decode error to all parked waiters for any still-owned
+    /// guards so they fail in 1 RTT instead of retrying serially.
+    fn fail_owned_blocks(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        e: IoError,
+    ) -> IoError {
+        self.invalidate_if_changed(ctx, &e);
+        let shared = Arc::new(e);
+        for guard in owned.drain(..).filter_map(|item| item.guard) {
+            guard.fail(shared.clone());
+        }
+        IoError::Shared(shared)
     }
 
     /// Fetch remote misses directly when batching is disabled or a sparse read bypasses it.
@@ -1232,7 +1220,7 @@ impl CogStore {
         ctx: &BlockFetchContext<'_>,
         owned: &mut Vec<OwnedBlockSlot>,
         results: &mut [Option<Arc<DecodedTile>>],
-        mut bypass: Option<crate::coalescer::SparseBypassGuard>,
+        mut bypass: Option<crate::coalescer::batching::SparseBypassGuard>,
     ) -> Result<(), IoError> {
         // When an internal `mask_ifd` or `planar_alpha` sidecar is active, batch primary +
         // sidecar byte ranges into ONE `coalesce_ranges` wave so adjacent image/mask pairs
@@ -1283,9 +1271,7 @@ impl CogStore {
                     Some((span, resp.bytes))
                 }
                 Err(e) => {
-                    if matches!(e.root(), IoError::SourceChanged { .. }) {
-                        self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
-                    }
+                    self.invalidate_if_changed(ctx, &e);
                     fetch_err = Some(e);
                     None
                 }
@@ -1345,16 +1331,12 @@ impl CogStore {
                         && self.raw_cache.is_enabled()
                         && let Some(phys_idx) = ctx.cog.physical_index_for_ifd(ctx.ifd_idx)
                     {
-                        let decoded_block_bytes = (ctx.ifd.tile_width as usize)
-                            .saturating_mul(ctx.ifd.tile_height as usize)
-                            .saturating_mul(ctx.ifd.samples_per_pixel.max(1) as usize)
-                            .saturating_mul(ctx.ifd.sample_type.bytes_per_sample().max(1));
                         let stash_ctx = GapStashContext {
                             raw_cache: &self.raw_cache,
                             raw_cache_epoch: ctx.raw_cache_epoch,
                             dataset_id: ctx.cog.source_id,
                             ifd_idx: ctx.ifd_idx,
-                            decoded_block_bytes,
+                            decoded_block_bytes: decoded_block_bytes(ctx.ifd),
                             tile_offsets: &ctx.ifd.tile_offsets,
                             tile_byte_counts: &ctx.ifd.tile_byte_counts,
                             phys_index: phys_idx,
@@ -1395,38 +1377,20 @@ impl CogStore {
                     }
                 }
                 Err(e) => {
-                    if matches!(e.root(), IoError::SourceChanged { .. }) {
-                        self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
-                    }
+                    self.invalidate_if_changed(ctx, &e);
                     merge_remote_fetch_error(&mut fetch_err, e);
                 }
             }
         }
 
         while let Some(res) = decode_set.join_next().await {
-            let mut decode_err = None;
-            record_decode_join(res, results, &mut decode_err, "remote decode task failed");
-            if let Some(e) = decode_err {
-                merge_remote_fetch_error(&mut fetch_err, e);
-            }
+            record_remote_decode(res, results, &mut fetch_err, "remote decode task failed");
         }
 
-        if let Some(e) = fetch_err {
-            if matches!(e.root(), IoError::SourceChanged { .. }) {
-                self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
-            }
-            let shared = Arc::new(e);
-            // Broadcast the explicit upstream/decode error to all parked waiters for
-            // any still-owned guards so they fail in 1 RTT instead of retrying serially.
-            for item in owned.drain(..) {
-                if let Some(guard) = item.guard {
-                    guard.fail(shared.clone());
-                }
-            }
-            return Err(IoError::Shared(shared));
+        match fetch_err {
+            Some(e) => Err(self.fail_owned_blocks(ctx, owned, e)),
+            None => Ok(()),
         }
-
-        Ok(())
     }
 
     fn spawn_remote_block_decode<const APPLY_MASK: bool>(
@@ -1507,32 +1471,19 @@ impl CogStore {
             if decode_set.len() >= ctx.num_workers
                 && let Some(res) = decode_set.join_next().await
             {
-                let mut decode_err = None;
-                record_decode_join(res, results, &mut decode_err, "remote decode task failed");
-                if let Some(e) = decode_err {
-                    merge_remote_fetch_error(fetch_err, e);
-                }
+                record_remote_decode(res, results, fetch_err, "remote decode task failed");
             }
             let owned_slot = &mut owned[item.slot];
             let orig_slot = owned_slot.slot;
-            let rel_start = (item.offset - span.start) as usize;
-            let rel_end = rel_start + item.len as usize;
-            if rel_end > data.len() {
-                merge_remote_fetch_error(
-                    fetch_err,
-                    IoError::Tiff(TiffError::NeedMoreBytes {
-                        required: item.offset.saturating_add(item.len as u64),
-                        available: span.start.saturating_add(data.len() as u64),
-                    }),
-                );
+            let Some(range) = item_range_in_span(span.start, &item, data.len(), fetch_err) else {
                 continue;
-            }
+            };
             self.spawn_remote_block_decode::<APPLY_MASK>(
                 ctx,
                 meta.clone(),
                 decode_set,
                 orig_slot,
-                tight_slice(&data, rel_start, rel_end),
+                tight_slice(&data, range.start, range.end),
                 owned_slot.guard.take(),
             );
         }
@@ -1556,22 +1507,13 @@ impl CogStore {
         for item in span.items {
             let owned_slot = &mut owned[item.slot];
             let orig_slot = owned_slot.slot;
-            let rel_start = (item.offset - span.start) as usize;
-            let rel_end = rel_start + item.len as usize;
-            if rel_end > data.len() {
-                merge_remote_fetch_error(
-                    fetch_err,
-                    IoError::Tiff(TiffError::NeedMoreBytes {
-                        required: item.offset.saturating_add(item.len as u64),
-                        available: span.start.saturating_add(data.len() as u64),
-                    }),
-                );
+            let Some(range) = item_range_in_span(span.start, &item, data.len(), fetch_err) else {
                 continue;
-            }
+            };
             let rows = ctx.block_rows(orig_slot);
             let tidx = ctx.tile_indices.get(orig_slot).and_then(|o| *o);
             match decode_tile_rows_for_mode::<APPLY_MASK>(
-                &data[rel_start..rel_end],
+                &data[range.clone()],
                 ctx.ifd,
                 byte_order,
                 nodata,
@@ -1584,7 +1526,7 @@ impl CogStore {
                             ctx.cog,
                             ctx.ifd_idx,
                             *tidx,
-                            tight_slice(&data, rel_start, rel_end),
+                            tight_slice(&data, range.start, range.end),
                             &decoded,
                             ctx.raw_cache_epoch,
                         );
@@ -1732,6 +1674,44 @@ pub(super) fn merge_remote_fetch_error(slot: &mut Option<IoError>, next: IoError
             }
         }
     }
+}
+
+/// [`record_decode_join`] for a remote block, merging its error into `fetch_err`.
+fn record_remote_decode(
+    res: Result<Result<(usize, Arc<DecodedTile>), IoError>, tokio::task::JoinError>,
+    results: &mut [Option<Arc<DecodedTile>>],
+    fetch_err: &mut Option<IoError>,
+    task_failed: &str,
+) {
+    let mut decode_err = None;
+    record_decode_join(res, results, &mut decode_err, task_failed);
+    if let Some(e) = decode_err {
+        merge_remote_fetch_error(fetch_err, e);
+    }
+}
+
+/// Where `item` lies in the `data_len` bytes received for the span starting at `span_start`, or
+/// `None` (recorded in `fetch_err`) when they end before it does.
+#[inline]
+fn item_range_in_span(
+    span_start: u64,
+    item: &TileByteReq,
+    data_len: usize,
+    fetch_err: &mut Option<IoError>,
+) -> Option<std::ops::Range<usize>> {
+    let start = (item.offset - span_start) as usize;
+    let end = start.saturating_add(item.len as usize);
+    if end > data_len {
+        merge_remote_fetch_error(
+            fetch_err,
+            IoError::Tiff(TiffError::NeedMoreBytes {
+                required: item.offset.saturating_add(u64::from(item.len)),
+                available: span_start.saturating_add(data_len as u64),
+            }),
+        );
+        return None;
+    }
+    Some(start..end)
 }
 
 /// Tight-copy slices from oversized coalesced spans so caching a small block
