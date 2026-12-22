@@ -582,21 +582,19 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
             {
                 let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                 let req = crate::bbox::BboxRenderRequest {
-                    bbox,
                     dst_crs: &geobox.crs,
-                    native_preview: false,
-                    width: geobox.width,
-                    height: geobox.height,
-                    poly_mask: None,
-                    style: &plan.style,
                     resample: plan.resample,
-                    format: OutputFormat::RawF32,
                     nodata_override: effective_nodata,
-                    custom_lut: None,
-                    color_formula: None,
                     return_mask: plan.return_mask,
                     unscale: plan.unscale,
                     ortho: &plan.ortho,
+                    ..crate::bbox::BboxRenderRequest::new(
+                        bbox,
+                        geobox.width,
+                        geobox.height,
+                        &plan.style,
+                        OutputFormat::RawF32,
+                    )
                 };
                 let (raw, receipt) = crate::bbox::render_bbox_style_with_ortho_and_affine(
                     ctx, &cogs, &req, dst_affine,
@@ -693,21 +691,21 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
     }
 
     let req = crate::bbox::BboxRenderRequest {
-        bbox,
         dst_crs: &geobox.crs,
-        native_preview: false,
-        width: geobox.width,
-        height: geobox.height,
-        poly_mask: None,
-        style: eff_style,
         resample: plan.resample,
-        format: raster_fmt,
         nodata_override: effective_nodata,
         custom_lut: plan.custom_colormap.as_ref(),
         color_formula: plan.color_formula.as_ref(),
         return_mask: plan.return_mask,
         unscale: plan.unscale,
         ortho: &plan.ortho,
+        ..crate::bbox::BboxRenderRequest::new(
+            bbox,
+            geobox.width,
+            geobox.height,
+            eff_style,
+            raster_fmt,
+        )
     };
     let (bytes, receipt) =
         crate::bbox::render_bbox_style_with_ortho_and_affine(ctx, &cogs, &req, dst_affine).await?;
@@ -876,51 +874,23 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
                 };
+                let re_req = crate::bbox::BboxRenderRequest {
+                    dst_crs: &geobox.crs,
+                    resample: opts.resample,
+                    nodata_override: nodata_f32,
+                    return_mask: opts.return_mask,
+                    unscale: opts.unscale,
+                    ortho: &opts.ortho,
+                    ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &req_re, OutputFormat::RawF32)
+                };
+                let im_req = crate::bbox::BboxRenderRequest {
+                    style: &req_im,
+                    ..re_req
+                };
+                let cogs = std::slice::from_ref(&cog);
                 let ((slab_re, _), (slab_im, _)) = futures_util::future::try_join(
-                    crate::bbox::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(
-                        &ctx,
-                        std::slice::from_ref(&cog),
-                        &crate::bbox::BboxRenderRequest {
-                            bbox,
-                            dst_crs: &geobox.crs,
-                            native_preview: false,
-                            width: w,
-                            height: h,
-                            poly_mask: None,
-                            style: &req_re,
-                            resample: opts.resample,
-                            format: OutputFormat::RawF32,
-                            nodata_override: nodata_f32,
-                            custom_lut: None,
-                            color_formula: None,
-                            return_mask: opts.return_mask,
-                            unscale: opts.unscale,
-                            ortho: &opts.ortho,
-                        },
-                        dst_affine,
-                    ),
-                    crate::bbox::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(
-                        &ctx,
-                        std::slice::from_ref(&cog),
-                        &crate::bbox::BboxRenderRequest {
-                            bbox,
-                            dst_crs: &geobox.crs,
-                            native_preview: false,
-                            width: w,
-                            height: h,
-                            poly_mask: None,
-                            style: &req_im,
-                            resample: opts.resample,
-                            format: OutputFormat::RawF32,
-                            nodata_override: nodata_f32,
-                            custom_lut: None,
-                            color_formula: None,
-                            return_mask: opts.return_mask,
-                            unscale: opts.unscale,
-                            ortho: &opts.ortho,
-                        },
-                        dst_affine,
-                    ),
+                    crate::bbox::core::render_same_grid_slab(&ctx, cogs, &re_req, dst_affine, true),
+                    crate::bbox::core::render_same_grid_slab(&ctx, cogs, &im_req, dst_affine, true),
                 )
                 .await?;
                 let re_slice = slab_re.as_slice();
@@ -1006,27 +976,20 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 });
             }
 
-            let (slab, _) = crate::bbox::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(
+            let (slab, _) = crate::bbox::core::render_same_grid_slab(
                 &ctx,
                 std::slice::from_ref(&cog),
                 &crate::bbox::BboxRenderRequest {
-                    bbox,
                     dst_crs: &geobox.crs,
-                    native_preview: false,
-                    width: w,
-                    height: h,
-                    poly_mask: None,
-                    style: &style,
                     resample: opts.resample,
-                    format: OutputFormat::RawF32,
                     nodata_override: nodata_f32,
-                    custom_lut: None,
-                    color_formula: None,
                     return_mask: opts.return_mask,
                     unscale: opts.unscale,
                     ortho: &opts.ortho,
+                    ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &style, OutputFormat::RawF32)
                 },
                 dst_affine,
+                true,
             )
             .await?;
 

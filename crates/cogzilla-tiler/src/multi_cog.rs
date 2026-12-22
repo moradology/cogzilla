@@ -443,21 +443,12 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 &reader.ctx,
                 &reader.cogs,
                 &crate::bbox::BboxRenderRequest {
-                    bbox,
                     dst_crs: &geobox.crs,
-                    native_preview: false,
-                    width: w,
-                    height: h,
-                    poly_mask: None,
-                    style: &style,
                     resample: opts.resample,
-                    format: OutputFormat::RawF32,
-                    nodata_override: None,
-                    custom_lut: None,
-                    color_formula: None,
                     return_mask: opts.return_mask,
                     unscale: opts.unscale,
                     ortho: &opts.ortho,
+                    ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &style, OutputFormat::RawF32)
                 },
                 grid.general_affine(),
             )

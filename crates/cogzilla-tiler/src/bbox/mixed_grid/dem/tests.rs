@@ -32,21 +32,10 @@ fn make_req<'a>(
     ortho: &'a OrthoOptions,
 ) -> BboxRenderRequest<'a> {
     BboxRenderRequest {
-        bbox,
         dst_crs,
-        native_preview: false,
-        width,
-        height,
-        poly_mask: None,
-        style,
         resample: ResampleMode::Nearest,
-        format,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
         ortho,
+        ..BboxRenderRequest::new(bbox, width, height, style, format)
     }
 }
 

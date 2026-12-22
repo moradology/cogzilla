@@ -899,25 +899,23 @@ pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
         engine,
         cogs,
         &crate::bbox::BboxRenderRequest {
-            bbox: render_bbox,
             dst_crs: grid_crs,
-            native_preview: false,
-            width,
-            height,
-            poly_mask: None,
-            style: bands,
             resample,
-            format: if wide_expr {
-                OutputFormat::RawF64
-            } else {
-                OutputFormat::RawF32
-            },
             nodata_override,
-            custom_lut: None,
-            color_formula: None,
             return_mask: true,
             unscale,
             ortho,
+            ..crate::bbox::BboxRenderRequest::new(
+                render_bbox,
+                width,
+                height,
+                bands,
+                if wide_expr {
+                    OutputFormat::RawF64
+                } else {
+                    OutputFormat::RawF32
+                },
+            )
         },
     )
     .await?;

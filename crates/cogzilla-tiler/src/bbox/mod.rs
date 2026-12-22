@@ -126,21 +126,19 @@ pub async fn render_native_preview_stats_style<S: CogBlockStore>(
         engine,
         cogs,
         &BboxRenderRequest {
-            bbox: req.bbox,
-            dst_crs: &cogzilla_proj::CrsModel::WGS84,
             native_preview: true,
-            width: req.width,
-            height: req.height,
-            poly_mask: None,
-            style: req.style,
             resample: req.resample,
-            format: OutputFormat::RawF32,
             nodata_override: req.nodata_override,
-            custom_lut: None,
-            color_formula: None,
             return_mask: true,
             unscale: req.unscale,
             ortho: &ortho,
+            ..BboxRenderRequest::new(
+                req.bbox,
+                req.width,
+                req.height,
+                req.style,
+                OutputFormat::RawF32,
+            )
         },
         req.description,
         req.stats_opts,
@@ -170,21 +168,20 @@ pub async fn render_bbox_stats_in_crs<S: CogBlockStore>(
         engine,
         cogs,
         &BboxRenderRequest {
-            bbox: req.bbox,
             dst_crs,
-            native_preview: false,
-            width: req.width,
-            height: req.height,
             poly_mask: req.poly_mask,
-            style: req.style,
             resample: req.resample,
-            format: OutputFormat::RawF32,
             nodata_override: req.nodata_override,
-            custom_lut: None,
-            color_formula: None,
             return_mask: true,
             unscale: req.unscale,
             ortho: req.ortho,
+            ..BboxRenderRequest::new(
+                req.bbox,
+                req.width,
+                req.height,
+                req.style,
+                OutputFormat::RawF32,
+            )
         },
         req.description,
         req.stats_opts,
@@ -241,8 +238,7 @@ pub(crate) async fn render_bbox_to_slab_with_ortho_and_affine<S: CogBlockStore>(
         )
         .await;
     }
-    self::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(engine, cogs, req, dst_affine)
-        .await
+    self::core::render_same_grid_slab(engine, cogs, req, dst_affine, true).await
 }
 
 pub(crate) async fn render_bbox_with_request_and_path<S: CogBlockStore>(
