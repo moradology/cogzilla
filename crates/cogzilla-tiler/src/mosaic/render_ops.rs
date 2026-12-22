@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::pixel_selection::{Fold, LastBandScore, Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormapLookup, OutputFormat, ResampleMode,
 };
@@ -408,22 +408,7 @@ async fn sample_wide_last_band_scene<S: CogBlockStore>(
             "last-band score grid exceeds the sampler dimensions".into(),
         ));
     }
-    // Native sampling holds coordinate maps, typed samples and encoded planes at once.
-    let working_bytes = pixels.saturating_mul(
-        2 * size_of::<f64>()
-            + bands_to_sample.len() * (size_of::<Option<u64>>() + size_of::<f64>())
-            + size_of::<Option<LastBandScore>>(),
-    ) as u64;
-    let _bulk = (pixels > crate::context::BULK_EXPORT_PIXEL_THRESHOLD as usize)
-        .then(|| tiler.try_acquire_bulk_export_permit(working_bytes))
-        .transpose()?;
-    let _lease = (working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD)
-        .then(|| {
-            tiler
-                .working_mem
-                .try_acquire_at(cogzilla_rt::WorkingMemorySite::BboxRender, working_bytes)
-        })
-        .transpose()?;
+    let _reservation = tiler.reserve_exact_sampling(pixels, bands_to_sample.len())?;
     let ortho = OrthoOptions::default();
     let req = ExactF64RenderRequest {
         bbox: base.bbox,
@@ -442,8 +427,6 @@ async fn sample_wide_last_band_scene<S: CogBlockStore>(
         allow_empty: base.cogs.len() != 1,
         ortho: &ortho,
     };
-    let index = &cog.index;
-    let float_absent = scene_absent_f64(absent, cog);
     fn raw_scene(
         base: &SceneCrsBboxParams<'_>,
         values: impl Iterator<Item = f64>,
@@ -460,65 +443,28 @@ async fn sample_wide_last_band_scene<S: CogBlockStore>(
                 .into()
         })
     }
-    let (raw, values, absent) = match sample_exact_array(tiler, cog, &req).await? {
-        ExactSamples::Signed(values) => {
-            let raw = raw_scene(
-                base,
-                values.iter().map(|v| v.map_or(f64::NAN, |v| v as f64)),
-            );
-            let fill = absent
-                .and_then(cogzilla_raster::exact_i64_from_f64)
-                .or(index.nodata_i64)
-                .or_else(|| cogzilla_raster::exact_i64_from_f64(float_absent))
-                .unwrap_or(0);
-            (
-                raw,
-                values
-                    .into_iter()
-                    .skip((bands_to_sample.len() - 1) * pixels)
-                    .map(|v| v.map(LastBandScore::Signed))
-                    .collect(),
-                LastBandScore::Signed(fill),
-            )
+    let samples = sample_exact_array(tiler, cog, &req).await?;
+    let raw = match &samples {
+        ExactSamples::Signed(v) => {
+            raw_scene(base, v.iter().map(|v| v.map_or(f64::NAN, |v| v as f64)))
         }
-        ExactSamples::Unsigned(values) => {
-            let raw = raw_scene(
-                base,
-                values.iter().map(|v| v.map_or(f64::NAN, |v| v as f64)),
-            );
-            let fill = absent
-                .and_then(cogzilla_raster::exact_u64_from_f64)
-                .or(index.nodata_u64)
-                .or_else(|| cogzilla_raster::exact_u64_from_f64(float_absent))
-                .unwrap_or(0);
-            (
-                raw,
-                values
-                    .into_iter()
-                    .skip((bands_to_sample.len() - 1) * pixels)
-                    .map(|v| v.map(LastBandScore::Unsigned))
-                    .collect(),
-                LastBandScore::Unsigned(fill),
-            )
+        ExactSamples::Unsigned(v) => {
+            raw_scene(base, v.iter().map(|v| v.map_or(f64::NAN, |v| v as f64)))
         }
-        ExactSamples::Float(values) => {
-            let raw = raw_scene(base, values.iter().copied());
-            let round = SceneRounding::of(
-                !base.unscale && DtypeRule::of(kind).is_all_integer(),
-                kind,
-                base.resample,
-            );
-            let scores = &values[(bands_to_sample.len() - 1) * pixels..];
-            let values = scores
-                .iter()
-                .map(|&v| {
-                    (!v.is_nan()).then(|| LastBandScore::Float(round.map_or(v, |r| r.apply_to(v))))
-                })
-                .collect();
-            (raw, values, LastBandScore::Float(float_absent))
-        }
+        ExactSamples::Float(v) => raw_scene(base, v.iter().copied()),
     };
-    Ok(Some((raw, SampledLastBand { values, absent })))
+    let (_, scores) = SampledLastBand::from_exact_samples(
+        samples,
+        bands_to_sample.len(),
+        pixels,
+        kind,
+        &cog.index,
+        absent,
+        base.unscale,
+        base.resample,
+        false,
+    );
+    Ok(Some((raw, scores)))
 }
 
 /// Resolve the nodata sentinel from the source of the selected score band.

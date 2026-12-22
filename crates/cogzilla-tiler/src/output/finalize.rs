@@ -565,6 +565,13 @@ fn try_encode_scientific_jxl_from_staged(
         .map_err(map_codec)
     };
 
+    let encode_f32 = |vals: &[f32], alpha: AlphaMode| {
+        let planes: Vec<&[f32]> = vals.chunks_exact(n_px).collect();
+        encode_jxl_planes(JxlPlanes::F32(&planes), w, h, alpha, JxlQuality::Lossless)
+            .map(Bytes::from)
+            .map_err(map_codec)
+    };
+
     match stage_fmt {
         OutputFormat::Npy => {
             let StagedF32Npy {
@@ -606,25 +613,9 @@ fn try_encode_scientific_jxl_from_staged(
                         } else {
                             (AlphaMode::None, n_bands)
                         };
-                        let refs: Vec<&[f32]> = (0..total_planes)
-                            .map(|b| &vals[b * n_px..(b + 1) * n_px])
-                            .collect();
-                        encode_jxl_planes(JxlPlanes::F32(&refs), w, h, alpha, JxlQuality::Lossless)
-                            .map(Bytes::from)
-                            .map_err(map_codec)
+                        encode_f32(&vals[..total_planes * n_px], alpha)
                     } else {
-                        let refs: Vec<&[f32]> = (0..n_bands)
-                            .map(|b| &vals[b * n_px..(b + 1) * n_px])
-                            .collect();
-                        encode_jxl_planes(
-                            JxlPlanes::F32(&refs),
-                            w,
-                            h,
-                            AlphaMode::None,
-                            JxlQuality::Lossless,
-                        )
-                        .map(Bytes::from)
-                        .map_err(map_codec)
+                        encode_f32(&vals[..n_bands * n_px], AlphaMode::None)
                     }
                 }
             }
@@ -650,18 +641,7 @@ fn try_encode_scientific_jxl_from_staged(
                 .collect();
             match kind {
                 ScientificJxlKind::Float32 => {
-                    let refs: Vec<&[f32]> = (0..n_bands)
-                        .map(|b| &vals[b * n_px..(b + 1) * n_px])
-                        .collect();
-                    encode_jxl_planes(
-                        JxlPlanes::F32(&refs),
-                        w,
-                        h,
-                        AlphaMode::None,
-                        JxlQuality::Lossless,
-                    )
-                    .map(Bytes::from)
-                    .map_err(map_codec)
+                    encode_f32(&vals[..n_bands * n_px], AlphaMode::None)
                 }
                 ScientificJxlKind::Uint16 => integer(&vals, None),
             }

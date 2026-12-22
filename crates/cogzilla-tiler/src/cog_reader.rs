@@ -386,8 +386,8 @@ fn band_slice_to_stats_acc(
     use crate::buffer::BandSlice;
     use cogzilla_zonal::BandStatsAcc;
 
-    macro_rules! collect_f32 {
-        ($len:expr, $iter:expr) => {{
+    macro_rules! collect {
+        ($from_values:ident, $len:expr, $iter:expr) => {{
             let iter = $iter;
             let mut valid = Vec::with_capacity($len);
             match alpha {
@@ -406,58 +406,40 @@ fn band_slice_to_stats_acc(
                     }
                 }
             }
-            BandStatsAcc::from_f32_values(valid)
-        }};
-    }
-
-    macro_rules! collect_f64 {
-        ($len:expr, $iter:expr) => {{
-            let iter = $iter;
-            let mut valid = Vec::with_capacity($len);
-            match alpha {
-                None => {
-                    for v in iter {
-                        if v.is_finite() {
-                            valid.push(v);
-                        }
-                    }
-                }
-                Some(a) => {
-                    for (v, &m) in iter.zip(a.iter()) {
-                        if m != 0 && v.is_finite() {
-                            valid.push(v);
-                        }
-                    }
-                }
-            }
-            BandStatsAcc::from_f64_values(valid)
+            BandStatsAcc::$from_values(valid)
         }};
     }
 
     match slice {
-        BandSlice::F32(s) => collect_f32!(s.len(), s.iter().copied()),
-        BandSlice::F64(s) => collect_f64!(s.len(), s.iter().copied()),
+        BandSlice::F32(s) => collect!(from_f32_values, s.len(), s.iter().copied()),
+        BandSlice::F64(s) => collect!(from_f64_values, s.len(), s.iter().copied()),
         BandSlice::Bool(s) => BandStatsAcc::from_bool_slice(s, alpha),
         BandSlice::U8(s) => BandStatsAcc::from_u8_slice(s, alpha),
         BandSlice::U16(s) if s.len() >= 4096 => BandStatsAcc::from_u16_slice(s, alpha),
-        BandSlice::U16(s) => collect_f32!(s.len(), s.iter().map(|&v| f32::from(v))),
-        BandSlice::I8(s) => collect_f32!(s.len(), s.iter().map(|&v| f32::from(v))),
-        BandSlice::I16(s) => collect_f32!(s.len(), s.iter().map(|&v| f32::from(v))),
-        BandSlice::F16(s) => collect_f32!(s.len(), s.iter().map(|&v| v.to_f32())),
-        BandSlice::U32(s) => collect_f64!(s.len(), s.iter().map(|&v| f64::from(v))),
-        BandSlice::I32(s) => collect_f64!(s.len(), s.iter().map(|&v| f64::from(v))),
-        BandSlice::U64(s) => collect_f64!(s.len(), s.iter().map(|&v| v as f64)),
-        BandSlice::I64(s) => collect_f64!(s.len(), s.iter().map(|&v| v as f64)),
-        BandSlice::ComplexF32(s) => collect_f32!(s.len(), s.iter().map(|&[r, i]| r.hypot(i))),
-        BandSlice::ComplexF64(s) => collect_f64!(s.len(), s.iter().map(|&[r, i]| r.hypot(i))),
+        BandSlice::U16(s) => collect!(from_f32_values, s.len(), s.iter().map(|&v| f32::from(v))),
+        BandSlice::I8(s) => collect!(from_f32_values, s.len(), s.iter().map(|&v| f32::from(v))),
+        BandSlice::I16(s) => collect!(from_f32_values, s.len(), s.iter().map(|&v| f32::from(v))),
+        BandSlice::F16(s) => collect!(from_f32_values, s.len(), s.iter().map(|&v| v.to_f32())),
+        BandSlice::U32(s) => collect!(from_f64_values, s.len(), s.iter().map(|&v| f64::from(v))),
+        BandSlice::I32(s) => collect!(from_f64_values, s.len(), s.iter().map(|&v| f64::from(v))),
+        BandSlice::U64(s) => collect!(from_f64_values, s.len(), s.iter().map(|&v| v as f64)),
+        BandSlice::I64(s) => collect!(from_f64_values, s.len(), s.iter().map(|&v| v as f64)),
+        BandSlice::ComplexF32(s) => {
+            collect!(from_f32_values, s.len(), s.iter().map(|&[r, i]| r.hypot(i)))
+        }
+        BandSlice::ComplexF64(s) => {
+            collect!(from_f64_values, s.len(), s.iter().map(|&[r, i]| r.hypot(i)))
+        }
         BandSlice::ComplexF32Planar { re, im } => {
-            collect_f32!(
+            collect!(
+                from_f32_values,
                 re.len(),
                 re.iter().zip(im.iter()).map(|(&r, &i)| r.hypot(i))
             )
         }
         BandSlice::ComplexF64Planar { re, im } => {
-            collect_f64!(
+            collect!(
+                from_f64_values,
                 re.len(),
                 re.iter().zip(im.iter()).map(|(&r, &i)| r.hypot(i))
             )

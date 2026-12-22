@@ -795,6 +795,7 @@ pub(crate) fn prepare_render_target(
 /// affine georeferencing from `geobox.affine`.
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "writer"), allow(unused_variables))]
 pub(crate) fn encode_geotiff_f32_chw_output(
     geobox: &GeoBox,
     bbox: [f64; 4],
@@ -808,17 +809,6 @@ pub(crate) fn encode_geotiff_f32_chw_output(
 ) -> Result<EncodedOutput, TilerError> {
     #[cfg(not(feature = "writer"))]
     {
-        let _ = (
-            geobox,
-            bbox,
-            epsg,
-            raw,
-            sample_type,
-            nodata,
-            return_mask,
-            options,
-            path,
-        );
         return Err(TilerError::BadRequest(
             "GeoTIFF encoding requires the `writer` feature".into(),
         ));
@@ -866,6 +856,7 @@ pub(crate) fn encode_geotiff_f32_chw_output(
 /// Encode raw little-endian CHW `f64` bytes into a typed GeoTIFF [`EncodedOutput`].
 #[cfg(feature = "stac")]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "writer"), allow(unused_variables))]
 pub(crate) fn encode_geotiff_f64_chw_output(
     geobox: &GeoBox,
     bbox: [f64; 4],
@@ -879,17 +870,6 @@ pub(crate) fn encode_geotiff_f64_chw_output(
 ) -> Result<EncodedOutput, TilerError> {
     #[cfg(not(feature = "writer"))]
     {
-        let _ = (
-            geobox,
-            bbox,
-            epsg,
-            raw,
-            sample_type,
-            nodata,
-            return_mask,
-            options,
-            path,
-        );
         Err(TilerError::NotImplemented(
             "GeoTIFF writer feature is not enabled in this build".into(),
         ))

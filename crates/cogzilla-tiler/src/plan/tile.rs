@@ -467,21 +467,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         )));
     }
     if !changes_layout && !numeric && q.colormap_2d.is_none() && !vector_field {
-        match style {
-            RenderStyle::MultiBand { .. } => {
-                return Err(TilerError::BadRequest(
-                    "multi-band bidx (2 or 4+ bands) is only supported for .tif, .npy, or .f32 output"
-                        .into(),
-                ));
-            }
-            RenderStyle::ExprMulti { ref progs } => {
-                return Err(TilerError::BadRequest(format!(
-                    "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
-                    progs.len()
-                )));
-            }
-            _ => {}
-        }
+        reject_multiband_visual(&style)?;
     }
     Ok((
         ResolvedTileRequest {
@@ -494,6 +480,21 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         },
         content_type,
     ))
+}
+
+/// Reject styles whose band count no visual image format can hold.
+pub(crate) fn reject_multiband_visual(style: &RenderStyle) -> Result<(), TilerError> {
+    match style {
+        RenderStyle::MultiBand { .. } => Err(TilerError::BadRequest(
+            "multi-band bidx (2 or 4+ bands) is only supported for .tif, .npy, or .f32 output"
+                .into(),
+        )),
+        RenderStyle::ExprMulti { progs } => Err(TilerError::BadRequest(format!(
+            "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
+            progs.len()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Check the resolved format because scientific JXL stages numeric samples.
