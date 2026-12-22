@@ -1,12 +1,9 @@
 use super::*;
 use crate::context::TilerContext;
 use crate::zarr::ZarrOpenOpts;
+use crate::zarr::tests::{f32_le_bytes, insert_fixture};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_zarr::TemporalSlice;
-
-fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
 
 /// Build a 3D `(time=4, y=4, x=4)` Zarr v2 store with 2 temporal chunks (`chunks=[2,4,4]`).
 /// Cell value at `(t, r, c)` is `10 * (t + 1) + c` so left columns (`c in 0..2`) and
@@ -41,9 +38,7 @@ fn insert_v2_3d_store(mem: &MemoryByteStore, base: &str) {
         }
         b = b.chunk("temp", &[chunk_t, 0, 0], f32_le_bytes(&vals));
     }
-    for (k, v) in b.build_files() {
-        mem.insert(format!("{base}/{k}"), v);
-    }
+    insert_fixture(mem, base, b);
 }
 
 async fn collect_ndjson(out: TimeseriesOutput) -> Vec<Value> {

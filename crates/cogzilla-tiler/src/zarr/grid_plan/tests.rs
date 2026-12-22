@@ -1,101 +1,17 @@
 use cogzilla_zonal::PolygonMaskCrsExt;
-use std::sync::Arc;
-
-use cogzilla_raster::Affine2D;
-use cogzilla_zarr::{CurvilinearGrid2D, RectilinearAxis, RectilinearGrid, ZarrCrs};
 use serde_json::json;
 
 use super::*;
+use crate::zarr::grid::tests::{curvilinear_geo_from, rectilinear_geo_wgs84, regular_geo_wgs84};
 
-fn regular_geo_wgs84(
-    width: u32,
-    height: u32,
-    origin_x: f64,
-    origin_y: f64,
-    dx: f64,
-    dy: f64,
-) -> ZarrGeo {
-    let aff = Affine2D {
-        a: dx,
-        b: 0.0,
-        c: origin_x,
-        d: 0.0,
-        e: dy,
-        f: origin_y,
-    };
-    let x1 = origin_x + dx * (width as f64);
-    let y1 = origin_y + dy * (height as f64);
-    ZarrGeo {
-        crs: ZarrCrs {
-            model: CrsModel::WGS84,
-            epsg: Some(4326),
-            description: "EPSG:4326".to_string(),
-        },
-        grid: ZarrGrid::Regular(aff),
-        width,
-        height,
-        bounds: [
-            origin_x.min(x1),
-            origin_y.min(y1),
-            origin_x.max(x1),
-            origin_y.max(y1),
-        ],
-        x_dim: "lon".to_string(),
-        y_dim: "lat".to_string(),
-        lon_0_360: false,
-        lon_wrap_shift: 0,
-    }
-}
-
-fn rectilinear_geo_wgs84(xs: &[f64], ys: &[f64]) -> ZarrGeo {
-    let ax = RectilinearAxis::from_centers("lon", xs).expect("valid x axis");
-    let ay = RectilinearAxis::from_centers("lat", ys).expect("valid y axis");
-    let bounds = [ax.min_val, ay.min_val, ax.max_val, ay.max_val];
-    ZarrGeo {
-        crs: ZarrCrs {
-            model: CrsModel::WGS84,
-            epsg: Some(4326),
-            description: "EPSG:4326".to_string(),
-        },
-        grid: ZarrGrid::Rectilinear1D(RectilinearGrid { x: ax, y: ay }),
-        width: xs.len() as u32,
-        height: ys.len() as u32,
-        bounds,
-        x_dim: "lon".to_string(),
-        y_dim: "lat".to_string(),
-        lon_0_360: false,
-        lon_wrap_shift: 0,
-    }
-}
-
+// Smooth slightly sheared grid over roughly [0..32, 0..32]
 fn smooth_curvilinear_geo_wgs84(width: u32, height: u32) -> ZarrGeo {
-    let mut xs = Vec::with_capacity((width * height) as usize);
-    let mut ys = Vec::with_capacity((width * height) as usize);
-    for r in 0..height {
-        for c in 0..width {
-            // Smooth slightly sheared grid over roughly [0..32, 0..32]
-            xs.push(0.5 + (c as f64) * 1.0 + (r as f64) * 0.02);
-            ys.push(0.5 + ((height - 1 - r) as f64) * 1.0 + (c as f64) * 0.02);
-        }
-    }
-    let curv =
-        CurvilinearGrid2D::new("lon", "lat", width, height, xs, ys, true).expect("curv grid");
-    let bounds = curv.bounds;
-    ZarrGeo {
-        crs: ZarrCrs {
-            model: CrsModel::WGS84,
-            epsg: Some(4326),
-            description: "EPSG:4326".to_string(),
-        },
-        grid: ZarrGrid::Curvilinear2D(Arc::new(curv)),
-        width,
-        height,
-        bounds,
-        x_dim: "lon".to_string(),
-        y_dim: "lat".to_string(),
-        lon_0_360: false,
-        lon_wrap_shift: 0,
-    }
+    curvilinear_geo_from(width, height, |c, r| {
+        (
+            0.5 + c + r * 0.02,
+            0.5 + (f64::from(height) - 1.0 - r) + c * 0.02,
+        )
+    })
 }
 
 #[test]

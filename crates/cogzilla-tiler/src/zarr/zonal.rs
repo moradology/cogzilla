@@ -29,7 +29,7 @@ use crate::work::{
 };
 use crate::zarr::ctx::ZarrVarCtx;
 use crate::zarr::render::{ZarrBandSelection, configure_band_source};
-use crate::zarr::render_encode::{sample_window_f32, sample_window_f64, zarr_meta_needs_f64};
+use crate::zarr::render_encode::{sample_window, zarr_meta_needs_f64};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ZoneChunkPixel {
@@ -1002,6 +1002,7 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
         },
     )?;
 
+    let (win_origin, win_size) = ((zone.c0, zone.r0), (zone.win_w, zone.win_h));
     if let Some(exprs) = compiled_exprs {
         let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
         for (_, selection) in bands {
@@ -1010,9 +1011,9 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
                 .await?;
             let refs = wb.block_refs();
             let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
-            band_planes.push(sample_window_f32(
-                &src, zone.c0, zone.r0, zone.win_w, zone.win_h,
-            ));
+            band_planes.push(sample_window(win_origin, win_size, |c, r| {
+                src.sample_checked(c, r)
+            }));
         }
         let mut expr_opts = opts.clone();
         expr_opts.hist_dtype = Some(HistDtype::Float32);
@@ -1053,14 +1054,14 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
         let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
 
         let band_stat = if is_wide_f64 {
-            let pixels = sample_window_f64(&src, zone.c0, zone.r0, zone.win_w, zone.win_h);
+            let pixels = sample_window(win_origin, win_size, |c, r| src.sample_f64_checked(c, r));
             let mut f64_opts = opts.clone();
             if f64_opts.hist_dtype.is_none() {
                 f64_opts.hist_dtype = Some(HistDtype::Float64);
             }
             zone.stats_json(&pixels, area_weighted, var_name, &f64_opts)?
         } else {
-            let pixels = sample_window_f32(&src, zone.c0, zone.r0, zone.win_w, zone.win_h);
+            let pixels = sample_window(win_origin, win_size, |c, r| src.sample_checked(c, r));
             let gpu_hist_dtype = opts.hist_dtype.or_else(|| {
                 Some(if selection.is_temporal() {
                     HistDtype::Float64

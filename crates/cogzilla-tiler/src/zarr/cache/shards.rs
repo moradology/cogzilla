@@ -252,21 +252,13 @@ impl ZarrShardIndexCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Option<(Bytes, u64)>, ZarrError>>,
     {
-        self.inner
-            .get_or_try_fetch_opt(
-                key,
-                |_, i| i.bytes.len() as u64,
-                || async move {
-                    Ok(fetch()
-                        .await?
-                        .map(|(b, sz)| CachedShardIndex::new(b, sz, None)))
-                },
-            )
-            .await
-            .map(|o| o.map(|i| (i.bytes.to_vec(), i.total_size)))
+        self.get_or_fetch_with_validator(key, || async move {
+            Ok(fetch().await?.map(|(b, sz)| (b, sz, None)))
+        })
+        .await
+        .map(|o| o.map(|(bytes, total_size, _)| (bytes, total_size)))
     }
 
-    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
     pub(crate) async fn get_or_fetch_with_validator<F, Fut>(
         &self,
         key: &str,

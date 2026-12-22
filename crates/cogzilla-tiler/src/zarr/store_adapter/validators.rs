@@ -14,6 +14,10 @@ pub(super) fn encode_remote_validator(
     }
 }
 
+pub(super) fn range_validator(rr: &cogzilla_io::RangeResponse) -> Option<String> {
+    encode_remote_validator(rr.etag.as_deref(), rr.last_modified.as_deref())
+}
+
 /// Decode a token produced by [`encode_remote_validator`] back into [`cogzilla_io::RemoteValidator`].
 pub(super) fn decode_remote_validator(token: &str) -> Option<cogzilla_io::RemoteValidator> {
     if token.is_empty() {
@@ -76,6 +80,12 @@ pub(super) fn scoped_cache_key(uri: &str, scope: Option<&str>) -> String {
         Some(s) if !s.is_empty() => format!("{uri}\0gen:{s}"),
         _ => uri.to_string(),
     }
+}
+
+/// [`scoped_cache_key`] under the full cache scope of `revision`.
+pub(super) fn revision_cache_key(uri: &str, revision: Option<&ZarrSourceRevision>) -> String {
+    let scope = revision.map(ZarrSourceRevision::cache_scope_key);
+    scoped_cache_key(uri, scope.as_deref())
 }
 
 pub(super) fn scoped_range_cache_key(
