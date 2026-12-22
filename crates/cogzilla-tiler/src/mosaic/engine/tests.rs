@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{band_style, rgb_style};
 use cogzilla_io::{IoError, MemoryByteStore};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiff::fixture::GeoTiffBuilder;
@@ -87,12 +88,7 @@ async fn raster_planes_slab_matches_single_bands_bit_for_bit() {
         let req = TileRequest {
             tile,
             tile_size: 256,
-            bands: RenderStyle::Rgb {
-                require_all_valid: false,
-                bands_1based: bands,
-                rescale_min: [0.0; 3],
-                rescale_max: [255.0; 3],
-            },
+            bands: rgb_style(bands, [0.0; 3], [255.0; 3]),
             resample: ResampleMode::Nearest,
             format: OutputFormat::Png,
             unscale,
@@ -180,12 +176,7 @@ async fn mosaic_f64_matches_f32_with_partial_band_coverage_and_no_early_exit() {
     let base_req = TileRequest {
         tile,
         tile_size: dim,
-        bands: RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0; 3],
-            rescale_max: [255.0; 3],
-        },
+        bands: rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]),
         resample: ResampleMode::Nearest,
         format: OutputFormat::Npy,
         unscale: false,
@@ -465,12 +456,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
         let req = TileRequest {
             tile,
             tile_size: dim,
-            bands: RenderStyle::Rgb {
-                require_all_valid: false,
-                bands_1based: [1, 2, 3],
-                rescale_min: [0.0; 3],
-                rescale_max: [255.0; 3],
-            },
+            bands: rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]),
             resample: ResampleMode::Nearest,
             format: OutputFormat::Npy,
             unscale: false,
@@ -639,12 +625,7 @@ async fn out_of_bounds_first_scene_preserves_dtype_and_leaves_pixels_for_second(
     assert_eq!(opened_f64, opened);
 
     req.format = OutputFormat::RawRgba;
-    req.bands = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    req.bands = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     let before = empty_count();
     let rgba = ctx.render_mosaic_scenes(&scenes, &req).await.unwrap();
     assert_eq!(empty_count(), before + 1);
@@ -749,11 +730,7 @@ async fn unscale_cancellation_cog_tile_expression_and_mosaic_selection() {
     let req = TileRequest {
         tile,
         tile_size: dim,
-        bands: RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0., 255.),
-            colormap: ColormapName::Grayscale,
-        },
+        bands: band_style(1, (0., 255.), ColormapName::Grayscale),
         resample: ResampleMode::Nearest,
         format: OutputFormat::Npy,
         unscale: true,

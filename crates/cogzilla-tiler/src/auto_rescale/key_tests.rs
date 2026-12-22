@@ -165,7 +165,7 @@ async fn zarr_sketch_preserves_near_nodata_and_samples_late_chunks() {
         let store = b.build_memory();
         let hierarchy = ZarrHierarchy::open(&store).await.unwrap();
         let var = cogzilla_zarr::select_variable(&hierarchy, None, Some("temp")).unwrap();
-        let (lo, hi, _) = resolve_zarr_rescale(
+        let (lo, hi, _) = resolve_zarr_rescale_scalar(
             &AutoRescaleCache::new(),
             &store,
             &hierarchy,
@@ -178,7 +178,7 @@ async fn zarr_sketch_preserves_near_nodata_and_samples_late_chunks() {
             None,
             &ZarrRenderSpec::default(),
             false,
-            (!six_chunks).then_some(0.0),
+            (!six_chunks).then_some(cogzilla_raster::ScalarValue::F64(0.0)),
             None,
             "test",
         )
@@ -272,7 +272,7 @@ async fn zarr_speckle_sketch_matches_rendered_percentiles() {
             .collect();
         rendered.sort_by(f64::total_cmp);
         let expected = range_from_sketch(&rendered, 2., 98., (0., 1000.));
-        let (lo, hi, _) = resolve_zarr_rescale(
+        let (lo, hi, _) = resolve_zarr_rescale_scalar(
             &cache,
             &store,
             &hierarchy,

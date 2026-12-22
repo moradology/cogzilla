@@ -1,10 +1,42 @@
 use super::*;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_zonal::PolygonMaskCrsExt;
+
+/// [`ResampledPlanesParams`] with this suite's usual settings; override fields with struct update syntax.
+fn resampled_params<'a>(cog: &'a Arc<OpenedCog>, bands: &'a [u16]) -> ResampledPlanesParams<'a> {
+    ResampledPlanesParams {
+        cog,
+        bounds: [0.0, 0.0, 4.0, 4.0],
+        mercator: false,
+        size: (4, 4),
+        bands,
+        shape: None,
+        resample: ResampleMode::Nearest,
+        unscale: false,
+        nodata: None,
+    }
+}
+
+/// [`WarpNearestParams`] with this suite's usual settings; override fields with struct update syntax.
+fn nearest_params<'a>(cog: &'a Arc<OpenedCog>, crs: &'a CrsModel) -> WarpNearestParams<'a> {
+    WarpNearestParams {
+        cog,
+        crs,
+        bounds: [0.0, 0.0, 4.0, 4.0],
+        mercator: false,
+        size: (4, 4),
+        native: (4, 4),
+        path: WarpPath::Direct,
+        unscale: false,
+        pool: false,
+        only: &[],
+        every_pixel: false,
+        nodata: None,
+    }
+}
 
 fn lonlat_to_mercator_m(lon: f64, lat: f64) -> (f64, f64) {
     CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(lon, lat)
@@ -21,21 +53,11 @@ fn make_cog(
     bbox: [f64; 4],
     epsg: u16,
 ) -> Vec<u8> {
-    write_geotiff_typed_f64_with_nodata_and_options(
-        values,
-        bands,
-        kind,
-        nodata,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(w, h)
+        .bounds(bbox)
+        .epsg(epsg)
+        .nodata(nodata)
+        .build_typed_f64(kind, bands, values)
 }
 
 #[tokio::test]
@@ -63,18 +85,8 @@ async fn warp_nearest_rejects_unrepresentable_nodata_and_handles_out_of_bounds()
     let err = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
-            every_pixel: false,
             nodata: Some(300.0),
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -85,18 +97,10 @@ async fn warp_nearest_rejects_unrepresentable_nodata_and_handles_out_of_bounds()
     let planes = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
             bounds: [20.0, 20.0, 24.0, 24.0],
-            mercator: false,
             size: (3, 2),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
             only: &[2],
-            every_pixel: false,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -140,18 +144,8 @@ async fn warp_nearest_direct_blocks_mercator_pool_only_and_nodata_override() {
     let direct = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
             every_pixel: true,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -166,18 +160,9 @@ async fn warp_nearest_direct_blocks_mercator_pool_only_and_nodata_override() {
     let blocks = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
             path: WarpPath::Blocks,
-            unscale: false,
             pool: true,
-            only: &[],
-            every_pixel: false,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -190,18 +175,9 @@ async fn warp_nearest_direct_blocks_mercator_pool_only_and_nodata_override() {
     let overridden = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
             only: &[1],
-            every_pixel: false,
             nodata: Some(5.0),
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -218,18 +194,10 @@ async fn warp_nearest_direct_blocks_mercator_pool_only_and_nodata_override() {
     let merc = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
             bounds: [x0, y0, x1, y1],
             mercator: true,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
             only: &[2],
-            every_pixel: false,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -264,18 +232,9 @@ async fn warp_nearest_f64_preserves_double_precision_and_handles_oob_and_nodata(
     let planes = warp_nearest_f64(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
             every_pixel: true,
             nodata: Some(base + 3.0),
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -290,18 +249,9 @@ async fn warp_nearest_f64_preserves_double_precision_and_handles_oob_and_nodata(
     let oob = warp_nearest_f64(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
             bounds: [50.0, 50.0, 54.0, 54.0],
-            mercator: false,
             size: (2, 2),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
-            every_pixel: false,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -365,15 +315,8 @@ async fn resampled_planes_and_f64_support_wgs84_mercator_and_polygon_mask() {
     let p32 = resampled_planes(
         &tiler,
         &ResampledPlanesParams {
-            cog: &cog_wgs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            bands: &[2],
-            shape: None,
             resample: ResampleMode::Bilinear,
-            unscale: false,
-            nodata: None,
+            ..resampled_params(&cog_wgs, &[2])
         },
     )
     .await
@@ -392,15 +335,8 @@ async fn resampled_planes_and_f64_support_wgs84_mercator_and_polygon_mask() {
     let masked = resampled_planes(
         &tiler,
         &ResampledPlanesParams {
-            cog: &cog_wgs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            bands: &[2],
             shape: Some(&mask),
-            resample: ResampleMode::Nearest,
-            unscale: false,
-            nodata: None,
+            ..resampled_params(&cog_wgs, &[2])
         },
     )
     .await
@@ -409,22 +345,9 @@ async fn resampled_planes_and_f64_support_wgs84_mercator_and_polygon_mask() {
     assert!(masked[0][15].is_nan());
 
     // WGS84 f64 resampled_planes_f64 preserves double precision
-    let p64 = resampled_planes_f64(
-        &tiler,
-        &ResampledPlanesParams {
-            cog: &cog_wgs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            bands: &[1, 2],
-            shape: None,
-            resample: ResampleMode::Nearest,
-            unscale: false,
-            nodata: None,
-        },
-    )
-    .await
-    .unwrap();
+    let p64 = resampled_planes_f64(&tiler, &resampled_params(&cog_wgs, &[1, 2]))
+        .await
+        .unwrap();
     assert_eq!(p64.len(), 2);
     assert!((p64[0][0] - base).abs() < 1e-9);
     assert!((p64[1][15] - 25.0).abs() < 1e-9);
@@ -433,15 +356,9 @@ async fn resampled_planes_and_f64_support_wgs84_mercator_and_polygon_mask() {
     let m32 = resampled_planes(
         &tiler,
         &ResampledPlanesParams {
-            cog: &cog_merc,
             bounds: [x0, y0, x1, y1],
             mercator: true,
-            size: (4, 4),
-            bands: &[2],
-            shape: None,
-            resample: ResampleMode::Nearest,
-            unscale: false,
-            nodata: None,
+            ..resampled_params(&cog_merc, &[2])
         },
     )
     .await
@@ -452,15 +369,9 @@ async fn resampled_planes_and_f64_support_wgs84_mercator_and_polygon_mask() {
     let m64 = resampled_planes_f64(
         &tiler,
         &ResampledPlanesParams {
-            cog: &cog_merc,
             bounds: [x0, y0, x1, y1],
             mercator: true,
-            size: (4, 4),
-            bands: &[1],
-            shape: None,
-            resample: ResampleMode::Nearest,
-            unscale: false,
-            nodata: None,
+            ..resampled_params(&cog_merc, &[1])
         },
     )
     .await
@@ -543,18 +454,9 @@ async fn warp_nearest_and_f64_unscale_with_and_without_nodata_override() {
     let p32 = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
             unscale: true,
-            pool: false,
-            only: &[],
             every_pixel: true,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -567,18 +469,11 @@ async fn warp_nearest_and_f64_unscale_with_and_without_nodata_override() {
     let p64_same = warp_nearest_f64(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
             unscale: true,
             pool: true,
-            only: &[],
             every_pixel: true,
             nodata: Some(-999.0),
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -595,18 +490,11 @@ async fn warp_nearest_and_f64_unscale_with_and_without_nodata_override() {
     let p32_ovr = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
             bounds: [-1.0, 0.0, 3.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
             unscale: true,
-            pool: false,
-            only: &[],
             every_pixel: true,
             nodata: Some(2.0),
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -630,18 +518,12 @@ async fn warp_nearest_and_f64_unscale_with_and_without_nodata_override() {
     let p64_ovr = warp_nearest_f64(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
             bounds: [-1.0, 0.0, 3.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
             unscale: true,
             pool: true,
-            only: &[],
             every_pixel: true,
             nodata: Some(2.0),
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -682,18 +564,8 @@ async fn warp_nearest_and_f64_planar_config_band_selection_and_working_bytes_lim
     let all32 = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
             every_pixel: true,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -707,18 +579,9 @@ async fn warp_nearest_and_f64_planar_config_band_selection_and_working_bytes_lim
     let only2_f32 = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
             only: &[2],
             every_pixel: true,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -732,18 +595,9 @@ async fn warp_nearest_and_f64_planar_config_band_selection_and_working_bytes_lim
     let only3_f64 = warp_nearest_f64(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
             only: &[3],
             every_pixel: true,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -770,18 +624,8 @@ async fn warp_nearest_and_f64_planar_config_band_selection_and_working_bytes_lim
     let err = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &huge_planar,
-            crs: &crs,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
             native: (1024, 1024),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
-            every_pixel: false,
-            nodata: None,
+            ..nearest_params(&huge_planar, &crs)
         },
     )
     .await
@@ -797,31 +641,13 @@ async fn warp_nearest_blocks_path_overviews_subsampling_upsampling_and_huge_grid
     let store = MemoryByteStore::new();
     // 64x64 tiled Float32 COG with 16x16 tiles and 2x overview pyramid (64x64 -> 32x32 -> 16x16).
     // Pixel value = row * 100 + col so spatial orientation is verifiable.
-    let mut vals = Vec::with_capacity(64 * 64);
-    for r in 0..64 {
-        for c in 0..64 {
-            vals.push((r * 100 + c) as f64);
-        }
-    }
-    let bytes = write_geotiff_typed_f64_with_nodata_and_options(
-        &vals,
-        1,
-        SampleType::Float32,
-        None,
-        GeoTiffGridSpec {
-            width: 64,
-            height: 64,
-            bbox: [0.0, 0.0, 64.0, 64.0],
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions {
-                tile_size: Some(16),
-                overviews: true,
-                ..GeoTiffWriteOptions::default()
-            },
-        },
-    )
-    .to_vec();
+    let bytes = GeoTiffBuilder::new(64, 64)
+        .options(GeoTiffWriteOptions {
+            tile_size: Some(16),
+            overviews: true,
+            ..GeoTiffWriteOptions::default()
+        })
+        .build_typed_f64_fn(SampleType::Float32, 1, |_, x, y| f64::from(y * 100 + x));
     store.insert("mem://warp_io_tiled_ovr.tif", bytes);
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = tiler.open_cog("mem://warp_io_tiled_ovr.tif").await.unwrap();
@@ -833,18 +659,11 @@ async fn warp_nearest_blocks_path_overviews_subsampling_upsampling_and_huge_grid
     let down = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
             bounds: [0.0, 0.0, 64.0, 64.0],
-            mercator: false,
             size: (8, 8),
             native: (64, 64),
             path: WarpPath::Blocks,
-            unscale: false,
-            pool: false,
-            only: &[],
-            every_pixel: false,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -860,18 +679,11 @@ async fn warp_nearest_blocks_path_overviews_subsampling_upsampling_and_huge_grid
     let up = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
             bounds: [0.0, 0.0, 64.0, 64.0],
-            mercator: false,
             size: (16, 16),
             native: (8, 8),
             path: WarpPath::Blocks,
-            unscale: false,
-            pool: false,
-            only: &[],
-            every_pixel: false,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -885,18 +697,10 @@ async fn warp_nearest_blocks_path_overviews_subsampling_upsampling_and_huge_grid
     let fallback = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
             bounds: [0.0, 0.0, 64.0, 64.0],
-            mercator: false,
-            size: (4, 4),
             native: (1_000_000, 1_000_000),
             path: WarpPath::Blocks,
-            unscale: false,
-            pool: false,
-            only: &[],
-            every_pixel: false,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -908,18 +712,11 @@ async fn warp_nearest_blocks_path_overviews_subsampling_upsampling_and_huge_grid
     let direct = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &crs,
             bounds: [0.0, 0.0, 64.0, 64.0],
-            mercator: false,
             size: (64, 64),
             native: (64, 64),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
             every_pixel: true,
-            nodata: None,
+            ..nearest_params(&cog, &crs)
         },
     )
     .await
@@ -980,18 +777,10 @@ async fn warp_nearest_and_f64_mercator_fast_path_cross_crs_int32_precision_and_n
     let fast = warp_nearest_f64(
         &tiler,
         &WarpNearestParams {
-            cog: &cog_3857,
-            crs: &crs_3857,
             bounds: [x0, y0, x1, y1],
             mercator: true,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
             every_pixel: true,
-            nodata: None,
+            ..nearest_params(&cog_3857, &crs_3857)
         },
     )
     .await
@@ -1001,25 +790,9 @@ async fn warp_nearest_and_f64_mercator_fast_path_cross_crs_int32_precision_and_n
     assert_eq!(fast[0][15], base_i32 + 15.0);
 
     // 2. EPSG:3857 COG warped to WGS84 grid (mercator=false).
-    let cross = warp_nearest(
-        &tiler,
-        &WarpNearestParams {
-            cog: &cog_3857,
-            crs: &crs_3857,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
-            every_pixel: false,
-            nodata: None,
-        },
-    )
-    .await
-    .unwrap();
+    let cross = warp_nearest(&tiler, &nearest_params(&cog_3857, &crs_3857))
+        .await
+        .unwrap();
     assert_eq!(cross[0].len(), 16);
     assert!(cross[0].iter().all(|v| v.is_finite()));
 
@@ -1027,18 +800,10 @@ async fn warp_nearest_and_f64_mercator_fast_path_cross_crs_int32_precision_and_n
     let err = warp_nearest_f64(
         &tiler,
         &WarpNearestParams {
-            cog: &cog_3857,
-            crs: &crs_3857,
             bounds: [x0, y0, x1, y1],
             mercator: true,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
-            every_pixel: false,
             nodata: Some(1e15),
+            ..nearest_params(&cog_3857, &crs_3857)
         },
     )
     .await
@@ -1054,18 +819,9 @@ async fn warp_nearest_and_f64_mercator_fast_path_cross_crs_int32_precision_and_n
     let same_nan = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog_nan,
-            crs: &crs_4326,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
             every_pixel: true,
             nodata: Some(f64::NAN),
+            ..nearest_params(&cog_nan, &crs_4326)
         },
     )
     .await
@@ -1076,18 +832,9 @@ async fn warp_nearest_and_f64_mercator_fast_path_cross_crs_int32_precision_and_n
     let override_on_nan = warp_nearest_f64(
         &tiler,
         &WarpNearestParams {
-            cog: &cog_nan,
-            crs: &crs_4326,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
             every_pixel: true,
             nodata: Some(5.0),
+            ..nearest_params(&cog_nan, &crs_4326)
         },
     )
     .await
@@ -1144,55 +891,23 @@ async fn resampled_planes_and_f64_unscale_nodata_mask_empty_bands_oob_and_errors
     let cog_u8 = tiler.open_cog("mem://warp_io_res_u8.tif").await.unwrap();
 
     // 1. Empty bands slice returns empty Vec for both f32 and f64.
-    let empty32 = resampled_planes(
-        &tiler,
-        &ResampledPlanesParams {
-            cog: &cog,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            bands: &[],
-            shape: None,
-            resample: ResampleMode::Nearest,
-            unscale: false,
-            nodata: None,
-        },
-    )
-    .await
-    .unwrap();
+    let empty32 = resampled_planes(&tiler, &resampled_params(&cog, &[]))
+        .await
+        .unwrap();
     assert!(empty32.is_empty());
 
-    let empty64 = resampled_planes_f64(
-        &tiler,
-        &ResampledPlanesParams {
-            cog: &cog,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            bands: &[],
-            shape: None,
-            resample: ResampleMode::Nearest,
-            unscale: false,
-            nodata: None,
-        },
-    )
-    .await
-    .unwrap();
+    let empty64 = resampled_planes_f64(&tiler, &resampled_params(&cog, &[]))
+        .await
+        .unwrap();
     assert!(empty64.is_empty());
 
     // 2. unscale=true + nodata override on resampled_planes and resampled_planes_f64.
     let u32_out = resampled_planes(
         &tiler,
         &ResampledPlanesParams {
-            cog: &cog,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            bands: &[1, 2],
-            shape: None,
-            resample: ResampleMode::Nearest,
             unscale: true,
             nodata: Some(3.0),
+            ..resampled_params(&cog, &[1, 2])
         },
     )
     .await
@@ -1204,15 +919,9 @@ async fn resampled_planes_and_f64_unscale_nodata_mask_empty_bands_oob_and_errors
     let u64_out = resampled_planes_f64(
         &tiler,
         &ResampledPlanesParams {
-            cog: &cog,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            bands: &[1, 2],
-            shape: None,
-            resample: ResampleMode::Nearest,
             unscale: true,
             nodata: Some(3.0),
+            ..resampled_params(&cog, &[1, 2])
         },
     )
     .await
@@ -1230,15 +939,8 @@ async fn resampled_planes_and_f64_unscale_nodata_mask_empty_bands_oob_and_errors
     let masked64 = resampled_planes_f64(
         &tiler,
         &ResampledPlanesParams {
-            cog: &cog,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            bands: &[2],
             shape: Some(&mask),
-            resample: ResampleMode::Nearest,
-            unscale: false,
-            nodata: None,
+            ..resampled_params(&cog, &[2])
         },
     )
     .await
@@ -1247,22 +949,9 @@ async fn resampled_planes_and_f64_unscale_nodata_mask_empty_bands_oob_and_errors
     assert!(masked64[0][15].is_nan());
 
     // 4. resampled_planes_f64 on Uint8 COG (covers f32->f64 fallback if renderer returns RawF32).
-    let u8_f64 = resampled_planes_f64(
-        &tiler,
-        &ResampledPlanesParams {
-            cog: &cog_u8,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            bands: &[1],
-            shape: None,
-            resample: ResampleMode::Nearest,
-            unscale: false,
-            nodata: None,
-        },
-    )
-    .await
-    .unwrap();
+    let u8_f64 = resampled_planes_f64(&tiler, &resampled_params(&cog_u8, &[1]))
+        .await
+        .unwrap();
     assert_eq!(u8_f64[0].len(), 16);
     assert!((u8_f64[0][0] - 0.0).abs() < 1e-6);
     assert!((u8_f64[0][15] - 15.0).abs() < 1e-6);
@@ -1271,15 +960,9 @@ async fn resampled_planes_and_f64_unscale_nodata_mask_empty_bands_oob_and_errors
     let oob64 = resampled_planes_f64(
         &tiler,
         &ResampledPlanesParams {
-            cog: &cog,
             bounds: [40.0, 40.0, 44.0, 44.0],
-            mercator: false,
             size: (3, 2),
-            bands: &[1],
-            shape: None,
-            resample: ResampleMode::Nearest,
-            unscale: false,
-            nodata: None,
+            ..resampled_params(&cog, &[1])
         },
     )
     .await
@@ -1287,21 +970,7 @@ async fn resampled_planes_and_f64_unscale_nodata_mask_empty_bands_oob_and_errors
     assert!(matches!(oob64, TilerError::OutOfBounds(_)));
 
     // 6. Invalid band index propagates error.
-    let bad_band = resampled_planes(
-        &tiler,
-        &ResampledPlanesParams {
-            cog: &cog,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            bands: &[99],
-            shape: None,
-            resample: ResampleMode::Nearest,
-            unscale: false,
-            nodata: None,
-        },
-    )
-    .await;
+    let bad_band = resampled_planes(&tiler, &resampled_params(&cog, &[99])).await;
     assert!(bad_band.is_err());
 }
 
@@ -1327,18 +996,10 @@ async fn warp_nearest_wraps_to_the_source_longitude_interval() {
     let planes = warp_nearest(
         &tiler,
         &WarpNearestParams {
-            cog: &cog,
-            crs: &CrsModel::WGS84,
             bounds: [-180., -10., -170., 0.],
-            mercator: false,
             size: (10, 10),
             native: (10, 10),
-            path: WarpPath::Direct,
-            unscale: false,
-            pool: false,
-            only: &[],
-            every_pixel: false,
-            nodata: None,
+            ..nearest_params(&cog, &CrsModel::WGS84)
         },
     )
     .await

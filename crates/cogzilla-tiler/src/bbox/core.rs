@@ -106,7 +106,7 @@ pub struct BboxRenderRequest<'a> {
 }
 
 static WGS84: cogzilla_proj::CrsModel = cogzilla_proj::CrsModel::WGS84;
-static NO_ORTHO: crate::ortho::OrthoOptions = crate::ortho::OrthoOptions {
+pub(crate) static NO_ORTHO: crate::ortho::OrthoOptions = crate::ortho::OrthoOptions {
     rpc_override: None,
     rpc_height: None,
     dem_url: None,
@@ -201,64 +201,42 @@ pub(crate) async fn render_same_grid_bbox_with_ortho<S: CogBlockStore>(
     render_scene_bytes(engine, cogs, req, false).await
 }
 
-pub(crate) async fn render_scene_bytes<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    req: &BboxRenderRequest<'_>,
-    visual_rgb_fold: bool,
-) -> Result<Bytes, TilerError> {
-    match Box::pin(render_bbox_core_with_ortho_inner(
-        engine,
-        cogs,
-        *req,
-        None,
-        if visual_rgb_fold {
-            BboxOutputTarget::MosaicRgb
-        } else {
-            BboxOutputTarget::Encoded
-        },
-        None,
-        true,
-    ))
-    .await?
-    {
-        BboxRenderOutput::Bytes(b, _) => Ok(b),
-        BboxRenderOutput::F32Slab(..) => unreachable!("output_target is Encoded"),
-    }
-}
-
-/// Render a single-COG or same-grid multi-COG bbox with an optional non-north-up destination
-/// affine (`Some(aff)` for south-up/rotated/sheared `GeoBox`, `None` for north-up `bbox`),
-/// returning both the encoded bytes and the executed [`ExecutionReceipt`].
-pub(crate) async fn render_same_grid_bbox_with_ortho_and_affine<S: CogBlockStore>(
+/// Run the same-grid renderer for one of its byte targets.
+async fn render_same_grid_bytes<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
     dst_affine: Option<cogzilla_raster::Affine2D>,
+    target: BboxOutputTarget,
+    reserve_working_mem: bool,
 ) -> Result<(Bytes, ExecutionReceipt), TilerError> {
     match Box::pin(render_bbox_core_with_ortho_inner(
         engine,
         cogs,
         *req,
         dst_affine,
-        BboxOutputTarget::Encoded,
+        target,
         None,
-        true,
+        reserve_working_mem,
     ))
     .await?
     {
         BboxRenderOutput::Bytes(b, receipt) => Ok((b, receipt)),
-        BboxRenderOutput::F32Slab(..) => unreachable!("output_target is Encoded"),
+        BboxRenderOutput::F32Slab(..) => unreachable!("output_target is a byte target"),
     }
 }
 
 /// Render a single-COG or same-grid multi-COG bbox directly into a contiguous `(C, H, W)`
 /// [`cogzilla_codec::AlignedF32Slab`], eliminating the `OutputFormat::RawF32` byte round-trip.
-pub(crate) async fn render_same_grid_bbox_to_slab_with_ortho_and_affine<S: CogBlockStore>(
+///
+/// `reserve_working_mem` is false when the caller already reserved the aggregate multi-asset
+/// budget.
+pub(crate) async fn render_same_grid_slab<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
     dst_affine: Option<cogzilla_raster::Affine2D>,
+    reserve_working_mem: bool,
 ) -> Result<(cogzilla_codec::AlignedF32Slab, ExecutionReceipt), TilerError> {
     let raw_req = BboxRenderRequest {
         format: OutputFormat::RawF32,
@@ -271,7 +249,7 @@ pub(crate) async fn render_same_grid_bbox_to_slab_with_ortho_and_affine<S: CogBl
         dst_affine,
         BboxOutputTarget::F32Slab,
         None,
-        true,
+        reserve_working_mem,
     ))
     .await?
     {
@@ -280,32 +258,32 @@ pub(crate) async fn render_same_grid_bbox_to_slab_with_ortho_and_affine<S: CogBl
     }
 }
 
-/// Same as [`render_same_grid_bbox_to_slab_with_ortho_and_affine`], skipping per-call
-/// working-memory reservation when the caller already reserved aggregate multi-asset budget.
-pub(crate) async fn render_same_grid_bbox_to_slab_preleased<S: CogBlockStore>(
+pub(crate) async fn render_scene_bytes<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
+    visual_rgb_fold: bool,
+) -> Result<Bytes, TilerError> {
+    let target = if visual_rgb_fold {
+        BboxOutputTarget::MosaicRgb
+    } else {
+        BboxOutputTarget::Encoded
+    };
+    let (b, _) = render_same_grid_bytes(engine, cogs, req, None, target, true).await?;
+    Ok(b)
+}
+
+/// Render a single-COG or same-grid multi-COG bbox with an optional non-north-up destination
+/// affine (`Some(aff)` for south-up/rotated/sheared `GeoBox`, `None` for north-up `bbox`),
+/// returning both the encoded bytes and the executed [`ExecutionReceipt`].
+pub(crate) async fn render_same_grid_bbox_with_ortho_and_affine<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
     dst_affine: Option<cogzilla_raster::Affine2D>,
-) -> Result<cogzilla_codec::AlignedF32Slab, TilerError> {
-    let raw_req = BboxRenderRequest {
-        format: OutputFormat::RawF32,
-        ..*req
-    };
-    match Box::pin(render_bbox_core_with_ortho_inner(
-        engine,
-        cogs,
-        raw_req,
-        dst_affine,
-        BboxOutputTarget::F32Slab,
-        None,
-        false,
-    ))
-    .await?
-    {
-        BboxRenderOutput::F32Slab(slab, _) => Ok(slab),
-        BboxRenderOutput::Bytes(..) => unreachable!("output_target is F32Slab"),
-    }
+) -> Result<(Bytes, ExecutionReceipt), TilerError> {
+    let target = BboxOutputTarget::Encoded;
+    render_same_grid_bytes(engine, cogs, req, dst_affine, target, true).await
 }
 
 /// Same as [`render_same_grid_bbox_with_ortho`], but skips per-call working-memory reservation
@@ -316,20 +294,9 @@ pub(crate) async fn render_same_grid_bbox_preleased<S: CogBlockStore>(
     req: &BboxRenderRequest<'_>,
     dst_affine: Option<cogzilla_raster::Affine2D>,
 ) -> Result<Bytes, TilerError> {
-    match Box::pin(render_bbox_core_with_ortho_inner(
-        engine,
-        cogs,
-        *req,
-        dst_affine,
-        BboxOutputTarget::Encoded,
-        None,
-        false,
-    ))
-    .await?
-    {
-        BboxRenderOutput::Bytes(b, _) => Ok(b),
-        BboxRenderOutput::F32Slab(..) => unreachable!("output_target is Encoded"),
-    }
+    let target = BboxOutputTarget::Encoded;
+    let (b, _) = render_same_grid_bytes(engine, cogs, req, dst_affine, target, false).await?;
+    Ok(b)
 }
 
 /// Guard render features that currently require a north-up or axis-aligned grid when `dst_affine`

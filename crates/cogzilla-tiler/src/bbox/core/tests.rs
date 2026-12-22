@@ -13,7 +13,8 @@ use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use crate::ortho::OrthoOptions;
 use crate::plan::{ContourExtractSpec, VectorExtractMode};
 use crate::test_support::{
-    bytes_to_f32s as decode_f32s, bytes_to_f64s as decode_f64s, npy_header_str, wgs84_ref,
+    band_style, bytes_to_f32s as decode_f32s, bytes_to_f64s as decode_f64s, npy_header_str,
+    open_mem_cog, rgb_style, wgs84_ref,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -48,11 +49,7 @@ fn ramp_values(w: u32, h: u32) -> Vec<f64> {
 }
 
 fn single_style(band_1based: u16) -> RenderStyle {
-    RenderStyle::SingleBand {
-        band_1based,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    }
+    band_style(band_1based, (0.0, 255.0), ColormapName::Grayscale)
 }
 
 fn default_req<'a>(
@@ -70,43 +67,12 @@ fn default_req<'a>(
 }
 
 fn sample_linear_rpc() -> RpcCoeffs {
-    let mut line_num_coeff = [0.0; 20];
-    let mut line_den_coeff = [0.0; 20];
-    let mut samp_num_coeff = [0.0; 20];
-    let mut samp_den_coeff = [0.0; 20];
-    line_den_coeff[0] = 1.0;
-    samp_den_coeff[0] = 1.0;
-    line_num_coeff[1] = -1.0;
-    samp_num_coeff[2] = 1.0;
-    RpcCoeffs {
-        err_bias: 0.0,
-        err_rand: 0.0,
-        line_off: 4.0,
-        samp_off: 4.0,
-        lat_off: 4.0,
-        long_off: 4.0,
-        height_off: 100.0,
-        line_scale: 4.0,
-        samp_scale: 4.0,
-        lat_scale: 4.0,
-        long_scale: 4.0,
-        height_scale: 500.0,
-        line_num_coeff,
-        line_den_coeff,
-        samp_num_coeff,
-        samp_den_coeff,
-        pixel_is_area: true,
-    }
+    crate::test_support::linear_rpc([1, 2], 4.0, [4.0, 4.0], 4.0, 100.0)
 }
 
 #[test]
 fn ordinary_tiles_stay_at_or_below_working_mem_reserve_threshold_1759() {
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     let four_band = RenderStyle::MultiBand {
         bands_1based: vec![1, 2, 3, 4],
     };
@@ -195,12 +161,7 @@ fn render_style_output_bands_covers_all_variants_and_empty_floors() {
     let p = ExprProgram::compile("b1").unwrap();
     assert_eq!(render_style_output_bands(&single_style(1)), 1);
     assert_eq!(
-        render_style_output_bands(&RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0; 3],
-            rescale_max: [1.0; 3],
-        }),
+        render_style_output_bands(&rgb_style([1, 2, 3], [0.0; 3], [1.0; 3])),
         3
     );
     assert_eq!(
@@ -334,12 +295,7 @@ fn render_style_output_bands_covers_all_variants_and_empty_floors() {
 
 #[test]
 fn estimate_bbox_working_bytes_accounts_for_npy_f32_and_f64_mask_widths() {
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     let px = 4096u64 * 4096;
     // 3 bands × f32 (192 MiB) × 2 overlap = 384 MiB + 1 B/px mask (16 MiB) = 400 MiB
     assert_eq!(
@@ -1079,8 +1035,7 @@ async fn exact_f64_multi_cog_promotes_sample_types_and_encodes_raw_and_npy() {
 
 #[tokio::test]
 async fn raw_f64_unscale_and_styled_f32_fallbacks() {
-    let store = MemoryByteStore::new();
-    store.insert(
+    let (ctx, cog) = open_mem_cog(
         "mem://fb.tif",
         make_typed_cog(
             4,
@@ -1093,9 +1048,8 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
             &ramp_values(4, 4),
             GeoTiffWriteOptions::default(),
         ),
-    );
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog("mem://fb.tif").await.unwrap();
+    )
+    .await;
     let style = single_style(1);
     let ortho = OrthoOptions::default();
 
@@ -1508,8 +1462,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
 #[cfg(feature = "zonal")]
 #[tokio::test]
 async fn render_bbox_polygon_mask_clips_pixels_and_enforces_work_budget() {
-    let store = MemoryByteStore::new();
-    store.insert(
+    let (ctx, cog) = open_mem_cog(
         "mem://poly.tif",
         make_typed_cog(
             8,
@@ -1522,9 +1475,8 @@ async fn render_bbox_polygon_mask_clips_pixels_and_enforces_work_budget() {
             &ramp_values(8, 8),
             GeoTiffWriteOptions::default(),
         ),
-    );
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog("mem://poly.tif").await.unwrap();
+    )
+    .await;
     let style = single_style(1);
 
     // Polygon covering only the right half x in [4, 8], y in [0, 8]

@@ -457,21 +457,15 @@ pub(crate) fn raw_f32_stats_render_req<'a>(
     ortho: &'a OrthoOptions,
 ) -> crate::bbox::BboxRenderRequest<'a> {
     crate::bbox::BboxRenderRequest {
-        bbox,
         dst_crs,
         native_preview,
-        width: dims.0,
-        height: dims.1,
         poly_mask,
-        style,
         resample,
-        format: OutputFormat::RawF32,
         nodata_override,
-        custom_lut: None,
-        color_formula: None,
         return_mask: true,
         unscale,
         ortho,
+        ..crate::bbox::BboxRenderRequest::new(bbox, dims.0, dims.1, style, OutputFormat::RawF32)
     }
 }
 

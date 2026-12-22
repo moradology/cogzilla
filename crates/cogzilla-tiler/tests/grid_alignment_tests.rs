@@ -2,29 +2,16 @@
 
 #[tokio::test]
 async fn fractional_pixel_offset_is_a_different_grid() {
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use cogzilla_tiler::{
-        MemoryByteStore, SampleType, TilerContext, cogs_share_base_grid, geotiff,
-        validate_multi_cog_grid,
+        MemoryByteStore, TilerContext, cogs_share_base_grid, validate_multi_cog_grid,
     };
 
     let fixture = |easting: f64| {
-        let pixels: Vec<u8> = (0..16).flat_map(|i| (i as f32).to_le_bytes()).collect();
-        geotiff::write_geotiff_typed_f32_chw_with_options(
-            &pixels,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            geotiff::GeoTiffGridSpec {
-                width: 4,
-                height: 4,
-                bbox: [easting, 4_100_000.0, easting + 4.0, 4_100_004.0],
-                epsg: 32610,
-                return_mask: false,
-                options: geotiff::GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        GeoTiffBuilder::new(4, 4)
+            .bounds([easting, 4_100_000.0, easting + 4.0, 4_100_004.0])
+            .epsg(32610)
+            .build_f32_fn(1, |_, x, y| (y * 4 + x) as f32)
     };
 
     let store = MemoryByteStore::new();

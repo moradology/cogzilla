@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{band_style, rgb_style};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{
     DemAlgorithm, LuptonParams, PansharpenMethod, PansharpenParams, SpeckleAlgorithm, SpectralExpr,
@@ -91,11 +92,7 @@ async fn tpi_radius_uses_ground_metres_in_web_mercator() {
 
 #[test]
 fn target_grid_asset_index_selects_pan_band_or_zero() {
-    let single = RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (0.0, 1.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let single = band_style(2, (0.0, 1.0), ColormapName::Grayscale);
     assert_eq!(target_grid_asset_index(4, &single), 0);
 
     let pan4 = RenderStyle::Pansharpen {
@@ -211,28 +208,11 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
     let p_b3 = ExprProgram::compile("b3 * 2").unwrap();
 
     assert_eq!(
-        collect_needed_bands(
-            &RenderStyle::SingleBand {
-                band_1based: 2,
-                rescale: (0.0, 1.0),
-                colormap: ColormapName::Grayscale,
-            },
-            3
-        )
-        .unwrap(),
+        collect_needed_bands(&band_style(2, (0.0, 1.0), ColormapName::Grayscale), 3).unwrap(),
         vec![2]
     );
     assert_eq!(
-        collect_needed_bands(
-            &RenderStyle::Rgb {
-                require_all_valid: false,
-                bands_1based: [3, 1, 3],
-                rescale_min: [0.0; 3],
-                rescale_max: [1.0; 3],
-            },
-            3
-        )
-        .unwrap(),
+        collect_needed_bands(&rgb_style([3, 1, 3], [0.0; 3], [1.0; 3]), 3).unwrap(),
         vec![3, 1]
     );
     assert_eq!(
@@ -423,15 +403,8 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
 
     // Out-of-range (0 and > max_b) -> BadRequest
     for bad in [0u16, 4u16] {
-        let err = collect_needed_bands(
-            &RenderStyle::SingleBand {
-                band_1based: bad,
-                rescale: (0.0, 1.0),
-                colormap: ColormapName::Grayscale,
-            },
-            3,
-        )
-        .unwrap_err();
+        let err = collect_needed_bands(&band_style(bad, (0.0, 1.0), ColormapName::Grayscale), 3)
+            .unwrap_err();
         assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
     }
 }
@@ -744,11 +717,7 @@ async fn rendered_bbox_bytes_do_not_pin_working_memory_lease_1759() {
     let (ctx, c1, _, _, _) = setup_mixed_cogs().await;
     let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(64 * 1024 * 1024));
     let ctx = ctx.with_working_mem(Arc::clone(&budget));
-    let style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 255.0), ColormapName::Grayscale);
     // 1536×1536 × 1 band × 4 B × 2 = 18 MiB > 8 MiB threshold -> acquires a real lease.
     let req = BboxRenderRequest::test_default(
         [0.0, 0.0, 8.0, 8.0],

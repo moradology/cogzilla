@@ -101,27 +101,8 @@ pub struct ContourGrid {
 }
 
 impl ContourGrid {
-    /// A raster rendered over `bbox`, sampled at GDAL pixel centers. Needs at least 2x2.
-    pub fn from_pixel_centers(
-        bbox: [f64; 4],
-        width: usize,
-        height: usize,
-        values: Vec<f64>,
-    ) -> Result<Self, String> {
-        Self::from_pixel_centers_values(bbox, width, height, values)
-    }
-
-    /// Like [`Self::from_pixel_centers`], backed directly by `f32` samples.
-    pub fn from_pixel_centers_f32(
-        bbox: [f64; 4],
-        width: usize,
-        height: usize,
-        values: Vec<f32>,
-    ) -> Result<Self, String> {
-        Self::from_pixel_centers_values(bbox, width, height, values)
-    }
-
-    /// Like [`Self::from_pixel_centers`], accepting either `Vec<f32>` or `Vec<f64>`.
+    /// A `Vec<f32>` or `Vec<f64>` raster rendered over `bbox`, sampled at GDAL pixel centers.
+    /// Needs at least 2x2.
     pub fn from_pixel_centers_values(
         bbox: [f64; 4],
         width: usize,
@@ -136,8 +117,30 @@ impl ContourGrid {
         Self::new(bbox, width, height, values.into(), Layout::PixelCenters)
     }
 
-    /// Like [`Self::from_pixel_centers`] but accepts any non-empty grid, including a single row
-    /// or column: polygonization traces pixel edges and needs no 2x2 cell.
+    /// [`Self::from_pixel_centers_values`] for `f64` samples.
+    #[deprecated(note = "use `ContourGrid::from_pixel_centers_values`")]
+    pub fn from_pixel_centers(
+        bbox: [f64; 4],
+        width: usize,
+        height: usize,
+        values: Vec<f64>,
+    ) -> Result<Self, String> {
+        Self::from_pixel_centers_values(bbox, width, height, values)
+    }
+
+    /// [`Self::from_pixel_centers_values`] for `f32` samples.
+    #[deprecated(note = "use `ContourGrid::from_pixel_centers_values`")]
+    pub fn from_pixel_centers_f32(
+        bbox: [f64; 4],
+        width: usize,
+        height: usize,
+        values: Vec<f32>,
+    ) -> Result<Self, String> {
+        Self::from_pixel_centers_values(bbox, width, height, values)
+    }
+
+    /// Like [`Self::from_pixel_centers_values`] but accepts any non-empty grid, including a single
+    /// row or column: polygonization traces pixel edges and needs no 2x2 cell.
     pub fn from_pixel_classes(
         bbox: [f64; 4],
         width: usize,
@@ -172,29 +175,9 @@ impl ContourGrid {
         Self::new(bbox, width, height, values.into(), Layout::PixelClasses)
     }
 
-    /// A vertex-aligned tile-corner lattice whose first and last samples sit exactly on the
-    /// `bbox` edges, so neighbouring tiles evaluate identical boundary vertices. Needs at least
-    /// 2x2.
-    pub fn from_vertex_corners(
-        bbox: [f64; 4],
-        width: usize,
-        height: usize,
-        values: Vec<f64>,
-    ) -> Result<Self, String> {
-        Self::from_vertex_corners_values(bbox, width, height, values)
-    }
-
-    /// Like [`Self::from_vertex_corners`], backed directly by `f32` samples.
-    pub fn from_vertex_corners_f32(
-        bbox: [f64; 4],
-        width: usize,
-        height: usize,
-        values: Vec<f32>,
-    ) -> Result<Self, String> {
-        Self::from_vertex_corners_values(bbox, width, height, values)
-    }
-
-    /// Like [`Self::from_vertex_corners`], accepting either `Vec<f32>` or `Vec<f64>`.
+    /// A vertex-aligned tile-corner lattice of `Vec<f32>` or `Vec<f64>` samples whose first and
+    /// last samples sit exactly on the `bbox` edges, so neighbouring tiles evaluate identical
+    /// boundary vertices. Needs at least 2x2.
     pub fn from_vertex_corners_values(
         bbox: [f64; 4],
         width: usize,
@@ -207,6 +190,28 @@ impl ContourGrid {
             ));
         }
         Self::new(bbox, width, height, values.into(), Layout::VertexCorners)
+    }
+
+    /// [`Self::from_vertex_corners_values`] for `f64` samples.
+    #[deprecated(note = "use `ContourGrid::from_vertex_corners_values`")]
+    pub fn from_vertex_corners(
+        bbox: [f64; 4],
+        width: usize,
+        height: usize,
+        values: Vec<f64>,
+    ) -> Result<Self, String> {
+        Self::from_vertex_corners_values(bbox, width, height, values)
+    }
+
+    /// [`Self::from_vertex_corners_values`] for `f32` samples.
+    #[deprecated(note = "use `ContourGrid::from_vertex_corners_values`")]
+    pub fn from_vertex_corners_f32(
+        bbox: [f64; 4],
+        width: usize,
+        height: usize,
+        values: Vec<f32>,
+    ) -> Result<Self, String> {
+        Self::from_vertex_corners_values(bbox, width, height, values)
     }
 
     fn new(

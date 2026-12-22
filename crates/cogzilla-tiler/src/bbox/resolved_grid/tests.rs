@@ -16,7 +16,7 @@ use crate::error::TilerError;
 
 use super::{ResolveCogGridRequest, ResolvedCogGrid, resolve_cog_grid_for_bbox};
 use crate::plan::stack::BoundPlanes;
-use crate::test_support::{make_f32_band, wgs84_ref};
+use crate::test_support::{make_f32_band, open_mem_cog, wgs84_ref};
 
 fn band_first_f32(band: &DecodedBand) -> f32 {
     match &band.data {
@@ -351,10 +351,7 @@ async fn resolve_empty_cogs_returns_none() {
 async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
     let bytes =
         make_tiled_single_band_cog(64, 64, [0.0, 0.0, 64.0, 64.0], 4326, Some(16), true, 100.0);
-    let store = MemoryByteStore::new();
-    store.insert("mem://ov64.tif", bytes);
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog("mem://ov64.tif").await.expect("open COG");
+    let (ctx, cog) = open_mem_cog("mem://ov64.tif", bytes).await;
     assert!(cog.index.ifds.len() >= 2, "expected overview IFDs");
 
     // 1. Full resolution request -> IFD 0, 4x4 grid of 16x16 tiles
@@ -440,10 +437,7 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
 async fn resolve_reprojected_crs_and_polygon_mask() {
     let bytes =
         make_tiled_single_band_cog(64, 64, [0.0, 0.0, 64.0, 64.0], 4326, Some(16), false, 5.0);
-    let store = MemoryByteStore::new();
-    store.insert("mem://reproj.tif", bytes);
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog("mem://reproj.tif").await.expect("open COG");
+    let (ctx, cog) = open_mem_cog("mem://reproj.tif", bytes).await;
 
     // 1. EPSG:3857 destination CRS
     let (mx0, my0) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(10.0, 10.0);

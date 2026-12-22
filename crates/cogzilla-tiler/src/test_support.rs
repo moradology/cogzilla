@@ -3,10 +3,18 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, DecodedTile};
-use cogzilla_proj::CrsModel;
+use cogzilla_io::{MemoryByteStore, OpenedCog};
+use cogzilla_proj::{CrsModel, RpcCoeffs};
 use cogzilla_raster::{AlignedF32Slab, BandData, BlockStats, SampleType};
 use cogzilla_tiff::fixture::GeoTiffBuilder;
+
+#[cfg(feature = "zarr")]
+#[path = "../tests/common/zarr_v2.rs"]
+mod zarr_v2;
+#[cfg(feature = "zarr")]
+pub(crate) use zarr_v2::insert_const_zarr_v2;
 
 /// Static WGS84 CRS reference for test requests.
 pub(crate) fn wgs84_ref() -> &'static CrsModel {
@@ -162,6 +170,154 @@ pub(crate) fn make_f32_cog_planes(
         .epsg(epsg)
         .nodata(nodata.map(f64::from))
         .build_f32_planes(planes)
+}
+
+/// Build a Float32 WGS84 GeoTIFF whose left half is `left_val` and right half `right_val`.
+pub(crate) fn make_split_cog_bytes(
+    w: u32,
+    h: u32,
+    bbox: [f64; 4],
+    left_val: f32,
+    right_val: f32,
+) -> Vec<u8> {
+    make_f32_cog_fn(1, w, h, bbox, 4326, |_, x, _| {
+        if x < w / 2 { left_val } else { right_val }
+    })
+}
+
+/// 3-band IFD of `tiles_across x tiles_down` tiles anchored so web-mercator `tile` is internal tile
+/// `(tx=1, ty=1)`.
+pub(crate) fn make_aligned_ifd(
+    tile: cogzilla_proj::TileCoord,
+    compression: cogzilla_tiff::Compression,
+    photometric: u16,
+    tile_size: u32,
+    tiles_across: u32,
+    tiles_down: u32,
+) -> cogzilla_tiff::IfdMeta {
+    let [min_x, min_y, max_x, max_y] = cogzilla_proj::tile_bounds_3857(tile).to_array();
+    let res_x = (max_x - min_x) / tile_size as f64;
+    let res_y = (max_y - min_y) / tile_size as f64;
+    // Anchor COG origin 1 tile west and 1 tile north so `tile` lands at `(tx=1, ty=1)`.
+    let origin_x = min_x - (max_x - min_x);
+    let origin_y = max_y + (max_y - min_y);
+    cogzilla_tiff::fixture::IfdMetaBuilder::new(tile_size * tiles_across, tile_size * tiles_down)
+        .tile_size(tile_size, tile_size)
+        .bands(3)
+        .compression(compression)
+        .photometric(photometric)
+        .pixel_to_crs(cogzilla_raster::Affine2D {
+            a: res_x,
+            b: 0.0,
+            c: origin_x,
+            d: 0.0,
+            e: -res_y,
+            f: origin_y,
+        })
+        .build()
+}
+
+/// Serve `bytes` as `uri` from a fresh in-memory store and open them as a COG.
+pub(crate) async fn open_mem_cog(
+    uri: &str,
+    bytes: impl Into<Bytes>,
+) -> (crate::TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
+    let store = MemoryByteStore::new();
+    store.insert(uri, bytes);
+    let ctx = crate::TilerContext::new(store, 4 * 1024 * 1024);
+    let cog = ctx.open_cog(uri).await.expect("open synthetic COG");
+    (ctx, cog)
+}
+
+/// Linear RPC model centred on `(lon, lat)`: `line = -basis[line_term]`, `samp = basis[samp_term]`
+/// (RPC00B term order), scaled by `half_px` pixels and `half_deg` degrees.
+pub(crate) fn linear_rpc(
+    [line_term, samp_term]: [usize; 2],
+    half_px: f64,
+    [lon, lat]: [f64; 2],
+    half_deg: f64,
+    height_off: f64,
+) -> RpcCoeffs {
+    let unit = |term: usize, v: f64| {
+        let mut coeff = [0.0; 20];
+        coeff[term] = v;
+        coeff
+    };
+    RpcCoeffs {
+        err_bias: 0.0,
+        err_rand: 0.0,
+        line_off: half_px,
+        samp_off: half_px,
+        lat_off: lat,
+        long_off: lon,
+        height_off,
+        line_scale: half_px,
+        samp_scale: half_px,
+        lat_scale: half_deg,
+        long_scale: half_deg,
+        height_scale: 500.0,
+        line_num_coeff: unit(line_term, -1.0),
+        line_den_coeff: unit(0, 1.0),
+        samp_num_coeff: unit(samp_term, 1.0),
+        samp_den_coeff: unit(0, 1.0),
+        pixel_is_area: true,
+    }
+}
+
+/// `DecodedBand` for a tile the statistics code sees with an explicit `all_nodata` flag; min/max
+/// cover finite values only.
+pub(crate) fn make_stats_band(w: u32, h: u32, vals: &[f32], all_nodata: bool) -> DecodedBand {
+    let finite = || vals.iter().copied().filter(|v| v.is_finite());
+    DecodedBand {
+        stats: BlockStats {
+            all_nodata,
+            no_nodata: !all_nodata && vals.iter().all(|v| v.is_finite()),
+            min: finite().fold(f32::INFINITY, f32::min),
+            max: finite().fold(f32::NEG_INFINITY, f32::max),
+        },
+        ..make_f32_band(w, h, vals)
+    }
+}
+
+/// Single-band style with an explicit rescale and colormap.
+pub(crate) fn band_style(
+    band_1based: u16,
+    rescale: (f32, f32),
+    colormap: cogzilla_kernel::ColormapName,
+) -> crate::RenderStyle {
+    crate::RenderStyle::SingleBand {
+        band_1based,
+        rescale,
+        colormap,
+    }
+}
+
+/// RGB style that keeps pixels with any valid band.
+pub(crate) fn rgb_style(
+    bands_1based: [u16; 3],
+    rescale_min: [f32; 3],
+    rescale_max: [f32; 3],
+) -> crate::RenderStyle {
+    crate::RenderStyle::Rgb {
+        require_all_valid: false,
+        bands_1based,
+        rescale_min,
+        rescale_max,
+    }
+}
+
+/// Catalog entry for one scene.
+#[cfg(feature = "mosaic")]
+pub(crate) fn scene_entry(
+    uri: impl Into<String>,
+    bbox_3857: [f64; 4],
+    priority: i64,
+) -> cogzilla_catalog::SceneEntry {
+    cogzilla_catalog::SceneEntry {
+        uri: uri.into(),
+        bbox_3857,
+        priority,
+    }
 }
 
 #[cfg(feature = "stac")]

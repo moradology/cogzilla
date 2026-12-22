@@ -200,6 +200,34 @@ fn synth_rgba_coastline_masked() -> Vec<u8> {
     rgba
 }
 
+/// Encoded size of a 256-tiled `uint16` GeoTIFF over the bench grid.
+fn u16_tif_len(
+    values: &[f64],
+    bands: usize,
+    compression: Compression,
+    predictor: Predictor,
+) -> usize {
+    write_geotiff_typed_f64_with_options(
+        values,
+        bands,
+        SampleType::Uint16,
+        GeoTiffGridSpec {
+            width: W,
+            height: H,
+            bbox: BBOX,
+            epsg: 4326,
+            return_mask: false,
+            options: GeoTiffWriteOptions {
+                compression,
+                predictor: Some(predictor),
+                tile_size: Some(256),
+                ..GeoTiffWriteOptions::default()
+            },
+        },
+    )
+    .len()
+}
+
 fn main() {
     println!("=== Cogzilla #791 Reproducible 256x256 Tile Benchmark ===");
     println!();
@@ -233,27 +261,7 @@ fn main() {
             .expect("decode u16 1-band JXL");
         assert_eq!(dec[0].data.as_u16_slice().unwrap(), u16_dem.as_slice());
 
-        let mk_tif = |compression: Compression, predictor: Predictor| {
-            write_geotiff_typed_f64_with_options(
-                &f64_dem,
-                1,
-                SampleType::Uint16,
-                GeoTiffGridSpec {
-                    width: W,
-                    height: H,
-                    bbox: BBOX,
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions {
-                        compression,
-                        predictor: Some(predictor),
-                        tile_size: Some(256),
-                        ..GeoTiffWriteOptions::default()
-                    },
-                },
-            )
-            .len()
-        };
+        let mk_tif = |compression, predictor| u16_tif_len(&f64_dem, 1, compression, predictor);
         let def_raw = mk_tif(Compression::Deflate, Predictor::None);
         let def_p2 = mk_tif(Compression::Deflate, Predictor::HorizontalInt);
         let zst_raw = mk_tif(Compression::Zstd, Predictor::None);
@@ -297,27 +305,7 @@ fn main() {
             assert_eq!(dec[b].data.as_u16_slice().unwrap(), bands[b].as_slice());
         }
 
-        let mk_tif = |compression: Compression, predictor: Predictor| {
-            write_geotiff_typed_f64_with_options(
-                &f64_all,
-                4,
-                SampleType::Uint16,
-                GeoTiffGridSpec {
-                    width: W,
-                    height: H,
-                    bbox: BBOX,
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions {
-                        compression,
-                        predictor: Some(predictor),
-                        tile_size: Some(256),
-                        ..GeoTiffWriteOptions::default()
-                    },
-                },
-            )
-            .len()
-        };
+        let mk_tif = |compression, predictor| u16_tif_len(&f64_all, 4, compression, predictor);
         let def_raw = mk_tif(Compression::Deflate, Predictor::None);
         let def_p2 = mk_tif(Compression::Deflate, Predictor::HorizontalInt);
         let zst_raw = mk_tif(Compression::Zstd, Predictor::None);

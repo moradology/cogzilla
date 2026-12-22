@@ -7,6 +7,34 @@ use cogzilla_tms::TmsDef;
 use crate::pgstac_ops::warp_math::PartSize;
 use crate::test_support::make_typed_cog_fn as make_cog;
 
+/// [`TemporalRasterParams`] with this suite's usual settings; override fields with struct update syntax.
+fn raster_params<'a>(
+    assets: &'a [AssetSpec],
+    asset_names: &'a [String],
+    expr_raw: &'a str,
+    bbox: [f64; 4],
+    dst_crs: &'a CrsModel,
+) -> TemporalRasterParams<'a> {
+    TemporalRasterParams {
+        assets,
+        asset_names,
+        bidx: &[],
+        expr_raw,
+        resampling: ResampleMode::Nearest,
+        reproject: ResampleMode::Nearest,
+        quality_expr: None,
+        nodata: None,
+        unscale: false,
+        bbox,
+        dst_crs,
+        dst_epsg: 4326,
+        out_w: 4,
+        out_h: 4,
+        poly_mask: None,
+        max_scenes_per_tile: 10,
+    }
+}
+
 fn noop_unscale(_req: &mut RenderStyle, _cogs: &[Arc<OpenedCog>]) {}
 
 fn whole_integer(_req: &RenderStyle, st: SampleType) -> bool {
@@ -302,22 +330,8 @@ async fn composite_windows_raster_validation_and_empty_errors() {
         &tiler,
         &windows_first,
         &TemporalRasterParams {
-            assets: &assets,
-            asset_names: &asset_names,
-            bidx: &[],
-            expr_raw: "t1_b1",
-            resampling: ResampleMode::Nearest,
-            reproject: ResampleMode::Nearest,
             quality_expr: Some("b1"),
-            nodata: None,
-            unscale: false,
-            bbox,
-            dst_crs: &CrsModel::WGS84,
-            dst_epsg: 4326,
-            out_w: 4,
-            out_h: 4,
-            poly_mask: None,
-            max_scenes_per_tile: 10,
+            ..raster_params(&assets, &asset_names, "t1_b1", bbox, &CrsModel::WGS84)
         },
         noop_unscale,
         whole_integer,
@@ -340,24 +354,13 @@ async fn composite_windows_raster_validation_and_empty_errors() {
     let err = composite_windows_raster(
         &tiler,
         &windows_empty,
-        &TemporalRasterParams {
-            assets: &assets,
-            asset_names: &asset_names,
-            bidx: &[],
-            expr_raw: "t2_b1 - t1_b1",
-            resampling: ResampleMode::Nearest,
-            reproject: ResampleMode::Nearest,
-            quality_expr: None,
-            nodata: None,
-            unscale: false,
+        &raster_params(
+            &assets,
+            &asset_names,
+            "t2_b1 - t1_b1",
             bbox,
-            dst_crs: &CrsModel::WGS84,
-            dst_epsg: 4326,
-            out_w: 4,
-            out_h: 4,
-            poly_mask: None,
-            max_scenes_per_tile: 10,
-        },
+            &CrsModel::WGS84,
+        ),
         noop_unscale,
         whole_integer,
     )
@@ -370,22 +373,8 @@ async fn composite_windows_raster_validation_and_empty_errors() {
         &tiler,
         &windows_first,
         &TemporalRasterParams {
-            assets: &assets,
-            asset_names: &asset_names,
             bidx: &[2],
-            expr_raw: "t1_b1",
-            resampling: ResampleMode::Nearest,
-            reproject: ResampleMode::Nearest,
-            quality_expr: None,
-            nodata: None,
-            unscale: false,
-            bbox,
-            dst_crs: &CrsModel::WGS84,
-            dst_epsg: 4326,
-            out_w: 4,
-            out_h: 4,
-            poly_mask: None,
-            max_scenes_per_tile: 10,
+            ..raster_params(&assets, &asset_names, "t1_b1", bbox, &CrsModel::WGS84)
         },
         noop_unscale,
         whole_integer,
@@ -402,24 +391,7 @@ async fn composite_windows_raster_validation_and_empty_errors() {
     let err = composite_windows_raster(
         &tiler,
         &windows_last,
-        &TemporalRasterParams {
-            assets: &assets,
-            asset_names: &asset_names,
-            bidx: &[],
-            expr_raw: "t1_b1",
-            resampling: ResampleMode::Nearest,
-            reproject: ResampleMode::Nearest,
-            quality_expr: None,
-            nodata: None,
-            unscale: false,
-            bbox,
-            dst_crs: &CrsModel::WGS84,
-            dst_epsg: 4326,
-            out_w: 4,
-            out_h: 4,
-            poly_mask: None,
-            max_scenes_per_tile: 10,
-        },
+        &raster_params(&assets, &asset_names, "t1_b1", bbox, &CrsModel::WGS84),
         noop_unscale,
         whole_integer,
     )
@@ -494,24 +466,13 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
     let comp = composite_windows_raster(
         &tiler,
         &windows,
-        &TemporalRasterParams {
-            assets: &assets,
-            asset_names: &asset_names,
-            bidx: &[],
-            expr_raw: "t2_b1 - t1_b1; t1_b1 + t2_b1",
-            resampling: ResampleMode::Nearest,
-            reproject: ResampleMode::Nearest,
-            quality_expr: None,
-            nodata: None,
-            unscale: false,
+        &raster_params(
+            &assets,
+            &asset_names,
+            "t2_b1 - t1_b1; t1_b1 + t2_b1",
             bbox,
-            dst_crs: &CrsModel::WGS84,
-            dst_epsg: 4326,
-            out_w: 4,
-            out_h: 4,
-            poly_mask: None,
-            max_scenes_per_tile: 10,
-        },
+            &CrsModel::WGS84,
+        ),
         noop_unscale,
         whole_integer,
     )
@@ -547,22 +508,15 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
         },
     ];
     let partial_params = TemporalRasterParams {
-        assets: &assets,
-        asset_names: &asset_names,
-        bidx: &[],
-        expr_raw: "t1_b1; t2_b1",
-        resampling: ResampleMode::Nearest,
-        reproject: ResampleMode::Nearest,
-        quality_expr: None,
-        nodata: None,
-        unscale: false,
-        bbox,
-        dst_crs: &CrsModel::WGS84,
-        dst_epsg: 4326,
         out_w: 2,
         out_h: 2,
-        poly_mask: None,
-        max_scenes_per_tile: 10,
+        ..raster_params(
+            &assets,
+            &asset_names,
+            "t1_b1; t2_b1",
+            bbox,
+            crate::test_support::wgs84_ref(),
+        )
     };
     let partial_comp = composite_windows_raster(
         &tiler,
@@ -854,22 +808,15 @@ async fn composite_windows_point_evaluates_epochs_modes_and_errors() {
 
     let crs_4326 = CrsModel::from_epsg(4326).unwrap();
     let raster_params = TemporalRasterParams {
-        assets: &assets,
-        asset_names: &asset_names,
-        bidx: &[],
-        expr_raw: "t2_b1 - t1_b1",
-        resampling: ResampleMode::Nearest,
-        reproject: ResampleMode::Nearest,
-        quality_expr: None,
-        nodata: None,
-        unscale: false,
-        bbox: [10.0, 20.0, 12.0, 22.0],
-        dst_crs: &crs_4326,
-        dst_epsg: 4326,
         out_w: 2,
         out_h: 2,
-        poly_mask: None,
-        max_scenes_per_tile: 10,
+        ..raster_params(
+            &assets,
+            &asset_names,
+            "t2_b1 - t1_b1",
+            [10.0, 20.0, 12.0, 22.0],
+            &crs_4326,
+        )
     };
     let err_q_ras = composite_windows_raster(
         &tiler,

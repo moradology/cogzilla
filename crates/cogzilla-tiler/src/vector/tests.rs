@@ -104,7 +104,7 @@ fn narrow_isoband_range_at_large_elevation() {
 const BBOX: [f64; 4] = [-2., -2., 2., 2.];
 
 fn ramp(high: f32) -> ContourGrid {
-    ContourGrid::from_pixel_centers_f32(BBOX, 2, 2, vec![0., high, 0., high]).unwrap()
+    ContourGrid::from_pixel_centers_values(BBOX, 2, 2, vec![0., high, 0., high]).unwrap()
 }
 
 fn features(
@@ -310,7 +310,8 @@ fn contour_lattice_exact_products_at_large_offsets() {
         }
         let bbox = [0., 0., 2., 2.];
         let grid =
-            ContourGrid::from_pixel_centers(bbox, 2, 2, vec![left, right, left, right]).unwrap();
+            ContourGrid::from_pixel_centers_values(bbox, 2, 2, vec![left, right, left, right])
+                .unwrap();
         let lines = features(&grid, VectorExtractMode::Contours, &spec);
         assert_eq!(lines.len(), expected.len());
         for (line, level) in lines.iter().zip(expected) {
@@ -429,7 +430,7 @@ fn assert_wide_ramp(values: Vec<f64>, masked: bool, unscale: bool) {
             assert_eq!(row[1], high);
         }
     }
-    let grid = ContourGrid::from_pixel_centers(BBOX, 2, 2, values).unwrap();
+    let grid = ContourGrid::from_pixel_centers_values(BBOX, 2, 2, values).unwrap();
     if !unscale {
         assert!(
             grid.contours(&[10.], MAX_CONTOUR_VERTICES)

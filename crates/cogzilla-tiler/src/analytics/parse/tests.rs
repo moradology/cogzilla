@@ -1,10 +1,5 @@
 use super::*;
-use cogzilla_io::MemoryByteStore;
-use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
-use std::sync::Arc;
+use crate::test_support::{make_f32_cog_fn, open_mem_cog};
 
 fn make_matrix(rows: Vec<Vec<f64>>, n_bands: usize, in_bounds: usize) -> SampledPointMatrix {
     let names: Vec<String> = (1..=n_bands).map(|i| format!("b{i}")).collect();
@@ -97,30 +92,9 @@ fn build_points_and_profile_response_json_format_and_reject_empty_profile() {
 
 #[tokio::test]
 async fn discretize_cog_profile_supports_geodesic_and_native_grid() {
-    let (w, h) = (16u32, 16u32);
-    let raw: Vec<u8> = (0..(w * h))
-        .flat_map(|i| (i as f32).to_le_bytes())
-        .collect();
-    let tif = write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: [-10.0, 40.0, -9.0, 41.0],
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec();
-    let store = MemoryByteStore::new();
-    store.insert("mem://prof.tif", tif);
-    let tiler = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
-    let cog = tiler.open_cog("mem://prof.tif").await.unwrap();
+    let bounds = [-10.0, 40.0, -9.0, 41.0];
+    let tif = make_f32_cog_fn(1, 16, 16, bounds, 4326, |_, x, y| (y * 16 + x) as f32);
+    let (tiler, cog) = open_mem_cog("mem://prof.tif", tif).await;
 
     let parts = vec![vec![(-9.9, 40.1), (-9.1, 40.9)]];
     let (geo_p, step_m) = discretize_cog_profile(

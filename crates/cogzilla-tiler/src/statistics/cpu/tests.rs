@@ -1,36 +1,25 @@
 use std::sync::Arc;
 
 use crate::ExprProgram;
-use cogzilla_codec::{
-    AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig,
-};
+use cogzilla_codec::{DecodedTile, PlanarConfig};
 use cogzilla_raster::{GeoKeys, SampleType};
 
 use super::*;
 use crate::statistics::scale_offset_needs_f64;
+use crate::test_support::make_stats_band as make_f32_band;
 
-fn make_f32_band(w: u32, h: u32, vals: &[f32], all_nodata: bool) -> DecodedBand {
-    assert_eq!(vals.len(), (w * h) as usize);
-    let mut slab = AlignedF32Slab::new_uninit(vals.len());
-    slab.as_mut_slice().copy_from_slice(vals);
-    DecodedBand {
-        data: BandData::F32(slab),
-        width: w,
-        height: h,
-        stats: BlockStats {
-            all_nodata,
-            no_nodata: !all_nodata && vals.iter().all(|v| v.is_finite()),
-            min: vals
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite())
-                .fold(f32::INFINITY, f32::min),
-            max: vals
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite())
-                .fold(f32::NEG_INFINITY, f32::max),
-        },
+/// [`CpuStatsParams`] with this suite's usual settings; override fields with struct update syntax.
+fn cpu_params<'a>(cog: &'a OpenedCog, opts: &'a StatsOptions) -> CpuStatsParams<'a> {
+    CpuStatsParams {
+        cog,
+        ifd_idx: 0,
+        poly_mask: None,
+        unscale: false,
+        nodata_override: None,
+        step: 1,
+        sample_dims: None,
+        opts,
+        gpu: None,
     }
 }
 
@@ -119,17 +108,7 @@ fn chunky_unmasked_clips_edge_tiles_skips_missing_and_all_nodata() {
 
     let opts = StatsOptions::default();
     let json = compute_statistics_cpu(
-        &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            sample_dims: None,
-            opts: &opts,
-            gpu: None,
-        },
+        &cpu_params(&cog, &opts),
         StatsTiles::Chunky {
             tiles: vec![Some(t00), Some(t10), None, Some(t11)],
             tile_masks: None,
@@ -184,15 +163,8 @@ fn chunky_masked_strided_and_sample_dims_paths() {
     let poly = dummy_poly_mask();
     let json_masked = compute_statistics_cpu(
         &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
             poly_mask: Some(&poly),
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            sample_dims: None,
-            opts: &opts,
-            gpu: None,
+            ..cpu_params(&cog, &opts)
         },
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&t0)), Some(Arc::clone(&t1))],
@@ -210,15 +182,8 @@ fn chunky_masked_strided_and_sample_dims_paths() {
     //    rows sampled: 0, 3 -> 3 * 2 = 6 total pixels.
     let json_strided = compute_statistics_cpu(
         &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
             step: 3,
-            sample_dims: None,
-            opts: &opts,
-            gpu: None,
+            ..cpu_params(&cog, &opts)
         },
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&t0)), Some(Arc::clone(&t1))],
@@ -239,15 +204,8 @@ fn chunky_masked_strided_and_sample_dims_paths() {
     //    Tile 0 (2,2)=11, Tile 1 (2,2)=27 -> sum=38, valid_pixels=2.
     let json_sampled = compute_statistics_cpu(
         &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
             sample_dims: Some((2, 1)),
-            opts: &opts,
-            gpu: None,
+            ..cpu_params(&cog, &opts)
         },
         StatsTiles::Chunky {
             tiles: vec![Some(t0), Some(t1)],
@@ -289,17 +247,7 @@ fn planar_layout_covers_unmasked_masked_strided_and_sample_dims() {
 
     // 1. Unmasked planar
     let json_unmasked = compute_statistics_cpu(
-        &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            sample_dims: None,
-            opts: &opts,
-            gpu: None,
-        },
+        &cpu_params(&cog, &opts),
         StatsTiles::Planar {
             band_tiles: vec![
                 vec![Some(Arc::clone(&b1_tile))],
@@ -321,15 +269,8 @@ fn planar_layout_covers_unmasked_masked_strided_and_sample_dims() {
     let poly = dummy_poly_mask();
     let json_masked = compute_statistics_cpu(
         &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
             poly_mask: Some(&poly),
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            sample_dims: None,
-            opts: &opts,
-            gpu: None,
+            ..cpu_params(&cog, &opts)
         },
         StatsTiles::Planar {
             band_tiles: vec![
@@ -347,15 +288,9 @@ fn planar_layout_covers_unmasked_masked_strided_and_sample_dims() {
     // 3. Strided masked planar (step = 2 -> only (0,0) of mask[0], mask[15] is at (3,3) off-stride)
     let json_strided_masked = compute_statistics_cpu(
         &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
             poly_mask: Some(&poly),
-            unscale: false,
-            nodata_override: None,
             step: 2,
-            sample_dims: None,
-            opts: &opts,
-            gpu: None,
+            ..cpu_params(&cog, &opts)
         },
         StatsTiles::Planar {
             band_tiles: vec![
@@ -373,15 +308,8 @@ fn planar_layout_covers_unmasked_masked_strided_and_sample_dims() {
     // 4. sample_dims planar (1x1 -> center pixel (2,2) = 11)
     let json_sampled = compute_statistics_cpu(
         &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
             sample_dims: Some((1, 1)),
-            opts: &opts,
-            gpu: None,
+            ..cpu_params(&cog, &opts)
         },
         StatsTiles::Planar {
             band_tiles: vec![vec![Some(b1_tile)], vec![Some(b2_tile)]],
@@ -422,15 +350,9 @@ fn alpha_exclusion_bidx_unscale_nodata_override_and_expressions() {
     let opts_default = StatsOptions::default();
     let json_default = compute_statistics_cpu(
         &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            poly_mask: None,
             unscale: true,
             nodata_override: Some(2.0),
-            step: 1,
-            sample_dims: None,
-            opts: &opts_default,
-            gpu: None,
+            ..cpu_params(&cog, &opts_default)
         },
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&tile))],
@@ -456,17 +378,7 @@ fn alpha_exclusion_bidx_unscale_nodata_override_and_expressions() {
         ..StatsOptions::default()
     };
     let json_bidx = compute_statistics_cpu(
-        &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            sample_dims: None,
-            opts: &opts_bidx,
-            gpu: None,
-        },
+        &cpu_params(&cog, &opts_bidx),
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&tile))],
             tile_masks: None,
@@ -485,17 +397,7 @@ fn alpha_exclusion_bidx_unscale_nodata_override_and_expressions() {
         ..StatsOptions::default()
     };
     let json_expr = compute_statistics_cpu(
-        &CpuStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            poly_mask: None,
-            unscale: false,
-            nodata_override: None,
-            step: 1,
-            sample_dims: None,
-            opts: &opts_expr,
-            gpu: None,
-        },
+        &cpu_params(&cog, &opts_expr),
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
             tile_masks: None,
@@ -560,15 +462,9 @@ fn unscale_high_precision_f64_scale_offset_preserves_exact_f64_with_or_without_g
     let run = |opts: &StatsOptions, gpu| {
         compute_statistics_cpu(
             &CpuStatsParams {
-                cog: &cog,
-                ifd_idx: 0,
-                poly_mask: None,
                 unscale: true,
-                nodata_override: None,
-                step: 1,
-                sample_dims: None,
-                opts,
                 gpu,
+                ..cpu_params(&cog, opts)
             },
             StatsTiles::Chunky {
                 tiles: vec![Some(Arc::clone(&tile))],

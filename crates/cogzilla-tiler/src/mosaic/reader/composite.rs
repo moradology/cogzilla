@@ -213,22 +213,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 };
                 if let Some(bands_1based) = bands_1based {
                     let nb = bands_1based.len();
-                    let working_bytes = n.saturating_mul(
-                        2 * size_of::<f64>()
-                            + nb.saturating_mul(size_of::<Option<u64>>() + size_of::<f64>())
-                            + size_of::<Option<cogzilla_kernel::pixel_selection::LastBandScore>>(),
-                    ) as u64;
-                    let _bulk = (n > crate::context::BULK_EXPORT_PIXEL_THRESHOLD as usize)
-                        .then(|| ctx.try_acquire_bulk_export_permit(working_bytes))
-                        .transpose()?;
-                    let _lease = (working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD)
-                        .then(|| {
-                            ctx.working_mem.try_acquire_at(
-                                cogzilla_rt::WorkingMemorySite::BboxRender,
-                                working_bytes,
-                            )
-                        })
-                        .transpose()?;
+                    let _reservation = ctx.reserve_exact_sampling(n, nb)?;
                     let cog = ctx.with_nodata(&reader.cog, base_opts.nodata_override);
                     let req = crate::exact_f64::ExactF64RenderRequest {
                         bbox: geobox.bounds(),
@@ -367,22 +352,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             "last-band score grid exceeds the sampler dimensions".into(),
                         ));
                     }
-                    let working_bytes = n.saturating_mul(
-                        2 * size_of::<f64>()
-                            + (size_of::<Option<u64>>() + size_of::<f64>())
-                            + size_of::<Option<cogzilla_kernel::pixel_selection::LastBandScore>>(),
-                    ) as u64;
-                    let _bulk = (n > crate::context::BULK_EXPORT_PIXEL_THRESHOLD as usize)
-                        .then(|| ctx.try_acquire_bulk_export_permit(working_bytes))
-                        .transpose()?;
-                    let _lease = (working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD)
-                        .then(|| {
-                            ctx.working_mem.try_acquire_at(
-                                cogzilla_rt::WorkingMemorySite::BboxRender,
-                                working_bytes,
-                            )
-                        })
-                        .transpose()?;
+                    let _reservation = ctx.reserve_exact_sampling(n, 1)?;
                     let cog = ctx.with_nodata(&reader.cog, opts.nodata_override);
                     let req = crate::exact_f64::ExactF64RenderRequest {
                         bbox: geobox.bounds(),

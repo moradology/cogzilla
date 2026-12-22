@@ -705,14 +705,17 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
     }
 
+    /// Try the GPU, else run `cpu_fallback` and pass its output through `cpu_result` (`Ok` for an
+    /// infallible render).
     async fn finish_gpu_or_cpu<'a, GFut, Fut>(
         &'a self,
         gpu_try: impl FnOnce(&'a crate::gpu::GpuBackend) -> GFut,
         cpu_fallback: impl FnOnce() -> Fut,
+        cpu_result: impl FnOnce(Fut::Output) -> Result<Bytes, TilerError>,
     ) -> Result<(Bytes, ExecutionReceipt), TilerError>
     where
         GFut: std::future::Future<Output = Option<Bytes>>,
-        Fut: std::future::Future<Output = Bytes>,
+        Fut: std::future::Future,
     {
         let gpu_decision = match self.gpu.as_deref() {
             Some(gpu) => match gpu_try(gpu).await {
@@ -725,32 +728,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             None => GpuDecision::NotAttempted,
         };
         Ok((
-            cpu_fallback().await,
-            ExecutionReceipt::fused_cpu(gpu_decision),
-        ))
-    }
-
-    async fn finish_gpu_or_cpu_fallible<'a, GFut, Fut>(
-        &'a self,
-        gpu_try: impl FnOnce(&'a crate::gpu::GpuBackend) -> GFut,
-        cpu_fallback: impl FnOnce() -> Fut,
-    ) -> Result<(Bytes, ExecutionReceipt), TilerError>
-    where
-        GFut: std::future::Future<Output = Option<Bytes>>,
-        Fut: std::future::Future<Output = Result<Bytes, TilerError>>,
-    {
-        let gpu_decision = match self.gpu.as_deref() {
-            Some(gpu) => match gpu_try(gpu).await {
-                Some(bytes) => {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, ExecutionReceipt::gpu()));
-                }
-                None => GpuDecision::Declined,
-            },
-            None => GpuDecision::NotAttempted,
-        };
-        Ok((
-            cpu_fallback().await?,
+            cpu_result(cpu_fallback().await)?,
             ExecutionReceipt::fused_cpu(gpu_decision),
         ))
     }
@@ -913,6 +891,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 self.finish_gpu_or_cpu(
                     |gpu| gpu.try_render_single_band::<N>(src_id, plan, &src, &style),
                     || self.run_cpu_render(N, style.resample, || render_single_band::<N>(plan, &src, &style)),
+                    Ok,
                 )
                 .await
             }
@@ -978,6 +957,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         )
                     },
                     || self.run_cpu_render(N, style.resample, || render_bandmath::<N>(plan, &srcs, *expr, &style)),
+                    Ok,
                 )
                 .await
             }
@@ -999,6 +979,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         )
                     },
                     || self.run_cpu_render(N, req.resample, || render_lupton_rgb::<N>(plan, &srcs, params, req.resample, req.format)),
+                    Ok,
                 )
                 .await
             }
@@ -1021,6 +1002,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 self.finish_gpu_or_cpu(
                     |gpu| gpu.try_render_sar_rgb::<N>(sid, ifd_idx, gpu_bands, plan, &srcs, &style),
                     || self.run_cpu_render(N, style.resample, || render_sar_rgb::<N>(plan, &srcs, &style)),
+                    Ok,
                 )
                 .await
             }
@@ -1052,6 +1034,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 self.finish_gpu_or_cpu(
                     |gpu| gpu.try_render_rgb::<N>(sid, ifd_idx, gpu_bands, plan, &srcs, &style),
                     || self.run_cpu_render(N, style.resample, || render_rgb_bands::<N>(plan, &srcs, &style)),
+                    Ok,
                 )
                 .await
             }
@@ -1092,6 +1075,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                             render_expr_vm::<N>(plan, &srcs, prog, &style, (ifd.width, ifd.height))
                         })
                     },
+                    Ok,
                 )
                 .await
             }
@@ -1127,7 +1111,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     TileSourceKind::Single { cog, ifd_idx, .. } => (cog.id, ifd_idx),
                     TileSourceKind::Multi { .. } => (0, 0),
                 };
-                self.finish_gpu_or_cpu_fallible(
+                self.finish_gpu_or_cpu(
                     |gpu| {
                         gpu.try_render_speckle::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
@@ -1144,6 +1128,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         });
                         async move { render.await.map_err(TilerError::BadRequest) }
                     },
+                    std::convert::identity,
                 )
                 .await
             }

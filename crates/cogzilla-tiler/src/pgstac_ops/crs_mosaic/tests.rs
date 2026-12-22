@@ -1,26 +1,8 @@
 use super::*;
 use crate::style::resolve::StyleInputs;
+use crate::test_support::{make_typed_cog_fn as make_cog, wgs84_ref};
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_tiff::fixture::GeoTiffBuilder;
-
-#[allow(clippy::too_many_arguments)]
-fn make_cog(
-    bands: usize,
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    kind: SampleType,
-    nodata: Option<f64>,
-    pixel_fn: impl Fn(usize, u32, u32) -> f64,
-) -> Vec<u8> {
-    GeoTiffBuilder::new(w, h)
-        .bounds(bbox)
-        .epsg(epsg)
-        .nodata(nodata)
-        .build_typed_f64_fn(kind, bands, pixel_fn)
-}
 
 fn base_params<'a>(
     scenes: &'a [Vec<String>],
@@ -795,89 +777,22 @@ async fn numeric_mosaic_keeps_a_wide_sample_after_scene_64() {
 
 #[tokio::test]
 async fn numeric_first_only_opens_scenes_needed_for_coverage() {
-    use crate::mosaic::loader::gated_store::{GateMode, GatedStore};
+    use crate::pgstac_ops::first_open::{FIRST_OPEN_CASES, first_open_store};
 
     let bbox = [0.0, 0.0, 1.0, 1.0];
-    let mem = MemoryByteStore::new();
-    let full = "mem://first/full.tif";
-    let hole = "mem://first/hole.tif";
-    let wide = "mem://first/wide.tif";
-    let rear = "mem://first/rear.tif";
-    mem.insert(
-        full,
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 7.0),
-    );
-    mem.insert(
-        hole,
-        make_cog(
-            1,
-            4,
-            4,
-            bbox,
-            4326,
-            SampleType::Uint8,
-            Some(0.0),
-            |_, x, _| {
-                if x < 2 { 7.0 } else { 0.0 }
-            },
-        ),
-    );
-    mem.insert(
-        wide,
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Int32, None, |_, _, _| {
-            16_777_217.0
-        }),
-    );
-    mem.insert(
-        rear,
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float64, None, |_, _, _| {
-            1.25
-        }),
-    );
+    let mem = first_open_store(bbox, 4326, 4);
 
-    for (front, descr, filled_right, expected_opens) in [
-        (full, "|u1", 7, vec![full]),
-        (hole, "<i4", 16_777_217, vec![hole, wide]),
-    ] {
-        let scenes: Vec<_> = [front, wide, rear].map(|href| vec![href.to_owned()]).into();
-        let store = GatedStore::new(mem.clone(), GateMode::Exact(front.into()), None);
+    for case in &FIRST_OPEN_CASES {
+        let scenes = case.scenes();
+        let store = case.gated(&mem);
         let tiler = TilerContext::new(store.clone(), 0);
         let mut p = base_params(&scenes, bbox, wgs84_ref());
         p.fixed_dims = Some((4, 4));
         p.want_array = true;
         p.return_mask = false;
         let render = render_crs_bbox_mosaic(&tiler, &p);
-        tokio::pin!(render);
-        tokio::select! {
-            biased;
-            _ = &mut render => panic!("front scene must wait for release"),
-            _ = std::future::ready(()) => {}
-        }
-        assert_eq!(*store.opened.lock().unwrap(), [front]);
-        store.release();
-
-        let (npy, _) = render.await.unwrap();
-        let start = 10 + usize::from(u16::from_le_bytes(npy[8..10].try_into().unwrap()));
-        let header = std::str::from_utf8(&npy[10..start]).unwrap();
-        assert!(header.contains(descr), "{header}");
-        let sample = |i| {
-            if descr == "|u1" {
-                i32::from(npy[start + i])
-            } else {
-                let offset = start + i * 4;
-                i32::from_le_bytes(npy[offset..offset + 4].try_into().unwrap())
-            }
-        };
-        assert_eq!((sample(0), sample(2)), (7, filled_right));
-        let mut opened = store.opened.lock().unwrap().clone();
-        opened.dedup();
-        assert_eq!(opened, expected_opens);
+        case.check(render, &store, 2).await;
     }
-}
-
-fn wgs84_ref() -> &'static CrsModel {
-    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
-    W.get_or_init(|| CrsModel::WGS84)
 }
 
 #[tokio::test]

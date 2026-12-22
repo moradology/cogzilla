@@ -12,7 +12,7 @@ use cogzilla_raster::ComplexMode;
 
 use super::*;
 use crate::plan::{ContourExtractSpec, RenderPath, VectorExtractMode};
-use crate::test_support::{bytes_to_f32s, make_f32_cog_planes};
+use crate::test_support::{band_style, bytes_to_f32s, make_f32_cog_planes, rgb_style};
 
 fn make_f32_cog_bytes(w: u32, h: u32, bbox: [f64; 4], epsg: u16, values: &[f32]) -> Vec<u8> {
     make_f32_cog_planes(&[values.to_vec()], w, h, bbox, epsg, None)
@@ -74,11 +74,7 @@ async fn render_identity_bytes(
 #[test]
 fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
     // Non-planar returns empty vec when valid.
-    let single = RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (0.0, 1.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let single = band_style(2, (0.0, 1.0), ColormapName::Grayscale);
     assert!(
         validate_and_collect_planar_bands(&single, 3, false)
             .unwrap()
@@ -90,11 +86,7 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
     );
 
     // Out-of-range: 0 and > max_bands
-    let band0 = RenderStyle::SingleBand {
-        band_1based: 0,
-        rescale: (0.0, 1.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let band0 = band_style(0, (0.0, 1.0), ColormapName::Grayscale);
     assert!(matches!(
         validate_and_collect_planar_bands(&band0, 3, true),
         Err(TilerError::BadRequest(_))
@@ -105,12 +97,7 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
     ));
 
     // Rgb deduplicates repeated bands preserving order
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [3, 1, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [1.0; 3],
-    };
+    let rgb = rgb_style([3, 1, 3], [0.0; 3], [1.0; 3]);
     assert_eq!(
         validate_and_collect_planar_bands(&rgb, 4, true).unwrap(),
         vec![2, 0]
@@ -330,11 +317,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = ctx.open_cog(uri).await.unwrap();
     let cogs = vec![Arc::clone(&cog)];
-    let style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 150.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 150.0), ColormapName::Grayscale);
 
     // 1. RawF32
     let req_f32 =
@@ -383,11 +366,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     assert_eq!(&rgba[15 * 4..16 * 4], &[255, 255, 255, 255]);
 
     // 4. Out-of-range band returns BadRequest
-    let bad_style = RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (0.0, 150.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let bad_style = band_style(2, (0.0, 150.0), ColormapName::Grayscale);
     let bad_req = req_f32.with_style(&bad_style);
     let err = render_bbox_with_geom(
         &ctx,
@@ -453,12 +432,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
         ctx.open_cog(uri_g).await.unwrap(),
         ctx.open_cog(uri_b).await.unwrap(),
     ];
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     let req_f32 =
         BboxRenderRequest::test_default([0.0, 0.0, 4.0, 4.0], 4, 4, &rgb, OutputFormat::RawF32);
     let (raw, _) = render_identity_bytes(&ctx, &cogs, &req_f32, CrsModel::WGS84).await;

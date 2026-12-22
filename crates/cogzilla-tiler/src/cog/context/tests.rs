@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::make_const_band;
+use crate::test_support::{make_const_band, rgb_style};
 
 use cogzilla_codec::DecodedTile;
 use cogzilla_io::MemoryByteStore;
@@ -234,12 +234,7 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
     );
 
     // Unsupported tile_size rejected across RawRgba, Npy, and RawF32
-    let style = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let style = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     for fmt in [
         OutputFormat::RawRgba,
         OutputFormat::Npy,
@@ -301,12 +296,7 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
         TileRequest {
             tile,
             tile_size: 256,
-            bands: RenderStyle::Rgb {
-                require_all_valid: false,
-                bands_1based: [1, 2, 3],
-                rescale_min: [0.0; 3],
-                rescale_max: [255.0; 3],
-            },
+            bands: rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]),
             resample: ResampleMode::Nearest,
             format: OutputFormat::RawRgba,
             unscale: false,
@@ -314,12 +304,7 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
         TileRequest {
             tile: oob_tile,
             tile_size: 256,
-            bands: RenderStyle::Rgb {
-                require_all_valid: false,
-                bands_1based: [1, 2, 3],
-                rescale_min: [0.0; 3],
-                rescale_max: [255.0; 3],
-            },
+            bands: rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]),
             resample: ResampleMode::Nearest,
             format: OutputFormat::RawRgba,
             unscale: false,
@@ -352,12 +337,7 @@ async fn straight_alpha_tile_downsampling_uses_cpu() {
     let req = TileDispatch {
         tile: TileCoord::new(5, 5, 10),
         tile_size: 256,
-        style: &RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0; 3],
-            rescale_max: [255.0; 3],
-        },
+        style: &rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]),
         resample: ResampleMode::Average,
         format: OutputFormat::RawRgba,
         unscale: false,
@@ -372,29 +352,13 @@ async fn straight_alpha_tile_downsampling_uses_cpu() {
 }
 
 async fn xyz_14m(n: u32, x: f64, y: f64, tile: TileCoord, resample: ResampleMode) -> Vec<f32> {
-    let raw: Vec<_> = (0..n * n)
-        .flat_map(|i| if n == 1 { 7f32 } else { (i % n) as f32 }.to_le_bytes())
-        .collect();
     let span = 14. * f64::from(n);
-    let bytes = crate::geotiff::write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        crate::SampleType::Float32,
-        None,
-        (n == 1).then_some(0.),
-        |v| v,
-        crate::geotiff::GeoTiffGridSpec {
-            width: n,
-            height: n,
-            bbox: [x, y - span, x + span, y],
-            epsg: 3857,
-            return_mask: false,
-            options: Default::default(),
-        },
-    );
-    let store = MemoryByteStore::new();
-    store.insert("mem://14m.tif", bytes.to_vec());
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog("mem://14m.tif").await.unwrap();
+    let bytes = cogzilla_tiff::fixture::GeoTiffBuilder::new(n, n)
+        .bounds([x, y - span, x + span, y])
+        .epsg(3857)
+        .nodata((n == 1).then_some(0.))
+        .build_f32_fn(1, |_, col, _| if n == 1 { 7. } else { col as f32 });
+    let (ctx, cog) = crate::test_support::open_mem_cog("mem://14m.tif", bytes).await;
     let req = TileDispatch {
         tile,
         tile_size: 256,

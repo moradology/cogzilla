@@ -1382,6 +1382,37 @@ impl<S: CogBlockStore> TilerContext<S> {
             .await
     }
 
+    /// Reserve what an exact last-band sample of `bands` over `pixels` holds at once: coordinate
+    /// maps, typed samples, encoded planes and scores. Bulk grids also take an export permit.
+    #[cfg(feature = "mosaic")]
+    pub(crate) fn reserve_exact_sampling(
+        &self,
+        pixels: usize,
+        bands: usize,
+    ) -> Result<
+        (
+            Option<cogzilla_rt::WorkingMemoryLease>,
+            Option<BulkExportPermit>,
+        ),
+        TilerError,
+    > {
+        let bytes = pixels.saturating_mul(
+            2 * size_of::<f64>()
+                + bands.saturating_mul(size_of::<Option<u64>>() + size_of::<f64>())
+                + size_of::<Option<cogzilla_kernel::pixel_selection::LastBandScore>>(),
+        ) as u64;
+        let bulk = (pixels > BULK_EXPORT_PIXEL_THRESHOLD as usize)
+            .then(|| self.try_acquire_bulk_export_permit(bytes))
+            .transpose()?;
+        let lease = (bytes > WORKING_MEM_RESERVE_THRESHOLD)
+            .then(|| {
+                self.working_mem
+                    .try_acquire_at(cogzilla_rt::WorkingMemorySite::BboxRender, bytes)
+            })
+            .transpose()?;
+        Ok((lease, bulk))
+    }
+
     /// Nonblocking early admission for large bulk bbox exports (`w * h > 1024 * 1024`).
     /// Skips re-acquiring when already inside an outer admitted bulk-export task scope (e.g.
     /// multi-scene mosaic fan-out). Fails fast with `WorkError::Busy` (HTTP 503) when saturated.

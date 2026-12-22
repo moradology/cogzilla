@@ -465,49 +465,8 @@ fn filter_sample_chunk(
 
 /// Store-generic Zarr percentile rescale resolver accepting `&dyn ZarrStore` (zero back-edges to
 /// `cogzilla-server`). Returns `(lo, hi, etag_salt)`.
-#[cfg(feature = "zarr")]
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub async fn resolve_zarr_rescale(
-    cache: &AutoRescaleCache,
-    store: &dyn ZarrStore,
-    hierarchy: &ZarrHierarchy,
-    sel_var: &SelectedVariable<'_>,
-    group_path: Option<&str>,
-    variable: Option<&str>,
-    band_idx: Option<u64>,
-    p_lo: f64,
-    p_hi: f64,
-    expression: Option<&str>,
-    spec: &ZarrRenderSpec,
-    unscale: bool,
-    nodata: Option<f64>,
-    complex_mode: Option<cogzilla_raster::ComplexMode>,
-    validator: &str,
-) -> Result<(f32, f32, String), ZarrError> {
-    resolve_zarr_rescale_with_caps(
-        cache,
-        store,
-        hierarchy,
-        sel_var,
-        group_path,
-        variable,
-        band_idx,
-        p_lo,
-        p_hi,
-        expression,
-        spec,
-        unscale,
-        nodata.map(cogzilla_raster::ScalarValue::F64),
-        complex_mode,
-        validator,
-        ZarrCaps::from_env(),
-    )
-    .await
-}
-
-/// Scalar-precision variant of [`resolve_zarr_rescale`] preserving 64-bit integer nodata
-/// overrides above `2^53` (#3321).
+///
+/// `nodata` is a scalar so 64-bit integer overrides above `2^53` stay exact (#3321).
 #[cfg(feature = "zarr")]
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]

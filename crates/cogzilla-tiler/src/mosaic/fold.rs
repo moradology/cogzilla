@@ -199,6 +199,17 @@ pub(crate) struct OpenFold<T: Sample> {
     dtype_rule: DtypeRule,
 }
 
+fn to_f32_slab<T: Copy>(
+    values: &[T],
+    to_f32: impl Fn(T) -> f32,
+) -> cogzilla_raster::AlignedF32Slab {
+    let mut s = cogzilla_raster::AlignedF32Slab::new_uninit(values.len());
+    for (dst, &v) in s.as_mut_slice().iter_mut().zip(values) {
+        *dst = to_f32(v);
+    }
+    s
+}
+
 /// Exact comparison-band scores sampled in the source integer/float domain for `LastBandHigh`/`LastBandLow`.
 pub(crate) struct SampledLastBand {
     pub(crate) values: Vec<Option<LastBandScore>>,
@@ -237,13 +248,8 @@ impl SampledLastBand {
         let skip = band_count.saturating_sub(1).saturating_mul(pixels);
         match samples {
             ExactSamples::Signed(values) => {
-                let slab = build_f32_slab.then(|| {
-                    let mut s = cogzilla_raster::AlignedF32Slab::new_uninit(values.len());
-                    for (dst, &v) in s.as_mut_slice().iter_mut().zip(&values) {
-                        *dst = v.map_or(f32::NAN, |x| x as f32);
-                    }
-                    s
-                });
+                let slab = build_f32_slab
+                    .then(|| to_f32_slab(&values, |v| v.map_or(f32::NAN, |x| x as f32)));
                 let fill = nodata_override
                     .and_then(cogzilla_raster::exact_i64_from_f64)
                     .or(index.nodata_i64)
@@ -263,13 +269,8 @@ impl SampledLastBand {
                 )
             }
             ExactSamples::Unsigned(values) => {
-                let slab = build_f32_slab.then(|| {
-                    let mut s = cogzilla_raster::AlignedF32Slab::new_uninit(values.len());
-                    for (dst, &v) in s.as_mut_slice().iter_mut().zip(&values) {
-                        *dst = v.map_or(f32::NAN, |x| x as f32);
-                    }
-                    s
-                });
+                let slab = build_f32_slab
+                    .then(|| to_f32_slab(&values, |v| v.map_or(f32::NAN, |x| x as f32)));
                 let fill = nodata_override
                     .and_then(cogzilla_raster::exact_u64_from_f64)
                     .or(index.nodata_u64)
@@ -289,13 +290,7 @@ impl SampledLastBand {
                 )
             }
             ExactSamples::Float(values) => {
-                let slab = build_f32_slab.then(|| {
-                    let mut s = cogzilla_raster::AlignedF32Slab::new_uninit(values.len());
-                    for (dst, &v) in s.as_mut_slice().iter_mut().zip(&values) {
-                        *dst = v as f32;
-                    }
-                    s
-                });
+                let slab = build_f32_slab.then(|| to_f32_slab(&values, |v| v as f32));
                 let round = SceneRounding::of(
                     !unscale && DtypeRule::of(kind).is_all_integer(),
                     kind,

@@ -33,33 +33,7 @@ fn make_stac_item(
 }
 
 fn sample_rpc() -> RpcCoeffs {
-    let mut line_num_coeff = [0.0; 20];
-    let mut line_den_coeff = [0.0; 20];
-    let mut samp_num_coeff = [0.0; 20];
-    let mut samp_den_coeff = [0.0; 20];
-    line_den_coeff[0] = 1.0;
-    samp_den_coeff[0] = 1.0;
-    line_num_coeff[1] = -1.0;
-    samp_num_coeff[2] = 1.0;
-    RpcCoeffs {
-        err_bias: 0.0,
-        err_rand: 0.0,
-        line_off: 4.0,
-        samp_off: 4.0,
-        lat_off: 40.5,
-        long_off: -9.5,
-        height_off: 100.0,
-        line_scale: 4.0,
-        samp_scale: 4.0,
-        lat_scale: 0.5,
-        long_scale: 0.5,
-        height_scale: 500.0,
-        line_num_coeff,
-        line_den_coeff,
-        samp_num_coeff,
-        samp_den_coeff,
-        pixel_is_area: true,
-    }
+    crate::test_support::linear_rpc([1, 2], 4.0, [-9.5, 40.5], 0.5, 100.0)
 }
 
 fn clone_cog_with_index(

@@ -32,33 +32,8 @@ fn make_u8_cog(
 }
 
 fn valid_rpc() -> cogzilla_tiff::RpcCoeffs {
-    let mut line_num_coeff = [0.0; 20];
-    let mut line_den_coeff = [0.0; 20];
-    let mut samp_num_coeff = [0.0; 20];
-    let mut samp_den_coeff = [0.0; 20];
-    line_den_coeff[0] = 1.0;
-    samp_den_coeff[0] = 1.0;
-    line_num_coeff[2] = -1.0; // lat -> -line
-    samp_num_coeff[1] = 1.0; // lon -> +samp
-    cogzilla_tiff::RpcCoeffs {
-        err_bias: 0.0,
-        err_rand: 0.0,
-        line_off: 16.0,
-        samp_off: 16.0,
-        lat_off: 5.0,
-        long_off: 5.0,
-        height_off: 100.0,
-        line_scale: 16.0,
-        samp_scale: 16.0,
-        lat_scale: 5.0,
-        long_scale: 5.0,
-        height_scale: 500.0,
-        line_num_coeff,
-        line_den_coeff,
-        samp_num_coeff,
-        samp_den_coeff,
-        pixel_is_area: true,
-    }
+    // lat -> -line, lon -> +samp
+    crate::test_support::linear_rpc([2, 1], 16.0, [5.0, 5.0], 5.0, 100.0)
 }
 
 #[test]
@@ -498,30 +473,9 @@ async fn generic_get_raw_block_seeds_raw_cache_on_compressible_miss_3358() {
     );
 }
 
-#[test]
-fn byte_store_block_adapter_delegates_handles_custom_uri() {
-    #[derive(Clone)]
-    struct CustomUriStore(MemoryByteStore);
-
-    impl ByteStore for CustomUriStore {
-        fn store_id(&self) -> u64 {
-            self.0.store_id()
-        }
-
-        fn handles_custom_uri(&self, uri: &str) -> bool {
-            uri.starts_with("custom-scheme://")
-        }
-
-        fn get_range(
-            &self,
-            uri: &str,
-            offset: u64,
-            length: u64,
-        ) -> impl std::future::Future<Output = Result<cogzilla_io::RangeResponse, IoError>>
-        + cogzilla_io::MaybeSend {
-            self.0.get_range(uri, offset, length)
-        }
-
+/// `ByteStore` reads other than ranges, forwarded to the wrapped store.
+macro_rules! delegate_unranged_reads {
+    () => {
         fn get_suffix(
             &self,
             uri: &str,
@@ -548,6 +502,34 @@ fn byte_store_block_adapter_delegates_handles_custom_uri() {
         {
             self.0.get_bytes_capped(uri, max_bytes)
         }
+    };
+}
+
+#[test]
+fn byte_store_block_adapter_delegates_handles_custom_uri() {
+    #[derive(Clone)]
+    struct CustomUriStore(MemoryByteStore);
+
+    impl ByteStore for CustomUriStore {
+        fn store_id(&self) -> u64 {
+            self.0.store_id()
+        }
+
+        fn handles_custom_uri(&self, uri: &str) -> bool {
+            uri.starts_with("custom-scheme://")
+        }
+
+        fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            length: u64,
+        ) -> impl std::future::Future<Output = Result<cogzilla_io::RangeResponse, IoError>>
+        + cogzilla_io::MaybeSend {
+            self.0.get_range(uri, offset, length)
+        }
+
+        delegate_unranged_reads!();
     }
 
     let adapter = ByteStoreBlockAdapter(CustomUriStore(MemoryByteStore::new()));
@@ -601,32 +583,7 @@ async fn byte_store_block_adapter_and_arc_delegate_typed_byte_ranges() {
             })
         }
 
-        fn get_suffix(
-            &self,
-            uri: &str,
-            length: u64,
-        ) -> impl std::future::Future<
-            Output = Result<Option<cogzilla_io::RangeResponse>, IoError>,
-        > + cogzilla_io::MaybeSend {
-            self.0.get_suffix(uri, length)
-        }
-
-        fn get_size(
-            &self,
-            uri: &str,
-        ) -> impl std::future::Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
-        {
-            self.0.get_size(uri)
-        }
-
-        fn get_bytes_capped(
-            &self,
-            uri: &str,
-            max_bytes: usize,
-        ) -> impl std::future::Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend
-        {
-            self.0.get_bytes_capped(uri, max_bytes)
-        }
+        delegate_unranged_reads!();
     }
 
     let range = cogzilla_io::ByteRange::from_start_end(0, 4).unwrap();

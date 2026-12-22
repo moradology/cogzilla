@@ -6,6 +6,25 @@ use cogzilla_zonal::PolygonMaskCrsExt;
 use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneValue};
 use std::collections::BTreeMap;
 
+/// [`MosaicFoldStatsParams`] with this suite's usual settings; override fields with struct update syntax.
+#[cfg(feature = "mosaic")]
+fn fold_params<'a>(
+    pm: &'a PolygonMask,
+    max_fold_bytes: usize,
+    opts: &'a StatsOptions,
+) -> MosaicFoldStatsParams<'a> {
+    MosaicFoldStatsParams {
+        pm,
+        max_size: 64,
+        unscale: false,
+        nodata_override: None,
+        method: Selection::Mean,
+        quality_expr: None,
+        max_fold_bytes,
+        opts,
+    }
+}
+
 fn make_cog(vals: &[f32], w: u32, h: u32, bbox: [f64; 4]) -> Vec<u8> {
     GeoTiffBuilder::new(w, h)
         .bounds(bbox)
@@ -177,16 +196,7 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
         compute_native_exact_mosaic_fold_stats(
             &ctx,
             &[],
-            &MosaicFoldStatsParams {
-                pm: &pm,
-                max_size: 64,
-                unscale: false,
-                nodata_override: None,
-                method: Selection::Mean,
-                quality_expr: None,
-                max_fold_bytes: 16 * 1024 * 1024,
-                opts: &stats_opts,
-            },
+            &fold_params(&pm, 16 * 1024 * 1024, &stats_opts),
         )
         .await
         .unwrap()
@@ -200,16 +210,7 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
             ("mem://s1.tif".into(), s1.clone()),
             ("mem://s2.tif".into(), s2.clone()),
         ],
-        &MosaicFoldStatsParams {
-            pm: &pm,
-            max_size: 64,
-            unscale: false,
-            nodata_override: None,
-            method: Selection::Mean,
-            quality_expr: None,
-            max_fold_bytes: 16 * 1024 * 1024,
-            opts: &stats_opts,
-        },
+        &fold_params(&pm, 16 * 1024 * 1024, &stats_opts),
     )
     .await
     .unwrap()
@@ -225,14 +226,8 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
             ("mem://s2.tif".into(), s2.clone()),
         ],
         &MosaicFoldStatsParams {
-            pm: &pm,
-            max_size: 64,
-            unscale: false,
-            nodata_override: None,
             method: Selection::Count,
-            quality_expr: None,
-            max_fold_bytes: 16 * 1024 * 1024,
-            opts: &stats_opts,
+            ..fold_params(&pm, 16 * 1024 * 1024, &stats_opts)
         },
     )
     .await
@@ -248,14 +243,8 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
             ("mem://s2.tif".into(), s2),
         ],
         &MosaicFoldStatsParams {
-            pm: &pm,
-            max_size: 64,
-            unscale: false,
-            nodata_override: None,
             method: Selection::LastBandLow,
-            quality_expr: None,
-            max_fold_bytes: 16 * 1024 * 1024,
-            opts: &stats_opts,
+            ..fold_params(&pm, 16 * 1024 * 1024, &stats_opts)
         },
     )
     .await
@@ -270,16 +259,7 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
                 ("mem://s1.tif".into(), s1),
                 ("mem://other.tif".into(), other)
             ],
-            &MosaicFoldStatsParams {
-                pm: &pm,
-                max_size: 64,
-                unscale: false,
-                nodata_override: None,
-                method: Selection::Mean,
-                quality_expr: None,
-                max_fold_bytes: 16 * 1024 * 1024,
-                opts: &stats_opts,
-            },
+            &fold_params(&pm, 16 * 1024 * 1024, &stats_opts),
         )
         .await
         .unwrap()
@@ -370,14 +350,8 @@ async fn multi_cog_and_mosaic_fold_enforce_working_mem_and_preserve_400_caps_190
                 ("mem://b.tif".into(), b1.clone()),
             ],
             &MosaicFoldStatsParams {
-                pm: &pm,
                 max_size: 2048,
-                unscale: false,
-                nodata_override: None,
-                method: Selection::Mean,
-                quality_expr: None,
-                max_fold_bytes: 1024,
-                opts: &stats_opts,
+                ..fold_params(&pm, 1024, &stats_opts)
             },
         )
         .await
@@ -392,14 +366,8 @@ async fn multi_cog_and_mosaic_fold_enforce_working_mem_and_preserve_400_caps_190
             &ctx1,
             &[("mem://a.tif".into(), a1), ("mem://b.tif".into(), b1)],
             &MosaicFoldStatsParams {
-                pm: &pm,
                 max_size: 2048,
-                unscale: false,
-                nodata_override: None,
-                method: Selection::Mean,
-                quality_expr: None,
-                max_fold_bytes: 256 * 1024 * 1024,
-                opts: &stats_opts,
+                ..fold_params(&pm, 256 * 1024 * 1024, &stats_opts)
             },
         )
         .await
@@ -415,14 +383,8 @@ async fn multi_cog_and_mosaic_fold_enforce_working_mem_and_preserve_400_caps_190
             &ctx2,
             &[("mem://a.tif".into(), a2), ("mem://b.tif".into(), b2)],
             &MosaicFoldStatsParams {
-                pm: &pm,
                 max_size: 2048,
-                unscale: false,
-                nodata_override: None,
-                method: Selection::Mean,
-                quality_expr: None,
-                max_fold_bytes: 256 * 1024 * 1024,
-                opts: &stats_opts,
+                ..fold_params(&pm, 256 * 1024 * 1024, &stats_opts)
             },
         )
         .await
@@ -647,16 +609,7 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
                 ("mem://parity.tif".into(), cog.clone()),
                 ("mem://parity_copy.tif".into(), cog.clone()),
             ],
-            &MosaicFoldStatsParams {
-                pm: &pm,
-                max_size: 64,
-                unscale: false,
-                nodata_override: None,
-                method: Selection::Mean,
-                quality_expr: None,
-                max_fold_bytes: 16 * 1024 * 1024,
-                opts: &stats_opts,
-            },
+            &fold_params(&pm, 16 * 1024 * 1024, &stats_opts),
         )
         .await
         .unwrap()
@@ -857,14 +810,9 @@ async fn mosaic_median_fold_grows_working_mem_lease_across_scenes_1904() {
         &ctx_mid,
         &cogs_mid[..1],
         &MosaicFoldStatsParams {
-            pm: &pm,
             max_size: 2048,
-            unscale: false,
-            nodata_override: None,
             method: Selection::Median,
-            quality_expr: None,
-            max_fold_bytes: 256 * 1024 * 1024,
-            opts: &stats_opts,
+            ..fold_params(&pm, 256 * 1024 * 1024, &stats_opts)
         },
     )
     .await
@@ -878,14 +826,9 @@ async fn mosaic_median_fold_grows_working_mem_lease_across_scenes_1904() {
         &ctx_mid,
         &cogs_mid,
         &MosaicFoldStatsParams {
-            pm: &pm,
             max_size: 2048,
-            unscale: false,
-            nodata_override: None,
             method: Selection::Median,
-            quality_expr: None,
-            max_fold_bytes: 256 * 1024 * 1024,
-            opts: &stats_opts,
+            ..fold_params(&pm, 256 * 1024 * 1024, &stats_opts)
         },
     )
     .await
@@ -910,14 +853,9 @@ async fn mosaic_median_fold_grows_working_mem_lease_across_scenes_1904() {
         &ctx_big,
         &cogs_big,
         &MosaicFoldStatsParams {
-            pm: &pm,
             max_size: 2048,
-            unscale: false,
-            nodata_override: None,
             method: Selection::Median,
-            quality_expr: None,
-            max_fold_bytes: 256 * 1024 * 1024,
-            opts: &stats_opts,
+            ..fold_params(&pm, 256 * 1024 * 1024, &stats_opts)
         },
     )
     .await

@@ -168,6 +168,27 @@ pub fn flatten_grouped_hrefs(grouped: &[Vec<String>]) -> Vec<String> {
     out
 }
 
+/// Drop scenes without any requested asset and return the rest with their asset hrefs.
+fn group_scene_hrefs(
+    mosaic: &ResolvedMosaic,
+    mut scenes: Vec<CatalogScene>,
+    params: &CatalogFilterParams,
+) -> (Vec<CatalogScene>, Vec<Vec<String>>) {
+    let allow_flat_fallback = !mosaic.supports_named_assets();
+    let mut grouped = Vec::with_capacity(scenes.len());
+    scenes.retain(|sc| {
+        if let Some(hrefs) = sc.resolve_hrefs(&params.assets, allow_flat_fallback)
+            && !hrefs.is_empty()
+        {
+            grouped.push(hrefs);
+            true
+        } else {
+            false
+        }
+    });
+    (scenes, grouped)
+}
+
 pub async fn query_scenes_wgs84(
     mosaic: &ResolvedMosaic,
     wgs_bbox: [f64; 4],
@@ -175,8 +196,7 @@ pub async fn query_scenes_wgs84(
     grid: Option<SampleGrid>,
 ) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
     let catalog = mosaic.as_catalog();
-    let allow_flat_fallback = !mosaic.supports_named_assets();
-    let mut scenes = super::lookup_wgs84(
+    let scenes = super::lookup_wgs84(
         wgs_bbox,
         catalog.supports_wrapped_bbox(),
         params.scan_limit,
@@ -192,18 +212,7 @@ pub async fn query_scenes_wgs84(
     )
     .await?;
 
-    let mut grouped = Vec::with_capacity(scenes.len());
-    scenes.retain(|sc| {
-        if let Some(hrefs) = sc.resolve_hrefs(&params.assets, allow_flat_fallback)
-            && !hrefs.is_empty()
-        {
-            grouped.push(hrefs);
-            true
-        } else {
-            false
-        }
-    });
-    Ok((scenes, grouped))
+    Ok(group_scene_hrefs(mosaic, scenes, params))
 }
 
 pub async fn query_scenes_3857(
@@ -213,21 +222,9 @@ pub async fn query_scenes_3857(
     grid: Option<SampleGrid>,
 ) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
     let catalog = mosaic.as_catalog();
-    let allow_flat_fallback = !mosaic.supports_named_assets();
     let q = params.to_catalog_query(bbox_3857, grid);
-    let mut scenes = catalog.lookup_scenes_3857(&q).await?;
-    let mut grouped = Vec::with_capacity(scenes.len());
-    scenes.retain(|sc| {
-        if let Some(hrefs) = sc.resolve_hrefs(&params.assets, allow_flat_fallback)
-            && !hrefs.is_empty()
-        {
-            grouped.push(hrefs);
-            true
-        } else {
-            false
-        }
-    });
-    Ok((scenes, grouped))
+    let scenes = catalog.lookup_scenes_3857(&q).await?;
+    Ok(group_scene_hrefs(mosaic, scenes, params))
 }
 
 pub fn parse_string_list_json(v: &Value) -> Vec<String> {

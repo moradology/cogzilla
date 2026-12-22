@@ -26,11 +26,7 @@ async fn open_f32_cog(
                 buf.extend_from_slice(&v.to_le_bytes());
             }
         });
-    let store = MemoryByteStore::new();
-    store.insert(uri, bytes);
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog(uri).await.unwrap();
-    (ctx, cog)
+    crate::test_support::open_mem_cog(uri, bytes).await
 }
 
 async fn open_u8_cog(
@@ -45,11 +41,7 @@ async fn open_u8_cog(
         .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
             buf.extend_from_slice(vals);
         });
-    let store = MemoryByteStore::new();
-    store.insert(uri, bytes);
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog(uri).await.unwrap();
-    (ctx, cog)
+    crate::test_support::open_mem_cog(uri, bytes).await
 }
 
 #[tokio::test]
