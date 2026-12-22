@@ -209,31 +209,31 @@ fn ref_cache_evicts_cold_entries_and_preserves_hot_entries() {
     assert!(cache.is_empty());
 }
 
+fn dummy_geo() -> Arc<ZarrGeo> {
+    Arc::new(ZarrGeo {
+        crs: cogzilla_zarr::ZarrCrs {
+            model: cogzilla_proj::CrsModel::WGS84,
+            epsg: Some(4326),
+            description: "EPSG:4326".into(),
+        },
+        grid: cogzilla_zarr::ZarrGrid::Regular(cogzilla_raster::Affine2D::from_gdal([
+            0.0, 1.0, 0.0, 0.0, 0.0, -1.0,
+        ])),
+        width: 16,
+        height: 16,
+        bounds: [0.0, -16.0, 16.0, 0.0],
+        x_dim: "x".into(),
+        y_dim: "y".into(),
+        lon_0_360: false,
+        lon_wrap_shift: 0,
+    })
+}
+
 #[test]
 fn geo_cache_evicts_cold_entries_and_preserves_hot_entries() {
     let cache = ZarrGeoCache::with_capacity(4);
-    let mk_geo = || {
-        Arc::new(ZarrGeo {
-            crs: cogzilla_zarr::ZarrCrs {
-                model: cogzilla_proj::CrsModel::WGS84,
-                epsg: Some(4326),
-                description: "EPSG:4326".into(),
-            },
-            grid: cogzilla_zarr::ZarrGrid::Regular(cogzilla_raster::Affine2D::from_gdal([
-                0.0, 1.0, 0.0, 0.0, 0.0, -1.0,
-            ])),
-            width: 16,
-            height: 16,
-            bounds: [0.0, -16.0, 16.0, 0.0],
-            x_dim: "x".into(),
-            y_dim: "y".into(),
-            lon_0_360: false,
-            lon_wrap_shift: 0,
-        })
-    };
-
     for var in ["var_a", "var_b", "var_c", "var_d"] {
-        cache.insert(("".into(), var.into()), mk_geo());
+        cache.insert(("".into(), var.into()), dummy_geo());
     }
     assert_eq!(cache.len(), 4);
 
@@ -244,7 +244,7 @@ fn geo_cache_evicts_cold_entries_and_preserves_hot_entries() {
     assert!(cache.get(&key_a).is_some());
 
     // Inserting past capacity evicts var_b while preserving hot var_a and new var_e.
-    cache.insert(key_e.clone(), mk_geo());
+    cache.insert(key_e.clone(), dummy_geo());
     assert!(cache.len() <= 4);
     assert!(cache.get(&key_b).is_none());
     assert!(cache.get(&key_a).is_some());
@@ -741,24 +741,7 @@ fn zarr_geo_cache_clear_blocks_stale_geo_and_multiscale_publish() {
     gc.clear();
     assert_ne!(gc.clear_epoch(), start_epoch);
 
-    let dummy_geo = Arc::new(ZarrGeo {
-        crs: cogzilla_zarr::ZarrCrs {
-            model: cogzilla_proj::CrsModel::WGS84,
-            epsg: Some(4326),
-            description: "EPSG:4326".into(),
-        },
-        grid: cogzilla_zarr::ZarrGrid::Regular(cogzilla_raster::Affine2D::from_gdal([
-            0.0, 1.0, 0.0, 0.0, 0.0, -1.0,
-        ])),
-        width: 16,
-        height: 16,
-        bounds: [0.0, -16.0, 16.0, 0.0],
-        x_dim: "x".into(),
-        y_dim: "y".into(),
-        lon_0_360: false,
-        lon_wrap_shift: 0,
-    });
-    assert!(!gc.insert_if_epoch(start_epoch, ("".into(), "var".into()), dummy_geo));
+    assert!(!gc.insert_if_epoch(start_epoch, ("".into(), "var".into()), dummy_geo()));
     assert!(gc.is_empty());
 
     gc.insert_multiscale_if_epoch(start_epoch, "var".into(), None);

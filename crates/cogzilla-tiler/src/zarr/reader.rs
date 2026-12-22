@@ -246,12 +246,31 @@ pub(super) async fn resolve_opened_asset<S: ByteStore>(
 }
 
 impl<S: ByteStore> ZarrReader<S> {
-    async fn from_asset_params(
-        params: ZarrAssetParams<'_, S>,
-        gpu: GpuSlot,
-        stats: Option<Arc<EngineStats>>,
+    async fn from_store_and_hierarchy(
+        (adapter, hierarchy, revision): (
+            ByteStoreZarrAdapter<S>,
+            Arc<ZarrHierarchy>,
+            ZarrSourceRevision,
+        ),
+        caches: &Arc<ZarrCaches>,
+        (gpu, stats): (GpuSlot, Option<Arc<EngineStats>>),
+        uri: &str,
+        (group, variable): (Option<String>, Option<String>),
+        opts: &ZarrOpenOpts,
     ) -> Result<Arc<Self>, ZarrError> {
-        let (asset, hierarchy, selection) = resolve_opened_asset(params).await?;
+        let (asset, hierarchy, selection) = resolve_opened_asset(ZarrAssetParams {
+            adapter,
+            hierarchy,
+            revision,
+            caches,
+            uri,
+            variable: variable.as_deref(),
+            group: group.as_deref(),
+            sel: &opts.sel,
+            cube_vars_hint: opts.cube_vars_hint.as_deref(),
+            opts,
+        })
+        .await?;
         Ok(Arc::new(Self {
             asset,
             hierarchy,
@@ -276,24 +295,13 @@ impl<S: ByteStore> ZarrReader<S> {
     ) -> Result<Arc<Self>, ZarrError> {
         let (adapter, hierarchy, revision) =
             open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
-        let (eff_group, eff_variable) = if opts.default_multiscale {
+        let target = if opts.default_multiscale {
             resolve_default_multiscale_target(&hierarchy, group, variable)
         } else {
             (group.map(str::to_string), variable.map(str::to_string))
         };
-        let params = ZarrAssetParams {
-            adapter,
-            hierarchy,
-            revision,
-            caches,
-            uri,
-            variable: eff_variable.as_deref(),
-            group: eff_group.as_deref(),
-            sel: &opts.sel,
-            cube_vars_hint: opts.cube_vars_hint.as_deref(),
-            opts,
-        };
-        Self::from_asset_params(params, gpu, stats).await
+        let opened = (adapter, hierarchy, revision);
+        Self::from_store_and_hierarchy(opened, caches, (gpu, stats), uri, target, opts).await
     }
 
     /// Open a [`ZarrReader<S>`] selecting the optimal multiscale overview group for a tile's
@@ -314,33 +322,21 @@ impl<S: ByteStore> ZarrReader<S> {
     ) -> Result<Arc<Self>, ZarrError> {
         let (adapter, hierarchy, revision) =
             open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
-        let (eff_group, eff_variable) =
-            resolve_multiscale_target_for_tile(&ZarrMultiscaleTileParams {
-                caches,
-                url: (!uri.is_empty()).then_some(uri),
-                revision: &revision,
-                store: &adapter,
-                hierarchy: &hierarchy,
-                explicit_group: group,
-                variable,
-                dst_crs,
-                tile_bounds,
-                out_dim,
-            })
-            .await;
-        let params = ZarrAssetParams {
-            adapter,
-            hierarchy,
-            revision,
+        let target = resolve_multiscale_target_for_tile(&ZarrMultiscaleTileParams {
             caches,
-            uri,
-            variable: eff_variable.as_deref(),
-            group: eff_group.as_deref(),
-            sel: &opts.sel,
-            cube_vars_hint: opts.cube_vars_hint.as_deref(),
-            opts,
-        };
-        Self::from_asset_params(params, gpu, stats).await
+            url: (!uri.is_empty()).then_some(uri),
+            revision: &revision,
+            store: &adapter,
+            hierarchy: &hierarchy,
+            explicit_group: group,
+            variable,
+            dst_crs,
+            tile_bounds,
+            out_dim,
+        })
+        .await;
+        let opened = (adapter, hierarchy, revision);
+        Self::from_store_and_hierarchy(opened, caches, (gpu, stats), uri, target, opts).await
     }
 
     /// Open a [`ZarrReader<S>`] directly from a store, [`ZarrCaches`], a [`GpuSlot`],
