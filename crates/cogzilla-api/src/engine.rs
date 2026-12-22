@@ -1502,6 +1502,21 @@ impl TileEngine {
         self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, None, None)
     }
 
+    /// Register or replace a GeoParquet catalog, retaining its source URL and options so
+    /// subsequent requests revalidate through [`Self::geoparquet_cache`].
+    #[deprecated(note = "not used by any route")]
+    pub fn register_dynamic_geoparquet_catalog(
+        &self,
+        name: String,
+        url: String,
+        opts: cogzilla_tiler::GeoparquetOptions,
+        catalog: Arc<dyn SceneCatalog>,
+        approx_bytes: u64,
+    ) -> Result<bool, RegisterCatalogError> {
+        let source = Some((url, opts));
+        self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, source, None)
+    }
+
     pub(crate) fn register_dynamic_catalog_with_dtype(
         &self,
         name: String,
