@@ -1872,7 +1872,8 @@ fn validator_free_disk_cache_uri_isolates_distinct_stores_1626() {
             validator: crate::backend::RemoteValidator::default(),
             opened_at: std::time::Instant::now(),
             last_checked_ms: AtomicU64::new(0),
-            revalidate_lock: tokio::sync::Mutex::new(()),
+            revalidate_seq: AtomicU64::new(0),
+            revalidate_lock: Default::default(),
         }),
     };
 
@@ -3015,4 +3016,106 @@ async fn fresh_uri_reads_observe_local_atomic_rename_and_deletion_3400() {
     // Explicitly opened handle remains pinned to its original FD.
     let pinned = store.get_blocks(&opened_a, 0, &[Some(0)]).await.unwrap();
     assert_eq!(pinned[0].as_ref().unwrap().bands[0].data.get_f32(0), 10.0);
+}
+
+/// HTTP origin whose revalidation status can be forced (`0` = healthy), counting conditional
+/// probes and unconditional reads.
+async fn forced_status_origin(
+    status: Arc<std::sync::atomic::AtomicU16>,
+) -> (crate::test_http::MockHttpServer, Arc<[AtomicU64; 2]>) {
+    use crate::test_http::{MockHttpServer, MockResponse};
+
+    let tiff = build_two_tile_u8_tiff(16, 10);
+    let hits: Arc<[AtomicU64; 2]> = Arc::default();
+    let counted = Arc::clone(&hits);
+    let server = MockHttpServer::spawn(move |req| {
+        let conditional = req.header("if-none-match").is_some();
+        counted[usize::from(!conditional)].fetch_add(1, Ordering::SeqCst);
+        match status.load(Ordering::SeqCst) {
+            0 if conditional => MockResponse::status(304, ""),
+            0 => MockResponse::range_bytes(&req, &tiff),
+            code => MockResponse::status(code, ""),
+        }
+        .header("ETag", "\"v1\"")
+    })
+    .await;
+    (server, hits)
+}
+
+#[tokio::test]
+async fn failed_freshness_check_retires_only_changed_or_gone_sources_3481() {
+    let ttl = Duration::from_millis(200);
+    for (code, gone) in [
+        (503, false),
+        (403, false),
+        (404, true),
+        (410, true),
+        (416, true),
+    ] {
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let (server, hits) = forced_status_origin(Arc::clone(&status)).await;
+        let mut store = CogStore::new(1024 * 1024);
+        store.remote_cache_ttl = ttl;
+        let url = server.url();
+        let cog = store.open_uri(&url).await.unwrap();
+        store.get_blocks(&cog, 0, &[Some(0)]).await.unwrap();
+        let epoch = store.invalidation_epoch.load(Ordering::Acquire);
+
+        tokio::time::sleep(ttl * 2).await;
+        status.store(code, Ordering::SeqCst);
+        // A failed check must not restart the TTL: the second request probes again.
+        for _ in 0..2 {
+            let probes = hits[0].load(Ordering::SeqCst);
+            let reads = hits[1].load(Ordering::SeqCst);
+            assert!(store.open_uri(&url).await.is_err(), "{code}");
+            assert_eq!(
+                store.invalidation_epoch.load(Ordering::Acquire) > epoch,
+                gone,
+                "{code}: wrong invalidation"
+            );
+            assert!(
+                gone || hits[0].load(Ordering::SeqCst) > probes,
+                "{code}: no revalidation"
+            );
+            assert!(
+                gone || hits[1].load(Ordering::SeqCst) == reads,
+                "{code}: refetched"
+            );
+        }
+
+        status.store(0, Ordering::SeqCst);
+        let reads = hits[1].load(Ordering::SeqCst);
+        let again = store.open_uri(&url).await.unwrap();
+        store.get_blocks(&again, 0, &[Some(0)]).await.unwrap();
+        assert_eq!(again.id != cog.id, gone, "{code}: wrong handle");
+        assert_eq!(
+            hits[1].load(Ordering::SeqCst) > reads,
+            gone,
+            "{code}: header/block reuse"
+        );
+    }
+}
+
+#[tokio::test]
+async fn waiters_share_a_failed_freshness_check_3481() {
+    let status = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let (server, hits) = forced_status_origin(Arc::clone(&status)).await;
+    let mut store = CogStore::new(1024 * 1024);
+    store.remote_cache_ttl = Duration::ZERO;
+    let url = server.url();
+    store.open_uri(&url).await.unwrap();
+
+    status.store(403, Ordering::SeqCst);
+    let probes = hits[0].load(Ordering::SeqCst);
+    for result in futures_util::future::join_all((0..8).map(|_| store.open_uri(&url))).await {
+        assert!(matches!(
+            result.unwrap_err().root(),
+            IoError::HttpStatus { status: 403, .. }
+        ));
+    }
+    assert_eq!(
+        hits[0].load(Ordering::SeqCst) - probes,
+        1,
+        "queued waiters must not probe a failing origin one after another"
+    );
 }
