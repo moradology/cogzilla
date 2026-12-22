@@ -2733,6 +2733,8 @@ impl ZarrStore for DecodedCachingShardStore {
             let (rev, bytes) = self.shard.lock().unwrap().clone();
             let total = bytes.len() as u64;
             let start = total.saturating_sub(suffix_bytes) as usize;
+            // Suspend after each response so a test can replace the shard between requests.
+            tokio::task::yield_now().await;
             Ok(Some((bytes[start..].to_vec(), total, Some(rev))))
         })
     }
@@ -2753,6 +2755,7 @@ impl ZarrStore for DecodedCachingShardStore {
             {
                 return Err(ZarrError::SourceChanged { key });
             }
+            tokio::task::yield_now().await;
             Ok(Some(bytes[start as usize..end as usize].to_vec()))
         })
     }
@@ -2950,6 +2953,95 @@ async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisio
         both_blocks[1].as_ref().unwrap().data.as_f32_slice(),
         Some(&[20.0f32; 4][..]),
         "double-warm window must return rev-B chunk (1, 0)"
+    );
+}
+
+/// Two time steps of a 1x2 grid in one shard: (1, 2) and (3, 4) at `rev-A`.
+fn two_step_shard_fixture() -> (ArrayMeta, DecodedCachingShardStore) {
+    let mut meta = two_chunk_shard_fixture().0;
+    meta.shape = vec![2, 1, 2];
+    meta.chunk_shape = vec![2, 1, 2];
+    meta.dimension_names = Some(["time", "y", "x"].map(|d| Some(d.into())).to_vec());
+    meta.codecs[0].configuration["chunk_shape"] = json!([1, 1, 2]);
+    let store = DecodedCachingShardStore {
+        shard: std::sync::Mutex::new(two_step_shard("rev-A", [1.0, 2.0], [3.0, 4.0])),
+        decoded: Default::default(),
+    };
+    (meta, store)
+}
+
+fn two_step_shard(rev: &str, t0: [f32; 2], t1: [f32; 2]) -> (String, Vec<u8>) {
+    let [t0, t1] = [t0, t1].map(|t| t.map(f32::to_le_bytes).concat());
+    (rev.into(), build_two_chunk_shard(&t0, &t1))
+}
+
+#[tokio::test]
+async fn temporal_reduction_never_mixes_shard_revisions_3473() {
+    // Means: (2, 3) at rev-A, (20, 30) at rev-B, (15.5, 21) when mixed.
+    for (concurrency, polls_before_replacement) in [
+        (1, 2), // step 0 was read from rev-A, step 1 was not requested yet
+        (2, 1), // both steps hold the rev-A index, neither has read its chunk
+    ] {
+        let (meta, store) = two_step_shard_fixture();
+        let dims = arrange_dims(&meta).unwrap();
+        let slices = reduction_slices(2);
+        let req = TemporalWindowRequest::from_ranges(
+            "",
+            &meta,
+            &dims,
+            TemporalOp::Mean,
+            &slices,
+            0..2,
+            0..1,
+        )
+        .with_concurrency(concurrency);
+        let mut read = Box::pin(req.read_temporal_window(&store));
+        for _ in 0..polls_before_replacement {
+            let poll = std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx)));
+            assert!(poll.await.is_pending());
+            tokio::task::yield_now().await;
+        }
+        *store.shard.lock().unwrap() = two_step_shard("rev-B", [10.0, 20.0], [30.0, 40.0]);
+        let got = read
+            .await
+            .map(|w| [0, 1].map(|x| w.sample_f64_checked(x, 0)));
+        if concurrency == 1 {
+            assert!(
+                matches!(got, Err(ZarrError::SourceChanged { .. })),
+                "{got:?}"
+            );
+        } else {
+            assert_eq!(got.unwrap(), [20.0, 30.0]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn timeseries_never_mixes_shard_revisions_across_slabs_3473() {
+    let (meta, store) = two_step_shard_fixture();
+    let store = Arc::new(store);
+    let dims = arrange_dims(&meta).unwrap();
+    let slices = reduction_slices(2);
+    let plan =
+        Arc::new(TemporalChunkPlan::new(&meta, &dims, 0, &[], &slices, None, false).unwrap());
+    let mut slabs = stream_timeseries_chunks(
+        Arc::clone(&store) as Arc<dyn ZarrStore>,
+        String::new(),
+        Arc::new(meta),
+        Arc::clone(&plan),
+        vec![(0, 0)],
+        2,
+        &ZarrCaps::default(),
+    )
+    .unwrap();
+    let first =
+        |slab: TimeseriesTzSlab| plan.decode_sample(slab.chunks[0].as_ref().unwrap(), 0, 0, 0);
+    assert_eq!(slabs.next().await.unwrap().map(first).unwrap(), 1.0);
+    *store.shard.lock().unwrap() = two_step_shard("rev-B", [10.0, 20.0], [30.0, 40.0]);
+    let second = slabs.next().await.unwrap().map(first);
+    assert!(
+        matches!(second, Err(ZarrError::SourceChanged { .. })),
+        "{second:?}"
     );
 }
 

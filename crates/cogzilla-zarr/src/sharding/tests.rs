@@ -1016,3 +1016,74 @@ mod recursive {
         );
     }
 }
+
+#[test]
+fn batch_revisions_agree_in_either_completion_order_3473() {
+    let fetch = |present, validator: Option<&str>, replaced: Option<Option<&str>>| ShardFetchMeta {
+        present,
+        validator: validator.map(Into::into),
+        replaced: replaced.map(|stale| stale.map(Into::into)),
+    };
+    let reload = |from, to| fetch(true, Some(to), Some(Some(from)));
+    let absent = fetch(false, None, None);
+    let unversioned = fetch(true, None, None);
+    let cases = [
+        (
+            "same version",
+            fetch(true, Some("a"), None),
+            fetch(true, Some("a"), None),
+            true,
+        ),
+        ("both absent", absent.clone(), absent.clone(), true),
+        (
+            "both unversioned",
+            unversioned.clone(),
+            unversioned.clone(),
+            true,
+        ),
+        (
+            "reload to one version",
+            reload("a", "b"),
+            reload("a", "b"),
+            true,
+        ),
+        (
+            "reload to two versions",
+            reload("a", "b"),
+            reload("a", "c"),
+            false,
+        ),
+        (
+            "replaced, same validator",
+            fetch(true, Some("a"), None),
+            reload("a", "a"),
+            false,
+        ),
+        (
+            "replaced, no validator",
+            unversioned.clone(),
+            fetch(true, None, Some(None)),
+            false,
+        ),
+        ("absent then written", absent, unversioned, false),
+    ];
+    let mut wrong = Vec::new();
+    for (name, a, b, consistent) in cases {
+        for (order, first, second) in [("forward", &a, &b), ("reverse", &b, &a)] {
+            let batch = |m: &ShardFetchMeta| FxHashMap::from_iter([("s".to_string(), m.clone())]);
+            let mut revisions = FxHashMap::default();
+            check_batch_revisions(&mut revisions, &batch(first)).unwrap();
+            let before = revisions.clone();
+            // A shard first seen in a rejected batch must not be recorded either.
+            let mut next = batch(second);
+            next.insert("other".into(), fetch(true, Some("x"), None));
+            let result = check_batch_revisions(&mut revisions, &next);
+            if result.is_ok() != consistent {
+                wrong.push(format!("{name} ({order}): {result:?}"));
+            } else if !consistent && revisions != before {
+                wrong.push(format!("{name} ({order}): revisions changed on error"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

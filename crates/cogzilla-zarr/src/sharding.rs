@@ -621,22 +621,63 @@ pub(crate) async fn fetch_sharded_inner_chunk_raw(
 /// Per-shard revision metadata observed during [`fetch_sharded_raw_batch_with_meta`].
 #[derive(Debug, Clone)]
 pub(crate) struct ShardFetchMeta {
+    /// Whether the shard object exists. An absent shard and one without a validator both have
+    /// `validator: None`.
+    pub(crate) present: bool,
     pub(crate) validator: Option<String>,
-    pub(crate) replaced: bool,
+    /// Validator of the superseded index when the shard was replaced during this fetch.
+    pub(crate) replaced: Option<Option<String>>,
+}
+
+/// The version of a shard that earlier batches of one read were served from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShardRevision {
+    pub(crate) present: bool,
+    pub(crate) validator: Option<String>,
+    /// The shard changed without changing its validator, so an equal validator proves nothing.
+    pub(crate) same_validator_replaced: bool,
+}
+
+impl From<&ShardFetchMeta> for ShardRevision {
+    fn from(meta: &ShardFetchMeta) -> Self {
+        Self {
+            present: meta.present,
+            validator: meta.validator.clone(),
+            same_validator_replaced: meta.replaced.as_ref() == Some(&meta.validator),
+        }
+    }
+}
+
+impl ShardRevision {
+    fn agrees_with(&self, other: &Self) -> bool {
+        self.present == other.present
+            && self.validator == other.validator
+            && !self.same_validator_replaced
+            && !other.same_validator_replaced
+    }
 }
 
 /// Verify that separate raw batches never publish different versions of one shard.
+///
+/// The result does not depend on the order in which batches complete. Concurrent fetches that all
+/// gave up one stale index for the same new version agree. `revisions` is unchanged on error, so
+/// a caller that keeps reading cannot adopt the conflicting version.
 pub(crate) fn check_batch_revisions(
-    revisions: &mut FxHashMap<String, Option<String>>,
+    revisions: &mut FxHashMap<String, ShardRevision>,
     observed: &FxHashMap<String, ShardFetchMeta>,
 ) -> Result<(), ZarrError> {
-    for (key, revision) in observed {
-        if let Some(prior) = revisions.insert(key.clone(), revision.validator.clone())
-            && (prior != revision.validator || revision.replaced)
-        {
-            return Err(ZarrError::SourceChanged { key: key.clone() });
+    let mut unseen = Vec::new();
+    for (key, meta) in observed {
+        let next = ShardRevision::from(meta);
+        match revisions.get(key) {
+            Some(prior) if !prior.agrees_with(&next) => {
+                return Err(ZarrError::SourceChanged { key: key.clone() });
+            }
+            Some(_) => {}
+            None => unseen.push((key.clone(), next)),
         }
     }
+    revisions.extend(unseen);
     Ok(())
 }
 
@@ -848,7 +889,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
     let shard_results: Vec<Result<ShardBatchOutcome, ZarrError>> =
         stream::iter(groups)
             .map(|group| async move {
-                let mut replaced = false;
+                let mut replaced = None;
                 loop {
                     let mut payload_buf = None;
                     let shard_index_opt = if cfg.index_location == IndexLocation::End {
@@ -916,6 +957,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
                             Ok((
                                 group.shard_key,
                                 ShardFetchMeta {
+                                    present: false,
                                     validator: None,
                                     replaced,
                                 },
@@ -995,6 +1037,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
                         return Ok((
                             group.shard_key,
                             ShardFetchMeta {
+                                present: true,
                                 validator: shard_validator,
                                 replaced,
                             },
@@ -1018,10 +1061,10 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
                             {
                                 cache.remove(&group.shard_key);
                             }
-                            if replaced {
+                            if replaced.is_some() {
                                 return Err(err);
                             }
-                            replaced = true;
+                            replaced = Some(shard_validator);
                             continue;
                         }
                         Err(err) => return Err(err),
@@ -1066,6 +1109,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
                     return Ok((
                         group.shard_key,
                         ShardFetchMeta {
+                            present: true,
                             validator: shard_validator,
                             replaced,
                         },
