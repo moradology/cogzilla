@@ -3217,57 +3217,19 @@ fn apply_rgba_alpha_if_present(
         } else {
             nd_f64 as f32
         };
+        let finite_nd = (!nd_f64.is_nan()).then_some(nd_f64);
         for (idx, b) in bands.iter_mut().enumerate() {
             if idx == alpha_idx {
                 continue;
             }
             match &mut b.data {
                 BandData::ComplexF32 { re, im } => {
-                    let finite_nd = (!nd_f64.is_nan()).then_some(nd_f64 as f32);
-                    let mut any_valid = false;
-                    let mut any_nodata = false;
-                    let mut min_amp = f32::INFINITY;
-                    let mut max_amp = f32::NEG_INFINITY;
-                    for (r, i) in re.iter_mut().zip(im.iter_mut()) {
-                        let (nr, ni) = predictor::check_complex_f32(
-                            *r,
-                            *i,
-                            finite_nd,
-                            &mut any_valid,
-                            &mut any_nodata,
-                            &mut min_amp,
-                            &mut max_amp,
-                        );
-                        *r = nr;
-                        *i = ni;
-                    }
-                    b.stats = predictor::finalize_stats(any_valid, any_nodata, min_amp, max_amp);
+                    let nd = finite_nd.map(|v| v as f32);
+                    b.stats =
+                        predictor::mask_complex_nodata(re.as_mut_slice(), im.as_mut_slice(), nd);
                 }
                 BandData::ComplexF64 { re, im } => {
-                    let finite_nd = (!nd_f64.is_nan()).then_some(nd_f64);
-                    let mut any_valid = false;
-                    let mut any_nodata = false;
-                    let mut min_amp = f64::INFINITY;
-                    let mut max_amp = f64::NEG_INFINITY;
-                    for (r, i) in re.iter_mut().zip(im.iter_mut()) {
-                        let (nr, ni) = predictor::check_complex_f64(
-                            *r,
-                            *i,
-                            finite_nd,
-                            &mut any_valid,
-                            &mut any_nodata,
-                            &mut min_amp,
-                            &mut max_amp,
-                        );
-                        *r = nr;
-                        *i = ni;
-                    }
-                    b.stats = predictor::finalize_stats(
-                        any_valid,
-                        any_nodata,
-                        predictor::clamp_f64_stat(min_amp),
-                        predictor::clamp_f64_stat(max_amp),
-                    );
+                    b.stats = predictor::mask_complex_nodata(re, im, finite_nd);
                 }
                 _ => {
                     let is_f64 = matches!(b.data, BandData::F64(_));

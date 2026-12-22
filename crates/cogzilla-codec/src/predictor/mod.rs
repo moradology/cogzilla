@@ -26,7 +26,7 @@ pub use pred3::{
     reconstruct_f16, reconstruct_f64, reconstruct_predictor3,
 };
 
-use crate::slab::BlockStats;
+use crate::slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use crate::{ByteOrder, CodecError};
 
 /// Tile dimensions and byte order shared across predictor reconstruction entry points.
@@ -132,6 +132,14 @@ pub(super) struct BandStatAcc<T> {
     pub max: T,
 }
 
+/// Out of line because new extrema are rare: inlined, `min` and `max` become a compare-and-select
+/// chain that every sample waits for.
+#[cold]
+#[inline(never)]
+fn widen_range<T: Copy + PartialOrd>(v: T, min: T, max: T) -> (T, T) {
+    (if v < min { v } else { min }, if v > max { v } else { max })
+}
+
 impl<T: Copy + PartialOrd> BandStatAcc<T> {
     /// Empty accumulator whose running `min`/`max` start at `init_min`/`init_max`.
     pub(super) const fn new(init_min: T, init_max: T) -> Self {
@@ -149,66 +157,160 @@ impl<T: Copy + PartialOrd> BandStatAcc<T> {
             self.any_nodata = true;
         } else {
             self.any_valid = true;
-            if v < self.min {
-                self.min = v;
-            }
-            if v > self.max {
-                self.max = v;
+            if v < self.min || v > self.max {
+                (self.min, self.max) = widen_range(v, self.min, self.max);
             }
         }
     }
 }
 
-impl BandStatAcc<f32> {
-    pub(super) const EMPTY: Self = Self::new(f32::INFINITY, f32::NEG_INFINITY);
-
-    #[inline(always)]
-    pub(super) fn finalize(self) -> BlockStats {
-        finalize_stats(self.any_valid, self.any_nodata, self.min, self.max)
-    }
-}
-
-impl BandStatAcc<f64> {
-    pub(super) const EMPTY: Self = Self::new(f64::INFINITY, f64::NEG_INFINITY);
+impl<F: FloatSample> BandStatAcc<F> {
+    pub(super) const EMPTY: Self = Self::new(F::INFINITY, F::NEG_INFINITY);
 
     #[inline(always)]
     pub(super) fn finalize(self) -> BlockStats {
         finalize_stats(
             self.any_valid,
             self.any_nodata,
-            clamp_f64_stat(self.min),
-            clamp_f64_stat(self.max),
+            self.min.to_stat(),
+            self.max.to_stat(),
         )
     }
 }
 
-#[inline(always)]
-pub(super) fn check_val(v: f32, finite_nodata: Option<f32>) -> (f32, bool) {
-    if v.is_nan() {
-        (f32::NAN, true)
-    } else if let Some(nd) = finite_nodata {
-        if v == nd {
-            (f32::NAN, true)
-        } else {
-            (v, false)
-        }
-    } else {
-        (v, false)
-    }
+/// Decoded output in one float width: its slab, nodata rules and band variants.
+pub(crate) trait FloatSample: Copy + PartialOrd {
+    type Slab: std::ops::DerefMut<Target = [Self]>;
+    const INFINITY: Self;
+    const NEG_INFINITY: Self;
+
+    /// The value as a [`BlockStats`] extremum.
+    fn to_stat(self) -> f32;
+    fn new_slab(pixels: usize) -> Self::Slab;
+    /// Canonical `NaN` and `true` when the value is `NaN` or nodata.
+    fn check(self, finite_nodata: Option<Self>) -> (Self, bool);
+    /// Normalize complex `(re, im)` against `finite_nodata` and record its amplitude in `stat`.
+    fn check_complex(
+        re: Self,
+        im: Self,
+        finite_nodata: Option<Self>,
+        stat: &mut BandStatAcc<Self>,
+    ) -> (Self, Self);
+    fn into_band_data(slab: Self::Slab) -> BandData;
+    fn into_complex_band_data(re: Self::Slab, im: Self::Slab) -> BandData;
 }
 
-#[inline(always)]
-pub(super) fn check_val_f64(v: f64, finite_nodata: Option<f64>) -> (f64, bool) {
-    if v.is_nan() {
-        return (f64::NAN, true);
-    }
-    if let Some(nd) = finite_nodata
-        && v == nd
-    {
-        return (f64::NAN, true);
-    }
-    (v, false)
+macro_rules! float_sample {
+    ($f:ident, $check_val:ident, $check_complex:ident, $slab:ty, $new_slab:expr, $to_stat:expr,
+     |$d:ident| $band:expr, |$re:ident, $im:ident| $complex_band:expr) => {
+        #[inline(always)]
+        pub(super) fn $check_val(v: $f, finite_nodata: Option<$f>) -> ($f, bool) {
+            if v.is_nan() {
+                ($f::NAN, true)
+            } else if let Some(nd) = finite_nodata {
+                if v == nd { ($f::NAN, true) } else { (v, false) }
+            } else {
+                (v, false)
+            }
+        }
+
+        /// Normalize complex `(re, im)` against `finite_nodata` and update `BlockStats` on
+        /// amplitude `hypot(re, im)`.
+        #[inline(always)]
+        pub(super) fn $check_complex(
+            re_raw: $f,
+            im_raw: $f,
+            finite_nodata: Option<$f>,
+            any_valid: &mut bool,
+            any_nodata: &mut bool,
+            min_amp: &mut $f,
+            max_amp: &mut $f,
+        ) -> ($f, $f) {
+            if !re_raw.is_finite()
+                || !im_raw.is_finite()
+                || finite_nodata.is_some_and(|nd| re_raw == nd && (im_raw == 0.0 || im_raw == nd))
+            {
+                *any_nodata = true;
+                ($f::NAN, $f::NAN)
+            } else {
+                *any_valid = true;
+                let amp = re_raw.hypot(im_raw);
+                if amp < *min_amp || amp > *max_amp {
+                    (*min_amp, *max_amp) = widen_range(amp, *min_amp, *max_amp);
+                }
+                (re_raw, im_raw)
+            }
+        }
+
+        impl FloatSample for $f {
+            type Slab = $slab;
+            const INFINITY: Self = $f::INFINITY;
+            const NEG_INFINITY: Self = $f::NEG_INFINITY;
+
+            #[inline(always)]
+            fn to_stat(self) -> f32 {
+                $to_stat(self)
+            }
+            #[inline(always)]
+            fn new_slab(pixels: usize) -> $slab {
+                $new_slab(pixels)
+            }
+            #[inline(always)]
+            fn check(self, finite_nodata: Option<$f>) -> ($f, bool) {
+                $check_val(self, finite_nodata)
+            }
+            #[inline(always)]
+            fn check_complex(
+                re: $f,
+                im: $f,
+                finite_nodata: Option<$f>,
+                s: &mut BandStatAcc<$f>,
+            ) -> ($f, $f) {
+                $check_complex(
+                    re,
+                    im,
+                    finite_nodata,
+                    &mut s.any_valid,
+                    &mut s.any_nodata,
+                    &mut s.min,
+                    &mut s.max,
+                )
+            }
+            #[inline(always)]
+            fn into_band_data($d: $slab) -> BandData {
+                $band
+            }
+            #[inline(always)]
+            fn into_complex_band_data($re: $slab, $im: $slab) -> BandData {
+                $complex_band
+            }
+        }
+    };
 }
+
+float_sample!(
+    f32,
+    check_val,
+    check_complex_f32,
+    AlignedF32Slab,
+    AlignedF32Slab::new_uninit,
+    std::convert::identity,
+    |d| BandData::F32(d),
+    |re, im| BandData::ComplexF32 { re, im }
+);
+float_sample!(
+    f64,
+    check_val_f64,
+    check_complex_f64,
+    Vec<f64>,
+    |n| vec![0.0f64; n],
+    clamp_f64_stat,
+    |d| BandData::F64(d.into_boxed_slice()),
+    |re, im| BandData::ComplexF64 {
+        re: re.into_boxed_slice(),
+        im: im.into_boxed_slice(),
+    }
+);
 
 #[inline(always)]
 pub(super) fn clamp_f64_stat(v: f64) -> f32 {
@@ -219,64 +321,217 @@ pub(super) fn clamp_f64_stat(v: f64) -> f32 {
     }
 }
 
-/// Normalize complex `(re, im)` against `finite_nodata` and update `BlockStats` on amplitude `hypot(re, im)`.
+/// Mask complex nodata across a whole band in place, returning its amplitude statistics.
+pub(crate) fn mask_complex_nodata<F: FloatSample>(
+    re: &mut [F],
+    im: &mut [F],
+    finite_nodata: Option<F>,
+) -> BlockStats {
+    let mut stat = BandStatAcc::<F>::EMPTY;
+    for (r, i) in re.iter_mut().zip(im) {
+        (*r, *i) = F::check_complex(*r, *i, finite_nodata, &mut stat);
+    }
+    stat.finalize()
+}
+
+/// Read one `$t` from its raw bytes in the tile's byte order.
+macro_rules! read_word {
+    ($t:ident, $bytes:expr, $byte_order:expr) => {{
+        let bytes = $bytes;
+        match $byte_order {
+            ByteOrder::Little => $t::from_le_bytes(bytes),
+            ByteOrder::Big => $t::from_be_bytes(bytes),
+        }
+    }};
+}
+use read_word;
+
+/// Planar float bands from interleaved `N`-byte samples: `from_bytes` words, summed along each row
+/// when `horizontal_diff`, then converted by `to_float`.
 #[inline(always)]
-pub(super) fn check_complex_f32(
-    re_raw: f32,
-    im_raw: f32,
-    finite_nodata: Option<f32>,
-    any_valid: &mut bool,
-    any_nodata: &mut bool,
-    min_amp: &mut f32,
-    max_amp: &mut f32,
-) -> (f32, f32) {
-    if !re_raw.is_finite()
-        || !im_raw.is_finite()
-        || finite_nodata.is_some_and(|nd| re_raw == nd && (im_raw == 0.0 || im_raw == nd))
-    {
-        *any_nodata = true;
-        (f32::NAN, f32::NAN)
-    } else {
-        *any_valid = true;
-        let amp = re_raw.hypot(im_raw);
-        if amp < *min_amp {
-            *min_amp = amp;
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_words<const N: usize, T: Copy + Default, F: FloatSample>(
+    raw: &[u8],
+    tile: ReconstructTileSpec,
+    horizontal_diff: bool,
+    finite_nodata: Option<F>,
+    from_bytes: impl Fn([u8; N]) -> T,
+    wrapping_add: impl Fn(T, T) -> T,
+    to_float: impl Fn(T) -> F,
+) -> Result<Vec<DecodedBand>, CodecError> {
+    let ReconstructTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        ..
+    } = tile;
+    let (pixels, samples_per_row, _) =
+        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, N)?;
+    let (samples, _) = raw.as_chunks::<N>();
+    let w = tile_w as usize;
+    let mut slabs: Vec<F::Slab> = (0..bands_in_tile).map(|_| F::new_slab(pixels)).collect();
+    let mut stats = vec![BandStatAcc::<F>::EMPTY; bands_in_tile];
+
+    for y in 0..tile_h as usize {
+        let row = &samples[y * samples_per_row..(y + 1) * samples_per_row];
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+            let mut acc = T::default();
+            let samples = row.chunks_exact(bands_in_tile).map(|pixel| {
+                let sample = from_bytes(pixel[b]);
+                to_float(if horizontal_diff {
+                    acc = wrapping_add(acc, sample);
+                    acc
+                } else {
+                    sample
+                })
+            });
+            fill_row(&mut slab[y * w..(y + 1) * w], stat, finite_nodata, samples);
         }
-        if amp > *max_amp {
-            *max_amp = amp;
+    }
+    Ok(float_bands::<F>(slabs, stats, tile_w, tile_h))
+}
+
+/// Planar `(re, im)` bands from interleaved `N`-byte complex words, summed along each row when
+/// `horizontal_diff`, then split by `components`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_complex_words<const N: usize, T: Copy + Default, F: FloatSample>(
+    raw: &[u8],
+    tile: ReconstructTileSpec,
+    horizontal_diff: bool,
+    finite_nodata: Option<F>,
+    preserve_components: bool,
+    from_bytes: impl Fn([u8; N]) -> T,
+    wrapping_add: impl Fn(T, T) -> T,
+    components: impl Fn(T) -> (F, F),
+) -> Result<Vec<DecodedBand>, CodecError> {
+    let ReconstructTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        ..
+    } = tile;
+    let (_, samples_per_row, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, N)?;
+    let (samples, _) = raw.as_chunks::<N>();
+    let mut bands = ComplexBands::<F>::new(tile);
+    for y in 0..tile_h as usize {
+        let row = &samples[y * samples_per_row..(y + 1) * samples_per_row];
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for b in 0..bands_in_tile {
+            let mut acc = T::default();
+            let pixels = row.chunks_exact(bands_in_tile).map(|pixel| {
+                let sample = from_bytes(pixel[b]);
+                components(if horizontal_diff {
+                    acc = wrapping_add(acc, sample);
+                    acc
+                } else {
+                    sample
+                })
+            });
+            bands.fill_row(b, y, finite_nodata, preserve_components, pixels);
         }
-        (re_raw, im_raw)
+    }
+    Ok(bands.finish())
+}
+
+/// Paired `(re, im)` slabs and amplitude statistics of the bands of one complex tile.
+struct ComplexBands<F: FloatSample> {
+    tile: ReconstructTileSpec,
+    bands: Vec<(F::Slab, F::Slab, BandStatAcc<F>)>,
+}
+
+impl<F: FloatSample> ComplexBands<F> {
+    /// Allocate the slabs of `tile`, whose dimensions the caller has validated.
+    fn new(tile: ReconstructTileSpec) -> Self {
+        let pixels = tile.tile_w as usize * tile.tile_h as usize;
+        let band = |_| (F::new_slab(pixels), F::new_slab(pixels), BandStatAcc::EMPTY);
+        Self {
+            tile,
+            bands: (0..tile.bands_in_tile).map(band).collect(),
+        }
+    }
+
+    /// Fill row `y` of band `b` with `samples`. `preserve_components` keeps the samples as
+    /// stored while the statistics still skip nodata.
+    #[inline(always)]
+    fn fill_row(
+        &mut self,
+        b: usize,
+        y: usize,
+        finite_nodata: Option<F>,
+        preserve_components: bool,
+        samples: impl Iterator<Item = (F, F)>,
+    ) {
+        let w = self.tile.tile_w as usize;
+        let (re, im, stat) = &mut self.bands[b];
+        let re_row = &mut re[y * w..(y + 1) * w];
+        let im_row = &mut im[y * w..(y + 1) * w];
+        let mut s = *stat;
+        for ((re_out, im_out), (re, im)) in re_row.iter_mut().zip(im_row).zip(samples) {
+            let normalized = F::check_complex(re, im, finite_nodata, &mut s);
+            (*re_out, *im_out) = if preserve_components {
+                (re, im)
+            } else {
+                normalized
+            };
+        }
+        *stat = s;
+    }
+
+    fn finish(self) -> Vec<DecodedBand> {
+        self.bands
+            .into_iter()
+            .map(|(re, im, stat)| DecodedBand {
+                data: F::into_complex_band_data(re, im),
+                width: self.tile.tile_w,
+                height: self.tile.tile_h,
+                stats: stat.finalize(),
+            })
+            .collect()
     }
 }
 
-/// Normalize wide complex `(re, im)` against `finite_nodata` and update `BlockStats` on amplitude `hypot(re, im)`.
+/// Fill one band's row from `samples`, normalizing nodata and recording statistics.
 #[inline(always)]
-pub(super) fn check_complex_f64(
-    re_raw: f64,
-    im_raw: f64,
-    finite_nodata: Option<f64>,
-    any_valid: &mut bool,
-    any_nodata: &mut bool,
-    min_amp: &mut f64,
-    max_amp: &mut f64,
-) -> (f64, f64) {
-    if !re_raw.is_finite()
-        || !im_raw.is_finite()
-        || finite_nodata.is_some_and(|nd| re_raw == nd && (im_raw == 0.0 || im_raw == nd))
-    {
-        *any_nodata = true;
-        (f64::NAN, f64::NAN)
-    } else {
-        *any_valid = true;
-        let amp = re_raw.hypot(im_raw);
-        if amp < *min_amp {
-            *min_amp = amp;
-        }
-        if amp > *max_amp {
-            *max_amp = amp;
-        }
-        (re_raw, im_raw)
+fn fill_row<F: FloatSample>(
+    dst: &mut [F],
+    stat: &mut BandStatAcc<F>,
+    finite_nodata: Option<F>,
+    samples: impl Iterator<Item = F>,
+) {
+    let mut s = *stat;
+    for (out, sample) in dst.iter_mut().zip(samples) {
+        // A value inside the current range is valid and changes no statistic.
+        *out = if sample >= s.min && sample <= s.max && finite_nodata != Some(sample) {
+            sample
+        } else {
+            let (v, is_nd) = sample.check(finite_nodata);
+            s.record(v, is_nd);
+            v
+        };
     }
+    *stat = s;
+}
+
+/// Wrap planar slabs and their running statistics as decoded bands.
+#[inline(always)]
+fn float_bands<F: FloatSample>(
+    slabs: Vec<F::Slab>,
+    stats: Vec<BandStatAcc<F>>,
+    width: u32,
+    height: u32,
+) -> Vec<DecodedBand> {
+    slabs
+        .into_iter()
+        .zip(stats)
+        .map(|(slab, stat)| DecodedBand {
+            data: F::into_band_data(slab),
+            width,
+            height,
+            stats: stat.finalize(),
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -286,6 +541,11 @@ pub(super) fn check_complex_f64(
 /// Portable SIMD 16-lane Kogge-Stone prefix sum for stride-1 byte streams.
 ///
 pub(super) fn map_deltiff_err(e: deltiff::Error) -> CodecError {
+    map_deltiff_err_at(e, 0, "")
+}
+
+/// [`map_deltiff_err`] reporting `got` bytes on a layout overflow and prefixing other messages.
+fn map_deltiff_err_at(e: deltiff::Error, got: usize, prefix: &str) -> CodecError {
     match e {
         deltiff::Error::BufferTooSmall { needed, got, .. } => CodecError::SizeMismatch {
             expected: needed,
@@ -293,9 +553,9 @@ pub(super) fn map_deltiff_err(e: deltiff::Error) -> CodecError {
         },
         deltiff::Error::LayoutOverflow => CodecError::SizeMismatch {
             expected: usize::MAX,
-            got: 0,
+            got,
         },
-        other => CodecError::Unsupported(other.to_string()),
+        other => CodecError::Unsupported(format!("{prefix}{other}")),
     }
 }
 
