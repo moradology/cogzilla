@@ -18,7 +18,7 @@ Unifies Cloud Optimized GeoTIFFs, multi-asset COG stacks, Zarr v2/v3 cubes, STAC
 
 ```toml
 [dependencies]
-cogzilla-tiler = "0.17"
+cogzilla-tiler = "0.18"
 ```
 
 Enables `default = ["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet", "vector", "expr-vm", "writer", "jxl-encode"]`, where `native = ["native-io", "c-codecs", "mozjpeg", "full-codecs", "vector", "expr-vm", "writer"]`.
@@ -31,7 +31,7 @@ Choose the smallest feature set your application needs:
 
 ```toml
 [dependencies]
-cogzilla-tiler = { version = "0.17", default-features = false, features = ["native-io", "full-codecs"] }
+cogzilla-tiler = { version = "0.18", default-features = false, features = ["native-io", "full-codecs"] }
 ```
 
   `full-codecs` supports compressed inputs and JPEG and WebP output without C codec libraries. `native-io` enables TLS through `ring`, which still requires a C compiler. Bare `--no-default-features` supports uncompressed COGs with PNG image output.
@@ -40,21 +40,21 @@ cogzilla-tiler = { version = "0.17", default-features = false, features = ["nati
 
 ```toml
 [dependencies]
-cogzilla-tiler = { version = "0.17", default-features = false }
+cogzilla-tiler = { version = "0.18", default-features = false }
 ```
 
   To include all pure-Rust codecs and formats without `native-io` or C codecs:
 
 ```toml
 [dependencies]
-cogzilla-tiler = { version = "0.17", default-features = false, features = ["full-codecs", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet"] }
+cogzilla-tiler = { version = "0.18", default-features = false, features = ["full-codecs", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet"] }
 ```
 
 - **Opt-in GPU acceleration** (`wgpu` Metal/Vulkan/DX12):
 
 ```toml
 [dependencies]
-cogzilla-tiler = { version = "0.17", features = ["gpu"] }
+cogzilla-tiler = { version = "0.18", features = ["gpu"] }
 ```
 
 Requires Rust **1.88+**.
