@@ -167,10 +167,14 @@ fn write_column<D: DataType>(
 
 fn write_optional<D: DataType>(
     rg: &mut SerializedRowGroupWriter<'_, &mut Vec<u8>>,
-    rows: impl Iterator<Item = Option<D::T>> + Clone,
+    rows: impl ExactSizeIterator<Item = Option<D::T>>,
 ) -> Result<(), MlError> {
-    let defs: Vec<i16> = rows.clone().map(|v| i16::from(v.is_some())).collect();
-    let present: Vec<D::T> = rows.flatten().collect();
+    let mut defs = Vec::with_capacity(rows.len());
+    let mut present = Vec::with_capacity(rows.len());
+    for row in rows {
+        defs.push(i16::from(row.is_some()));
+        present.extend(row);
+    }
     write_column::<D>(rg, &present, Some(&defs))
 }
 
