@@ -22,15 +22,7 @@ pub enum TemporalOp {
 impl TemporalOp {
     /// Parse a temporal reduction name, case-insensitive after trimming.
     pub fn from_str_opt(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim().as_bytes();
-        let mut buf = [0u8; 32];
-        if trimmed.len() > buf.len() {
-            return None;
-        }
-        for (dst, &src) in buf.iter_mut().zip(trimmed) {
-            *dst = src.to_ascii_lowercase();
-        }
-        match std::str::from_utf8(&buf[..trimmed.len()]).ok()? {
+        match crate::ascii_lower(raw.trim(), &mut [0u8; 32])? {
             "mean" => Some(Self::Mean),
             "std" | "stdev" => Some(Self::Std),
             "min" => Some(Self::Min),
@@ -130,23 +122,11 @@ impl TemporalOp {
     }
 }
 
-impl std::fmt::Display for TemporalOp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for TemporalOp {
-    type Err = crate::ParseEnumError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_str_opt(s).ok_or_else(|| {
-            crate::ParseEnumError(format!(
-                "unknown temporal op '{s}' (expected one of: mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, degree_days)"
-            ))
-        })
-    }
-}
+crate::vocab::impl_enum_text!(
+    TemporalOp,
+    "temporal op",
+    "mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, degree_days"
+);
 
 #[cfg(test)]
 mod tests;
