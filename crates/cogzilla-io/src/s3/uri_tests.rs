@@ -1,6 +1,18 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Unsigned path-style requests to a mock server.
+fn mock_endpoint_cfg(endpoint: String, max_retries: u32) -> S3Config {
+    S3Config {
+        endpoint_url: Some(endpoint),
+        region: "us-east-1".into(),
+        force_path_style: true,
+        no_sign_request: true,
+        max_retries,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn parse_s3_uri_rejects_ssrf_and_invalid_buckets() {
     assert_eq!(
@@ -405,15 +417,8 @@ async fn s3_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_upda
 
     let client = reqwest::Client::new();
     let cfg = S3Config {
-        region: "us-east-1".to_string(),
-        access_key: String::new(),
-        secret_key: String::new(),
-        session_token: None,
-        endpoint_url: Some(format!("http://{addr}")),
-        requester_pays: false,
         no_sign_request: false,
-        force_path_style: true,
-        max_retries: 0,
+        ..mock_endpoint_cfg(format!("http://{addr}"), 0)
     };
     let err = tokio::time::timeout(Duration::from_secs(10), async {
         let err = fetch_s3_range_with_meta(
@@ -486,17 +491,7 @@ async fn s3_revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666()
     });
 
     let client = reqwest::Client::new();
-    let cfg = S3Config {
-        region: "us-east-1".to_string(),
-        access_key: String::new(),
-        secret_key: String::new(),
-        session_token: None,
-        endpoint_url: Some(format!("http://{addr}")),
-        requester_pays: false,
-        no_sign_request: true,
-        force_path_style: true,
-        max_retries: 0,
-    };
+    let cfg = mock_endpoint_cfg(format!("http://{addr}"), 0);
     let limiter = Arc::new(AimdLimiter::new(1, 1));
     let metrics = Arc::new(IoMetrics::default());
     let validator = RemoteValidator {
@@ -567,17 +562,7 @@ async fn s3_revalidate_206_drain_respects_overall_deadline_and_releases_permit_1
     });
 
     let client = reqwest::Client::new();
-    let cfg = S3Config {
-        region: "us-east-1".to_string(),
-        access_key: String::new(),
-        secret_key: String::new(),
-        session_token: None,
-        endpoint_url: Some(format!("http://{addr}")),
-        requester_pays: false,
-        no_sign_request: true,
-        force_path_style: true,
-        max_retries: 0,
-    };
+    let cfg = mock_endpoint_cfg(format!("http://{addr}"), 0);
     let limiter = Arc::new(AimdLimiter::new(1, 1).with_fetch_deadline(Duration::from_millis(120)));
     let metrics = Arc::new(IoMetrics::default());
     let validator = RemoteValidator {
@@ -654,17 +639,7 @@ async fn s3_503_stalled_error_body_drops_connection_and_releases_permit_before_r
     });
 
     let client = reqwest::Client::new();
-    let cfg = S3Config {
-        region: "us-east-1".to_string(),
-        access_key: String::new(),
-        secret_key: String::new(),
-        session_token: None,
-        endpoint_url: Some(format!("http://{addr}")),
-        requester_pays: false,
-        no_sign_request: true,
-        force_path_style: true,
-        max_retries: 1,
-    };
+    let cfg = mock_endpoint_cfg(format!("http://{addr}"), 1);
     let limiter = Arc::new(AimdLimiter::new(1, 1));
     let metrics = Arc::new(IoMetrics::default());
     let ctx = S3RequestContext {
@@ -705,17 +680,7 @@ async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
     let addr = srv.addr();
 
     let client = reqwest::Client::new();
-    let cfg = S3Config {
-        region: "us-east-1".to_string(),
-        access_key: String::new(),
-        secret_key: String::new(),
-        session_token: None,
-        endpoint_url: Some(format!("http://user:supersecret@{addr}")),
-        requester_pays: false,
-        no_sign_request: true,
-        force_path_style: true,
-        max_retries: 0,
-    };
+    let cfg = mock_endpoint_cfg(format!("http://user:supersecret@{addr}"), 0);
     let validator = crate::error::RemoteValidator {
         etag: Some("\"etag-old\"".to_string()),
         last_modified: None,
@@ -758,32 +723,17 @@ async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
     }
 }
 
-#[tokio::test]
-async fn s3_shrunk_validated_object_416_with_changed_etag_returns_source_changed_1901() {
-    use crate::test_http::{MockHttpServer, MockResponse};
-
-    let srv = MockHttpServer::spawn(|_| {
-        MockResponse::status(416, "")
-            .header("ETag", "\"v2\"")
-            .header("Content-Range", "bytes */64")
-    })
-    .await;
-    let addr = srv.addr();
-
-    let cfg = S3Config {
-        endpoint_url: Some(format!("http://{addr}")),
-        region: "us-east-1".into(),
-        force_path_style: true,
-        no_sign_request: true,
-        max_retries: 0,
-        ..Default::default()
-    };
+/// Error from reading `bytes=4096-8191` under an `"v1"` ETag pin when the origin answers `resp`.
+async fn pinned_range_error(
+    resp: impl Fn() -> crate::test_http::MockResponse + Send + Sync + 'static,
+) -> IoError {
+    let srv = crate::test_http::MockHttpServer::spawn(move |_| resp()).await;
+    let cfg = mock_endpoint_cfg(format!("http://{}", srv.addr()), 0);
     let client = reqwest::Client::new();
     let validator = crate::error::RemoteValidator {
         etag: Some("\"v1\"".into()),
         last_modified: None,
     };
-
     let err = fetch_s3_range_with_meta(
         &S3RequestContext {
             client: &client,
@@ -801,7 +751,17 @@ async fn s3_shrunk_validated_object_416_with_changed_etag_returns_source_changed
     .await
     .unwrap_err();
     assert_eq!(srv.hits(), 1);
+    err
+}
 
+#[tokio::test]
+async fn s3_shrunk_validated_object_416_with_changed_etag_returns_source_changed_1901() {
+    let err = pinned_range_error(|| {
+        crate::test_http::MockResponse::status(416, "")
+            .header("ETag", "\"v2\"")
+            .header("Content-Range", "bytes */64")
+    })
+    .await;
     assert!(
         matches!(err, IoError::SourceChanged { .. }),
         "expected SourceChanged on S3 416 with changed ETag, got {err:?}"
@@ -810,46 +770,10 @@ async fn s3_shrunk_validated_object_416_with_changed_etag_returns_source_changed
 
 #[tokio::test]
 async fn s3_bare_416_under_strong_etag_pin_returns_http_status_416_1901() {
-    use crate::test_http::{MockHttpServer, MockResponse};
-
-    let srv = MockHttpServer::spawn(|_| {
-        MockResponse::status(416, "").header("Content-Range", "bytes */64")
+    let err = pinned_range_error(|| {
+        crate::test_http::MockResponse::status(416, "").header("Content-Range", "bytes */64")
     })
     .await;
-    let addr = srv.addr();
-
-    let cfg = S3Config {
-        endpoint_url: Some(format!("http://{addr}")),
-        region: "us-east-1".into(),
-        force_path_style: true,
-        no_sign_request: true,
-        max_retries: 0,
-        ..Default::default()
-    };
-    let client = reqwest::Client::new();
-    let validator = crate::error::RemoteValidator {
-        etag: Some("\"v1\"".into()),
-        last_modified: None,
-    };
-
-    let err = fetch_s3_range_with_meta(
-        &S3RequestContext {
-            client: &client,
-            cfg: &cfg,
-            dynamic_creds: None,
-            limiter: None,
-            metrics: None,
-        },
-        "test-bucket",
-        "truncated.tif",
-        "bytes=4096-8191",
-        4096,
-        Some(&validator),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(srv.hits(), 1);
-
     assert!(
         matches!(err, IoError::HttpStatus { status: 416, .. }),
         "expected HttpStatus 416 on bare S3 416 under strong ETag pin, got {err:?}"
@@ -863,14 +787,7 @@ async fn s3_mixed_case_and_unparseable_range_headers_reject_200_1901() {
     let srv = MockHttpServer::spawn(|_| MockResponse::ok("0123456789")).await;
     let addr = srv.addr();
 
-    let cfg = S3Config {
-        endpoint_url: Some(format!("http://{addr}")),
-        region: "us-east-1".into(),
-        force_path_style: true,
-        no_sign_request: true,
-        max_retries: 0,
-        ..Default::default()
-    };
+    let cfg = mock_endpoint_cfg(format!("http://{addr}"), 0);
     let client = reqwest::Client::new();
     let ctx = S3RequestContext {
         client: &client,
