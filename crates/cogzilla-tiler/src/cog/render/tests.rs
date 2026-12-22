@@ -22,6 +22,18 @@ use crate::test_support::{
     band_style, make_const_cog_bytes as make_const_bands_cog, open_mem_cog, rgb_style,
 };
 
+/// [`TileDispatch`] with this suite's usual settings; override fields with struct update syntax.
+fn tile_dispatch<'a>(tile: TileCoord, style: &'a RenderStyle) -> TileDispatch<'a> {
+    TileDispatch {
+        tile,
+        tile_size: 64,
+        style,
+        resample: ResampleMode::Nearest,
+        format: OutputFormat::RawF32,
+        unscale: false,
+    }
+}
+
 fn make_decoded_band(val: f32) -> DecodedBand {
     let mut slab = AlignedF32Slab::new_uninit(16);
     slab.as_mut_slice().fill(val);
@@ -286,14 +298,7 @@ async fn render_tile_sized_out_of_bounds_and_bbox_only_style_errors() {
     let (raw, path) = ctx
         .render_tile_sized_with_ortho::<64>(
             &cog,
-            TileDispatch {
-                tile: TileCoord::new(4, 0, 0),
-                tile_size: 64,
-                style: &style,
-                resample: ResampleMode::Nearest,
-                format: OutputFormat::RawF32,
-                unscale: false,
-            },
+            tile_dispatch(TileCoord::new(4, 0, 0), &style),
             &ortho,
         )
         .await
@@ -345,14 +350,7 @@ async fn render_tile_sized_out_of_bounds_and_bbox_only_style_errors() {
         let err = ctx
             .render_tile_sized_with_ortho::<64>(
                 &cog,
-                TileDispatch {
-                    tile: TileCoord::new(4, 8, 7),
-                    tile_size: 64,
-                    style: bad_style,
-                    resample: ResampleMode::Nearest,
-                    format: OutputFormat::RawF32,
-                    unscale: false,
-                },
+                tile_dispatch(TileCoord::new(4, 8, 7), bad_style),
                 &ortho,
             )
             .await
@@ -377,18 +375,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
     // 1. SingleBand (band 2 = 30.0)
     let sb_style = band_style(2, (0.0, 100.0), ColormapName::Grayscale);
     let (raw, path) = ctx
-        .render_tile_sized_with_ortho::<64>(
-            &cog,
-            TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &sb_style,
-                resample: ResampleMode::Nearest,
-                format: OutputFormat::RawF32,
-                unscale: false,
-            },
-            &ortho,
-        )
+        .render_tile_sized_with_ortho::<64>(&cog, tile_dispatch(tile, &sb_style), &ortho)
         .await
         .expect("single band render");
     assert!(matches!(path, RenderPath::FusedCpu | RenderPath::Gpu));
@@ -400,18 +387,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
     // 2. RGB ([1, 2, 3] -> 10.0, 30.0, 50.0 in band-major RawF32)
     let rgb_style = rgb_style([1, 2, 3], [0.0; 3], [100.0; 3]);
     let (raw, path) = ctx
-        .render_tile_sized_with_ortho::<64>(
-            &cog,
-            TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &rgb_style,
-                resample: ResampleMode::Nearest,
-                format: OutputFormat::RawF32,
-                unscale: false,
-            },
-            &ortho,
-        )
+        .render_tile_sized_with_ortho::<64>(&cog, tile_dispatch(tile, &rgb_style), &ortho)
         .await
         .expect("rgb render");
     assert!(matches!(path, RenderPath::FusedCpu | RenderPath::Gpu));
@@ -433,18 +409,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
         colormap: ColormapName::Grayscale,
     };
     let (raw, path) = ctx
-        .render_tile_sized_with_ortho::<64>(
-            &cog,
-            TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &spec_style,
-                resample: ResampleMode::Nearest,
-                format: OutputFormat::RawF32,
-                unscale: false,
-            },
-            &ortho,
-        )
+        .render_tile_sized_with_ortho::<64>(&cog, tile_dispatch(tile, &spec_style), &ortho)
         .await
         .expect("spectral render");
     assert!(matches!(path, RenderPath::FusedCpu | RenderPath::Gpu));
@@ -458,18 +423,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
         colormap: ColormapName::Grayscale,
     };
     let (raw, path) = ctx
-        .render_tile_sized_with_ortho::<64>(
-            &cog,
-            TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &const_style,
-                resample: ResampleMode::Nearest,
-                format: OutputFormat::RawF32,
-                unscale: false,
-            },
-            &ortho,
-        )
+        .render_tile_sized_with_ortho::<64>(&cog, tile_dispatch(tile, &const_style), &ortho)
         .await
         .expect("constant expr render");
     assert_eq!(path, RenderPath::FusedCpu);
@@ -483,18 +437,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
         colormap: ColormapName::Grayscale,
     };
     let (raw, path) = ctx
-        .render_tile_sized_with_ortho::<64>(
-            &cog,
-            TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &expr_style,
-                resample: ResampleMode::Nearest,
-                format: OutputFormat::RawF32,
-                unscale: false,
-            },
-            &ortho,
-        )
+        .render_tile_sized_with_ortho::<64>(&cog, tile_dispatch(tile, &expr_style), &ortho)
         .await
         .expect("band expr render");
     assert!(matches!(path, RenderPath::FusedCpu | RenderPath::Gpu));
@@ -508,18 +451,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
         colormap: ColormapName::Grayscale,
     };
     let err = ctx
-        .render_tile_sized_with_ortho::<64>(
-            &cog,
-            TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &bad_expr,
-                resample: ResampleMode::Nearest,
-                format: OutputFormat::RawF32,
-                unscale: false,
-            },
-            &ortho,
-        )
+        .render_tile_sized_with_ortho::<64>(&cog, tile_dispatch(tile, &bad_expr), &ortho)
         .await
         .unwrap_err();
     assert!(
@@ -549,12 +481,8 @@ async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
         .render_tile_sized_with_ortho::<64>(
             &cog,
             TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &dem_style,
                 resample: ResampleMode::Bilinear,
-                format: OutputFormat::RawF32,
-                unscale: false,
+                ..tile_dispatch(tile, &dem_style)
             },
             &ortho,
         )
@@ -579,12 +507,8 @@ async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
         .render_tile_sized_with_ortho::<64>(
             &cog,
             TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &dem_math,
                 resample: ResampleMode::Bilinear,
-                format: OutputFormat::RawF32,
-                unscale: false,
+                ..tile_dispatch(tile, &dem_math)
             },
             &ortho,
         )
@@ -606,12 +530,9 @@ async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
         .render_tile_sized_with_ortho::<64>(
             &cog,
             TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &terrain_style,
                 resample: ResampleMode::Bilinear,
                 format: OutputFormat::Png,
-                unscale: false,
+                ..tile_dispatch(tile, &terrain_style)
             },
             &ortho,
         )
@@ -628,18 +549,7 @@ async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
         colormap: ColormapName::Grayscale,
     };
     let err = ctx
-        .render_tile_sized_with_ortho::<64>(
-            &cog,
-            TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &complex_zero,
-                resample: ResampleMode::Nearest,
-                format: OutputFormat::RawF32,
-                unscale: false,
-            },
-            &ortho,
-        )
+        .render_tile_sized_with_ortho::<64>(&cog, tile_dispatch(tile, &complex_zero), &ortho)
         .await
         .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
@@ -650,18 +560,7 @@ async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
     let sb_style = band_style(1, (0.0, 100.0), ColormapName::Grayscale);
     let before = nan_ctx.stats.empty_short_circuits.load(Ordering::Relaxed);
     let _ = nan_ctx
-        .render_tile_sized_with_ortho::<64>(
-            &nan_cog,
-            TileDispatch {
-                tile,
-                tile_size: 64,
-                style: &sb_style,
-                resample: ResampleMode::Nearest,
-                format: OutputFormat::RawF32,
-                unscale: false,
-            },
-            &ortho,
-        )
+        .render_tile_sized_with_ortho::<64>(&nan_cog, tile_dispatch(tile, &sb_style), &ortho)
         .await
         .expect("all-nan render");
     assert_eq!(

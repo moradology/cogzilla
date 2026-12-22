@@ -7,6 +7,25 @@ use cogzilla_kernel::ColormapName;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 
+/// [`MosaicTileRenderOpts`] with this suite's usual settings; override fields with struct update syntax.
+fn tile_opts<'a>(pixel_selection: Selection, look: MosaicLook<'a>) -> MosaicTileRenderOpts<'a> {
+    MosaicTileRenderOpts {
+        common_nodata: None,
+        headers: None,
+        output_dtype: None,
+        pixel_selection,
+        nodata: None,
+        buffer: 0.0,
+        unscale: false,
+        return_mask: true,
+        bidx_empty: false,
+        has_expr: false,
+        has_algorithm: false,
+        look,
+        quality_expr: None,
+    }
+}
+
 fn write_temp_cog(name: &str, tile: TileCoord, bands: usize, val: f32) -> std::path::PathBuf {
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bytes = GeoTiffBuilder::new(8, 8)
@@ -63,19 +82,8 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     // 2) render_ops.rs needs_bbox_mosaic RGBA path (buffer > 0)
     let mut failed = Vec::new();
     let opts_buf = MosaicTileRenderOpts {
-        common_nodata: None,
-        headers: None,
-        output_dtype: None,
-        pixel_selection: Selection::First,
-        nodata: None,
         buffer: 1.0,
-        unscale: false,
-        return_mask: true,
-        bidx_empty: false,
-        has_expr: false,
-        has_algorithm: false,
-        look: plain_look(true),
-        quality_expr: None,
+        ..tile_opts(Selection::First, plain_look(true))
     };
     let err_styled_rgba = render_mosaic_scenes_styled(
         &tiler,
@@ -318,19 +326,8 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
     let tiler = TilerContext::new(store, 16 * 1024 * 1024);
 
     let opts = MosaicTileRenderOpts {
-        common_nodata: None,
-        headers: None,
-        output_dtype: None,
-        pixel_selection: Selection::First,
         nodata: Some(-9999.0),
-        buffer: 0.0,
-        unscale: false,
-        return_mask: true,
-        bidx_empty: false,
-        has_expr: false,
-        has_algorithm: false,
-        look: plain_look(false),
-        quality_expr: None,
+        ..tile_opts(Selection::First, plain_look(false))
     };
     let style_2b = RenderStyle::MultiBand {
         bands_1based: vec![1, 2],
@@ -685,19 +682,9 @@ async fn render_mosaic_scenes_pixel_selection_quality_expr_scores_raw_bands_with
                 unscale: false,
             },
             &MosaicTileRenderOpts {
-                common_nodata: None,
-                headers: None,
-                output_dtype: None,
-                pixel_selection: method,
-                nodata: None,
-                buffer: 0.0,
-                unscale: false,
-                return_mask: true,
-                bidx_empty: false,
                 has_expr: true,
-                has_algorithm: false,
-                look: plain_look(false),
                 quality_expr: Some(quality_expr),
+                ..tile_opts(method, plain_look(false))
             },
             &mut failed,
         )
@@ -767,19 +754,8 @@ async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
             unscale: false,
         },
         &MosaicTileRenderOpts {
-            common_nodata: None,
-            headers: None,
-            output_dtype: None,
-            pixel_selection: Selection::QualityHigh,
-            nodata: None,
-            buffer: 0.0,
-            unscale: false,
-            return_mask: true,
-            bidx_empty: false,
-            has_expr: false,
-            has_algorithm: false,
-            look: plain_look(false),
             quality_expr: Some("b1"),
+            ..tile_opts(Selection::QualityHigh, plain_look(false))
         },
         &mut failed,
     )
@@ -869,22 +845,15 @@ async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
                     unscale: false,
                 },
                 &MosaicTileRenderOpts {
-                    common_nodata: None,
-                    headers: None,
-                    output_dtype: None,
-                    pixel_selection: method,
-                    nodata: None,
-                    buffer: 0.0,
-                    unscale: false,
-                    return_mask: true,
-                    bidx_empty: false,
                     has_expr: quality_expr.is_some(),
-                    has_algorithm: false,
-                    look: MosaicLook {
-                        resample: ResampleMode::Bilinear,
-                        ..plain_look(false)
-                    },
                     quality_expr,
+                    ..tile_opts(
+                        method,
+                        MosaicLook {
+                            resample: ResampleMode::Bilinear,
+                            ..plain_look(false)
+                        },
+                    )
                 },
                 &mut Vec::new(),
             )
@@ -993,19 +962,9 @@ async fn render_mosaic_scenes_quality_expr_skips_nan_expression_output() {
                 unscale: false,
             },
             &MosaicTileRenderOpts {
-                common_nodata: None,
-                headers: None,
-                output_dtype: None,
-                pixel_selection: method,
-                nodata: None,
-                buffer: 0.0,
-                unscale: false,
-                return_mask: true,
-                bidx_empty: false,
                 has_expr: true,
-                has_algorithm: false,
-                look: plain_look(false),
                 quality_expr: Some(quality_expr),
+                ..tile_opts(method, plain_look(false))
             },
             &mut failed,
         )
@@ -1256,19 +1215,10 @@ async fn visual_rgb_folds_preserve_straight_alpha_3216() {
                                     unscale: false,
                                 },
                                 &MosaicTileRenderOpts {
-                                    common_nodata: None,
-                                    headers: None,
-                                    output_dtype: None,
-                                    pixel_selection: method,
                                     nodata,
                                     buffer: 0.,
-                                    unscale: false,
                                     return_mask,
-                                    bidx_empty: false,
-                                    has_expr: false,
-                                    has_algorithm: false,
-                                    look,
-                                    quality_expr: None,
+                                    ..tile_opts(method, look)
                                 },
                                 &mut Vec::new(),
                             )

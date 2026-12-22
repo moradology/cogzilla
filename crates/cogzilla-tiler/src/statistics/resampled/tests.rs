@@ -13,6 +13,23 @@ use crate::test_support::open_mem_cog;
 
 use super::{ResampledStatsParams, compute_resampled_statistics};
 
+/// [`ResampledStatsParams`] with this suite's usual settings; override fields with struct update syntax.
+fn resampled_params<'a>(
+    cog: &'a Arc<OpenedCog>,
+    crs: &'a cogzilla_proj::CrsModel,
+    opts: &'a StatsOptions,
+) -> ResampledStatsParams<'a> {
+    ResampledStatsParams {
+        cog,
+        crs,
+        out_w: 4,
+        out_h: 4,
+        unscale: false,
+        nodata_override: None,
+        opts,
+    }
+}
+
 async fn open_f32_cog(
     uri: &str,
     w: u32,
@@ -195,20 +212,9 @@ async fn resampled_statistics_average_and_bilinear_preserve_f32_fractions() {
             resample: mode,
             ..StatsOptions::default()
         };
-        let json = compute_resampled_statistics(
-            &ctx,
-            &ResampledStatsParams {
-                cog: &cog,
-                crs: &crs,
-                out_w: 4,
-                out_h: 4,
-                unscale: false,
-                nodata_override: None,
-                opts: &opts,
-            },
-        )
-        .await
-        .unwrap();
+        let json = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts))
+            .await
+            .unwrap();
         let b1 = &json["b1"];
         assert_eq!(b1["valid_pixels"].as_u64(), Some(16), "mode={mode:?}");
         assert_eq!(b1["masked_pixels"].as_u64(), Some(0), "mode={mode:?}");
@@ -276,20 +282,9 @@ async fn resampled_statistics_all_resampling_modes() {
             resample: mode,
             ..StatsOptions::default()
         };
-        let json = compute_resampled_statistics(
-            &ctx,
-            &ResampledStatsParams {
-                cog: &cog,
-                crs: &crs,
-                out_w: 4,
-                out_h: 4,
-                unscale: false,
-                nodata_override: None,
-                opts: &opts,
-            },
-        )
-        .await
-        .unwrap();
+        let json = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts))
+            .await
+            .unwrap();
         let b1 = &json["b1"];
         assert_eq!(b1["valid_pixels"].as_u64(), Some(16), "mode={mode:?}");
         let mean = b1["mean"].as_f64().expect("finite mean");
@@ -339,20 +334,9 @@ async fn resampled_statistics_integer_rounding_clamping_and_nodata_masking() {
         categorical: true,
         ..StatsOptions::default()
     };
-    let json = compute_resampled_statistics(
-        &ctx,
-        &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts,
-        },
-    )
-    .await
-    .unwrap();
+    let json = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts))
+        .await
+        .unwrap();
     let b1 = &json["b1"];
     assert!(b1["masked_pixels"].as_u64().unwrap() >= 8);
     assert!(b1["valid_pixels"].as_u64().unwrap() > 0);
@@ -379,20 +363,10 @@ async fn resampled_statistics_integer_rounding_clamping_and_nodata_masking() {
         resample: ResampleMode::Average,
         ..StatsOptions::default()
     };
-    let json_i16 = compute_resampled_statistics(
-        &ctx_i16,
-        &ResampledStatsParams {
-            cog: &cog_i16,
-            crs: &crs_i16,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts_avg,
-        },
-    )
-    .await
-    .unwrap();
+    let json_i16 =
+        compute_resampled_statistics(&ctx_i16, &resampled_params(&cog_i16, &crs_i16, &opts_avg))
+            .await
+            .unwrap();
     // Average of -10 and -11 is -10.5 -> Rust f64::round() rounds half away from zero to -11.0.
     assert_eq!(json_i16["b1"]["min"].as_f64(), Some(-11.0));
     assert_eq!(json_i16["b1"]["max"].as_f64(), Some(-11.0));
@@ -416,13 +390,8 @@ async fn resampled_statistics_nodata_override_and_all_nodata() {
     let json = compute_resampled_statistics(
         &ctx,
         &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
             nodata_override: Some(5.0),
-            opts: &opts,
+            ..resampled_params(&cog, &crs, &opts)
         },
     )
     .await
@@ -448,20 +417,9 @@ async fn resampled_statistics_nodata_override_and_all_nodata() {
     )
     .await;
     let crs_nd = ctx_nd.get_or_build_crs(&cog_nd).unwrap();
-    let json_nd = compute_resampled_statistics(
-        &ctx_nd,
-        &ResampledStatsParams {
-            cog: &cog_nd,
-            crs: &crs_nd,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts,
-        },
-    )
-    .await
-    .unwrap();
+    let json_nd = compute_resampled_statistics(&ctx_nd, &resampled_params(&cog_nd, &crs_nd, &opts))
+        .await
+        .unwrap();
     let b1_nd = &json_nd["b1"];
     assert_eq!(b1_nd["valid_pixels"].as_u64(), Some(0));
     assert_eq!(b1_nd["masked_pixels"].as_u64(), Some(16));
@@ -496,20 +454,9 @@ async fn resampled_statistics_multiband_bidx_and_alpha_exclusion() {
         resample: ResampleMode::Bilinear,
         ..StatsOptions::default()
     };
-    let json = compute_resampled_statistics(
-        &ctx,
-        &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts_default,
-        },
-    )
-    .await
-    .unwrap();
+    let json = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts_default))
+        .await
+        .unwrap();
     let obj = json.as_object().unwrap();
     assert_eq!(obj.len(), 3);
     assert_eq!(obj["b1"]["mean"].as_f64(), Some(10.0));
@@ -523,20 +470,10 @@ async fn resampled_statistics_multiband_bidx_and_alpha_exclusion() {
         bidx: Some(vec![]),
         ..StatsOptions::default()
     };
-    let json_empty = compute_resampled_statistics(
-        &ctx,
-        &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts_empty_bidx,
-        },
-    )
-    .await
-    .unwrap();
+    let json_empty =
+        compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts_empty_bidx))
+            .await
+            .unwrap();
     assert_eq!(json_empty.as_object().unwrap().len(), 3);
 
     // Explicit bidx selects only requested bands in order.
@@ -545,20 +482,9 @@ async fn resampled_statistics_multiband_bidx_and_alpha_exclusion() {
         bidx: Some(vec![3, 1]),
         ..StatsOptions::default()
     };
-    let json_bidx = compute_resampled_statistics(
-        &ctx,
-        &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts_bidx,
-        },
-    )
-    .await
-    .unwrap();
+    let json_bidx = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts_bidx))
+        .await
+        .unwrap();
     let obj_bidx = json_bidx.as_object().unwrap();
     assert_eq!(obj_bidx.len(), 2);
     assert_eq!(obj_bidx["b1"]["mean"].as_f64(), Some(10.0));
@@ -598,20 +524,9 @@ async fn resampled_statistics_expressions_and_nan_propagation() {
         ]),
         ..StatsOptions::default()
     };
-    let json = compute_resampled_statistics(
-        &ctx,
-        &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts,
-        },
-    )
-    .await
-    .unwrap();
+    let json = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts))
+        .await
+        .unwrap();
 
     // b2 is referenced by the second output, so its top half masks both.
     let e1 = &json["b1"];
@@ -634,20 +549,9 @@ async fn resampled_statistics_expressions_and_nan_propagation() {
         expressions: Some(vec![("42".to_string(), p_const.into_program())]),
         ..StatsOptions::default()
     };
-    let json_const = compute_resampled_statistics(
-        &ctx,
-        &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts_const,
-        },
-    )
-    .await
-    .unwrap();
+    let json_const = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts_const))
+        .await
+        .unwrap();
     assert!(json_const.as_object().unwrap().is_empty());
 }
 
@@ -673,20 +577,9 @@ async fn resampled_statistics_unscale_raw_vs_scaled_and_expressions() {
     };
 
     // unscale = false: raw integer values
-    let raw_json = compute_resampled_statistics(
-        &ctx,
-        &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts,
-        },
-    )
-    .await
-    .unwrap();
+    let raw_json = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts))
+        .await
+        .unwrap();
     assert_eq!(raw_json["b1"]["valid_pixels"].as_u64(), Some(8));
     assert_eq!(raw_json["b1"]["mean"].as_f64(), Some(100.0));
     assert_eq!(raw_json["b2"]["valid_pixels"].as_u64(), Some(16));
@@ -696,13 +589,8 @@ async fn resampled_statistics_unscale_raw_vs_scaled_and_expressions() {
     let scaled_json = compute_resampled_statistics(
         &ctx,
         &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
             unscale: true,
-            nodata_override: None,
-            opts: &opts,
+            ..resampled_params(&cog, &crs, &opts)
         },
     )
     .await
@@ -723,13 +611,8 @@ async fn resampled_statistics_unscale_raw_vs_scaled_and_expressions() {
     let expr_json = compute_resampled_statistics(
         &ctx,
         &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
             unscale: true,
-            nodata_override: None,
-            opts: &opts_expr,
+            ..resampled_params(&cog, &crs, &opts_expr)
         },
     )
     .await
@@ -751,13 +634,8 @@ async fn resampled_statistics_keep_f64_for_scale_offset_f32_cannot_hold() {
     let json = compute_resampled_statistics(
         &ctx,
         &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
             unscale: true,
-            nodata_override: None,
-            opts: &opts,
+            ..resampled_params(&cog, &crs, &opts)
         },
     )
     .await
@@ -837,20 +715,9 @@ async fn resampled_statistics_percentiles_histograms_and_categorical() {
         hist_dtype: Some(HistDtype::Float64),
         ..StatsOptions::default()
     };
-    let json = compute_resampled_statistics(
-        &ctx,
-        &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts,
-        },
-    )
-    .await
-    .unwrap();
+    let json = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts))
+        .await
+        .unwrap();
     let b1 = &json["b1"];
     assert_eq!(b1["percentile_0"].as_f64(), Some(10.0));
     assert_eq!(b1["percentile_25"].as_f64(), Some(10.0));
@@ -874,20 +741,9 @@ async fn resampled_statistics_percentiles_histograms_and_categorical() {
         histogram_edges: Some(vec![0.0, 15.0, 35.0, 50.0]),
         ..StatsOptions::default()
     };
-    let json_e = compute_resampled_statistics(
-        &ctx,
-        &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts_edges,
-        },
-    )
-    .await
-    .unwrap();
+    let json_e = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts_edges))
+        .await
+        .unwrap();
     let counts_e: Vec<u64> = json_e["b1"]["histogram"][0]
         .as_array()
         .unwrap()
@@ -903,20 +759,9 @@ async fn resampled_statistics_percentiles_histograms_and_categorical() {
         categories: Some(vec![10.0, 40.0]),
         ..StatsOptions::default()
     };
-    let json_cat = compute_resampled_statistics(
-        &ctx,
-        &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
-            out_w: 4,
-            out_h: 4,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts_cat,
-        },
-    )
-    .await
-    .unwrap();
+    let json_cat = compute_resampled_statistics(&ctx, &resampled_params(&cog, &crs, &opts_cat))
+        .await
+        .unwrap();
     let cats = json_cat["b1"]["categories"].as_object().unwrap();
     assert_eq!(cats.len(), 2);
     assert_eq!(cats["10"].as_u64(), Some(4));
@@ -938,13 +783,9 @@ async fn resampled_statistics_heavy_cpu_offload_and_public_dispatch() {
     let json = compute_resampled_statistics(
         &ctx,
         &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
             out_w: 257,
             out_h: 257,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts,
+            ..resampled_params(&cog, &crs, &opts)
         },
     )
     .await
@@ -982,13 +823,9 @@ async fn resampled_statistics_out_of_range_band_errors() {
     let res = compute_resampled_statistics(
         &ctx,
         &ResampledStatsParams {
-            cog: &cog,
-            crs: &crs,
             out_w: 2,
             out_h: 2,
-            unscale: false,
-            nodata_override: None,
-            opts: &opts,
+            ..resampled_params(&cog, &crs, &opts)
         },
     )
     .await;
