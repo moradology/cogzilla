@@ -3,34 +3,14 @@ use super::*;
 use crate::plan::DatasetStatsOpts;
 use crate::plan::{BandSelection, PointOpts, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat};
 use crate::reader::DatasetReader;
+use crate::test_support::{band_style, make_const_cog_bytes, make_typed_cog_fn, rgb_style};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_tms::GeoBox;
 
 fn make_single_band_cog(val: f32) -> Vec<u8> {
-    let (w, h) = (16u32, 16u32);
-    let mut raw = Vec::with_capacity((w * h * 4) as usize);
-    for _ in 0..(w * h) {
-        raw.extend_from_slice(&val.to_le_bytes());
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: [-10.0, 40.0, -9.0, 41.0],
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    make_const_cog_bytes(16, 16, [-10.0, 40.0, -9.0, 41.0], &[val])
 }
 
 async fn exercise_dataset_reader<R: DatasetReader>(reader: &R, geobox: &GeoBox) {
@@ -61,12 +41,7 @@ async fn exercise_dataset_reader<R: DatasetReader>(reader: &R, geobox: &GeoBox) 
         .render(
             geobox,
             &RenderPlan::new(
-                RenderStyle::Rgb {
-                    require_all_valid: false,
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [0.0; 3],
-                    rescale_max: [100.0; 3],
-                },
+                rgb_style([1, 2, 3], [0.0; 3], [100.0; 3]),
                 TilerOutputFormat::Raster(OutputFormat::Png),
             ),
         )
@@ -135,28 +110,9 @@ fn make_single_band_cog_with(
     nodata: Option<f64>,
     val_fn: impl Fn(u32, u32) -> f32,
 ) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            raw.extend_from_slice(&val_fn(x, y).to_le_bytes());
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        sample_type,
-        None,
-        nodata,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    make_typed_cog_fn(1, w, h, bbox, epsg, sample_type, nodata, |_, x, y| {
+        f64::from(val_fn(x, y))
+    })
 }
 
 fn test_tile() -> cogzilla_proj::TileCoord {
@@ -415,11 +371,7 @@ async fn empty_multi_cog_reader_rejects_read_render_point_and_statistics() {
     assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("at least one COG")));
 
     let plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 100.0),
-            colormap: cogzilla_kernel::ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 100.0), cogzilla_kernel::ColormapName::Grayscale),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let err = empty.render(&geobox, &plan).await.unwrap_err();
@@ -452,11 +404,7 @@ async fn render_multi_cog_tile_rejects_empty_and_over_16_assets() {
     let req = TileRequest {
         tile: test_tile(),
         tile_size: 256,
-        bands: RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 10.0),
-            colormap: cogzilla_kernel::ColormapName::Grayscale,
-        },
+        bands: band_style(1, (0.0, 10.0), cogzilla_kernel::ColormapName::Grayscale),
         resample: cogzilla_kernel::ResampleMode::Nearest,
         format: OutputFormat::Png,
         unscale: false,
@@ -482,11 +430,7 @@ async fn render_multi_cog_tile_rejects_empty_and_over_16_assets() {
 #[tokio::test]
 async fn render_multi_cog_tile_rejects_unsupported_tile_size_for_raster_and_float() {
     let (ctx, cogs) = make_3857_stack(&[10.0, 20.0]).await;
-    let style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 100.0),
-        colormap: cogzilla_kernel::ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 100.0), cogzilla_kernel::ColormapName::Grayscale);
     let ortho = crate::ortho::OrthoOptions::default();
 
     for fmt in [OutputFormat::Png, OutputFormat::Npy] {
@@ -536,12 +480,7 @@ async fn render_multi_cog_tile_rejects_mismatched_grids_and_reexports_work() {
     let req = TileRequest {
         tile: test_tile(),
         tile_size: 256,
-        bands: RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 1],
-            rescale_min: [0.0; 3],
-            rescale_max: [100.0; 3],
-        },
+        bands: rgb_style([1, 2, 1], [0.0; 3], [100.0; 3]),
         resample: cogzilla_kernel::ResampleMode::Nearest,
         format: OutputFormat::Png,
         unscale: false,
@@ -557,11 +496,7 @@ async fn render_multi_cog_tile_single_cog_delegates_and_outside_tile_short_circu
     let req = TileRequest {
         tile: test_tile(),
         tile_size: 256,
-        bands: RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 100.0),
-            colormap: cogzilla_kernel::ColormapName::Grayscale,
-        },
+        bands: band_style(1, (0.0, 100.0), cogzilla_kernel::ColormapName::Grayscale),
         resample: cogzilla_kernel::ResampleMode::Nearest,
         format: OutputFormat::Png,
         unscale: false,
@@ -582,12 +517,7 @@ async fn render_multi_cog_tile_single_cog_delegates_and_outside_tile_short_circu
 
     // Tile (4, 0, 0) is far outside tile (4, 7, 6) and should short-circuit to empty tile.
     let before = ctx.stats.empty_short_circuits.load(Ordering::Relaxed);
-    let style = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 1],
-        rescale_min: [0.0; 3],
-        rescale_max: [100.0; 3],
-    };
+    let style = rgb_style([1, 2, 1], [0.0; 3], [100.0; 3]);
     let (empty_bytes, path) = ctx
         .render_multi_cog_tile_style_with_ortho_and_path(
             &cogs,
@@ -639,11 +569,7 @@ async fn render_multi_cog_tile_exact_raw_f64_and_npy_f64_paths() {
 
     // Heterogeneous stack [UInt8, Float32] -> RawF64 SingleBand(2)
     let hetero = vec![Arc::clone(&u8_a), Arc::clone(&f32_c)];
-    let sb_style = RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (0.0, 100.0),
-        colormap: cogzilla_kernel::ColormapName::Grayscale,
-    };
+    let sb_style = band_style(2, (0.0, 100.0), cogzilla_kernel::ColormapName::Grayscale);
     let (raw_sb, path) = ctx
         .render_multi_cog_tile_style_with_ortho_and_path(
             &hetero,
@@ -666,12 +592,7 @@ async fn render_multi_cog_tile_exact_raw_f64_and_npy_f64_paths() {
     assert!((center_val - 42.5).abs() < 1e-6);
 
     // Heterogeneous stack -> RawF64 Rgb([1, 2, 1])
-    let rgb_style = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 1],
-        rescale_min: [0.0; 3],
-        rescale_max: [100.0; 3],
-    };
+    let rgb_style = rgb_style([1, 2, 1], [0.0; 3], [100.0; 3]);
     let (raw_rgb, _) = ctx
         .render_multi_cog_tile_style_with_ortho_and_path(
             &hetero,
@@ -754,12 +675,7 @@ async fn render_multi_cog_tile_exact_raw_f64_and_npy_f64_paths() {
 async fn render_multi_cog_tile_float_format_fallback_npy_and_cubic_raw_f64() {
     let (ctx, cogs) = make_3857_stack(&[12.0, 24.0]).await;
     let ortho = crate::ortho::OrthoOptions::default();
-    let style = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 1],
-        rescale_min: [0.0; 3],
-        rescale_max: [100.0; 3],
-    };
+    let style = rgb_style([1, 2, 1], [0.0; 3], [100.0; 3]);
 
     let (npy, path) = ctx
         .render_multi_cog_tile_style_with_ortho_and_path(
@@ -849,11 +765,11 @@ async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
     };
 
     // 1. SingleBand (Viridis colormap on band 2)
-    let viridis_rgba = render_png(RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (0.0, 0.15),
-        colormap: cogzilla_kernel::ColormapName::Viridis,
-    })
+    let viridis_rgba = render_png(band_style(
+        2,
+        (0.0, 0.15),
+        cogzilla_kernel::ColormapName::Viridis,
+    ))
     .await;
     assert_all_opaque(&viridis_rgba, "SingleBand Viridis");
     assert!(
@@ -880,11 +796,11 @@ async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
     );
 
     // 2. SingleBand (Grayscale on band 2) for colormap contrast
-    let gray_rgba = render_png(RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (0.0, 0.15),
-        colormap: cogzilla_kernel::ColormapName::Grayscale,
-    })
+    let gray_rgba = render_png(band_style(
+        2,
+        (0.0, 0.15),
+        cogzilla_kernel::ColormapName::Grayscale,
+    ))
     .await;
     assert_all_opaque(&gray_rgba, "SingleBand Grayscale");
     assert_all_grayscale(&gray_rgba, "SingleBand Grayscale");
@@ -900,13 +816,7 @@ async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
     }
 
     // 3. Rgb ([1, 2, 3])
-    let rgb_rgba = render_png(RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [1.0, 0.15, 0.8],
-    })
-    .await;
+    let rgb_rgba = render_png(rgb_style([1, 2, 3], [0.0; 3], [1.0, 0.15, 0.8])).await;
     assert_all_opaque(&rgb_rgba, "Rgb");
     for (sx, sy) in probes {
         let expected = [
@@ -1397,22 +1307,9 @@ async fn render_multi_cog_tile_rejects_out_of_range_bands_and_bbox_only_styles()
     let ortho = crate::ortho::OrthoOptions::default();
 
     let bad_band_styles = vec![
-        RenderStyle::SingleBand {
-            band_1based: 0,
-            rescale: (0.0, 100.0),
-            colormap: cogzilla_kernel::ColormapName::Grayscale,
-        },
-        RenderStyle::SingleBand {
-            band_1based: 5,
-            rescale: (0.0, 100.0),
-            colormap: cogzilla_kernel::ColormapName::Grayscale,
-        },
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0; 3],
-            rescale_max: [100.0; 3],
-        },
+        band_style(0, (0.0, 100.0), cogzilla_kernel::ColormapName::Grayscale),
+        band_style(5, (0.0, 100.0), cogzilla_kernel::ColormapName::Grayscale),
+        rgb_style([1, 2, 3], [0.0; 3], [100.0; 3]),
         RenderStyle::SarRgb {
             bands_1based: [1, 4],
             rescale_min: [-25.0; 3],
@@ -1715,11 +1612,7 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     #[cfg(feature = "writer")]
     {
         let gt_plan = RenderPlan::new(
-            RenderStyle::SingleBand {
-                band_1based: 1,
-                rescale: (0.0, 100.0),
-                colormap: cogzilla_kernel::ColormapName::Grayscale,
-            },
+            band_style(1, (0.0, 100.0), cogzilla_kernel::ColormapName::Grayscale),
             TilerOutputFormat::GeoTiff(crate::shims::GeoTiffWriteOptions::default()),
         );
         let gt = reader
@@ -1732,12 +1625,7 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
 
     // Auto output defaults to PNG, with buffer_px > 0
     let mut auto_plan = RenderPlan::new(
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0; 3],
-            rescale_max: [100.0; 3],
-        },
+        rgb_style([1, 2, 3], [0.0; 3], [100.0; 3]),
         TilerOutputFormat::Auto,
     );
     auto_plan.buffer_px = 4;
@@ -1761,12 +1649,7 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     // Exact 256x256 WebMercator XYZ tile GeoBox hits the XYZ fast path.
     let xyz_box = GeoBox::from_bbox(bbox, CrsModel::WEB_MERCATOR, 256, 256).unwrap();
     let xyz_plan = RenderPlan::new(
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0; 3],
-            rescale_max: [100.0; 3],
-        },
+        rgb_style([1, 2, 3], [0.0; 3], [100.0; 3]),
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let served_before = ctx.stats.tiles_served.load(Ordering::Relaxed);
@@ -1934,11 +1817,7 @@ async fn render_vector_geojson_mvt_corner_lattice_math_and_format_errors() {
             .render(
                 &geobox,
                 &RenderPlan::new(
-                    RenderStyle::SingleBand {
-                        band_1based: 1,
-                        rescale: (0.0, 100.0),
-                        colormap: cogzilla_kernel::ColormapName::Grayscale,
-                    },
+                    band_style(1, (0.0, 100.0), cogzilla_kernel::ColormapName::Grayscale),
                     bad_fmt.clone(),
                 ),
             )
@@ -2299,11 +2178,7 @@ async fn multi_cog_render_geotiff_rejects_dimensions_over_4096() {
 
     let wide = GeoBox::from_bbox_epsg([-10.0, 40.0, -9.0, 41.0], 4326, 4100, 2).unwrap();
     let plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 100.0),
-            colormap: cogzilla_kernel::ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 100.0), cogzilla_kernel::ColormapName::Grayscale),
         TilerOutputFormat::GeoTiff(Default::default()),
     );
     let err = reader.render(&wide, &plan).await.unwrap_err();

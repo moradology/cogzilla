@@ -13,7 +13,9 @@ use super::*;
 use crate::bbox::coord_map::BboxCoordMap;
 use crate::bbox::sampler::BboxSamplerParams;
 use crate::plan::{ContourExtractSpec, VectorExtractMode};
-use crate::test_support::{bytes_to_f32s, make_complex_band, make_f32_band, make_tile};
+use crate::test_support::{
+    band_style, bytes_to_f32s, make_complex_band, make_f32_band, make_tile, rgb_style,
+};
 
 fn identity_separable(w: usize, h: usize) -> BboxCoordMap {
     BboxCoordMap::Separable {
@@ -101,17 +103,8 @@ fn rgb_rescale_matches_scalar_on_planes_and_sampled_pixels() {
         (0., 100., 25., 63),
     ] {
         let tiles = make_tile(vec![make_f32_band(2, 2, &[value, min, max, f32::NAN])]);
-        let rgb = RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1; 3],
-            rescale_min: [min; 3],
-            rescale_max: [max; 3],
-        };
-        let gray = RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (min, max),
-            colormap: ColormapName::Grayscale,
-        };
+        let rgb = rgb_style([1; 3], [min; 3], [max; 3]);
+        let gray = band_style(1, (min, max), ColormapName::Grayscale);
         for coords in [identity_separable(2, 2), identity_exact2d(2, 2)] {
             let sampler = BboxSampler::new(sampler_params(2, 2, &coords, &tiles));
             let render = |style| {
@@ -157,22 +150,13 @@ fn render_cpu_raw_f32_single_multi_rgb_and_vector_styles() {
     for coord_map in [identity_separable(2, 2), identity_exact2d(2, 2)] {
         let sampler = BboxSampler::new(sampler_params(2, 2, &coord_map, &tiles));
 
-        let single = RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 10.0),
-            colormap: ColormapName::Grayscale,
-        };
+        let single = band_style(1, (0.0, 10.0), ColormapName::Grayscale);
         let vals = bytes_to_f32s(&render_cpu_raw_f32(&sampler, &single, None).unwrap());
         assert_eq!(vals.len(), 4);
         assert_eq!(vals[..3], [1.0, 2.0, 3.0]);
         assert!(vals[3].is_nan());
 
-        let rgb = RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0; 3],
-            rescale_max: [255.0; 3],
-        };
+        let rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
         let rgb_vals = bytes_to_f32s(&render_cpu_raw_f32(&sampler, &rgb, None).unwrap());
         assert_eq!(rgb_vals.len(), 12);
         assert_eq!(rgb_vals[4..8], [10.0, 20.0, 30.0, 40.0]);
@@ -425,11 +409,7 @@ fn render_cpu_raw_f32_expr_spectral_lupton_sar_speckle_pansharpen_and_complex() 
 fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
     let b1 = make_f32_band(2, 2, &[0.0, 50.0, 100.0, f32::NAN]);
     let tiles = make_tile(vec![b1]);
-    let style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 100.0), ColormapName::Grayscale);
 
     // 1. Separable (plane_of path) basic grayscale + NaN transparency
     let sep = identity_separable(2, 2);
@@ -528,12 +508,7 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
     let b2 = make_f32_band(2, 2, &[128.0, 255.0, 20.0, f32::NAN]);
     let b3 = make_f32_band(2, 2, &[0.0, 0.0, 30.0, f32::NAN]);
     let tiles = make_tile(vec![b1, b2, b3]);
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
 
     // Both Separable (plane_of) and Exact2D (fallback) produce identical RGB RGBA bytes.
     let sep = identity_separable(2, 2);
@@ -1042,17 +1017,8 @@ fn nearest_separable_matches_exact2d_for_raw_rgba_alpha_and_terrain() {
     );
 
     let styles = [
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Grayscale,
-        },
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0; 3],
-            rescale_max: [200.0; 3],
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Grayscale),
+        rgb_style([1, 2, 3], [0.0; 3], [200.0; 3]),
         RenderStyle::MultiBand {
             bands_1based: vec![1, 2, 3],
         },
@@ -1098,11 +1064,7 @@ fn nearest_separable_matches_exact2d_for_raw_rgba_alpha_and_terrain() {
 fn unmasked_palette_preserves_color_at_zero_and_partial_alpha() {
     let tiles = make_tile(vec![make_f32_band(3, 1, &[0., 1., f32::NAN])]);
     let palette = CustomColormapLookup::from_rgba_palette(&[[12, 34, 56, 0], [21, 43, 65, 128]]);
-    let style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0., 255.),
-        colormap: ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0., 255.), ColormapName::Grayscale);
     for map in [identity_separable(3, 1), identity_exact2d(3, 1)] {
         let sampler = BboxSampler::new(sampler_params(3, 1, &map, &tiles));
         let render = |mask| {
@@ -1148,12 +1110,7 @@ fn rgb_and_expr_rgb_preserve_u8_endpoints() {
     let map = identity_separable(4, 1);
     let sampler = BboxSampler::new(sampler_params(4, 1, &map, &tiles));
     for style in [
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1; 3],
-            rescale_min: [27.; 3],
-            rescale_max: [234.; 3],
-        },
+        rgb_style([1; 3], [27.; 3], [234.; 3]),
         RenderStyle::ExprRgb {
             progs: std::array::from_fn(|_| ExprProgram::compile("b1").unwrap()),
             rescale_min: [27.; 3],

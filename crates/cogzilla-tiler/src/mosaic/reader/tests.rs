@@ -1,5 +1,6 @@
 use super::*;
-use cogzilla_catalog::{InMemoryCatalog, MosaicJsonCatalog, SceneEntry};
+use crate::test_support::{band_style, scene_entry};
+use cogzilla_catalog::{InMemoryCatalog, MosaicJsonCatalog};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::ColormapName;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
@@ -11,11 +12,11 @@ fn mosaic_reader_info_derives_bounds_and_zoom_from_catalog() {
     let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
 
     // 1. InMemoryCatalog exposes union WGS84 bounds — MosaicReader::info() must use them.
-    let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-        uri: "mem://a.tif".into(),
-        bbox_3857: wgs84_bbox_to_3857([-122.5, 37.5, -122.0, 38.0]),
-        priority: 1,
-    }]));
+    let cat = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+        "mem://a.tif",
+        wgs84_bbox_to_3857([-122.5, 37.5, -122.0, 38.0]),
+        1,
+    )]));
     let reader = MosaicReader::new(Arc::clone(&ctx), Arc::clone(&cat), MosaicQuery::default());
     let info = reader.info();
     assert!((info.bounds_wgs84[0] - (-122.5)).abs() < 1e-5);
@@ -132,11 +133,11 @@ async fn reader_parity_statistics_nodata_percentiles_and_render_styles() {
     )
     .await
     .unwrap();
-    let catalog = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-        uri: "mem://parity/b1.tif".into(),
+    let catalog = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+        "mem://parity/b1.tif",
         bbox_3857,
-        priority: 1,
-    }]));
+        1,
+    )]));
     let mosaic_first = MosaicReader::new(
         Arc::clone(&ctx),
         Arc::clone(&catalog),
@@ -235,11 +236,7 @@ async fn reader_parity_statistics_nodata_percentiles_and_render_styles() {
     }
     let custom_cmap = CustomColormapLookup::from_rgba_palette(&lut);
     let mut cmap_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 200.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 200.0), ColormapName::Grayscale),
         TilerOutputFormat::Raster(OutputFormat::RawRgba),
     );
     cmap_plan.resample = ResampleMode::Nearest;
@@ -353,16 +350,8 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
     // Overlapping scene with a non-existent/unreadable asset URI ("mem://pt_policy/missing.tif")
     // ranked ahead of the valid scene.
     let cat_with_bad = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://pt_policy/missing.tif".into(),
-            bbox_3857,
-            priority: 2,
-        },
-        SceneEntry {
-            uri: "mem://pt_policy/good.tif".into(),
-            bbox_3857,
-            priority: 1,
-        },
+        scene_entry("mem://pt_policy/missing.tif", bbox_3857, 2),
+        scene_entry("mem://pt_policy/good.tif", bbox_3857, 1),
     ]));
 
     let ctx = Arc::new(TilerContext::new(store.clone(), 8 * 1024 * 1024));
@@ -411,16 +400,8 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
     let offset_cog = make_nodata_wgs84_cog_bytes(16, 16, 1, [-12.0, 40.0, -11.0, 41.0], -9999.0);
     store.insert("mem://pt_policy/offset.tif", offset_cog);
     let cat_with_oof = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://pt_policy/offset.tif".into(),
-            bbox_3857,
-            priority: 2,
-        },
-        SceneEntry {
-            uri: "mem://pt_policy/good.tif".into(),
-            bbox_3857,
-            priority: 1,
-        },
+        scene_entry("mem://pt_policy/offset.tif", bbox_3857, 2),
+        scene_entry("mem://pt_policy/good.tif", bbox_3857, 1),
     ]));
     let strict_oof_reader = MosaicReader::new(
         Arc::clone(&ctx),
@@ -443,31 +424,15 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
         (
             "failing-first + out-of-footprint-second",
             vec![
-                SceneEntry {
-                    uri: "mem://pt_policy/missing.tif".into(),
-                    bbox_3857,
-                    priority: 2,
-                },
-                SceneEntry {
-                    uri: "mem://pt_policy/offset.tif".into(),
-                    bbox_3857,
-                    priority: 1,
-                },
+                scene_entry("mem://pt_policy/missing.tif", bbox_3857, 2),
+                scene_entry("mem://pt_policy/offset.tif", bbox_3857, 1),
             ],
         ),
         (
             "out-of-footprint-first + failing-second",
             vec![
-                SceneEntry {
-                    uri: "mem://pt_policy/offset.tif".into(),
-                    bbox_3857,
-                    priority: 2,
-                },
-                SceneEntry {
-                    uri: "mem://pt_policy/missing.tif".into(),
-                    bbox_3857,
-                    priority: 1,
-                },
+                scene_entry("mem://pt_policy/offset.tif", bbox_3857, 2),
+                scene_entry("mem://pt_policy/missing.tif", bbox_3857, 1),
             ],
         ),
     ] {
@@ -491,11 +456,11 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
     }
 
     // Pure out-of-footprint with no failing candidate still returns NoContent.
-    let cat_only_oof = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-        uri: "mem://pt_policy/offset.tif".into(),
+    let cat_only_oof = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+        "mem://pt_policy/offset.tif",
         bbox_3857,
-        priority: 1,
-    }]));
+        1,
+    )]));
     let only_oof_reader = MosaicReader::new(
         Arc::clone(&ctx),
         cat_only_oof,
@@ -518,11 +483,7 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
     let wide = wgs84_bbox_to_3857([-10.0, 40.0, -7.0, 41.0]);
     let outside = GeoBox::from_bbox([-8.0, 40.2, -7.8, 40.4], CrsModel::WGS84, 8, 8).unwrap();
     let plan = RenderPlan {
-        style: RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        },
+        style: band_style(1, (0.0, 255.0), ColormapName::Grayscale),
         format: TilerOutputFormat::Raster(OutputFormat::Png),
         return_mask: true,
         ..Default::default()
@@ -530,11 +491,7 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
     for uri in ["mem://pt_policy/good.tif", "mem://pt_policy/missing.tif"] {
         for tolerate in [false, true] {
             for method in [Selection::First, Selection::Mean, Selection::Median] {
-                let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-                    uri: uri.into(),
-                    bbox_3857: wide,
-                    priority: 1,
-                }]));
+                let cat = Arc::new(InMemoryCatalog::new(vec![scene_entry(uri, wide, 1)]));
                 let query = MosaicQuery {
                     pixel_selection: method,
                     tolerate_asset_failure: tolerate,
@@ -587,28 +544,12 @@ async fn mosaic_reader_mixed_int_float_scene_order_does_not_truncate() {
     let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
 
     let int_first = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://mixed/int.tif".into(),
-            bbox_3857,
-            priority: 2,
-        },
-        SceneEntry {
-            uri: "mem://mixed/float.tif".into(),
-            bbox_3857,
-            priority: 1,
-        },
+        scene_entry("mem://mixed/int.tif", bbox_3857, 2),
+        scene_entry("mem://mixed/float.tif", bbox_3857, 1),
     ]));
     let float_first = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://mixed/float.tif".into(),
-            bbox_3857,
-            priority: 2,
-        },
-        SceneEntry {
-            uri: "mem://mixed/int.tif".into(),
-            bbox_3857,
-            priority: 1,
-        },
+        scene_entry("mem://mixed/float.tif", bbox_3857, 2),
+        scene_entry("mem://mixed/int.tif", bbox_3857, 1),
     ]));
 
     let query = MosaicQuery {
@@ -654,11 +595,11 @@ async fn rectangular_two_band_mosaic_raw_f64_returns_exact_96_bytes_and_chw_valu
 
     store.insert("mem://rect/two_band.tif", cog_bytes);
     let ctx = Arc::new(TilerContext::new(store, 0));
-    let catalog = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-        uri: "mem://rect/two_band.tif".into(),
+    let catalog = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+        "mem://rect/two_band.tif",
         bbox_3857,
-        priority: 1,
-    }]));
+        1,
+    )]));
     let mosaic = MosaicReader::new(ctx, catalog, MosaicQuery::default());
     let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 3, 2).unwrap();
     let plan = RenderPlan::new(
@@ -700,16 +641,8 @@ async fn per_scene_where_isnan_does_not_turn_scene_nodata_into_valid_value() {
 
     let ctx = Arc::new(TilerContext::new(store, 0));
     let catalog = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://nan_expr/s1.tif".into(),
-            bbox_3857,
-            priority: 2,
-        },
-        SceneEntry {
-            uri: "mem://nan_expr/s2.tif".into(),
-            bbox_3857,
-            priority: 1,
-        },
+        scene_entry("mem://nan_expr/s1.tif", bbox_3857, 2),
+        scene_entry("mem://nan_expr/s2.tif", bbox_3857, 1),
     ]));
     let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
     let prog = crate::ExprProgram::compile("where(isnan(b1), 0, b1)").unwrap();
@@ -789,16 +722,8 @@ async fn per_scene_where_isnan_does_not_turn_scene_nodata_into_valid_value() {
     store2.insert("mem://nan_expr2/s2.tif", make_2b(&|_, _| (500.0, 600.0)));
     let ctx2 = Arc::new(TilerContext::new(store2, 0));
     let cat2 = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://nan_expr2/s1.tif".into(),
-            bbox_3857,
-            priority: 2,
-        },
-        SceneEntry {
-            uri: "mem://nan_expr2/s2.tif".into(),
-            bbox_3857,
-            priority: 1,
-        },
+        scene_entry("mem://nan_expr2/s1.tif", bbox_3857, 2),
+        scene_entry("mem://nan_expr2/s2.tif", bbox_3857, 1),
     ]));
     let prog2 = crate::ExprProgram::compile("where(isnan(b1), b2, b1)").unwrap();
     let opts2 = ReadOpts {
@@ -842,16 +767,8 @@ async fn quality_expr_scores_raw_scene_bands_when_expression_narrows_outputs() {
 
     let ctx = Arc::new(TilerContext::new(store, 0));
     let catalog = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://qexpr/s1.tif".into(),
-            bbox_3857,
-            priority: 1,
-        },
-        SceneEntry {
-            uri: "mem://qexpr/s2.tif".into(),
-            bbox_3857,
-            priority: 2,
-        },
+        scene_entry("mem://qexpr/s1.tif", bbox_3857, 1),
+        scene_entry("mem://qexpr/s2.tif", bbox_3857, 2),
     ]));
     let mosaic = MosaicReader::new(
         ctx,
@@ -923,16 +840,8 @@ async fn mean_of_square_expression_evaluates_per_scene_through_mosaic_reader_rea
 
     let ctx = Arc::new(TilerContext::new(store, 0));
     let catalog = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://sq/s1.tif".into(),
-            bbox_3857,
-            priority: 1,
-        },
-        SceneEntry {
-            uri: "mem://sq/s2.tif".into(),
-            bbox_3857,
-            priority: 2,
-        },
+        scene_entry("mem://sq/s1.tif", bbox_3857, 1),
+        scene_entry("mem://sq/s2.tif", bbox_3857, 2),
     ]));
     let mosaic = MosaicReader::new(
         ctx,
@@ -986,11 +895,11 @@ async fn south_up_mean_mosaic_geotiff_preserves_affine_and_first_rejects_south_u
     store.insert("mem://south_up/ramp.tif", ramp);
 
     let ctx = Arc::new(TilerContext::new(store.clone(), 0));
-    let catalog = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-        uri: "mem://south_up/ramp.tif".into(),
+    let catalog = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+        "mem://south_up/ramp.tif",
         bbox_3857,
-        priority: 1,
-    }]));
+        1,
+    )]));
     // South-up GeoBox (e > 0): row 0 is at y = 40.0 (south), row 7 at y = 41.0 (north).
     let south_up = GeoBox::new(
         CrsModel::WGS84,
@@ -1002,11 +911,7 @@ async fn south_up_mean_mosaic_geotiff_preserves_affine_and_first_rejects_south_u
     let north_up = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
 
     let plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 100.0),
-            colormap: cogzilla_kernel::ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 100.0), cogzilla_kernel::ColormapName::Grayscale),
         TilerOutputFormat::GeoTiff(cogzilla_tiff::geotiff::GeoTiffWriteOptions::default()),
     );
 
@@ -1075,7 +980,7 @@ async fn south_up_mean_mosaic_geotiff_preserves_affine_and_first_rejects_south_u
 
 #[tokio::test]
 async fn mosaic_reader_quality_expr_mixed_mean_and_last_band_negative_nodata() {
-    use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
+    use cogzilla_catalog::InMemoryCatalog;
 
     let bbox = [0.0, 0.0, 1.0, 1.0];
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
@@ -1123,11 +1028,7 @@ async fn mosaic_reader_quality_expr_mixed_mean_and_last_band_negative_nodata() {
         Arc::new(InMemoryCatalog::new(
             uris.iter()
                 .enumerate()
-                .map(|(i, u)| SceneEntry {
-                    uri: (*u).to_string(),
-                    bbox_3857,
-                    priority: i as i64 + 1,
-                })
+                .map(|(i, u)| scene_entry(*u, bbox_3857, i as i64 + 1))
                 .collect(),
         ))
     };
@@ -1414,11 +1315,7 @@ async fn issue_1885_pruning_fallback_fills_nodata_holes_and_short_circuits_opaqu
     // 3. Styled XYZ tile fast path (MosaicReader::render on WebMercatorQuad 3/4/3).
     cat.reset_counts();
     let xyz_plan = RenderPlan {
-        style: RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        },
+        style: band_style(1, (0.0, 255.0), ColormapName::Grayscale),
         resample: cogzilla_kernel::ResampleMode::Nearest,
         format: TilerOutputFormat::Raster(OutputFormat::RawRgba),
         return_mask: true,
@@ -1442,11 +1339,7 @@ async fn issue_1885_pruning_fallback_fills_nodata_holes_and_short_circuits_opaqu
     // 4. Selection::First bbox path (render_first_selection_bbox via nodata_override).
     cat.reset_counts();
     let bbox_plan = RenderPlan {
-        style: RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        },
+        style: band_style(1, (0.0, 255.0), ColormapName::Grayscale),
         resample: cogzilla_kernel::ResampleMode::Nearest,
         format: TilerOutputFormat::Raster(OutputFormat::RawF32),
         nodata_override: Some(0.0),
@@ -1576,16 +1469,8 @@ async fn expr_multi_count_and_last_band_high_match_band_meta_count() {
     );
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let cat = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://expr_meta_a.tif".into(),
-            bbox_3857,
-            priority: 1,
-        },
-        SceneEntry {
-            uri: "mem://expr_meta_b.tif".into(),
-            bbox_3857,
-            priority: 2,
-        },
+        scene_entry("mem://expr_meta_a.tif", bbox_3857, 1),
+        scene_entry("mem://expr_meta_b.tif", bbox_3857, 2),
     ]));
     let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
     let exprs = vec![
@@ -1674,11 +1559,7 @@ async fn integer_npy_mosaic_matches_cog_reader_2097() {
                 let scenes = names
                     .iter()
                     .enumerate()
-                    .map(|(i, name)| SceneEntry {
-                        uri: format!("mem://{name}.tif"),
-                        bbox_3857: bbox,
-                        priority: 2 - i as i64,
-                    })
+                    .map(|(i, name)| scene_entry(format!("mem://{name}.tif"), bbox, 2 - i as i64))
                     .collect();
                 let mosaic = MosaicReader::new(
                     Arc::clone(&ctx),
@@ -1736,10 +1617,8 @@ async fn resampled_uint8_two_scene_npy_f64_matches_cog_reader_2059() {
     }
     let ctx = Arc::new(TilerContext::new(store, 0));
     let mosaic = |selection, names: [&str; 2]| {
-        let scenes = names.iter().zip([2, 1]).map(|(name, priority)| SceneEntry {
-            uri: format!("mem://r2059/{name}.tif"),
-            bbox_3857,
-            priority,
+        let scenes = names.iter().zip([2, 1]).map(|(name, priority)| {
+            scene_entry(format!("mem://r2059/{name}.tif"), bbox_3857, priority)
         });
         MosaicReader::new(
             Arc::clone(&ctx),
@@ -2211,11 +2090,7 @@ async fn mosaic_spatial_expressions_use_neighbors_outside_requested_grid() {
                 }
             }),
     );
-    let catalog = InMemoryCatalog::new(vec![SceneEntry {
-        uri: uri.into(),
-        bbox_3857: wgs84_bbox_to_3857(bounds),
-        priority: 1,
-    }]);
+    let catalog = InMemoryCatalog::new(vec![scene_entry(uri, wgs84_bbox_to_3857(bounds), 1)]);
     let reader = MosaicReader::new(
         Arc::new(TilerContext::new(store, 0)),
         Arc::new(catalog),
@@ -2365,11 +2240,7 @@ async fn mosaic_reader_last_band_high_uses_exact_u32_scores_and_rejects_one_band
             order
                 .iter()
                 .enumerate()
-                .map(|(i, uri)| SceneEntry {
-                    uri: (*uri).into(),
-                    bbox_3857: wgs84_bbox_to_3857(bounds),
-                    priority: (i + 1) as i64,
-                })
+                .map(|(i, uri)| scene_entry(*uri, wgs84_bbox_to_3857(bounds), (i + 1) as i64))
                 .collect(),
         ));
         let reader = MosaicReader::new(
@@ -2394,16 +2265,8 @@ async fn mosaic_reader_last_band_high_uses_exact_u32_scores_and_rejects_one_band
 
     // 2. Exact tie on 16_777_217 preserves catalog order (higher-priority first scene wins).
     let tie_cat = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://tie.tif".into(),
-            bbox_3857: wgs84_bbox_to_3857(bounds),
-            priority: 2,
-        },
-        SceneEntry {
-            uri: "mem://high.tif".into(),
-            bbox_3857: wgs84_bbox_to_3857(bounds),
-            priority: 1,
-        },
+        scene_entry("mem://tie.tif", wgs84_bbox_to_3857(bounds), 2),
+        scene_entry("mem://high.tif", wgs84_bbox_to_3857(bounds), 1),
     ]));
     let tie_reader = MosaicReader::new(
         Arc::clone(&ctx),
@@ -2421,11 +2284,11 @@ async fn mosaic_reader_last_band_high_uses_exact_u32_scores_and_rejects_one_band
     );
 
     // 3. 1-band LastBandHigh must return a clean BadRequest error instead of panicking.
-    let one_cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-        uri: "mem://oneband.tif".into(),
-        bbox_3857: wgs84_bbox_to_3857(bounds),
-        priority: 1,
-    }]));
+    let one_cat = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+        "mem://oneband.tif",
+        wgs84_bbox_to_3857(bounds),
+        1,
+    )]));
     let one_reader = MosaicReader::new(
         ctx,
         one_cat,
@@ -2466,18 +2329,14 @@ async fn fast_coverage_probe_preserves_exact_u64_and_detects_holes_3354() {
     let store = MemoryByteStore::new();
     store.insert("mem://u64_hole.tif", u64_tif);
     let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
-    let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-        uri: "mem://u64_hole.tif".into(),
-        bbox_3857: bounds_3857,
-        priority: 1,
-    }]));
+    let cat = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+        "mem://u64_hole.tif",
+        bounds_3857,
+        1,
+    )]));
     let reader = MosaicReader::new(ctx, cat, MosaicQuery::default());
     let mut plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 1.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 1.0), ColormapName::Grayscale),
         TilerOutputFormat::Raster(OutputFormat::NpyF64),
     );
     plan.resample = ResampleMode::Nearest;
@@ -2529,11 +2388,11 @@ async fn mosaic_geotiff_omits_packed_nodata_on_unscale_and_derived_and_masks_spe
     let store = MemoryByteStore::new();
     store.insert("mem://ndvi.tif", tif);
     let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
-    let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-        uri: "mem://ndvi.tif".into(),
-        bbox_3857: wgs84_bbox_to_3857(bounds),
-        priority: 1,
-    }]));
+    let cat = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+        "mem://ndvi.tif",
+        wgs84_bbox_to_3857(bounds),
+        1,
+    )]));
     let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2, 1).unwrap();
 
     // 1. Both First and Mean mosaic methods must omit GDAL_NODATA on derived Spectral GeoTIFFs.
@@ -2574,11 +2433,7 @@ async fn mosaic_geotiff_omits_packed_nodata_on_unscale_and_derived_and_masks_spe
     };
     let reader = MosaicReader::new(Arc::clone(&ctx), Arc::clone(&cat), q);
     let mut unscale_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 10.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 10.0), ColormapName::Grayscale),
         TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
     );
     unscale_plan.unscale = true;
@@ -2621,25 +2476,13 @@ async fn mosaic_reader_first_mixed_nodata_omits_poisoning_tag_3394() {
     store.insert("mem://rear_ndm1.tif", rear_tif);
     let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
     let cat = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://front_nd0.tif".into(),
-            bbox_3857: wgs84_bbox_to_3857(bounds),
-            priority: 2,
-        },
-        SceneEntry {
-            uri: "mem://rear_ndm1.tif".into(),
-            bbox_3857: wgs84_bbox_to_3857(bounds),
-            priority: 1,
-        },
+        scene_entry("mem://front_nd0.tif", wgs84_bbox_to_3857(bounds), 2),
+        scene_entry("mem://rear_ndm1.tif", wgs84_bbox_to_3857(bounds), 1),
     ]));
     let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2, 1).unwrap();
     let reader = MosaicReader::new(ctx, cat, MosaicQuery::default());
     let mut plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 10.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 10.0), ColormapName::Grayscale),
         TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
     );
     plan.resample = ResampleMode::Nearest;
@@ -2670,11 +2513,11 @@ async fn mosaic_reader_rejects_post_selection_arity_mismatch_3395() {
     let store = MemoryByteStore::new();
     store.insert("mem://two_band.tif", tif);
     let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
-    let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-        uri: "mem://two_band.tif".into(),
-        bbox_3857: wgs84_bbox_to_3857(bounds),
-        priority: 1,
-    }]));
+    let cat = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+        "mem://two_band.tif",
+        wgs84_bbox_to_3857(bounds),
+        1,
+    )]));
     let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2, 1).unwrap();
 
     // Count collapses to 1 band; 2-band Spectral must fail early with BadRequest, not all-NaN.
@@ -2720,11 +2563,7 @@ async fn mosaic_reader_rejects_post_selection_arity_mismatch_3395() {
         },
     );
     let scalar_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 5.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 5.0), ColormapName::Grayscale),
         TilerOutputFormat::Raster(OutputFormat::Npy),
     );
     assert!(count_reader.render(&geobox, &scalar_plan).await.is_ok());

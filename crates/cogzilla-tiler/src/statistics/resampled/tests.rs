@@ -9,19 +9,9 @@ use cogzilla_zonal::{HistDtype, StatsOptions};
 
 use crate::cog::TilerContext;
 use crate::statistics::compute_statistics_with_options;
+use crate::test_support::open_mem_cog;
 
 use super::{ResampledStatsParams, compute_resampled_statistics};
-
-async fn open_cog_bytes(
-    uri: &str,
-    bytes: Vec<u8>,
-) -> (TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
-    let store = MemoryByteStore::new();
-    store.insert(uri, bytes);
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog(uri).await.unwrap();
-    (ctx, cog)
-}
 
 async fn open_f32_cog(
     uri: &str,
@@ -42,7 +32,7 @@ async fn open_f32_cog(
     let bytes = b.build_raw(bands, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
         buf.extend_from_slice(&raw);
     });
-    open_cog_bytes(uri, bytes).await
+    open_mem_cog(uri, bytes).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -65,7 +55,7 @@ async fn open_u8_cog(
     let bytes = b.build_raw(bands, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
         buf.extend_from_slice(vals);
     });
-    open_cog_bytes(uri, bytes).await
+    open_mem_cog(uri, bytes).await
 }
 
 async fn open_i16_cog(
@@ -83,7 +73,7 @@ async fn open_i16_cog(
     let bytes = b.build_raw(1, GeoTiffSample::I16, GeoTiffLayout::Chunky, |buf| {
         buf.extend_from_slice(&raw);
     });
-    open_cog_bytes(uri, bytes).await
+    open_mem_cog(uri, bytes).await
 }
 
 /// Build a minimal uncompressed chunky U16 GeoTIFF (EPSG:4326) with per-band
@@ -123,7 +113,7 @@ async fn wide_preview_and_native_expression_preserve_low_bit() {
         1,
         &[raw; 4],
     );
-    let (ctx, cog) = open_cog_bytes("mem://wide-preview", bytes).await;
+    let (ctx, cog) = open_mem_cog("mem://wide-preview", bytes).await;
     let stats = compute_statistics_with_options(
         &ctx,
         &cog,
@@ -146,7 +136,7 @@ async fn wide_preview_and_native_expression_preserve_low_bit() {
     let bytes = GeoTiffBuilder::new(1, 1)
         .gdal_metadata(r#"<GDALMetadata><Item name="OFFSET" role="offset" sample="0">-16777216</Item></GDALMetadata>"#)
         .build_raw_ifd(1, 64, 3, &raw.to_le_bytes());
-    let (ctx, cog) = open_cog_bytes("mem://wide-expr", bytes).await;
+    let (ctx, cog) = open_mem_cog("mem://wide-expr", bytes).await;
     let opts = StatsOptions {
         expressions: Some(vec![(
             "b1".into(),
@@ -674,7 +664,7 @@ async fn resampled_statistics_unscale_raw_vs_scaled_and_expressions() {
         }
     }
     let bytes = build_scaled_u16_geotiff(8, 8, 2, &vals, &[(0.1, 10.0), (0.5, -5.0)], Some("0"));
-    let (ctx, cog) = open_cog_bytes("mem://resampled_unscale.tif", bytes).await;
+    let (ctx, cog) = open_mem_cog("mem://resampled_unscale.tif", bytes).await;
     let crs = ctx.get_or_build_crs(&cog).unwrap();
 
     let opts = StatsOptions {
@@ -752,7 +742,7 @@ async fn resampled_statistics_unscale_raw_vs_scaled_and_expressions() {
 async fn resampled_statistics_keep_f64_for_scale_offset_f32_cannot_hold() {
     let (scale, offset) = (1.000_000_1, 100_000_000.25);
     let bytes = build_scaled_u16_geotiff(8, 8, 1, &[1000; 64], &[(scale, offset)], None);
-    let (ctx, cog) = open_cog_bytes("mem://resampled_unscale_f64.tif", bytes).await;
+    let (ctx, cog) = open_mem_cog("mem://resampled_unscale_f64.tif", bytes).await;
     let crs = ctx.get_or_build_crs(&cog).unwrap();
     let opts = StatsOptions {
         resample: ResampleMode::Bilinear,

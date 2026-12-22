@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{band_style, rgb_style};
 use cogzilla_kernel::{ColorFormula, ColormapName, DemAlgorithm, SpectralExpr};
 use cogzilla_raster::SpeckleAlgorithm;
 
@@ -77,20 +78,12 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     let formula = "gamma rgb 2".parse::<ColorFormula>().unwrap();
 
     // Single Grayscale -> None; one_grey_band -> true.
-    let mut single_grey = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let mut single_grey = band_style(1, (0.0, 255.0), ColormapName::Grayscale);
     assert!(one_grey_band(&single_grey));
     assert!(MapAfterFormula::take(&formula, &mut single_grey).is_none());
 
     // Single Viridis -> Some, mutates colormap to Grayscale.
-    let mut single_viridis = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Viridis,
-    };
+    let mut single_viridis = band_style(1, (0.0, 255.0), ColormapName::Viridis);
     assert!(!one_grey_band(&single_viridis));
     let maf = MapAfterFormula::take(&formula, &mut single_viridis).expect("take viridis");
     assert!(one_grey_band(&single_viridis));
@@ -108,12 +101,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     assert_eq!(&rgba[4..8], &[99, 88, 77, 0]);
 
     // RGB -> None and not one_grey_band.
-    let mut rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let mut rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     assert!(!one_grey_band(&rgb));
     assert!(MapAfterFormula::take(&formula, &mut rgb).is_none());
 

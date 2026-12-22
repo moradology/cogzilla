@@ -1,26 +1,8 @@
 use super::*;
 use crate::style::resolve::StyleInputs;
+use crate::test_support::{make_typed_cog_fn as make_cog, wgs84_ref};
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_tiff::fixture::GeoTiffBuilder;
-
-#[allow(clippy::too_many_arguments)]
-fn make_cog(
-    bands: usize,
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    kind: SampleType,
-    nodata: Option<f64>,
-    pixel_fn: impl Fn(usize, u32, u32) -> f64,
-) -> Vec<u8> {
-    GeoTiffBuilder::new(w, h)
-        .bounds(bbox)
-        .epsg(epsg)
-        .nodata(nodata)
-        .build_typed_f64_fn(kind, bands, pixel_fn)
-}
 
 fn base_params<'a>(
     scenes: &'a [Vec<String>],
@@ -873,11 +855,6 @@ async fn numeric_first_only_opens_scenes_needed_for_coverage() {
         opened.dedup();
         assert_eq!(opened, expected_opens);
     }
-}
-
-fn wgs84_ref() -> &'static CrsModel {
-    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
-    W.get_or_init(|| CrsModel::WGS84)
 }
 
 #[tokio::test]

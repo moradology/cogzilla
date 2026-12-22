@@ -8,6 +8,7 @@ use cogzilla_kernel::{
 use cogzilla_raster::ComplexMode;
 
 use super::*;
+use crate::test_support::{band_style, bytes_to_f32s, rgb_style};
 
 fn empty_ctx() -> TilerContext<MemoryByteStore> {
     TilerContext::new(MemoryByteStore::new(), 1024 * 1024)
@@ -27,14 +28,6 @@ fn base_ev<'a>(
         expr_rgb_masks: rgb_masks,
         expr_multi_masks: &[],
     }
-}
-
-fn bytes_to_f32s(bytes: &[u8]) -> Vec<f32> {
-    assert_eq!(bytes.len() % 4, 0);
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
 }
 
 #[test]
@@ -64,11 +57,7 @@ fn encode_raw_or_npy_single_complex_rgb_multi_dem_and_terrain() {
     let ev = base_ev(&planes, &rgb_masks);
 
     // SingleBand RawF32 & Npy (with and without mask)
-    let single = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 10.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let single = band_style(1, (0.0, 10.0), ColormapName::Grayscale);
     let raw = encode_raw_or_npy(&ctx, &single, &ev, 2, 2, OutputFormat::RawF32, false).unwrap();
     let vals = bytes_to_f32s(&raw);
     assert_eq!(vals[..3], [1.0, 2.0, 3.0]);
@@ -94,12 +83,7 @@ fn encode_raw_or_npy_single_complex_rgb_multi_dem_and_terrain() {
     assert_eq!(c_vals, vec![10.0, 20.0, 30.0, 40.0]);
 
     // Rgb & MultiBand
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     let rgb_vals = bytes_to_f32s(
         &encode_raw_or_npy(&ctx, &rgb, &ev, 2, 2, OutputFormat::RawF32, false).unwrap(),
     );
@@ -365,11 +349,7 @@ fn encode_visual_rgba_single_custom_lut_color_formula_dem_and_terrain() {
         return_mask: true,
     };
 
-    let single = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let single = band_style(1, (0.0, 100.0), ColormapName::Grayscale);
     let raw = encode_visual_rgba(&ctx, &single, &ev, &base_params).unwrap();
     assert_eq!(&raw[0..4], &[0, 0, 0, 255]);
     assert!(raw[4] >= 127 && raw[4] <= 128 && raw[7] == 255);
@@ -471,12 +451,7 @@ fn encode_visual_rgba_rgb_spectral_lupton_sar_speckle_and_coherence() {
     };
 
     // RGB: partial NaN fills 0.0 & alpha=255; all NaN stays transparent
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     let r_rgba = encode_visual_rgba(&ctx, &rgb, &ev, &params).unwrap();
     assert_eq!(&r_rgba[0..4], &[255, 128, 0, 255]);
     assert_eq!(&r_rgba[4..8], &[0, 255, 0, 255]);

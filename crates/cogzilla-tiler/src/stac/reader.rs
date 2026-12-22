@@ -7,8 +7,6 @@ use crate::bbox::mixed_grid::join_asset_samples;
 #[cfg(any(test, feature = "zonal"))]
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-#[cfg(test)]
-use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_tms::GeoBox;
 
 use crate::block_store::CogBlockStore;

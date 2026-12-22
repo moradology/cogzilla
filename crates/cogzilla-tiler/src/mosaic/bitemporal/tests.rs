@@ -1,82 +1,11 @@
 use super::*;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Mutex;
+use crate::mosaic::temporal_test_support::{
+    TemporalTestCatalog, TimedScene, make_const_wgs84_cog, make_window, ts_ns,
+};
 
-use cogzilla_catalog::CatalogError;
-use cogzilla_catalog::catalog::DatetimeRange;
 use cogzilla_io::MemoryByteStore;
 
 use serde_json::json;
-
-#[derive(Clone)]
-struct TimedScene {
-    uri: String,
-    bbox_3857: [f64; 4],
-    ts_ns: i128,
-}
-
-struct TemporalTestCatalog {
-    scenes: Vec<TimedScene>,
-    recorded_grids: Mutex<Vec<Option<SampleGrid>>>,
-}
-
-impl TemporalTestCatalog {
-    fn new(scenes: Vec<TimedScene>) -> Self {
-        Self {
-            scenes,
-            recorded_grids: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn recorded_grids(&self) -> Vec<Option<SampleGrid>> {
-        self.recorded_grids.lock().unwrap().clone()
-    }
-}
-
-impl SceneCatalog for TemporalTestCatalog {
-    fn len(&self) -> usize {
-        self.scenes.len()
-    }
-
-    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
-        self.scenes
-            .iter()
-            .filter(|s| {
-                s.bbox_3857[0] <= max_x
-                    && s.bbox_3857[2] >= min_x
-                    && s.bbox_3857[1] <= max_y
-                    && s.bbox_3857[3] >= min_y
-            })
-            .map(|s| s.uri.clone())
-            .collect()
-    }
-
-    fn query_bbox_3857_in_datetime_async<'a>(
-        &'a self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-        range: &'a DatetimeRange,
-        grid: Option<SampleGrid>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, CatalogError>> + Send + 'a>> {
-        self.recorded_grids.lock().unwrap().push(grid);
-        let matched: Vec<String> = self
-            .scenes
-            .iter()
-            .filter(|s| {
-                s.bbox_3857[0] <= max_x
-                    && s.bbox_3857[2] >= min_x
-                    && s.bbox_3857[1] <= max_y
-                    && s.bbox_3857[3] >= min_y
-                    && range.intersects((s.ts_ns, s.ts_ns))
-            })
-            .map(|s| s.uri.clone())
-            .collect();
-        Box::pin(async move { Ok(matched) })
-    }
-}
 
 /// Minimal catalog that relies on the default `query_bbox_3857_in_datetime_async`
 /// implementation (which returns `CatalogError::BadRequest`).
@@ -90,34 +19,6 @@ impl SceneCatalog for UnsupportedDatetimeCatalog {
     fn query_bbox_3857(&self, _min_x: f64, _min_y: f64, _max_x: f64, _max_y: f64) -> Vec<String> {
         Vec::new()
     }
-}
-
-fn make_window(raw_dt: &str, selection: Selection) -> TemporalWindow {
-    TemporalWindow {
-        datetime: raw_dt.to_string(),
-        range: DatetimeRange::parse(raw_dt).expect("valid datetime range"),
-        selection,
-    }
-}
-
-fn ts_ns(iso: &str) -> i128 {
-    DatetimeRange::parse(iso)
-        .expect("valid iso timestamp")
-        .start_ns
-        .expect("start_ns")
-}
-
-fn make_const_wgs84_cog(
-    width: u32,
-    height: u32,
-    bbox: [f64; 4],
-    band_vals: &[f32],
-    nodata: Option<f32>,
-) -> Vec<u8> {
-    cogzilla_tiff::fixture::GeoTiffBuilder::new(width, height)
-        .bounds(bbox)
-        .nodata(nodata.map(f64::from))
-        .build_f32_const(band_vals)
 }
 
 fn make_default_opts<'a>(expr_raw: &'a str) -> TemporalRasterOpts<'a> {

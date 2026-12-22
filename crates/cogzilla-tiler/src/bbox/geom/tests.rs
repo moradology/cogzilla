@@ -1,19 +1,16 @@
 use std::sync::Arc;
 
-use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
 use crate::bbox::coord_map::BboxCoordMap;
-use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
+use crate::test_support::{open_mem_cog as open_cog, wgs84_ref};
 
 use super::{BboxGridGeomParams, build_bbox_grid_geom, is_separable_crs, select_ifd_for_bbox};
 
@@ -25,44 +22,15 @@ fn make_cog(
     tile_size: Option<u32>,
     overviews: bool,
 ) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for y in 0..h {
-        for x in 0..w {
-            let v = (y * w + x) as f32;
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg,
-            return_mask: false,
-            options: GeoTiffWriteOptions {
-                tile_size,
-                overviews,
-                ..GeoTiffWriteOptions::default()
-            },
-        },
-    )
-    .to_vec()
-}
-
-async fn open_cog(
-    key: &str,
-    bytes: Vec<u8>,
-) -> (TilerContext<MemoryByteStore>, Arc<cogzilla_io::OpenedCog>) {
-    let store = MemoryByteStore::new();
-    store.insert(key, bytes);
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog(key).await.expect("open synthetic COG");
-    (ctx, cog)
+    GeoTiffBuilder::new(w, h)
+        .bounds(bbox)
+        .epsg(epsg)
+        .options(GeoTiffWriteOptions {
+            tile_size,
+            overviews,
+            ..GeoTiffWriteOptions::default()
+        })
+        .build_f32_fn(1, |_, x, y| (y * w + x) as f32)
 }
 
 #[test]
@@ -662,11 +630,6 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     .unwrap();
     assert!(!avg.widen_kernel);
     assert_eq!((avg.tx0, avg.tx1, avg.ty0, avg.ty1), (1, 1, 1, 1));
-}
-
-fn wgs84_ref() -> &'static CrsModel {
-    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
-    W.get_or_init(|| CrsModel::WGS84)
 }
 
 #[tokio::test]

@@ -106,7 +106,7 @@ pub struct BboxRenderRequest<'a> {
 }
 
 static WGS84: cogzilla_proj::CrsModel = cogzilla_proj::CrsModel::WGS84;
-static NO_ORTHO: crate::ortho::OrthoOptions = crate::ortho::OrthoOptions {
+pub(crate) static NO_ORTHO: crate::ortho::OrthoOptions = crate::ortho::OrthoOptions {
     rpc_override: None,
     rpc_height: None,
     dem_url: None,

@@ -1,9 +1,8 @@
 use super::*;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_zonal::PolygonMaskCrsExt;
 
 fn lonlat_to_mercator_m(lon: f64, lat: f64) -> (f64, f64) {
@@ -21,21 +20,11 @@ fn make_cog(
     bbox: [f64; 4],
     epsg: u16,
 ) -> Vec<u8> {
-    write_geotiff_typed_f64_with_nodata_and_options(
-        values,
-        bands,
-        kind,
-        nodata,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(w, h)
+        .bounds(bbox)
+        .epsg(epsg)
+        .nodata(nodata)
+        .build_typed_f64(kind, bands, values)
 }
 
 #[tokio::test]
@@ -797,31 +786,13 @@ async fn warp_nearest_blocks_path_overviews_subsampling_upsampling_and_huge_grid
     let store = MemoryByteStore::new();
     // 64x64 tiled Float32 COG with 16x16 tiles and 2x overview pyramid (64x64 -> 32x32 -> 16x16).
     // Pixel value = row * 100 + col so spatial orientation is verifiable.
-    let mut vals = Vec::with_capacity(64 * 64);
-    for r in 0..64 {
-        for c in 0..64 {
-            vals.push((r * 100 + c) as f64);
-        }
-    }
-    let bytes = write_geotiff_typed_f64_with_nodata_and_options(
-        &vals,
-        1,
-        SampleType::Float32,
-        None,
-        GeoTiffGridSpec {
-            width: 64,
-            height: 64,
-            bbox: [0.0, 0.0, 64.0, 64.0],
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions {
-                tile_size: Some(16),
-                overviews: true,
-                ..GeoTiffWriteOptions::default()
-            },
-        },
-    )
-    .to_vec();
+    let bytes = GeoTiffBuilder::new(64, 64)
+        .options(GeoTiffWriteOptions {
+            tile_size: Some(16),
+            overviews: true,
+            ..GeoTiffWriteOptions::default()
+        })
+        .build_typed_f64_fn(SampleType::Float32, 1, |_, x, y| f64::from(y * 100 + x));
     store.insert("mem://warp_io_tiled_ovr.tif", bytes);
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = tiler.open_cog("mem://warp_io_tiled_ovr.tif").await.unwrap();

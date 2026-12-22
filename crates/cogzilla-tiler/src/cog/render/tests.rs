@@ -4,7 +4,6 @@ use std::sync::atomic::Ordering;
 #[cfg(feature = "expr-vm")]
 use crate::ExprProgram;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
-use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{
     ColormapName, ComplexMode, DemAlgorithm, OutputFormat, PansharpenParams, ResampleMode,
     SpectralExpr,
@@ -13,24 +12,15 @@ use cogzilla_proj::{TileCoord, tile_bounds_3857, tile_ground_dxy_3857};
 use cogzilla_raster::CurvatureKind;
 use cogzilla_tiff::PlanarConfig;
 
-use crate::cog::{TileDispatch, TilerContext};
+use crate::cog::TileDispatch;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 use crate::plan::{ContourExtractSpec, RenderPath, RenderStyle, VectorExtractMode};
 
 use super::{BandSourceGrid, FetchedTileBands, resolve_dem_algorithm_and_pixel_size};
-use crate::test_support::make_const_cog_bytes as make_const_bands_cog;
-
-async fn open_mem_cog(
-    key: &str,
-    bytes: Vec<u8>,
-) -> (TilerContext<MemoryByteStore>, Arc<cogzilla_io::OpenedCog>) {
-    let store = MemoryByteStore::new();
-    store.insert(key, bytes);
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog(key).await.expect("open synthetic COG");
-    (ctx, cog)
-}
+use crate::test_support::{
+    band_style, make_const_cog_bytes as make_const_bands_cog, open_mem_cog, rgb_style,
+};
 
 fn make_decoded_band(val: f32) -> DecodedBand {
     let mut slab = AlignedF32Slab::new_uninit(16);
@@ -291,11 +281,7 @@ async fn render_tile_sized_out_of_bounds_and_bbox_only_style_errors() {
     let ortho = OrthoOptions::default();
 
     // Tile completely outside [0, 0, 20, 20] -> short-circuits with empty tile
-    let style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 255.0), ColormapName::Grayscale);
     let before = ctx.stats.empty_short_circuits.load(Ordering::Relaxed);
     let (raw, path) = ctx
         .render_tile_sized_with_ortho::<64>(
@@ -389,11 +375,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
     let center_idx = 32 * 64 + 32;
 
     // 1. SingleBand (band 2 = 30.0)
-    let sb_style = RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let sb_style = band_style(2, (0.0, 100.0), ColormapName::Grayscale);
     let (raw, path) = ctx
         .render_tile_sized_with_ortho::<64>(
             &cog,
@@ -416,12 +398,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
     assert!((center_val - 30.0).abs() < 1e-4, "got {center_val}");
 
     // 2. RGB ([1, 2, 3] -> 10.0, 30.0, 50.0 in band-major RawF32)
-    let rgb_style = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [100.0; 3],
-    };
+    let rgb_style = rgb_style([1, 2, 3], [0.0; 3], [100.0; 3]);
     let (raw, path) = ctx
         .render_tile_sized_with_ortho::<64>(
             &cog,
@@ -670,11 +647,7 @@ async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
     // All-NaN COG increments empty_short_circuits
     let nan_bytes = make_const_bands_cog(16, 16, [-20.0, -20.0, 25.0, 25.0], &[f32::NAN]);
     let (nan_ctx, nan_cog) = open_mem_cog("mem://all_nan.tif", nan_bytes).await;
-    let sb_style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let sb_style = band_style(1, (0.0, 100.0), ColormapName::Grayscale);
     let before = nan_ctx.stats.empty_short_circuits.load(Ordering::Relaxed);
     let _ = nan_ctx
         .render_tile_sized_with_ortho::<64>(

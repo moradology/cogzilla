@@ -32,33 +32,8 @@ fn make_u8_cog(
 }
 
 fn valid_rpc() -> cogzilla_tiff::RpcCoeffs {
-    let mut line_num_coeff = [0.0; 20];
-    let mut line_den_coeff = [0.0; 20];
-    let mut samp_num_coeff = [0.0; 20];
-    let mut samp_den_coeff = [0.0; 20];
-    line_den_coeff[0] = 1.0;
-    samp_den_coeff[0] = 1.0;
-    line_num_coeff[2] = -1.0; // lat -> -line
-    samp_num_coeff[1] = 1.0; // lon -> +samp
-    cogzilla_tiff::RpcCoeffs {
-        err_bias: 0.0,
-        err_rand: 0.0,
-        line_off: 16.0,
-        samp_off: 16.0,
-        lat_off: 5.0,
-        long_off: 5.0,
-        height_off: 100.0,
-        line_scale: 16.0,
-        samp_scale: 16.0,
-        lat_scale: 5.0,
-        long_scale: 5.0,
-        height_scale: 500.0,
-        line_num_coeff,
-        line_den_coeff,
-        samp_num_coeff,
-        samp_den_coeff,
-        pixel_is_area: true,
-    }
+    // lat -> -line, lon -> +samp
+    crate::test_support::linear_rpc([2, 1], 16.0, [5.0, 5.0], 5.0, 100.0)
 }
 
 #[test]

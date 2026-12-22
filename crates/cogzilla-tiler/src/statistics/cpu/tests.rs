@@ -1,38 +1,12 @@
 use std::sync::Arc;
 
 use crate::ExprProgram;
-use cogzilla_codec::{
-    AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig,
-};
+use cogzilla_codec::{DecodedTile, PlanarConfig};
 use cogzilla_raster::{GeoKeys, SampleType};
 
 use super::*;
 use crate::statistics::scale_offset_needs_f64;
-
-fn make_f32_band(w: u32, h: u32, vals: &[f32], all_nodata: bool) -> DecodedBand {
-    assert_eq!(vals.len(), (w * h) as usize);
-    let mut slab = AlignedF32Slab::new_uninit(vals.len());
-    slab.as_mut_slice().copy_from_slice(vals);
-    DecodedBand {
-        data: BandData::F32(slab),
-        width: w,
-        height: h,
-        stats: BlockStats {
-            all_nodata,
-            no_nodata: !all_nodata && vals.iter().all(|v| v.is_finite()),
-            min: vals
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite())
-                .fold(f32::INFINITY, f32::min),
-            max: vals
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite())
-                .fold(f32::NEG_INFINITY, f32::max),
-        },
-    }
-}
+use crate::test_support::make_stats_band as make_f32_band;
 
 #[allow(clippy::too_many_arguments)]
 fn make_opened_cog(

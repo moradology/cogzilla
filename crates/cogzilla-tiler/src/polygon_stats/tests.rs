@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::scene_entry;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -36,12 +37,12 @@ async fn polygon_stats_preserves_native_cell_coverage() {
     }
     #[cfg(feature = "mosaic")]
     {
-        use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
-        let catalog = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-            uri: "mem://test/cells.tif".into(),
-            bbox_3857: wgs84_bbox_to_3857([0., 0., 2., 2.]),
-            priority: 1,
-        }]));
+        use cogzilla_catalog::{InMemoryCatalog, wgs84_bbox_to_3857};
+        let catalog = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+            "mem://test/cells.tif",
+            wgs84_bbox_to_3857([0., 0., 2., 2.]),
+            1,
+        )]));
         check_cells(&crate::MosaicReader::new(
             ctx,
             catalog,
@@ -335,7 +336,7 @@ async fn polygon_stats_clips_native_window_and_preserves_rotation() {
 #[cfg(feature = "mosaic")]
 #[tokio::test]
 async fn polygon_stats_mosaic_clips_to_both_adjacent_scenes() {
-    use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
+    use cogzilla_catalog::{InMemoryCatalog, wgs84_bbox_to_3857};
     let store = cogzilla_io::MemoryByteStore::new();
     let mut scenes = Vec::new();
     for (x, value) in [(10., 1), (12., 7)] {
@@ -347,11 +348,7 @@ async fn polygon_stats_mosaic_clips_to_both_adjacent_scenes() {
                 .bounds(bounds)
                 .build_u8_planes(&[vec![value; 4]]),
         );
-        scenes.push(SceneEntry {
-            uri,
-            bbox_3857: wgs84_bbox_to_3857(bounds),
-            priority: 1,
-        });
+        scenes.push(scene_entry(uri, wgs84_bbox_to_3857(bounds), 1));
     }
     let reader = crate::MosaicReader::new(
         Arc::new(crate::TilerContext::new(store, 4 * 1024 * 1024)),
@@ -379,7 +376,7 @@ async fn polygon_stats_mosaic_clips_to_both_adjacent_scenes() {
 #[cfg(feature = "mosaic")]
 #[tokio::test]
 async fn polygon_stats_mixed_crs_extends_first_lattice_across_union() {
-    use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
+    use cogzilla_catalog::{InMemoryCatalog, wgs84_bbox_to_3857};
     let store = cogzilla_io::MemoryByteStore::new();
     let mut scenes = Vec::new();
     for (x, epsg) in [(10., 3857), (12., 4326)] {
@@ -393,11 +390,7 @@ async fn polygon_stats_mixed_crs_extends_first_lattice_across_union() {
                 .bounds(if epsg == 3857 { bbox_3857 } else { bounds })
                 .build_u8_planes(&[vec![if epsg == 3857 { 1 } else { 7 }; 4]]),
         );
-        scenes.push(SceneEntry {
-            uri,
-            bbox_3857,
-            priority: 1,
-        });
+        scenes.push(scene_entry(uri, bbox_3857, 1));
     }
     store.insert(
         "mem://test/item.json",

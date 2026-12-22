@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{band_style, open_mem_cog, rgb_style};
 use cogzilla_kernel::ResampleMode;
 use std::sync::atomic::Ordering;
 
@@ -6,6 +7,7 @@ use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_proj::tile_bounds_3857;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
 #[tokio::test]
 async fn bilinear_identity_utm_i16_3017() {
@@ -91,11 +93,7 @@ async fn nodata_matching_file_stays_on_xyz_fast_path_and_matches_none() {
     assert_eq!(match_webmercator_xyz_tile(&geobox), Some(tc));
 
     let base_plan = RenderPlan {
-        style: RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 400.0),
-            colormap: ColormapName::Viridis,
-        },
+        style: band_style(1, (0.0, 400.0), ColormapName::Viridis),
         format: TilerOutputFormat::Raster(OutputFormat::Png),
         resample: ResampleMode::Bilinear,
         unscale: false,
@@ -171,11 +169,7 @@ async fn read_xyz_fused_fast_path_bit_identical_to_crs_bbox() {
                 "CogReader::read on XYZ tile must take fused tile fast path ({resample:?})"
             );
 
-            let style = RenderStyle::SingleBand {
-                band_1based: 1,
-                rescale: (0.0, 1.0),
-                colormap: ColormapName::Grayscale,
-            };
+            let style = band_style(1, (0.0, 1.0), ColormapName::Grayscale);
             let bbox_raw = render_bbox_with_request(
                 &ctx,
                 std::slice::from_ref(&reader.cog),
@@ -275,12 +269,7 @@ async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guar
 
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(tile_size)).unwrap();
-    let identity_rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0, 0.0, 0.0],
-        rescale_max: [255.0, 255.0, 255.0],
-    };
+    let identity_rgb = rgb_style([1, 2, 3], [0.0, 0.0, 0.0], [255.0, 255.0, 255.0]);
     let auto_plan = RenderPlan {
         style: identity_rgb.clone(),
         format: TilerOutputFormat::Auto,
@@ -376,12 +365,7 @@ async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guar
         "color_formula must disable Auto JPEG passthrough"
     );
     let mut rescaled_plan = auto_plan;
-    rescaled_plan.style = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [10.0, 10.0, 10.0],
-        rescale_max: [240.0, 240.0, 240.0],
-    };
+    rescaled_plan.style = rgb_style([1, 2, 3], [10.0, 10.0, 10.0], [240.0, 240.0, 240.0]);
     assert!(
         reader
             .try_auto_jpeg_passthrough(&geobox, &rescaled_plan)
@@ -897,13 +881,12 @@ async fn read_band_meta_tracks_effective_nodata_without_mutating_source() {
 
 #[tokio::test]
 async fn cog_reader_scale_offset_unscale_and_nodata_override() {
-    let store = MemoryByteStore::new();
-    store.insert(
+    let (ctx, opened) = open_mem_cog(
         "mem://scale.tif",
         make_2band_wgs84_cog_bytes(8, 8, Some("-9999")),
-    );
-    let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
-    let opened = ctx.open_cog("mem://scale.tif").await.unwrap();
+    )
+    .await;
+    let ctx = Arc::new(ctx);
 
     // Attach scale=0.5, offset=10.0 to band 1 and scale=2.0, offset=-5.0 to band 2
     let mut idx = (*opened.index).clone();
@@ -978,34 +961,14 @@ async fn cog_reader_scale_offset_unscale_and_nodata_override() {
 #[tokio::test]
 async fn cog_reader_read_respects_south_up_and_rotated_geobox_affines() {
     use cogzilla_raster::Affine2D;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-    };
 
     // 4x4 geographic COG covering lon [0, 4], lat [0, 4] (1 deg/px, north-up):
     // source pixel (col=c, row=r) has center (c + 0.5, 4 - (r + 0.5)) and value r * 10 + c.
-    let mut vals = Vec::with_capacity(16);
-    for r in 0..4u32 {
-        for c in 0..4u32 {
-            vals.push((r * 10 + c) as f64);
-        }
-    }
-    let tiff = write_geotiff_typed_f64_with_nodata_and_options(
-        &vals,
-        1,
-        SampleType::Float32,
-        None,
-        GeoTiffGridSpec {
-            width: 4,
-            height: 4,
-            bbox: [0.0, 0.0, 4.0, 4.0],
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    );
+    let tiff = GeoTiffBuilder::new(4, 4)
+        .bounds([0.0, 0.0, 4.0, 4.0])
+        .build_typed_f64_fn(SampleType::Float32, 1, |_, c, r| f64::from(r * 10 + c));
     let store = cogzilla_io::MemoryByteStore::new();
-    store.insert("mem://ramp.tif", tiff.to_vec());
+    store.insert("mem://ramp.tif", tiff);
     let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
     let reader = CogReader::open(ctx, "mem://ramp.tif").await.unwrap();
 
@@ -1100,38 +1063,20 @@ async fn cog_reader_read_respects_south_up_and_rotated_geobox_affines() {
 #[tokio::test]
 async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_mask_and_overviews() {
     use cogzilla_raster::Affine2D;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-    };
 
     // 4x4 geographic ramp COG over [0, 0, 4, 4] (1 deg/px, north-up), with pixel (0, 0) = NaN
     // to exercise internal 1-bit transparency mask preservation alongside affine placement.
-    let mut vals = Vec::with_capacity(16);
-    for r in 0..4u32 {
-        for c in 0..4u32 {
+    let src_tiff = GeoTiffBuilder::new(4, 4)
+        .bounds([0.0, 0.0, 4.0, 4.0])
+        .build_typed_f64_fn(SampleType::Float32, 1, |_, c, r| {
             if r == 0 && c == 0 {
-                vals.push(f64::NAN);
+                f64::NAN
             } else {
-                vals.push((r * 10 + c) as f64);
+                f64::from(r * 10 + c)
             }
-        }
-    }
-    let src_tiff = write_geotiff_typed_f64_with_nodata_and_options(
-        &vals,
-        1,
-        SampleType::Float32,
-        None,
-        GeoTiffGridSpec {
-            width: 4,
-            height: 4,
-            bbox: [0.0, 0.0, 4.0, 4.0],
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    );
+        });
     let store = cogzilla_io::MemoryByteStore::new();
-    store.insert("mem://ramp_src.tif", src_tiff.to_vec());
+    store.insert("mem://ramp_src.tif", src_tiff);
     let ctx = Arc::new(TilerContext::new(store.clone(), 4 * 1024 * 1024));
     let reader = CogReader::open(Arc::clone(&ctx), "mem://ramp_src.tif")
         .await
@@ -1167,11 +1112,7 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
     )
     .unwrap();
 
-    let style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 40.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 40.0), ColormapName::Grayscale);
     let gt_opts = GeoTiffWriteOptions::default();
     let mut plan = RenderPlan::new(style.clone(), TilerOutputFormat::GeoTiff(gt_opts));
     plan.resample = ResampleMode::Nearest;
@@ -1317,11 +1258,7 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
 
     // 5. Invalid GeoTIFF write options (non-multiple-of-16 tile_size) return BadRequest without panicking.
     let bad_tile_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 100.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 100.0), ColormapName::Grayscale),
         TilerOutputFormat::GeoTiff(GeoTiffWriteOptions {
             tile_size: Some(15),
             ..GeoTiffWriteOptions::default()
@@ -1338,11 +1275,7 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
 
     // 6. render_with_receipt reports non-XYZ bbox GPU decisions (NotAttempted / Declined / Gpu).
     use crate::dispatch::{ExecutionReceipt, GpuDecision};
-    let receipt_style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 40.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let receipt_style = band_style(1, (0.0, 40.0), ColormapName::Grayscale);
     let receipt_plans = [
         RenderPlan::new(
             receipt_style.clone(),
@@ -1537,12 +1470,7 @@ async fn direct_to_slab_cog_reader_and_multi_cog_reader_bit_exact_parity() {
         let buf = rgb_reader.read(&geobox, &opts).await.unwrap();
         let cog_nd = ctx.with_nodata(&rgb_reader.cog, nodata_override);
         let eff_nd = normalize_nodata_override(&cog_nd, nodata_override);
-        let style = RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0; 3],
-            rescale_max: [1.0; 3],
-        };
+        let style = rgb_style([1, 2, 3], [0.0; 3], [1.0; 3]);
         let (raw, _) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
             &ctx,
             std::slice::from_ref(&cog_nd),
@@ -1806,12 +1734,7 @@ async fn bench_issue_2720_direct_slab_and_stats() {
         return_mask: true,
         ..ReadOpts::default()
     };
-    let style_rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [1.0; 3],
-    };
+    let style_rgb = rgb_style([1, 2, 3], [0.0; 3], [1.0; 3]);
     let style_multi = RenderStyle::MultiBand {
         bands_1based: vec![1, 2, 3],
     };
@@ -2194,18 +2117,8 @@ async fn aligned_jpeg_and_webp_passthrough_and_disqualifiers_zero_decodes_3359()
 
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(tile_size)).unwrap();
-    let identity_rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
-    let rescaled_rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [10.0; 3],
-        rescale_max: [240.0; 3],
-    };
+    let identity_rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
+    let rescaled_rgb = rgb_style([1, 2, 3], [10.0; 3], [240.0; 3]);
 
     for (label, cog, fmt, expected_bytes) in [
         (
@@ -2312,7 +2225,7 @@ async fn render_and_render_with_receipt_match_on_custom_algorithm_and_skip_passt
     }
 
     let store = MemoryByteStore::new();
-    let tif = cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 4)
+    let tif = GeoTiffBuilder::new(4, 4)
         .bounds([0.0, 0.0, 4.0, 4.0])
         .epsg(4326)
         .build_f32_fn(1, |_, _, _| 7.0_f32);
@@ -2325,11 +2238,7 @@ async fn render_and_render_with_receipt_match_on_custom_algorithm_and_skip_passt
 
     let count = Arc::new(AtomicUsize::new(0));
     let mut plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 255.0), ColormapName::Grayscale),
         TilerOutputFormat::Raster(OutputFormat::RawF32),
     );
     plan.custom_algorithm = Some(CustomAlgorithmInvocation::new(Arc::new(CountingPlusOne(
@@ -2383,12 +2292,7 @@ async fn render_and_render_with_receipt_match_on_custom_algorithm_and_skip_passt
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let tile_gb = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(tile_size)).unwrap();
     let mut auto_plan = RenderPlan::new(
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0; 3],
-            rescale_max: [255.0; 3],
-        },
+        rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]),
         TilerOutputFormat::Auto,
     );
     auto_plan.custom_algorithm = plan.custom_algorithm.clone();

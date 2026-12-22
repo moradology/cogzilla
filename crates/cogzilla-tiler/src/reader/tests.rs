@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::band_style;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, ResampleMode};
@@ -22,11 +23,7 @@ fn make_sf_wgs84_cog_bytes() -> Vec<u8> {
 #[cfg(feature = "writer")]
 fn geotiff_single_band_plan() -> RenderPlan {
     RenderPlan {
-        style: RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        },
+        style: band_style(1, (0.0, 255.0), ColormapName::Grayscale),
         format: TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
         resample: ResampleMode::Nearest,
         unscale: false,
@@ -466,11 +463,7 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
     )
     .unwrap();
     let mut auto_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 1.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 1.0), ColormapName::Grayscale),
         TilerOutputFormat::Auto,
     );
     auto_plan.return_mask = true;
@@ -619,11 +612,7 @@ async fn raw_f64_and_npy_f64_preserve_f64_precision_through_cog_reader_and_encod
     let geobox = GeoBox::from_bbox([0.0, 0.0, 2.0, 2.0], CrsModel::WGS84, 2, 2).unwrap();
 
     let raw_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 1.0),
-            colormap: cogzilla_kernel::ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 1.0), cogzilla_kernel::ColormapName::Grayscale),
         TilerOutputFormat::Raster(OutputFormat::RawF64),
     );
     let rendered = reader.render(&geobox, &raw_plan).await.unwrap();
