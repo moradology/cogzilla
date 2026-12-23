@@ -1,18 +1,13 @@
 use super::*;
 use crate::codec_primitives::crc32c;
+use crate::fixture::{codec, little_endian_bytes};
 
 fn minimal_sharding_cfg(chunks_per_shard: Vec<u64>) -> ShardingConfig {
     ShardingConfig {
         inner_chunk_shape: vec![1; chunks_per_shard.len()],
         chunks_per_shard,
-        inner_codecs: vec![CodecSpec {
-            name: "bytes".into(),
-            configuration: Value::Null,
-        }],
-        index_codecs: vec![CodecSpec {
-            name: "bytes".into(),
-            configuration: Value::Null,
-        }],
+        inner_codecs: vec![codec("bytes", Value::Null)],
+        index_codecs: vec![codec("bytes", Value::Null)],
         index_location: IndexLocation::End,
     }
 }
@@ -241,14 +236,8 @@ async fn shard_replacement_between_index_and_payload_detects_mismatch_and_return
     let cfg = ShardingConfig {
         inner_chunk_shape: vec![1, 2],
         chunks_per_shard: vec![1, 2],
-        inner_codecs: vec![CodecSpec {
-            name: "bytes".into(),
-            configuration: serde_json::json!({ "endian": "little" }),
-        }],
-        index_codecs: vec![CodecSpec {
-            name: "bytes".into(),
-            configuration: serde_json::json!({ "endian": "little" }),
-        }],
+        inner_codecs: vec![little_endian_bytes()],
+        index_codecs: vec![little_endian_bytes()],
         index_location: IndexLocation::End,
     };
     let meta = crate::fixture::sharded_row_meta(4, "end");

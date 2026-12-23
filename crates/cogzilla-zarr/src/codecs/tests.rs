@@ -1,5 +1,5 @@
 use super::*;
-use crate::fixture::little_endian_bytes;
+use crate::fixture::{codec, little_endian_bytes};
 use crate::{ChunkKeyEncoding, CodecSpec};
 
 fn make_meta(
@@ -86,10 +86,7 @@ fn numcodecs_wire_dtypes_and_shuffle_default() {
         SampleType::Uint8,
         Endianness::Little,
         vec![
-            CodecSpec {
-                name: "bitround".into(),
-                configuration: json!({"keepbits":3}),
-            },
+            codec("bitround", json!({"keepbits":3})),
             little_endian_bytes(),
         ],
     );
@@ -186,18 +183,9 @@ fn three_codec_chain_bytes_shuffle_zstd_decodes_exact_samples() {
         SampleType::Float32,
         Endianness::Big,
         vec![
-            CodecSpec {
-                name: "bytes".into(),
-                configuration: serde_json::json!({"endian": "big"}),
-            },
-            CodecSpec {
-                name: "shuffle".into(),
-                configuration: serde_json::json!({"elementsize": 4}),
-            },
-            CodecSpec {
-                name: "zstd".into(),
-                configuration: serde_json::json!({"level": 3}),
-            },
+            codec("bytes", serde_json::json!({"endian": "big"})),
+            codec("shuffle", serde_json::json!({"elementsize": 4})),
+            codec("zstd", serde_json::json!({"level": 3})),
         ],
     );
 
@@ -219,13 +207,7 @@ fn zlib_and_lz4_block_and_frame_decode_cleanly() {
         vec![16, 16],
         SampleType::Uint32,
         Endianness::Little,
-        vec![
-            little_endian_bytes(),
-            CodecSpec {
-                name: "zlib".into(),
-                configuration: Value::Null,
-            },
-        ],
+        vec![little_endian_bytes(), codec("zlib", Value::Null)],
     );
     assert_eq!(decode_chunk_bytes(&meta_z, &zbuf, "0.0").unwrap(), payload);
 
@@ -240,13 +222,7 @@ fn zlib_and_lz4_block_and_frame_decode_cleanly() {
         vec![4, 4],
         SampleType::Uint8,
         Endianness::Little,
-        vec![
-            little_endian_bytes(),
-            CodecSpec {
-                name: "lz4".into(),
-                configuration: Value::Null,
-            },
-        ],
+        vec![little_endian_bytes(), codec("lz4", Value::Null)],
     );
     assert_eq!(
         decode_chunk_bytes(&meta_lz4, &lz4_raw, "0.0").unwrap(),
@@ -270,10 +246,7 @@ fn unknown_codec_is_named_error_listing_supported() {
         vec![4, 4],
         SampleType::Uint8,
         Endianness::Little,
-        vec![CodecSpec {
-            name: "mystery_codec".into(),
-            configuration: Value::Null,
-        }],
+        vec![codec("mystery_codec", Value::Null)],
     );
     let err = decode_chunk_bytes(&meta, &[0u8; 16], "c/1/2").unwrap_err();
     let msg = err.to_string();
@@ -288,13 +261,7 @@ fn truncated_and_oversized_payloads_never_panic_or_overallocate() {
         vec![4, 4],
         SampleType::Float32,
         Endianness::Little,
-        vec![
-            little_endian_bytes(),
-            CodecSpec {
-                name: "zstd".into(),
-                configuration: Value::Null,
-            },
-        ],
+        vec![little_endian_bytes(), codec("zstd", Value::Null)],
     );
     // Truncated zstd
     assert!(decode_chunk_bytes(&meta_zstd, &[0x28, 0xb5], "c/0/0").is_err());
@@ -304,13 +271,7 @@ fn truncated_and_oversized_payloads_never_panic_or_overallocate() {
         vec![4, 4],
         SampleType::Float32,
         Endianness::Little,
-        vec![
-            little_endian_bytes(),
-            CodecSpec {
-                name: "lz4".into(),
-                configuration: Value::Null,
-            },
-        ],
+        vec![little_endian_bytes(), codec("lz4", Value::Null)],
     );
     let hostile = 0x7FFF_FFFFu32.to_le_bytes();
     assert!(decode_chunk_bytes(&meta_lz4, &hostile, "c/0/0").is_err());
@@ -339,14 +300,8 @@ fn zarr_v3_crc32c_codec_verifies_and_rejects_corrupt_or_truncated_payloads() {
         SampleType::Float32,
         Endianness::Little,
         vec![
-            CodecSpec {
-                name: "bytes".into(),
-                configuration: serde_json::json!({"endian": "little"}),
-            },
-            CodecSpec {
-                name: "crc32c".into(),
-                configuration: serde_json::json!({}),
-            },
+            little_endian_bytes(),
+            codec("crc32c", serde_json::json!({})),
         ],
     );
 
@@ -400,14 +355,8 @@ fn hdf5_fletcher32_matches_spec_odd_even_multiblock_and_rejects_corruption() {
         Endianness::Little,
         vec![
             little_endian_bytes(),
-            CodecSpec {
-                name: "fletcher32".into(),
-                configuration: Value::Null,
-            },
-            CodecSpec {
-                name: "zlib".into(),
-                configuration: serde_json::json!({"level": 6}),
-            },
+            codec("fletcher32", Value::Null),
+            codec("zlib", serde_json::json!({"level": 6})),
         ],
     );
     let decoded = decode_chunk_bytes(&meta, &compressed, "c/0/0").expect("valid zlib+fletcher32");
@@ -420,13 +369,7 @@ fn hdf5_fletcher32_matches_spec_odd_even_multiblock_and_rejects_corruption() {
         vec![2, 2],
         SampleType::Uint8,
         Endianness::Little,
-        vec![
-            little_endian_bytes(),
-            CodecSpec {
-                name: "fletcher32".into(),
-                configuration: Value::Null,
-            },
-        ],
+        vec![little_endian_bytes(), codec("fletcher32", Value::Null)],
     );
     let err = decode_chunk_bytes(&meta_only_f, &corrupt_f, "c/0/0").unwrap_err();
     assert!(
@@ -768,10 +711,10 @@ fn python_parity_v2_order_f_delta_crossing_i32_max_and_omitted_astype() {
         SampleType::Int32,
         Endianness::Little,
         vec![
-            CodecSpec {
-                name: "numcodecs.delta".into(),
-                configuration: serde_json::json!({"dtype": "int32", "astype": null}),
-            },
+            codec(
+                "numcodecs.delta",
+                serde_json::json!({"dtype": "int32", "astype": null}),
+            ),
             little_endian_bytes(),
         ],
     );
@@ -791,10 +734,10 @@ fn python_parity_v2_order_f_delta_crossing_i32_max_and_omitted_astype() {
         SampleType::Uint32,
         Endianness::Little,
         vec![
-            CodecSpec {
-                name: "delta".into(),
-                configuration: serde_json::json!({"dtype": "<u4", "astype": "<i2"}),
-            },
+            codec(
+                "delta",
+                serde_json::json!({"dtype": "<u4", "astype": "<i2"}),
+            ),
             little_endian_bytes(),
         ],
     );
@@ -858,10 +801,7 @@ fn python_parity_bitround_quantize_and_astype_v2_and_v3() {
         SampleType::Float32,
         Endianness::Little,
         vec![
-            CodecSpec {
-                name: "bitround".into(),
-                configuration: serde_json::json!({"keepbits": 24}),
-            },
+            codec("bitround", serde_json::json!({"keepbits": 24})),
             little_endian_bytes(),
         ],
     );
@@ -877,10 +817,7 @@ fn python_parity_bitround_quantize_and_astype_v2_and_v3() {
         SampleType::Int16,
         Endianness::Little,
         vec![
-            CodecSpec {
-                name: "quantize".into(),
-                configuration: serde_json::json!({"digits": 2}),
-            },
+            codec("quantize", serde_json::json!({"digits": 2})),
             little_endian_bytes(),
         ],
     );
@@ -910,14 +847,8 @@ fn transpose_combined_with_fixedscaleoffset_tracks_wire_vs_logical_elem_size() {
                 name: "numcodecs.fixedscaleoffset".into(),
                 configuration: serde_json::json!({"scale": 10.0, "offset": 0.0, "dtype": "float64", "astype": "int16"}),
             },
-            CodecSpec {
-                name: "transpose".into(),
-                configuration: serde_json::json!({"order": [1, 0]}),
-            },
-            CodecSpec {
-                name: "bytes".into(),
-                configuration: serde_json::json!({"endian": "little"}),
-            },
+            codec("transpose", serde_json::json!({"order": [1, 0]})),
+            little_endian_bytes(),
         ],
     );
     let dec = decode_chunk_bytes(&meta, &wire, "c/0/0").unwrap();
@@ -928,10 +859,7 @@ fn transpose_combined_with_fixedscaleoffset_tracks_wire_vs_logical_elem_size() {
     assert_eq!(got, samples);
 
     // Chained rectangular transposes: [2, 3] -> [1, 0] -> [3, 2] -> [1, 0] -> [2, 3] (identity).
-    let t_codec = CodecSpec {
-        name: "transpose".into(),
-        configuration: serde_json::json!({"order": [1, 0]}),
-    };
+    let t_codec = codec("transpose", serde_json::json!({"order": [1, 0]}));
     let chained_meta = make_meta(
         vec![2, 3],
         SampleType::Uint8,
@@ -1082,10 +1010,7 @@ fn python_parity_pcodec_all_dtypes_multichunk_v2_v3_and_fso() {
         vec![10],
         SampleType::Float32,
         Endianness::Little,
-        vec![CodecSpec {
-            name: "pcodec".into(),
-            configuration: Value::Null,
-        }],
+        vec![codec("pcodec", Value::Null)],
     );
     let mc_got: Vec<f32> = decode_chunk_bytes(&mc_meta, &mc_raw, "c/0")
         .unwrap()
@@ -1113,10 +1038,7 @@ fn python_parity_pcodec_all_dtypes_multichunk_v2_v3_and_fso() {
         vec![4],
         SampleType::Int64,
         Endianness::Little,
-        vec![CodecSpec {
-            name: "numcodecs.pcodec".into(),
-            configuration: Value::Null,
-        }],
+        vec![codec("numcodecs.pcodec", Value::Null)],
     );
     let i64_got: Vec<i64> = decode_chunk_bytes(&i64_meta, &i64_comp, "c/0")
         .unwrap()
@@ -1131,10 +1053,7 @@ fn python_parity_pcodec_all_dtypes_multichunk_v2_v3_and_fso() {
         vec![4],
         SampleType::Uint64,
         Endianness::Little,
-        vec![CodecSpec {
-            name: "pcodec".into(),
-            configuration: Value::Null,
-        }],
+        vec![codec("pcodec", Value::Null)],
     );
     let u64_got: Vec<u64> = decode_chunk_bytes(&u64_meta, &u64_comp, "c/0")
         .unwrap()
@@ -1162,10 +1081,7 @@ fn hostile_pcodec_oversized_counts_truncated_and_dtype_mismatch_fail_safely() {
         vec![2, 2],
         SampleType::Float32,
         Endianness::Little,
-        vec![CodecSpec {
-            name: "pcodec".into(),
-            configuration: Value::Null,
-        }],
+        vec![codec("pcodec", Value::Null)],
     );
     let ok_4: Vec<f32> = decode_chunk_bytes(&meta_4, &big_hint_pco, "c/0/0")
         .unwrap()
@@ -1179,10 +1095,7 @@ fn hostile_pcodec_oversized_counts_truncated_and_dtype_mismatch_fail_safely() {
         vec![1, 2],
         SampleType::Float32,
         Endianness::Little,
-        vec![CodecSpec {
-            name: "pcodec".into(),
-            configuration: Value::Null,
-        }],
+        vec![codec("pcodec", Value::Null)],
     );
     let err_over = decode_chunk_bytes(&meta_2, &big_hint_pco, "c/0/0").unwrap_err();
     assert!(
@@ -1195,10 +1108,7 @@ fn hostile_pcodec_oversized_counts_truncated_and_dtype_mismatch_fail_safely() {
         vec![2, 2],
         SampleType::Int32,
         Endianness::Little,
-        vec![CodecSpec {
-            name: "pcodec".into(),
-            configuration: Value::Null,
-        }],
+        vec![codec("pcodec", Value::Null)],
     );
     let err_dt = decode_chunk_bytes(&meta_i32, &big_hint_pco, "c/0/0").unwrap_err();
     assert!(
@@ -1218,10 +1128,7 @@ fn hostile_pcodec_oversized_counts_truncated_and_dtype_mismatch_fail_safely() {
         vec![4],
         SampleType::Uint8,
         Endianness::Little,
-        vec![CodecSpec {
-            name: "pcodec".into(),
-            configuration: Value::Null,
-        }],
+        vec![codec("pcodec", Value::Null)],
     );
     let err_u8 = decode_chunk_bytes(&meta_u8, &[], "c/0").unwrap_err();
     assert!(
