@@ -195,6 +195,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
     /// Sample each intersecting scene at `(lon, lat)` (with pre-computed WebMercator `(mx, my)`),
     /// returning per-scene point values via [`CogReader::point`].
+    /// The second list names the assets whose scenes were skipped as unreadable.
     pub async fn point_assets(
         &self,
         lon: f64,
@@ -202,7 +203,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         mx: f64,
         my: f64,
         opts: &PointOpts,
-    ) -> Result<Vec<MosaicAssetPoint>, TilerError> {
+    ) -> Result<(Vec<MosaicAssetPoint>, Vec<String>), TilerError> {
         let probe = crate::work::current_cancel_probe();
         let cq = CatalogQuery {
             bbox_3857: [mx, my, mx, my],
@@ -220,6 +221,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let scenes = self.catalog.lookup_scenes_3857(&cq).await?;
 
         let mut out = Vec::new();
+        let mut failed_assets = Vec::new();
         let mut last_asset_err: Option<TilerError> = None;
         let tolerate = self.query.tolerate_asset_failure;
 
@@ -244,6 +246,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     Ok(pt) => points.push(pt),
                     Err(e) if tolerate && is_skippable_scene_error(&e) => {
                         last_asset_err = Some(open_error(href, e));
+                        failed_assets.push(href.clone());
                         continue 'scenes;
                     }
                     Err(e) => return Err(open_error(href, e)),
@@ -287,7 +290,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             }
             return Err(TilerError::Empty);
         }
-        Ok(out)
+        Ok((out, failed_assets))
     }
 
     pub(super) async fn try_render_integer_selection(

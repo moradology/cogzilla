@@ -923,3 +923,125 @@ async fn register_from_stac_api_keeps_upstream_status_3484() {
         assert!(!resp.contains("secret"), "{url}: {resp}");
     }
 }
+
+#[tokio::test]
+async fn mosaicjson_point_and_wms_feature_info_surface_failed_assets_3536() {
+    use hyper::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
+
+    let tif = TempTestFile::write_bytes(
+        "mosaicjson_point_3536",
+        "tif",
+        &cogzilla_tiff::geotiff::write_geotiff_typed_f64(
+            &[120.0; 16],
+            1,
+            cogzilla_tiler::SampleType::Uint8,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
+                4,
+                4,
+                [-10.0, -10.0, 10.0, 10.0],
+                4326,
+                false,
+            ),
+        ),
+    );
+    let valid = tif.path_str();
+    let missing = format!("{valid}.missing.tif");
+    let mosaic = |assets: &[&str]| {
+        serde_json::json!({
+            "mosaicjson": "0.0.3",
+            "version": "1.0.0",
+            "minzoom": 0,
+            "maxzoom": 4,
+            "quadkey_zoom": 0,
+            "bounds": [-10.0, -10.0, 10.0, 10.0],
+            "tiles": { "": assets }
+        })
+        .to_string()
+    };
+    let partial_json = mosaic(&[&missing, &valid]);
+    let partial = temp_json(&partial_json);
+    let clean = temp_json(&mosaic(&[&valid]));
+    let all_failed = temp_json(&mosaic(&[&missing]));
+
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    engine.register_catalog(
+        "partial3536",
+        Arc::new(MosaicJsonCatalog::from_json_str(&partial_json).expect("valid MosaicJSON")),
+    );
+
+    let wms = "SERVICE=WMS&VERSION=1.3.0&REQUEST=GetFeatureInfo&LAYERS=mosaicjson&\
+               QUERY_LAYERS=mosaicjson&STYLES=&CRS=CRS:84&BBOX=-10,-10,10,10&WIDTH=4&HEIGHT=4&\
+               FORMAT=image/png&INFO_FORMAT=application/json&I=1&J=1";
+    let uris = |file: &TempTestFile| {
+        let url = file.path_str();
+        [
+            format!("/mosaicjson/point/0,0?url={url}"),
+            format!("/mosaicjson/wms?url={url}&{wms}"),
+        ]
+    };
+
+    for uri in uris(&partial)
+        .into_iter()
+        .chain(["/mosaic/partial3536/point/0,0".to_string()])
+    {
+        for if_none_match in [None, Some("*")] {
+            let mut req = Request::builder().method(Method::GET).uri(&uri);
+            if let Some(value) = if_none_match {
+                req = req.header(IF_NONE_MATCH, value);
+            }
+            let resp =
+                handle_bytes_request(Arc::clone(&engine), req.body(Bytes::new()).unwrap()).await;
+            let (parts, body) = resp.into_parts();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(parts.status, StatusCode::OK, "{uri}: {body}");
+            assert!(body.contains("120"), "{uri}: {body}");
+            assert_eq!(
+                parts
+                    .headers
+                    .get("x-failed-assets")
+                    .and_then(|v| v.to_str().ok()),
+                crate::api::format_redacted_asset_header(std::slice::from_ref(&missing)).as_deref(),
+                "{uri}: {:?}",
+                parts.headers
+            );
+            assert_eq!(
+                parts
+                    .headers
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{uri}"
+            );
+            assert!(parts.headers.get(ETAG).is_none(), "{uri}");
+        }
+    }
+
+    for uri in uris(&clean) {
+        let (st, hdrs, body) = send_req(&engine, Method::GET, &uri, Bytes::new()).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{uri}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(hdrs.get("x-failed-assets").is_none(), "{uri}");
+        assert!(
+            hdrs.get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("public")),
+            "{uri}: {hdrs:?}"
+        );
+    }
+
+    // With no readable candidate the request fails; it is not a partial result.
+    for uri in uris(&all_failed) {
+        let (st, hdrs, body) = send_req(&engine, Method::GET, &uri, Bytes::new()).await;
+        assert!(
+            !st.is_success(),
+            "{uri}: {st} {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(hdrs.get("x-failed-assets").is_none(), "{uri}");
+        assert!(hdrs.get(CACHE_CONTROL).is_none(), "{uri}: {hdrs:?}");
+    }
+}

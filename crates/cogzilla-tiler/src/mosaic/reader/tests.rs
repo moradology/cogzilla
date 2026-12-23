@@ -385,13 +385,18 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
             ..Default::default()
         },
     );
-    let pts = tolerant_reader
+    let (pts, failed) = tolerant_reader
         .point_assets(lon, lat, mx, my, &PointOpts::default())
         .await
         .expect("tolerant point_assets must succeed with the valid scene");
     assert_eq!(pts.len(), 1);
     assert_eq!(pts[0].name, "mem://pt_policy/good.tif");
     assert!(pts[0].values[0].is_some());
+    assert_eq!(
+        failed.len(),
+        1,
+        "skipped asset must be reported: {failed:?}"
+    );
 
     // Ordinary out-of-footprint remains distinct from open/read failure:
     // Scene 1's catalog bbox overlaps the query point, but its actual COG raster footprint
@@ -411,12 +416,13 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
             ..Default::default()
         },
     );
-    let oof_pts = strict_oof_reader
+    let (oof_pts, oof_failed) = strict_oof_reader
         .point_assets(lon, lat, mx, my, &PointOpts::default())
         .await
         .expect("ordinary out-of-footprint must not fail strict point_assets");
     assert_eq!(oof_pts.len(), 1);
     assert_eq!(oof_pts[0].name, "mem://pt_policy/good.tif");
+    assert!(oof_failed.is_empty(), "off-footprint is not a failure");
 
     // When no scene produces a value and a candidate failed, surface the remembered failure
     // even if another candidate was out-of-footprint — in BOTH scene orders.
