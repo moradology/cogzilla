@@ -760,21 +760,23 @@ fn copy_window_rows(
     }
 }
 
-fn assemble_typed<T: Copy, const N: usize>(
-    window: &PixelWindow,
-    cw: &ChunkWindow,
-    planes: &[Option<Vec<u8>>],
+struct WindowAssembly<'a> {
+    window: &'a PixelWindow,
+    cw: &'a ChunkWindow,
+    planes: &'a [Option<Vec<u8>>],
     total: usize,
-    fill: T,
-    decode: impl Fn([u8; N]) -> T,
-) -> Vec<T> {
-    let mut out = vec![fill; total];
-    copy_window_rows(window, cw, planes, N, |dst_idx, bytes| {
-        for (dst, &chunk) in out[dst_idx..].iter_mut().zip(bytes.as_chunks::<N>().0) {
-            *dst = decode(chunk);
-        }
-    });
-    out
+}
+
+impl WindowAssembly<'_> {
+    fn typed<T: Copy, const N: usize>(&self, fill: T, decode: impl Fn([u8; N]) -> T) -> Vec<T> {
+        let mut out = vec![fill; self.total];
+        copy_window_rows(self.window, self.cw, self.planes, N, |dst_idx, bytes| {
+            for (dst, &chunk) in out[dst_idx..].iter_mut().zip(bytes.as_chunks::<N>().0) {
+                *dst = decode(chunk);
+            }
+        });
+        out
+    }
 }
 
 fn assemble_window_data(
@@ -794,6 +796,12 @@ fn assemble_window_data(
             detail: format!("window pixel count overflows usize ({out_w}×{out_h})"),
         })?;
 
+    let win = WindowAssembly {
+        window,
+        cw,
+        planes,
+        total,
+    };
     Ok(match dtype {
         SampleType::Bool | SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint8 => {
             let mut out = vec![fv as u8; total];
@@ -802,97 +810,29 @@ fn assemble_window_data(
             });
             ZarrWindowData::U8(out)
         }
-        SampleType::Int8 => ZarrWindowData::I8(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
-            fv as i8,
-            |[b]| b as i8,
-        )),
-        SampleType::Uint12 | SampleType::Uint16 => ZarrWindowData::U16(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
-            fv as u16,
-            u16::from_ne_bytes,
-        )),
-        SampleType::Int16 => ZarrWindowData::I16(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
-            fv as i16,
-            i16::from_ne_bytes,
-        )),
-        SampleType::Uint32 => ZarrWindowData::U32(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
-            fv as u32,
-            u32::from_ne_bytes,
-        )),
-        SampleType::Int32 => ZarrWindowData::I32(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
-            fv as i32,
-            i32::from_ne_bytes,
-        )),
+        SampleType::Int8 => ZarrWindowData::I8(win.typed(fv as i8, |[b]| b as i8)),
+        SampleType::Uint12 | SampleType::Uint16 => {
+            ZarrWindowData::U16(win.typed(fv as u16, u16::from_ne_bytes))
+        }
+        SampleType::Int16 => ZarrWindowData::I16(win.typed(fv as i16, i16::from_ne_bytes)),
+        SampleType::Uint32 => ZarrWindowData::U32(win.typed(fv as u32, u32::from_ne_bytes)),
+        SampleType::Int32 => ZarrWindowData::I32(win.typed(fv as i32, i32::from_ne_bytes)),
         SampleType::Uint64 => {
             let fill = meta.storage_fill_u64().unwrap_or(fv as u64);
-            ZarrWindowData::U64(assemble_typed(
-                window,
-                cw,
-                planes,
-                total,
-                fill,
-                u64::from_ne_bytes,
-            ))
+            ZarrWindowData::U64(win.typed(fill, u64::from_ne_bytes))
         }
         SampleType::Int64 => {
             let fill = meta.storage_fill_i64().unwrap_or(fv as i64);
-            ZarrWindowData::I64(assemble_typed(
-                window,
-                cw,
-                planes,
-                total,
-                fill,
-                i64::from_ne_bytes,
-            ))
+            ZarrWindowData::I64(win.typed(fill, i64::from_ne_bytes))
         }
-        SampleType::Float16 => ZarrWindowData::F32(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
-            crate::packed_f16(fv).to_f32(),
-            |b| half::f16::from_ne_bytes(b).to_f32(),
-        )),
-        SampleType::Float32 => ZarrWindowData::F32(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
-            fv as f32,
-            f32::from_ne_bytes,
-        )),
-        SampleType::Float64 => ZarrWindowData::F64(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
-            fv,
-            f64::from_ne_bytes,
-        )),
-        SampleType::CInt16 => ZarrWindowData::ComplexF32(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
+        SampleType::Float16 => {
+            ZarrWindowData::F32(win.typed(crate::packed_f16(fv).to_f32(), |b| {
+                half::f16::from_ne_bytes(b).to_f32()
+            }))
+        }
+        SampleType::Float32 => ZarrWindowData::F32(win.typed(fv as f32, f32::from_ne_bytes)),
+        SampleType::Float64 => ZarrWindowData::F64(win.typed(fv, f64::from_ne_bytes)),
+        SampleType::CInt16 => ZarrWindowData::ComplexF32(win.typed(
             (complex_fill.0 as f32, complex_fill.1 as f32),
             |c: [u8; 4]| {
                 (
@@ -901,11 +841,7 @@ fn assemble_window_data(
                 )
             },
         )),
-        SampleType::CFloat32 => ZarrWindowData::ComplexF32(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
+        SampleType::CFloat32 => ZarrWindowData::ComplexF32(win.typed(
             (complex_fill.0 as f32, complex_fill.1 as f32),
             |c: [u8; 8]| {
                 (
@@ -914,32 +850,20 @@ fn assemble_window_data(
                 )
             },
         )),
-        SampleType::CInt32 => ZarrWindowData::ComplexF64(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
-            complex_fill,
-            |c: [u8; 8]| {
-                (
-                    f64::from(i32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
-                    f64::from(i32::from_ne_bytes([c[4], c[5], c[6], c[7]])),
-                )
-            },
-        )),
-        SampleType::CFloat64 => ZarrWindowData::ComplexF64(assemble_typed(
-            window,
-            cw,
-            planes,
-            total,
-            complex_fill,
-            |c: [u8; 16]| {
+        SampleType::CInt32 => ZarrWindowData::ComplexF64(win.typed(complex_fill, |c: [u8; 8]| {
+            (
+                f64::from(i32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
+                f64::from(i32::from_ne_bytes([c[4], c[5], c[6], c[7]])),
+            )
+        })),
+        SampleType::CFloat64 => {
+            ZarrWindowData::ComplexF64(win.typed(complex_fill, |c: [u8; 16]| {
                 (
                     f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
                     f64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]),
                 )
-            },
-        )),
+            }))
+        }
     })
 }
 
