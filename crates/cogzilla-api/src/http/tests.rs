@@ -4761,3 +4761,62 @@ async fn invalid_algorithm_params_are_refused_wherever_algorithm_applies_3477() 
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[tokio::test]
+async fn dataset_routes_accept_what_their_handlers_read_3476() {
+    let source = buffer_test_source();
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let reader = cogzilla_tiler::CogReader::open(Arc::clone(&engine.tiler), &source.url())
+        .await
+        .unwrap();
+    engine.register_dataset("d", reader);
+    let mut wrong = Vec::new();
+    for (route, expected) in [
+        ("preview.png?width=16&height=8", StatusCode::OK),
+        ("bbox/-1,-1,1,1.png?width=16&height=8", StatusCode::OK),
+        ("bbox/-1,-1,1,1/8x8.png?dst_crs=EPSG:3857", StatusCode::OK),
+        ("point/0,0?coord_crs=EPSG:4326", StatusCode::OK),
+        ("statistics?p=5", StatusCode::OK),
+        ("bounds?crs=EPSG:3857", StatusCode::OK),
+        ("tiles/WebMercatorQuad/0/0/0.png?buffer=1", StatusCode::OK),
+        ("info?width=16", StatusCode::UNPROCESSABLE_ENTITY),
+        ("info?crs=EPSG:3857", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "preview.png?dst_crs=EPSG:3857",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("preview.png?width=16", StatusCode::UNPROCESSABLE_ENTITY),
+        ("preview/8x8.png?width=16", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "tiles/WebMercatorQuad/0/0/0.png?width=16",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "tiles/0/0/0.png?dst_crs=EPSG:3857",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "statistics?algorithm=hillshade",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "point/0,0?algorithm=hillshade",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (status, _, body) = get_req(&engine, &format!("/datasets/d/{route}")).await;
+        if status != expected {
+            let body = String::from_utf8_lossy(&body);
+            wrong.push(format!(
+                "{route}: {status}, expected {expected}: {body:.160}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // `crs=` must project the numbers it labels.
+    let (_, _, body) = get_req(&engine, "/datasets/d/bounds?crs=EPSG:3857").await;
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let west = doc["bounds"][0].as_f64().unwrap();
+    assert!(west.abs() > 1000.0, "bounds are not in metres: {doc}");
+}

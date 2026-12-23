@@ -18,7 +18,7 @@ use crate::http::geo::coord_to_lonlat;
 use crate::http::ogc::{build_stats_options, effective_bbox_max_size, method_not_allowed_resp};
 use crate::http::parsing::{
     ParsedTilePath, apply_tilejson_overrides, parse_bbox4, parse_point_coord, parse_pq_ext_format,
-    parse_tile_path, parse_wxh_ext, resolve_input_bbox, resolve_query_dims,
+    parse_tile_path, parse_wxh_ext, project_bounds_to_crs, resolve_input_bbox, resolve_query_dims,
 };
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, resolve_custom_lut_opt};
@@ -287,16 +287,21 @@ pub(super) async fn handle(
             )),
             Err(e) => Err(e),
         },
-        ["bounds"] => match dataset.try_info() {
-            Ok(info) => Ok((
-                Bytes::from(
-                    crate::http::geo::bounds_document(info.bounds_wgs84, pq.bounds_crs.as_ref())
-                        .to_string(),
-                ),
-                "application/json",
-            )),
-            Err(e) => Err(e),
-        },
+        ["bounds"] => dataset.try_info().and_then(|info| {
+            let bounds = match pq.bounds_crs {
+                Some((ref dst, epsg)) => {
+                    let native = info
+                        .crs
+                        .zip(info.native_affine)
+                        .and_then(|(c, a)| GeoBox::new(c, a, info.width, info.height).ok());
+                    let native = native.as_ref().map(|g| (&g.crs, None, g.bounds()));
+                    project_bounds_to_crs(info.bounds_wgs84, native, dst, epsg)?
+                }
+                None => info.bounds_wgs84,
+            };
+            let doc = crate::http::geo::bounds_document(bounds, pq.bounds_crs.as_ref());
+            Ok((Bytes::from(doc.to_string()), "application/json"))
+        }),
         [_, "tilejson.json"] | ["tilejson.json"] => {
             let tms = if rest.len() == 2 {
                 rest[0]
