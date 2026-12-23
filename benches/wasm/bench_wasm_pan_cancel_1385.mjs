@@ -11,87 +11,11 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SharedFetchPool } from '../../examples/wasm-demo/shared-fetch-pool.js';
-
-async function createRangeOrigin(cogBytes, rttMs = 25) {
-  let gets = 0;
-  let bytesSent = 0;
-  let abortedOnWire = 0;
-
-  const server = createServer(async (req, res) => {
-    let closed = false;
-    req.on('close', () => {
-      if (!res.writableEnded) {
-        closed = true;
-        abortedOnWire += 1;
-      }
-    });
-    gets += 1;
-    if (rttMs > 0) await new Promise((r) => setTimeout(r, rttMs));
-    if (closed) return;
-
-    const range = req.headers.range;
-    const baseHeaders = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges, ETag',
-      'Accept-Ranges': 'bytes',
-      ETag: '"pan-v1"',
-    };
-    if (range) {
-      const m = /^bytes=(\d+)-(\d*)$/i.exec(range.trim());
-      if (m) {
-        const start = Number(m[1]);
-        const end = m[2] ? Math.min(Number(m[2]), cogBytes.length - 1) : cogBytes.length - 1;
-        const slice = cogBytes.subarray(start, end + 1);
-        bytesSent += slice.length;
-        res.writeHead(206, {
-          ...baseHeaders,
-          'Content-Range': `bytes ${start}-${end}/${cogBytes.length}`,
-          'Content-Length': String(slice.length),
-        });
-        res.end(slice);
-        return;
-      }
-    }
-    bytesSent += cogBytes.length;
-    res.writeHead(200, { ...baseHeaders, 'Content-Length': String(cogBytes.length) });
-    res.end(cogBytes);
-  });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const { port } = server.address();
-  return {
-    url: `http://127.0.0.1:${port}/scene.tif`,
-    reset: () => {
-      gets = 0;
-      bytesSent = 0;
-      abortedOnWire = 0;
-    },
-    stats: () => ({ gets, bytesSent, abortedOnWire }),
-    close: () => new Promise((r) => server.close(r)),
-  };
-}
-
-function lonLatToTile(lon, lat, z) {
-  const n = 2 ** z;
-  const x = Math.floor(((lon + 180) / 360) * n);
-  const rad = (lat * Math.PI) / 180;
-  const y = Math.floor(((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n);
-  return { x, y };
-}
-
-function grid4x4(cx, cy, z) {
-  const out = [];
-  for (let dy = -1; dy <= 2; dy++) {
-    for (let dx = -1; dx <= 2; dx++) {
-      out.push({ z, x: cx + dx, y: cy + dy });
-    }
-  }
-  return out;
-}
+import { createRangeOrigin, grid4x4, lonLatToTile } from './bench_wasm_worker_sched.mjs';
 
 const args = process.argv.slice(2);
 const getArg = (flag, fallback) => {
