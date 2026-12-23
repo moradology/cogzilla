@@ -1701,3 +1701,206 @@ async fn zarr_vector_complex128_projects_before_wide_math_3232() {
         assert_eq!(values, expected);
     }
 }
+
+#[cfg(feature = "zonal")]
+#[tokio::test]
+async fn zarr_timeseries_over_zones_honors_stats_options() {
+    let mem = MemoryByteStore::new();
+    let base = "mem://ts_opts.zarr";
+    let b = ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .coord_f64(
+            "time",
+            &[0.0, 1.0],
+            json!({"standard_name": "time", "units": "days since 2024-01-01"}),
+        )
+        .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+        .array_meta(
+            "val",
+            &[2, 2, 2],
+            &[1, 2, 2],
+            "<f4",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
+        .chunk("val", &[0, 0, 0], f32_le_bytes(&[1.0, 1.0, 2.0, 7.0]))
+        .chunk("val", &[1, 0, 0], f32_le_bytes(&[f32::NAN; 4]));
+    insert_fixture(&mem, base, b);
+    let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
+    let reader = ctx
+        .open_zarr(base, Some("val"), None, &ZarrOpenOpts::default_pinned())
+        .await
+        .expect("open zarr");
+
+    let zone = |x0: f64, x1: f64| {
+        let poly = json!({"type": "Polygon", "coordinates":
+            [[[x0, 0.0], [x1, 0.0], [x1, 2.0], [x0, 2.0], [x0, 0.0]]]});
+        PolygonMask::from_geojson_in_crs(&poly, None)
+            .expect("mask")
+            .0
+    };
+    let zones = [zone(0.0, 2.0), zone(50.0, 52.0)];
+    let run = async |opts: &StatsOptions| {
+        reader
+            .timeseries_over_zones(&[], true, &zones, false, None, false, opts)
+            .await
+    };
+
+    let cases = [
+        StatsOptions {
+            percentiles: vec![25.0, 75.0],
+            ..StatsOptions::default()
+        },
+        StatsOptions {
+            histogram_bins: 4,
+            histogram_range: Some((0.0, 8.0)),
+            ..StatsOptions::default()
+        },
+        StatsOptions {
+            histogram_edges: Some(vec![0.0, 1.5, 10.0]),
+            ..StatsOptions::default()
+        },
+        StatsOptions {
+            categorical: true,
+            ..StatsOptions::default()
+        },
+        StatsOptions {
+            categories: Some(vec![1.0, 7.0, 9.0]),
+            ..StatsOptions::default()
+        },
+    ];
+    for opts in &cases {
+        // The explicit `area_weighted` argument wins over `opts.area_weighted`.
+        let single = reader
+            .mask_statistics_json(&zones[0], false, false, None, opts, false)
+            .await
+            .expect("single-slice stats");
+        let ts = run(opts).await.expect("timeseries");
+        assert_eq!(ts.zones[0][0], single["b1"], "{opts:?}");
+
+        // Outside the grid and all-nodata slices share the layout of a populated slice.
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+            k.retain(|k| k != "category_areas");
+            k
+        };
+        for empty in [&ts.zones[0][1], &ts.zones[1][0], &ts.zones[1][1]] {
+            assert_eq!(keys(empty), keys(&ts.zones[0][0]), "{opts:?}");
+            assert_eq!(empty["count"].as_f64(), Some(0.0));
+            assert_eq!(empty["area"].as_f64(), Some(0.0));
+        }
+        assert_eq!(ts.zones[0][1]["histogram"], ts.zones[1][0]["histogram"]);
+
+        // A request where every zone is outside takes the chunk-free path.
+        let outside = reader
+            .timeseries_over_zones(&[], true, &zones[1..], false, None, false, opts)
+            .await
+            .expect("all-outside timeseries");
+        assert_eq!(outside.zones[0], ts.zones[1], "{opts:?}");
+    }
+
+    let ts = run(&cases[0]).await.unwrap();
+    assert!(ts.zones[0][0].get("percentile_25").is_some());
+    assert!(ts.zones[0][0].get("percentile_2").is_none());
+    assert!(ts.zones[1][0]["percentile_75"].is_null());
+    let ts = run(&cases[1]).await.unwrap();
+    assert_eq!(
+        ts.zones[0][0]["histogram"],
+        json!([[2.0, 1.0, 0.0, 1.0], [0.0, 2.0, 4.0, 6.0, 8.0]])
+    );
+    let ts = run(&cases[3]).await.unwrap();
+    assert_eq!(
+        ts.zones[0][0]["histogram"],
+        json!([[2.0, 1.0, 1.0], [1.0, 2.0, 7.0]])
+    );
+
+    // Options the native-grid timeseries cannot apply are rejected, not dropped.
+    for opts in [
+        StatsOptions {
+            width: Some(1),
+            ..StatsOptions::default()
+        },
+        StatsOptions {
+            height: Some(1),
+            ..StatsOptions::default()
+        },
+        StatsOptions {
+            dst_crs: Some(CrsModel::from_epsg(3857).unwrap()),
+            ..StatsOptions::default()
+        },
+        StatsOptions {
+            bidx: Some(vec![2]),
+            ..StatsOptions::default()
+        },
+        StatsOptions {
+            expressions: Some(Vec::new()),
+            ..StatsOptions::default()
+        },
+    ] {
+        assert!(
+            matches!(run(&opts).await, Err(TilerError::BadRequest(_))),
+            "{opts:?}"
+        );
+    }
+}
+
+#[cfg(feature = "zonal")]
+#[tokio::test]
+async fn zarr_timeseries_over_zones_rejects_bad_histograms_before_reading_chunks() {
+    let mem = MemoryByteStore::new();
+    let base = "mem://ts_bad_hist.zarr";
+    let b = ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .coord_f64(
+            "time",
+            &[0.0],
+            json!({"standard_name": "time", "units": "days since 2024-01-01"}),
+        )
+        .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+        .array_meta(
+            "val",
+            &[1, 2, 2],
+            &[1, 2, 2],
+            "<f4",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
+        // Truncated: any read of this chunk fails.
+        .chunk("val", &[0, 0, 0], vec![0; 3]);
+    insert_fixture(&mem, base, b);
+    let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
+    let reader = ctx
+        .open_zarr(base, Some("val"), None, &ZarrOpenOpts::default_pinned())
+        .await
+        .expect("open zarr");
+    let poly = json!({"type": "Polygon", "coordinates":
+        [[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]]]});
+    let zones = [PolygonMask::from_geojson_in_crs(&poly, None)
+        .expect("mask")
+        .0];
+    let run = async |opts: &StatsOptions| {
+        reader
+            .timeseries_over_zones(&[], true, &zones, false, None, false, opts)
+            .await
+            .expect_err("timeseries must fail")
+            .to_string()
+    };
+
+    let chunk_err = run(&StatsOptions::default()).await;
+    assert!(!chunk_err.contains("histogram"), "{chunk_err}");
+    for opts in [
+        StatsOptions {
+            histogram_range: Some((8.0, 0.0)),
+            ..StatsOptions::default()
+        },
+        StatsOptions {
+            histogram_edges: Some(vec![2.0, 1.0]),
+            ..StatsOptions::default()
+        },
+    ] {
+        let err = run(&opts).await;
+        assert!(err.contains("histogram"), "{err}");
+    }
+}

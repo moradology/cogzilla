@@ -28,9 +28,13 @@ use crate::error::TilerError;
 use crate::point_batch::{PointResample, ZarrPointProjection, morton2d};
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::render::{ResolvedTemporalAxis, effective_zarr_nodata};
+#[cfg(feature = "zonal")]
+use crate::zarr::render_encode::zarr_meta_needs_f64;
 use crate::zarr::store_adapter::zarr_err_to_tiler_err;
 #[cfg(feature = "zonal")]
 use crate::zarr::zonal::{PreparedZarrZone, ZoneChunkSlot};
+#[cfg(feature = "zonal")]
+use cogzilla_zonal::histogram::HistDtype;
 
 /// Per-point extracted timeseries values aligned with `TimeseriesPointsOutput::times`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +132,9 @@ pub(crate) struct ZarrMaskSlotParams<'a> {
 /// (`cumulative_retained + next_feature_peak` during preparation, then shrunk to the updated
 /// `cumulative_retained`) so earlier features never self-contend later features into `Busy` (503)
 /// and oversized collections cleanly return `TooLarge` (413).
+///
+/// With `keep_zone`, also returns the rasterized zone (`None` outside the grid) and leaves its
+/// bytes charged to `req_lease`.
 #[cfg(feature = "zonal")]
 pub(crate) fn prepare_mask_slots_into_lease(
     params: &ZarrMaskSlotParams<'_>,
@@ -136,7 +143,8 @@ pub(crate) fn prepare_mask_slots_into_lease(
     cumulative_retained: &mut u64,
     active_map: &mut BTreeMap<(u32, u32), usize>,
     active_chunks: &mut Vec<(u32, u32)>,
-) -> Result<PreparedFeatureSlots, TilerError> {
+    keep_zone: bool,
+) -> Result<(PreparedFeatureSlots, Option<PreparedZarrZone>), TilerError> {
     let ZarrMaskSlotParams {
         meta,
         dims,
@@ -160,12 +168,13 @@ pub(crate) fn prepare_mask_slots_into_lease(
     )
     .map_err(zarr_err_to_tiler_err)?
     else {
-        return Ok(PreparedFeatureSlots {
+        let slots = PreparedFeatureSlots {
             geom_kind: cogzilla_zonal::geom_kind_for_mask(mask),
             total_poly_area_px: None,
             slots: Vec::new(),
             is_empty: true,
-        });
+        };
+        return Ok((slots, None));
     };
     let covered_pixels = zone
         .cov()
@@ -205,8 +214,11 @@ pub(crate) fn prepare_mask_slots_into_lease(
     let geom_kind = zone.geom_kind();
     let total_poly_area_px = zone.total_poly_area_px();
     let chunk_slots = zone.active_chunk_slots(tile_w, tile_h, area_weighted);
-    drop(zone);
-    let new_retained = base.saturating_add(retained_pixels_bytes);
+    let zone = keep_zone.then_some(zone);
+    let zone_bytes = zone.as_ref().map_or(0, PreparedZarrZone::retained_bytes);
+    let new_retained = base
+        .saturating_add(retained_pixels_bytes)
+        .saturating_add(zone_bytes);
     req_lease.shrink_to(new_retained);
     *cumulative_retained = new_retained;
     let mut mapped = Vec::with_capacity(chunk_slots.len());
@@ -222,12 +234,13 @@ pub(crate) fn prepare_mask_slots_into_lease(
         };
         mapped.push((slab_slot, cs));
     }
-    Ok(PreparedFeatureSlots {
+    let slots = PreparedFeatureSlots {
         geom_kind,
         total_poly_area_px,
         slots: mapped,
         is_empty: false,
-    })
+    };
+    Ok((slots, zone))
 }
 
 /// Evaluate exact zonal statistics for one temporal slice `lz` inside `slab`.
@@ -432,7 +445,127 @@ impl std::fmt::Debug for ZarrZonesTimeseriesParams<'_> {
     }
 }
 
+/// Reject [`StatsOptions`] fields that native-grid, single-variable timeseries cannot apply.
+#[cfg(feature = "zonal")]
+fn check_timeseries_stats_options(opts: &StatsOptions) -> Result<(), TilerError> {
+    let unsupported = [
+        ("expressions", opts.expressions.is_some()),
+        ("bidx", opts.bidx.as_deref().is_some_and(|b| b != [1])),
+        ("dst_crs", opts.dst_crs.is_some()),
+        ("width", opts.width.is_some()),
+        ("height", opts.height.is_some()),
+    ];
+    match unsupported.iter().find(|(_, set)| *set) {
+        Some((name, _)) => Err(TilerError::BadRequest(format!(
+            "StatsOptions::{name} is not supported by timeseries_over_zones"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// One zone's statistics request, applied to every temporal slice.
+#[cfg(feature = "zonal")]
+struct ZoneStatsRequest<'a> {
+    feat: &'a PreparedFeatureSlots,
+    /// `None` when the zone does not intersect the grid.
+    zone: Option<&'a PreparedZarrZone>,
+    plan: &'a TemporalChunkPlan,
+    /// Spatial chunk `(width, height)`.
+    tile: (usize, usize),
+    area_weighted: bool,
+    var_name: &'a str,
+    opts: &'a StatsOptions,
+}
+
+#[cfg(feature = "zonal")]
+impl ZoneStatsRequest<'_> {
+    /// Full [`StatsOptions`] statistics of slice `lz`, through the same reducer as single-slice
+    /// mask statistics. `sample` converts decoded values to the element type that reducer reads,
+    /// and `pixels` is scratch space for the zone window.
+    fn eval<T: cogzilla_zonal::Sample + Clone>(
+        &self,
+        slab: Option<&TimeseriesTzSlab>,
+        lz: usize,
+        pixels: &mut Vec<T>,
+        sample: impl Fn(f64) -> T,
+    ) -> Result<Value, TilerError> {
+        let Some(zone) = self.zone else {
+            return outside_zone_stats(
+                self.feat.geom_kind,
+                self.var_name,
+                self.opts,
+                sample(f64::NAN),
+            );
+        };
+        pixels.clear();
+        pixels.resize(zone.win_w * zone.win_h, sample(f64::NAN));
+        for (slab_slot, slot) in &self.feat.slots {
+            let Some(bytes) = slab.and_then(|s| s.chunks[*slab_slot].as_deref()) else {
+                continue;
+            };
+            let (x0, y0) = (
+                slot.tx as usize * self.tile.0,
+                slot.ty as usize * self.tile.1,
+            );
+            for px in &slot.pixels {
+                let idx = (y0 + px.ly - zone.r0) * zone.win_w + (x0 + px.lx - zone.c0);
+                pixels[idx] = sample(self.plan.decode_sample(bytes, lz, px.ly, px.lx));
+            }
+        }
+        zone.stats_json(pixels, self.area_weighted, self.var_name, self.opts)
+            .map_err(zarr_err_to_tiler_err)
+    }
+}
+
+/// The engine's empty result, so a zone outside the grid keeps the requested percentile,
+/// histogram and category layout. Fails on invalid histogram edges or range.
+#[cfg(feature = "zonal")]
+fn outside_zone_stats<T: cogzilla_zonal::Sample>(
+    geom_kind: GeomKind,
+    var_name: &str,
+    opts: &StatsOptions,
+    nodata: T,
+) -> Result<Value, TilerError> {
+    let zonal_err = |e: cogzilla_zonal::ZonalError| TilerError::BadRequest(e.to_string());
+    let window = cogzilla_zonal::Window {
+        col0: 0,
+        row0: 0,
+        width: 1,
+        height: 1,
+    };
+    let coverage = cogzilla_zonal::Coverage::new(window, vec![0.0]).map_err(zonal_err)?;
+    let core = opts.zonal_core();
+    let stats = cogzilla_zonal::weighted_stats(
+        &[nodata],
+        &coverage,
+        cogzilla_zonal::ZonalWeights::Point,
+        &core,
+    )
+    .map_err(zonal_err)?;
+    let mut out = cogzilla_zonal::BandStats::from_engine(
+        stats,
+        var_name,
+        cogzilla_zonal::StatsFlavor::Zonal,
+        &core,
+        opts.hist_dtype,
+    )
+    .to_json();
+    if let Some(obj) = out.as_object_mut() {
+        crate::polygon_stats::insert_empty_geom_fields(geom_kind, obj);
+    }
+    Ok(out)
+}
+
 /// Extract chunk-amortized zonal statistics timeseries over one or more [`PolygonMask`] zones.
+///
+/// Each entry carries the same statistics object as single-slice mask statistics, shaped by
+/// `stats_opts` (percentiles, histogram, categories). `area_weighted` overrides
+/// `stats_opts.area_weighted`.
+///
+/// # Errors
+///
+/// [`TilerError::BadRequest`] if `stats_opts` sets `expressions`, `dst_crs`, `width`, `height`
+/// or a band other than 1, or requests invalid histogram edges or range.
 #[cfg(feature = "zonal")]
 pub async fn timeseries_over_zones(
     params: ZarrZonesTimeseriesParams<'_>,
@@ -452,37 +585,92 @@ pub async fn timeseries_over_zones(
         unscale,
         stats_opts,
     } = params;
+    check_timeseries_stats_options(stats_opts)?;
+    // Histogram validation does not depend on the data: fail before reading any chunk.
+    outside_zone_stats(GeomKind::Polygon, var_name, stats_opts, f32::NAN)?;
     let plan = build_timeseries_plan(&meta, dims, resolved, nodata, unscale)
         .map_err(zarr_err_to_tiler_err)?;
-    let mut prepared = PreparedZonesTimeseries::prepare_masks(
+    let mut kept = KeptZones::default();
+    let mut prepared = PreparedZonesTimeseries::prepare_from_masks(
         &meta,
         dims,
         geo,
         &plan,
-        zones,
+        zones.iter().map(|m| Ok((Cow::Borrowed(m), None))),
         area_weighted,
+        true,
         Some(&caches.working_mem),
+        false,
+        Some(&mut kept),
     )?;
+
+    // Slices are evaluated one at a time, sharing one pixel buffer sized to the largest window.
+    let wide = zarr_meta_needs_f64(&meta, unscale);
+    let (mut max_window, mut reducer_bytes) = (0usize, 0u64);
+    for zone in kept.zones.iter().flatten() {
+        max_window = max_window.max(zone.cov().len());
+        reducer_bytes = reducer_bytes.max(
+            zone.cpu_stats_scratch_bytes(area_weighted)
+                .unwrap_or(u64::MAX),
+        );
+    }
+    let sample_bytes: u64 = if wide { 8 } else { 4 };
+    let scratch = (max_window as u64)
+        .saturating_mul(sample_bytes)
+        .saturating_add(reducer_bytes);
+    crate::work::resize_lease(
+        &caches.working_mem,
+        &mut prepared._work_lease,
+        cogzilla_rt::WorkingMemorySite::NativeZonal,
+        kept.retained_bytes.saturating_add(scratch),
+    )?;
+
+    // Match the sample type and histogram edge precision of single-slice mask statistics.
+    let mut opts = stats_opts.clone();
+    if wide {
+        opts.hist_dtype.get_or_insert(HistDtype::Float64);
+    }
+    let active_chunks = std::mem::take(&mut prepared.active_chunks);
+    let tile = (
+        (plan.effective_chunk_shape[dims.x_axis] as usize).max(1),
+        (plan.effective_chunk_shape[dims.y_axis] as usize).max(1),
+    );
+    let requests: Vec<ZoneStatsRequest<'_>> = prepared
+        .features_slots
+        .iter()
+        .zip(&kept.zones)
+        .map(|(feat, zone)| ZoneStatsRequest {
+            feat,
+            zone: zone.as_ref(),
+            plan: &plan,
+            tile,
+            area_weighted,
+            var_name,
+            opts: &opts,
+        })
+        .collect();
+    let mut wide_pixels: Vec<f64> = Vec::with_capacity(if wide { max_window } else { 0 });
+    let mut pixels: Vec<f32> = Vec::with_capacity(if wide { 0 } else { max_window });
+    let mut eval = |req: &ZoneStatsRequest<'_>, slab: Option<&TimeseriesTzSlab>, lz: usize| {
+        if wide {
+            req.eval(slab, lz, &mut wide_pixels, |v| v)
+        } else {
+            req.eval(slab, lz, &mut pixels, |v| v as f32)
+        }
+    };
 
     let n_slices = resolved.raw_slices.len();
     let mut times = Vec::with_capacity(n_slices);
     let mut out_zones: Vec<Vec<Value>> = vec![Vec::with_capacity(n_slices); zones.len()];
-    let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
-    let _ = stats_opts;
 
-    if prepared.active_chunks.is_empty() {
+    if active_chunks.is_empty() {
         for &(slice_idx, _) in &resolved.raw_slices {
             times.push(slice_time_label(&resolved.time_labels, slice_idx));
-            for (zi, feat) in prepared.features_slots.iter().enumerate() {
-                acc = StreamingZonalAcc::new(feat.geom_kind);
-                out_zones[zi].push(streaming_stats_json(
-                    &acc.finish(feat.total_poly_area_px),
-                    var_name,
-                ));
-            }
+        }
+        for (req, series) in requests.iter().zip(&mut out_zones) {
+            series.resize(n_slices, eval(req, None, 0)?);
         }
     } else {
-        let active_chunks = std::mem::take(&mut prepared.active_chunks);
         let stream = open_timeseries_slab_stream(
             store,
             store_prefix,
@@ -490,17 +678,24 @@ pub async fn timeseries_over_zones(
             Arc::clone(&plan),
             active_chunks,
         )?;
+        let mut failed = None;
         consume_timeseries_slabs(stream, caches, |slab| {
             for s in &slab.slices {
                 times.push(slice_time_label(&resolved.time_labels, s.slice_idx));
-                for (zi, feat) in prepared.features_slots.iter().enumerate() {
-                    out_zones[zi].push(eval_zone_slice_stats(
-                        feat, slab, &plan, s.lz, var_name, &mut acc,
-                    ));
+                for (req, series) in requests.iter().zip(&mut out_zones) {
+                    match eval(req, Some(slab), s.lz) {
+                        Ok(stats) => series.push(stats),
+                        Err(e) => {
+                            failed.get_or_insert(e);
+                        }
+                    }
                 }
             }
         })
         .await?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
     }
 
     Ok(TimeseriesZonesOutput {
@@ -722,6 +917,16 @@ pub struct PreparedZonesTimeseries {
     pub(crate) _work_lease: cogzilla_rt::WorkingMemoryLease,
 }
 
+/// Rasterized zones retained for full per-slice statistics.
+#[cfg(feature = "zonal")]
+#[derive(Default)]
+struct KeptZones {
+    /// One entry per mask; `None` outside the grid.
+    zones: Vec<Option<PreparedZarrZone>>,
+    /// Bytes charged to the request lease for these zones and their pixel slots.
+    retained_bytes: u64,
+}
+
 #[cfg(feature = "zonal")]
 impl PreparedZonesTimeseries {
     #[allow(clippy::too_many_arguments)]
@@ -735,6 +940,7 @@ impl PreparedZonesTimeseries {
         empty_if_outside: bool,
         working_mem: Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>,
         is_fc: bool,
+        mut kept: Option<&mut KeptZones>,
     ) -> Result<Self, TilerError>
     where
         I: IntoIterator<Item = Result<(Cow<'a, PolygonMask>, Option<&'a Value>), TilerError>>,
@@ -752,7 +958,7 @@ impl PreparedZonesTimeseries {
         let mut cumulative_retained = 0u64;
         for item_res in iter {
             let (mask, feat_opt) = item_res?;
-            features_slots.push(prepare_mask_slots_into_lease(
+            let (slots, zone) = prepare_mask_slots_into_lease(
                 &ZarrMaskSlotParams {
                     meta,
                     dims,
@@ -768,13 +974,21 @@ impl PreparedZonesTimeseries {
                 &mut cumulative_retained,
                 &mut active_map,
                 &mut active_chunks,
-            )?);
+                kept.is_some(),
+            )?;
+            features_slots.push(slots);
+            if let Some(kept) = kept.as_deref_mut() {
+                kept.zones.push(zone);
+            }
             if let Some(feat) = feat_opt {
                 fc_meta.push((
                     feat.get("id").cloned(),
                     feat.get("properties").cloned().unwrap_or_else(|| json!({})),
                 ));
             }
+        }
+        if let Some(kept) = kept {
+            kept.retained_bytes = cumulative_retained;
         }
         Ok(Self {
             is_fc,
@@ -805,6 +1019,7 @@ impl PreparedZonesTimeseries {
             true,
             working_mem,
             false,
+            None,
         )
     }
 
@@ -843,6 +1058,7 @@ impl PreparedZonesTimeseries {
             is_fc,
             working_mem,
             is_fc,
+            None,
         )
     }
 }

@@ -212,7 +212,9 @@ async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_o
                 &mut 0,
                 active_map,
                 active_chunks,
+                false,
             )
+            .map(|(slots, _)| slots)
         };
 
     // Two polygons both inside chunk (0, 0) covering [0..2, 2..4]
