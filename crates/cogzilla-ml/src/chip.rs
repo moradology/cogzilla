@@ -1158,10 +1158,9 @@ fn prepare_resume_state(
             ));
         }
         return Err(MlError::InvalidArgument(format!(
-            "cannot --resume in {}: input configuration changed since existing outputs were written ({}); use a fresh --out directory or remove {} to override",
+            "cannot --resume in {}: input configuration changed since existing outputs were written ({}); use a fresh --out directory, or rerun without --resume to regenerate them",
             cfg.out_dir.display(),
-            diffs.join(", "),
-            fp_path.display()
+            diffs.join(", ")
         )));
     } else if !cfg.resume
         && std::fs::read_dir(&cfg.out_dir)?

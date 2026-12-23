@@ -1075,6 +1075,49 @@ async fn ranks_share_directory_and_resume_independently() {
     assert!(!dir.join("shard-r0of2-00002.tar").exists());
 }
 
+/// #3491: deleting the fingerprint and resuming adopts shards written under the old
+/// configuration, so the mismatch error must not suggest it.
+#[tokio::test]
+async fn resume_mismatch_error_suggests_only_safe_recoveries() {
+    for (old_size, new_size) in [(2, 1), (1, 2)] {
+        let tmp = TestTempDir::new("resume_mismatch_advice");
+        let dir = tmp.path();
+        let (store, patches, mut cfg) = replacement_fixture(dir);
+        cfg.shard_size = old_size;
+        run_chip_with_store(store.clone(), &patches[..4], &cfg)
+            .await
+            .unwrap();
+        let expected = tar_members(dir, "shard-");
+
+        cfg.shard_size = new_size;
+        cfg.resume = true;
+        let err = run_chip_with_store(store.clone(), &patches[..4], &cfg)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("shard_size changed"), "{err}");
+        assert!(err.contains("fresh --out directory"), "{err}");
+        assert!(err.contains("without --resume"), "{err}");
+        assert!(!err.contains("remove"), "{err}");
+        assert!(!err.contains(RESUME_FINGERPRINT_FILE), "{err}");
+
+        // The suggested rerun leaves every sample exactly once (`tar_members` rejects
+        // duplicates), including when it writes fewer shards than before.
+        cfg.resume = false;
+        run_chip_with_store(store, &patches[..4], &cfg)
+            .await
+            .unwrap();
+        assert_eq!(tar_members(dir, "shard-"), expected);
+        assert_eq!(
+            sorted_entry_names(dir)
+                .iter()
+                .filter(|name| name.ends_with(".tar"))
+                .count(),
+            4usize.div_ceil(new_size)
+        );
+    }
+}
+
 #[tokio::test]
 async fn legacy_shards_migrate_only_for_matching_rank() {
     let tmp = TestTempDir::new("legacy_rank");
