@@ -4776,3 +4776,340 @@ async fn temporal_gpu_fallback_reads_one_shard_revision_3474() {
     assert!(matches!(err, ZarrError::SourceChanged { .. }), "{err:?}");
     assert_eq!(gpu.counts(), (1, 0));
 }
+
+/// Validator and bytes of one shard.
+type ValidatedShard = (Option<String>, Vec<u8>);
+
+/// Shards by key with optional validators, a decoded cache, and a count of origin reads.
+#[derive(Default)]
+struct ShardMapStore {
+    shards: std::sync::Mutex<HashMap<String, ValidatedShard>>,
+    decoded: std::sync::Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
+    reads: std::sync::atomic::AtomicUsize,
+    /// Deliver cached planes as peer flights instead of cache hits. The first uncached plane is
+    /// owned and the peers reducing the others are cancelled.
+    follow: std::sync::atomic::AtomicBool,
+    /// Replacement for time shard 0, written once the next plane is published.
+    replace_on_publish: std::sync::Mutex<Option<(Option<&'static str>, [f32; 4])>>,
+}
+
+struct ShardMapLeader<'a>(&'a ShardMapStore, String);
+
+impl crate::DecodedChunkFlightLeader for ShardMapLeader<'_> {
+    fn finish(self: Box<Self>, result: crate::DecodedFlightResult) {
+        if let crate::DecodedFlightResult::Ready(entry) = result {
+            self.0
+                .put_decoded_chunk_at(&self.1, Default::default(), entry);
+        }
+    }
+}
+
+impl ShardMapStore {
+    /// Write time shard `t` of a 1x4 grid.
+    fn put(&self, t: usize, validator: Option<&str>, row: [f32; 4]) {
+        let raw = row.map(f32::to_le_bytes).concat();
+        let shard = build_two_chunk_shard(&raw[..8], &raw[8..]);
+        self.shards
+            .lock()
+            .unwrap()
+            .insert(format!("c/{t}/0/0"), (validator.map(Into::into), shard));
+    }
+
+    async fn mean(&self, meta: &ArrayMeta, cols: Range<u32>) -> Result<Vec<f64>, ZarrError> {
+        let dims = arrange_dims(meta).unwrap();
+        let slices = reduction_slices(meta.shape[0] as usize);
+        let window = TemporalWindowRequest::from_ranges(
+            "",
+            meta,
+            &dims,
+            TemporalOp::Mean,
+            &slices,
+            cols.clone(),
+            0..1,
+        )
+        .with_concurrency(1)
+        .read_temporal_window(self)
+        .await?;
+        Ok(cols.map(|x| window.sample_f64_checked(x, 0)).collect())
+    }
+}
+
+impl ZarrStore for ShardMapStore {
+    fn has_decoded_chunk_cache(&self) -> bool {
+        true
+    }
+
+    fn get_decoded_chunk_at(
+        &self,
+        key: &str,
+        _token: crate::DecodedChunkToken,
+    ) -> Option<Arc<crate::ValidatedChunkEntry>> {
+        self.decoded.lock().unwrap().get(key).cloned()
+    }
+
+    fn put_decoded_chunk_at(
+        &self,
+        key: &str,
+        _token: crate::DecodedChunkToken,
+        entry: Arc<crate::ValidatedChunkEntry>,
+    ) {
+        self.decoded.lock().unwrap().insert(key.into(), entry);
+        if let Some((validator, row)) = self.replace_on_publish.lock().unwrap().take() {
+            self.put(0, validator, row);
+        }
+    }
+
+    fn claim_decoded_chunks_at<'a>(
+        &'a self,
+        keys: &[String],
+        token: crate::DecodedChunkToken,
+    ) -> Option<Vec<crate::DecodedChunkClaim<'a>>> {
+        use crate::{DecodedChunkClaim, DecodedFlightResult};
+        self.follow.load(Relaxed).then(|| {
+            let mut owned = false;
+            keys.iter()
+                .map(|key| {
+                    let entry = self.get_decoded_chunk_at(key, token);
+                    if entry.is_none() && !std::mem::replace(&mut owned, true) {
+                        return DecodedChunkClaim::Owner(Box::new(ShardMapLeader(
+                            self,
+                            key.clone(),
+                        )));
+                    }
+                    let result = entry.map(DecodedFlightResult::Ready);
+                    DecodedChunkClaim::Follower(Box::pin(async { result }))
+                })
+                .collect()
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        unreachable!("sharded reads use ranges")
+    }
+
+    fn get_suffix_with_size_and_validator<'a>(
+        &'a self,
+        key: &'a str,
+        suffix_bytes: u64,
+    ) -> crate::BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>>
+    {
+        Box::pin(async move {
+            self.reads.fetch_add(1, Relaxed);
+            let shard = self.shards.lock().unwrap().get(key).cloned();
+            tokio::task::yield_now().await;
+            Ok(shard.map(|(validator, bytes)| {
+                let start = bytes.len() - suffix_bytes as usize;
+                (bytes[start..].to_vec(), bytes.len() as u64, validator)
+            }))
+        })
+    }
+
+    fn get_range_validated<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+        validator: Option<&'a str>,
+    ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async move {
+            self.reads.fetch_add(1, Relaxed);
+            let (current, bytes) = self.shards.lock().unwrap()[key].clone();
+            if validator.is_some() && validator != current.as_deref() {
+                return Err(ZarrError::SourceChanged { key: key.into() });
+            }
+            tokio::task::yield_now().await;
+            Ok(Some(bytes[start as usize..end as usize].to_vec()))
+        })
+    }
+}
+
+/// `steps` time shards, each holding two 1x2 spatial chunks.
+fn spatial_shard_meta(steps: u64) -> ArrayMeta {
+    let mut meta = two_chunk_shard_fixture().0;
+    meta.shape = vec![steps, 1, 4];
+    meta.chunk_shape = vec![1, 1, 4];
+    meta.dimension_names = Some(["time", "y", "x"].map(|d| Some(d.into())).to_vec());
+    meta.codecs[0].configuration["chunk_shape"] = json!([1, 1, 2]);
+    meta
+}
+
+#[tokio::test]
+async fn cached_temporal_plane_never_sits_beside_newer_shard_revision_3517() {
+    let meta = spatial_shard_meta(1);
+    // Without validators nothing shows that a cached plane and a fresh one match.
+    for (rev_a, rev_b) in [(Some("rev-A"), Some("rev-B")), (None, None)] {
+        for follow in [false, true] {
+            let store = ShardMapStore::default();
+            store.follow.store(follow, Relaxed);
+            store.put(0, rev_a, [1., 2., 3., 4.]);
+            assert_eq!(store.mean(&meta, 0..2).await.unwrap(), [1., 2.]);
+            store.put(0, rev_b, [10., 20., 30., 40.]);
+            let got = store.mean(&meta, 0..4).await.unwrap();
+            assert_eq!(got, [10., 20., 30., 40.], "{rev_a:?} follow={follow}");
+            // The stale plane was replaced in the cache too.
+            let reads = store.reads.load(Relaxed);
+            assert_eq!(store.mean(&meta, 0..2).await.unwrap(), [10., 20.]);
+            assert_eq!(store.reads.load(Relaxed), reads);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_temporal_planes_from_different_shard_revisions_are_reread_3517() {
+    let meta = spatial_shard_meta(1);
+    for (rev_a, rev_b) in [(Some("rev-A"), Some("rev-B")), (None, None)] {
+        let store = ShardMapStore::default();
+        store.put(0, rev_a, [1., 2., 3., 4.]);
+        assert_eq!(store.mean(&meta, 0..2).await.unwrap(), [1., 2.]);
+        store.put(0, rev_b, [10., 20., 30., 40.]);
+        assert_eq!(store.mean(&meta, 2..4).await.unwrap(), [30., 40.]);
+        let got = store.mean(&meta, 0..4).await.unwrap();
+        assert_eq!(got, [10., 20., 30., 40.], "{rev_a:?}");
+    }
+}
+
+#[tokio::test]
+async fn cached_temporal_plane_tracks_every_time_shard_3517() {
+    let meta = spatial_shard_meta(2);
+    for changed in [0, 1] {
+        for warm_both in [false, true] {
+            let store = ShardMapStore::default();
+            store.put(0, Some("t0-A"), [1., 2., 3., 4.]);
+            store.put(1, Some("t1-A"), [1., 2., 3., 4.]);
+            assert_eq!(store.mean(&meta, 0..2).await.unwrap(), [1., 2.]);
+            store.put(changed, Some("B"), [11., 22., 33., 44.]);
+            if warm_both {
+                assert_eq!(store.mean(&meta, 2..4).await.unwrap(), [18., 24.]);
+            }
+            let got = store.mean(&meta, 0..4).await.unwrap();
+            assert_eq!(got, [6., 12., 18., 24.], "t{changed} both={warm_both}");
+            // The cache budget covers the shard keys and validators.
+            for entry in store.decoded.lock().unwrap().values() {
+                let revisions = ["c/0/0/0", "c/1/0/0", "tN-A", "B"].concat().len();
+                assert!(entry.byte_len() >= (entry.payload.len() + revisions) as u64);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unchanged_cached_temporal_planes_need_no_origin_reads_3517() {
+    let meta = spatial_shard_meta(2);
+    for validator in [Some("rev-A"), None] {
+        let store = ShardMapStore::default();
+        // Time shard 1 is absent, so it contributes the NaN fill.
+        store.put(0, validator, [1., 2., 3., 4.]);
+        assert_eq!(store.mean(&meta, 0..4).await.unwrap(), [1., 2., 3., 4.]);
+        let reads = store.reads.load(Relaxed);
+        assert_eq!(store.mean(&meta, 0..4).await.unwrap(), [1., 2., 3., 4.]);
+        assert_eq!(store.reads.load(Relaxed), reads, "{validator:?}");
+    }
+
+    // Matching validators also let planes cached by separate reads be combined.
+    let store = ShardMapStore::default();
+    store.put(0, Some("rev-A"), [1., 2., 3., 4.]);
+    store.mean(&meta, 0..2).await.unwrap();
+    store.mean(&meta, 2..4).await.unwrap();
+    let reads = store.reads.load(Relaxed);
+    assert_eq!(store.mean(&meta, 0..4).await.unwrap(), [1., 2., 3., 4.]);
+    assert_eq!(store.reads.load(Relaxed), reads);
+}
+
+#[tokio::test]
+async fn shard_replaced_again_while_rereading_cached_plane_errors_3517() {
+    let meta = spatial_shard_meta(1);
+    let store = ShardMapStore::default();
+    store.put(0, Some("rev-A"), [1., 2., 3., 4.]);
+    store.mean(&meta, 0..2).await.unwrap();
+    store.put(0, Some("rev-B"), [10., 20., 30., 40.]);
+    // The right tile is published from rev-B before the left tile is reduced again.
+    *store.replace_on_publish.lock().unwrap() = Some((Some("rev-C"), [100., 200., 300., 400.]));
+    let got = store.mean(&meta, 0..4).await;
+    assert!(
+        matches!(got, Err(ZarrError::SourceChanged { .. })),
+        "{got:?}"
+    );
+}
+
+#[tokio::test]
+async fn unvalidated_shard_is_never_split_across_temporal_passes_3517() {
+    let meta = spatial_shard_meta(1);
+    // The second pass is caused by a stale cached tile, or by a cancelled peer.
+    for (warm_left, follow) in [(true, false), (true, true), (false, true)] {
+        let store = ShardMapStore::default();
+        store.follow.store(follow, Relaxed);
+        if warm_left {
+            store.put(0, None, [1., 2., 3., 4.]);
+            assert_eq!(store.mean(&meta, 0..2).await.unwrap(), [1., 2.]);
+        }
+        store.put(0, None, [10., 20., 30., 40.]);
+        *store.replace_on_publish.lock().unwrap() = Some((None, [100., 200., 300., 400.]));
+        for pass in ["cold", "warm"] {
+            let reads = store.reads.load(Relaxed);
+            let got = store.mean(&meta, 0..4).await.unwrap();
+            assert_eq!(
+                got,
+                [100., 200., 300., 400.],
+                "{pass} warm_left={warm_left} follow={follow}"
+            );
+            assert_eq!(store.reads.load(Relaxed) == reads, pass == "warm");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_temporal_planes_follow_shard_creation_and_removal_3517() {
+    let meta = spatial_shard_meta(2);
+    let (without, with) = ([1., 2., 3., 4.], [6., 12., 18., 24.]);
+    for validator in [Some("t1"), None] {
+        for created in [false, true] {
+            for warm_both in [false, true] {
+                let store = ShardMapStore::default();
+                let set_t1 = |present: bool| {
+                    if present {
+                        store.put(1, validator, [11., 22., 33., 44.]);
+                    } else {
+                        store.shards.lock().unwrap().remove("c/1/0/0");
+                    }
+                };
+                store.put(0, Some("t0"), [1., 2., 3., 4.]);
+                let (before, after) = if created {
+                    (without, with)
+                } else {
+                    (with, without)
+                };
+                set_t1(!created);
+                assert_eq!(store.mean(&meta, 0..2).await.unwrap(), before[..2]);
+                set_t1(created);
+                if warm_both {
+                    assert_eq!(store.mean(&meta, 2..4).await.unwrap(), after[2..]);
+                }
+                let got = store.mean(&meta, 0..4).await.unwrap();
+                assert_eq!(
+                    got, after,
+                    "{validator:?} created={created} both={warm_both}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unvalidated_time_shard_rereads_every_tile_it_links_3517() {
+    // Only the left tile is stale through shard 0, but rereading it also rereads the unvalidated
+    // shard 1, which the cached right tile shares.
+    let meta = spatial_shard_meta(2);
+    let store = ShardMapStore::default();
+    store.put(0, Some("A"), [1., 2., 3., 4.]);
+    store.put(1, None, [1., 2., 3., 4.]);
+    store.mean(&meta, 0..2).await.unwrap();
+    store.put(0, Some("B"), [11., 22., 33., 44.]);
+    store.mean(&meta, 2..4).await.unwrap();
+    for _ in 0..2 {
+        let got = store.mean(&meta, 0..4).await.unwrap();
+        assert_eq!(got, [6., 12., 18., 24.]);
+    }
+}

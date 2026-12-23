@@ -19,8 +19,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::codecs::{PlaneSlicePlan, max_decoded_bytes_per_sample};
 use crate::decode_pool::{DecodeWork, decode_parallel};
 use crate::sharding::{
-    ShardFetchMeta, ShardIndexCache, ShardRevision, ShardedRawChunk, ShardingConfig,
-    decode_sharded_inner_chunk, fetch_sharded_raw_batch_with_meta,
+    ShardFetchMeta, ShardIndexCache, ShardRevision, ShardSnapshot, ShardedRawChunk, ShardingConfig,
+    TileShards, decode_sharded_inner_chunk, fetch_sharded_raw_batch_with_meta,
     fetch_sharded_raw_batch_with_meta_and_prefix,
 };
 use crate::temporal::{
@@ -3184,13 +3184,6 @@ impl From<cogzilla_rt::WorkError> for TemporalPassError {
 
 type TemporalBlocks = Vec<Option<Arc<DecodedBand>>>;
 
-/// Shard indices and versions seen while reducing one temporal window.
-#[derive(Default)]
-struct ShardSnapshot {
-    indices: ShardIndexCache,
-    revisions: FxHashMap<String, ShardRevision>,
-}
-
 /// Request parameters for streaming temporal reductions over a 3-D or N-D Zarr window.
 ///
 /// Replaces the 14–18 positional argument lists of `read_temporal_window*` with a self-documenting
@@ -3528,7 +3521,9 @@ impl<'a> TemporalWindowRequest<'a> {
                                       session: Option<Box<dyn TemporalGpuSession + '_>>,
                                       snapshot: &mut ShardSnapshot|
                -> Result<TemporalBlocks, TemporalPassError> {
-            let ShardSnapshot { indices, revisions } = snapshot;
+            let ShardSnapshot {
+                indices, revisions, ..
+            } = snapshot;
             let indices = &*indices;
             let mut backend = match session {
                 Some(session) => Backend::Gpu {
@@ -3839,6 +3834,24 @@ impl<'a> TemporalWindowRequest<'a> {
                 let (_, _, vw, vh) = slot_dims[i];
                 cached_temporal_band(entry, slot_plane, tw, vw, vh)
             };
+            let shard_keys = |i: usize| -> Vec<String> {
+                let Some(scfg) = plan.sharding.as_deref() else {
+                    return Vec::new();
+                };
+                let (tx, ty, _, _) = slot_dims[i];
+                let mut shard_keys: Vec<_> = plan
+                    .tz_groups
+                    .iter()
+                    .map(|(tz, _)| {
+                        shard_key_for_inner(prefix, meta, scfg, &plan.chunk_coords_for(*tz, tx, ty))
+                    })
+                    .collect();
+                shard_keys.dedup();
+                shard_keys
+            };
+            // Finished sharded tiles from the cache, a peer or this read.
+            let mut held: Vec<(usize, Arc<TileShards>)> = Vec::new();
+            let mut reread_slots = FxHashSet::default();
             active.clear();
             for (i, key) in keys.iter().enumerate() {
                 probe.check()?;
@@ -3851,6 +3864,7 @@ impl<'a> TemporalWindowRequest<'a> {
                     Some(DecodedChunkClaim::Hit(entry)) => {
                         if let Some(band) = restore(i, &entry) {
                             blocks[i] = band;
+                            held.extend(entry.tile_shards.clone().map(|shards| (i, shards)));
                             continue;
                         }
                         None
@@ -3882,7 +3896,20 @@ impl<'a> TemporalWindowRequest<'a> {
                                 plane.iter().flat_map(|y| y.to_ne_bytes()).collect()
                             }
                         };
-                        let entry = Arc::new(ValidatedChunkEntry::unvalidated(payload));
+                        let mut entry = ValidatedChunkEntry::unvalidated(payload);
+                        if plan.sharding.is_some() {
+                            let revisions = shard_keys(i).into_iter().map(|key| {
+                                let revision = snapshot.revisions[&key].clone();
+                                (key, revision)
+                            });
+                            let shards = Arc::new(TileShards {
+                                read: Arc::clone(&snapshot.read),
+                                revisions: revisions.collect(),
+                            });
+                            held.push((i, Arc::clone(&shards)));
+                            entry.tile_shards = Some(shards);
+                        }
+                        let entry = Arc::new(entry);
                         if let Some(leader) = leader {
                             leader.finish(DecodedFlightResult::Ready(entry));
                         } else {
@@ -3898,12 +3925,28 @@ impl<'a> TemporalWindowRequest<'a> {
                         && let Some(band) = restore(i, &entry)
                     {
                         blocks[i] = band;
+                        held.extend(entry.tile_shards.clone().map(|shards| (i, shards)));
                     } else {
                         // Cancelled, failed or unusable flight. Retry independently
                         // under the original epoch, without claiming again.
                         active.push(i);
                         leaders.push(None);
                     }
+                }
+                // Publishing before this check is safe: a peer that combines a tile rejected here
+                // with a newer one finds the same conflict.
+                let pending: Vec<_> = active.iter().flat_map(|&i| shard_keys(i)).collect();
+                let reread = snapshot.plan_reread(&held, &pending);
+                held.retain(|(i, _)| !reread.contains(i));
+                for i in reread {
+                    // A second conflict means that the source is still changing.
+                    if !reread_slots.insert(i) {
+                        return Err(ZarrError::SourceChanged {
+                            key: shard_keys(i).swap_remove(0),
+                        });
+                    }
+                    active.push(i);
+                    leaders.push(None);
                 }
                 if active.is_empty() {
                     break;

@@ -20,6 +20,8 @@ paths:
   - crates/cogzilla-io/src/middleware/disk_cache.rs
   - crates/cogzilla-pgstac/src/lean.rs
   - crates/cogzilla-pgstac/src/lib.rs
+  - crates/cogzilla-zarr/src/reader.rs
+  - crates/cogzilla-zarr/src/sharding.rs
   - crates/cogzilla-zarr/src/virtual_bridge.rs
   - crates/cogzilla-tiler/src/zarr/cache/geo.rs
   - crates/cogzilla-tiler/src/zarr/kerchunk_parquet.rs
@@ -41,6 +43,9 @@ enforced_by:
   - crates/cogzilla-io/tests/bytestore_middleware.rs::disk_immutable_restart_bypass_and_ttl
   - crates/cogzilla-pgstac/src/lean/tests.rs::partition_expiry_and_invalidation_preserve_the_compiled_plan
   - crates/cogzilla-pgstac/src/lean/tests.rs::issue_2955_zero_partition_ttl_discovers_on_every_walk
+  - crates/cogzilla-zarr/src/reader/tests.rs::cached_temporal_plane_never_sits_beside_newer_shard_revision_3517
+  - crates/cogzilla-zarr/src/reader/tests.rs::cached_temporal_plane_tracks_every_time_shard_3517
+  - crates/cogzilla-zarr/src/reader/tests.rs::unvalidated_shard_is_never_split_across_temporal_passes_3517
   - crates/cogzilla-zarr/src/virtual_bridge/tests.rs::icechunk_manifest_validator_survives_bridge_and_window_decode
   - crates/cogzilla-tiler/src/zarr/store_adapter/tests.rs::external_icechunk_reads_capture_the_target_etag
   - crates/cogzilla-tiler/src/zarr/store_open/tests.rs::local_coordinate_chunk_rewrite_updates_geo_without_metadata_change_3472
@@ -112,6 +117,12 @@ Parquet. Every refs generation comes from one process-wide sequence, and evictin
 partition's footer advances it because the evicted validator can no longer be
 compared. Rewriting a target without its manifest is not detected.
 
+A cached temporal tile records the revision of every shard it was reduced from
+(#3517). Before a window combines it with another tile, their revisions of each
+shared shard must match, or the tile is reduced again. Present shards without
+validators match only if one pass read both tiles. If a later pass must read such
+a shard again, it starts a new snapshot and reduces every tile that uses the shard.
+
 Local Zarr revisions cover metadata only. Never cache values derived from their
 coordinate chunks.
 
@@ -141,6 +152,7 @@ Only non-time-ordered searches use the unbounded run.
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-io --test bytestore_middleware --locked disk_
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-pgstac --lib --locked partition_
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-zarr --lib --locked icechunk_manifest_validator
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-zarr --lib --locked 3517
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-io --lib --locked 3480
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-api --lib --locked moved_asset_href
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-api --lib --locked tile_cache
