@@ -834,11 +834,18 @@ impl CogBlockStore for cogzilla_io::CogStore {
                 .body(body_owned)
                 .send()
                 .await
-                .map_err(cogzilla_io::internal::io_error_from_reqwest)?;
+                .map_err(|e| {
+                    // A URL the client cannot even send is bad input, not an upstream fault.
+                    if e.is_builder() {
+                        IoError::InvalidUri(cogzilla_io::redact_http_url(&url_owned))
+                    } else {
+                        cogzilla_io::internal::io_error_from_reqwest(e)
+                    }
+                })?;
             if !resp.status().is_success() {
                 return Err(IoError::HttpStatus {
                     status: resp.status().as_u16(),
-                    url: url_owned,
+                    url: cogzilla_io::redact_http_url(&url_owned),
                 });
             }
             cogzilla_io::internal::read_response_capped(resp, max_bytes).await

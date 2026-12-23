@@ -390,3 +390,62 @@ async fn zarr_speckle_sketch_matches_full_plane_across_chunks() {
         assert_eq!(*cache.get_cached(&key).unwrap(), expected);
     }
 }
+
+#[cfg(all(feature = "zarr", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn zarr_sketch_keeps_chunk_error_kind_3484() {
+    struct ChunkTimeout(Box<dyn ZarrStore>);
+    impl ZarrStore for ChunkTimeout {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> cogzilla_zarr::hierarchy::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            if key == "temp/0.0" {
+                return Box::pin(async move {
+                    Err(ZarrError::UpstreamTimeout {
+                        key: key.into(),
+                        detail: "HTTP 504".into(),
+                    })
+                });
+            }
+            self.0.get(key)
+        }
+    }
+    let store = ChunkTimeout(Box::new(
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .array_meta(
+                "temp",
+                &[2, 2],
+                &[2, 2],
+                "<f4",
+                &["y", "x"],
+                serde_json::json!(null),
+                serde_json::json!({}),
+            )
+            .chunk("temp", &[0, 0], vec![0; 16])
+            .build_memory(),
+    ));
+    let hierarchy = ZarrHierarchy::open(&store).await.unwrap();
+    let var = cogzilla_zarr::select_variable(&hierarchy, None, Some("temp")).unwrap();
+    let err = resolve_zarr_rescale_scalar(
+        &AutoRescaleCache::new(),
+        &store,
+        &hierarchy,
+        &var,
+        None,
+        Some("temp"),
+        None,
+        2.0,
+        98.0,
+        None,
+        &ZarrRenderSpec::default(),
+        false,
+        None,
+        None,
+        "test",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::Timeout, "{err:?}");
+}

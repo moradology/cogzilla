@@ -486,7 +486,7 @@ pub async fn resolve_zarr_rescale_scalar(
     nodata: Option<cogzilla_raster::ScalarValue>,
     complex_mode: Option<cogzilla_raster::ComplexMode>,
     validator: &str,
-) -> Result<(f32, f32, String), ZarrError> {
+) -> Result<(f32, f32, String), TilerError> {
     resolve_zarr_rescale_with_caps(
         cache,
         store,
@@ -527,14 +527,15 @@ async fn resolve_zarr_rescale_with_caps(
     complex_mode: Option<cogzilla_raster::ComplexMode>,
     validator: &str,
     caps: ZarrCaps,
-) -> Result<(f32, f32, String), ZarrError> {
+) -> Result<(f32, f32, String), TilerError> {
     if matches!(
         spec.alg,
         Some(ZarrAlg::DemStencil { .. } | ZarrAlg::ShadedRelief { .. } | ZarrAlg::TerrainRgb(_))
     ) {
         return Err(ZarrError::InvalidSelection {
             detail: "rescale=auto / percentile rescale is not supported with DEM algorithms".into(),
-        });
+        }
+        .into());
     }
     let speckle = spec.speckle_filter();
     let mut sample_group = group_path.map(str::to_string);
@@ -574,7 +575,7 @@ async fn resolve_zarr_rescale_with_caps(
         .get_or_sample(key, || async move {
             let cancel_probe = crate::work::current_cancel_probe();
             let grid = ChunkWindow::from_pixel_window(&sample_meta, 0, 0, 1, 1)
-                .map_err(crate::zarr::store_adapter::zarr_err_to_tiler_err)?;
+                .map_err(TilerError::from)?;
             let centers = grid.strided_sample_coords(MAX_SAMPLE_BLOCKS);
             let pad = speckle.map_or(0, |alg| alg.halo_pixels() as u32);
             let bounds = |tx: u32, ty: u32| {
@@ -636,7 +637,7 @@ async fn resolve_zarr_rescale_with_caps(
                     Err(ZarrError::CapExceeded { .. }) if coords.len() > 1 => read(batch).await,
                     result => result,
                 }
-                .map_err(crate::zarr::store_adapter::zarr_err_to_tiler_err)?;
+                .map_err(TilerError::from)?;
                 let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));
                 let chunk = |coord| sampled.chunks.get(&coord).and_then(Option::as_ref);
                 let pixels = if speckle.is_some() {
@@ -714,8 +715,7 @@ async fn resolve_zarr_rescale_with_caps(
             }
             Ok(out)
         })
-        .await
-        .map_err(|e| tiler_err_to_zarr(&e))?;
+        .await?;
 
     let fallback = (0.0f32, 1000.0f32);
     let (lo, hi) = range_from_sketch(&sketch, p_lo, p_hi, fallback);
@@ -725,30 +725,6 @@ async fn resolve_zarr_rescale_with_caps(
         hi.to_bits()
     );
     Ok((lo, hi, etag_salt))
-}
-
-#[cfg(feature = "zarr")]
-fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
-    match e {
-        TilerError::Shared(inner) => tiler_err_to_zarr(inner),
-        TilerError::Work(work) => ZarrError::Work(work.clone()),
-        TilerError::NotFound(k) => ZarrError::NotFound { key: k.clone() },
-        TilerError::OutOfBounds(detail) => ZarrError::OutOfBounds {
-            detail: detail.clone(),
-        },
-        TilerError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
-            key: String::new(),
-            detail: detail.clone(),
-        },
-        TilerError::Upstream(detail) => ZarrError::UpstreamError {
-            key: String::new(),
-            detail: detail.clone(),
-        },
-        TilerError::Io(cogzilla_io::IoError::Forbidden(msg)) => ZarrError::Forbidden(msg.clone()),
-        other => ZarrError::InvalidSelection {
-            detail: other.to_string(),
-        },
-    }
 }
 
 pub mod cog;

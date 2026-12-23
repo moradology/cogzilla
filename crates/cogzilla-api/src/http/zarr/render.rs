@@ -41,7 +41,7 @@ pub(super) async fn resolve_zarr_auto_rescale(
     reader: &ServerZarrReader,
     q: &ZarrQuery,
     spec: &ZarrRenderSpec,
-) -> Result<(ZarrRenderOpts, Option<String>), ZarrError> {
+) -> Result<(ZarrRenderOpts, Option<String>), TilerError> {
     let mut rescale = q.rescale;
     let sel_var = reader.asset.selected_variable();
     let auto_etag = match &reader.selection {
@@ -71,7 +71,8 @@ pub(super) async fn resolve_zarr_auto_rescale(
                 return Err(ZarrError::InvalidSelection {
                     detail: "rescale=auto / percentile rescale is not supported with temporal_op"
                         .into(),
-                });
+                }
+                .into());
             }
             None
         }

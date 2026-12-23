@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use cogzilla_tiler::OpenedCog;
 use cogzilla_tiler::SampleType;
-use cogzilla_tiler::{SelectedVariable, ZarrError, ZarrHierarchy};
+use cogzilla_tiler::{SelectedVariable, ZarrHierarchy};
 
 pub use cogzilla_tiler::auto_rescale::{
     AutoChannel, AutoRescaleCache, MAX_SAMPLE_BLOCKS, MAX_SKETCH_SAMPLES, cog_validator_tag,
@@ -78,7 +78,7 @@ pub(crate) async fn resolve_zarr_rescale(
     sel_var: &SelectedVariable<'_>,
     rescale: &mut Option<RescaleSpec>,
     req: &ZarrRescaleRequest<'_>,
-) -> Result<Option<String>, ZarrError> {
+) -> Result<Option<String>, cogzilla_tiler::TilerError> {
     let Some(RescaleSpec::Percentile(p_lo, p_hi)) = *rescale else {
         return Ok(None);
     };
