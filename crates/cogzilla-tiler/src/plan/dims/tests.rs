@@ -433,6 +433,18 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
     );
 }
 
+fn user_tm(central_meridian: f64) -> GeoKeys {
+    let mut gk = GeoKeys::default();
+    gk.model_type = Some(1);
+    gk.geographic_type = Some(4326);
+    gk.projected_cs_type = Some(32767);
+    gk.proj_coord_trans = Some(1);
+    gk.nat_origin_long = Some(central_meridian);
+    gk.scale_at_nat_origin = Some(0.9996);
+    gk.false_easting = Some(500_000.0);
+    gk
+}
+
 #[test]
 fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
     let store = MemoryByteStore::new();
@@ -557,6 +569,67 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
             ResampleMode::Bilinear,
             Some(&cog_user_def),
             32767,
+        ),
+        ResampleMode::Bilinear
+    );
+
+    // A user-defined CRS that spells out UTM 10N is the same CRS as EPSG:32610.
+    let cog_user_utm = make_synthetic_cog(256, 256, aff, user_tm(-123.0));
+    for (target_epsg, expected) in [
+        (32610, ResampleMode::Nearest),
+        (32611, ResampleMode::Bilinear),
+    ] {
+        assert_eq!(
+            resolve_resample(
+                Some(&tiler),
+                ResampleMode::Nearest,
+                ResampleMode::Bilinear,
+                Some(&cog_user_utm),
+                target_epsg,
+            ),
+            expected,
+            "EPSG:{target_epsg}"
+        );
+    }
+
+    // Without codes on either side (32767 or omitted), the models decide.
+    let cog_user = make_synthetic_cog(256, 256, aff, user_tm(-121.5));
+    let mut gk_omitted = user_tm(-121.5);
+    gk_omitted.projected_cs_type = None;
+    let cog_user_omitted = make_synthetic_cog(256, 256, aff, gk_omitted);
+    for cog in [&cog_user, &cog_user_omitted] {
+        for (central_meridian, expected) in [
+            (-121.5, ResampleMode::Nearest),
+            (-120.0, ResampleMode::Bilinear),
+        ] {
+            let target = cogzilla_proj::CrsModel::from_geokeys(&user_tm(central_meridian)).unwrap();
+            assert_eq!(
+                resolve_resample_for_crs(
+                    Some(&tiler),
+                    ResampleMode::Nearest,
+                    ResampleMode::Bilinear,
+                    Some(cog),
+                    Some(&target),
+                    0,
+                ),
+                expected,
+                "central meridian {central_meridian}"
+            );
+        }
+    }
+
+    // Sentinel target_epsg == 0 must not falsely match a GeoKey carrying code 0.
+    let mut gk_zero = user_tm(-121.5);
+    gk_zero.projected_cs_type = Some(0);
+    let cog_zero = make_synthetic_cog(256, 256, aff, gk_zero);
+    assert_eq!(
+        resolve_resample_for_crs(
+            Some(&tiler),
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            Some(&cog_zero),
+            None,
+            0,
         ),
         ResampleMode::Bilinear
     );

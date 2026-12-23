@@ -1623,3 +1623,73 @@ async fn multi_expr_tiff_independent_ranges_3147() {
     let offset = image.tile_offsets[0] as usize;
     assert_eq!(&body[offset..offset + 4], &[255, 51, 51, 0]);
 }
+
+#[tokio::test]
+async fn cog_map_honors_resampling_on_a_user_defined_crs() {
+    // Transverse Mercator on a central meridian no EPSG code uses.
+    #[rustfmt::skip]
+    let keys: [u16; 40] = [
+        1, 1, 0, 9,
+        1024, 0, 1, 1,
+        2048, 0, 1, 4326,
+        3072, 0, 1, 32767,
+        3075, 0, 1, 1,
+        3076, 0, 1, 9001,
+        3080, 34736, 1, 0,
+        3082, 34736, 1, 1,
+        3083, 34736, 1, 2,
+        3092, 34736, 1, 3,
+    ];
+    let params = [-121.5_f64, 500_000.0, 0.0, 0.9996];
+    let pixels: Vec<f32> = (0..16).map(|v| (v * v) as f32).collect();
+    let tif = cogzilla_tiff::fixture::RawTiffBuilder::new(4, 4)
+        .scale_tiepoint(
+            [100.0, 100.0, 0.0],
+            vec![0.0, 0.0, 0.0, 500_000.0, 4_200_000.0, 0.0],
+        )
+        .extra_tag(
+            34735,
+            3,
+            40,
+            keys.into_iter().flat_map(u16::to_le_bytes).collect(),
+        )
+        .extra_tag(
+            34736,
+            12,
+            4,
+            params.into_iter().flat_map(f64::to_le_bytes).collect(),
+        )
+        .pixels_f32(&pixels)
+        .build();
+    let tif = TempTestFile::write_bytes("usercrs", "tif", &tif);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let url = tif.url();
+    let map = async |query: &str| {
+        let uri = format!("/cog/map?url={url}&width=16&height=16&format=npy{query}");
+        let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+        assert_eq!(status, StatusCode::OK, "GET {uri}");
+        body
+    };
+
+    // The file's own CRS: `resampling` applies.
+    let native = map("").await;
+    assert!(
+        map("&resampling=bilinear").await != native,
+        "resampling= ignored"
+    );
+    assert!(
+        map("&reproject=bilinear").await == native,
+        "reproject= applied"
+    );
+
+    // Another CRS: `reproject` applies.
+    let warped = map("&crs=EPSG:4326").await;
+    assert!(
+        map("&crs=EPSG:4326&resampling=bilinear").await == warped,
+        "resampling= applied"
+    );
+    assert!(
+        map("&crs=EPSG:4326&reproject=bilinear").await != warped,
+        "reproject= ignored"
+    );
+}
