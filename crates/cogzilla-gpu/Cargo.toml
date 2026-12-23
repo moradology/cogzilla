@@ -19,7 +19,7 @@ cogzilla-kernel = { workspace = true, features = ["expr-vm"] }
 cogzilla-raster.workspace = true
 cogzilla-rt.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
-pollster = "0.4"
+pollster = "1.0"
 thiserror.workspace = true
 wgpu = "31"
 
