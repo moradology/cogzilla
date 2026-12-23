@@ -798,7 +798,7 @@ fn statistics_request_conformance() {
             let pairs = parse_searches_request(query).pairs;
             let parsed = crate::pgstac_http::query_params::parse_part_size_from_query(&pairs);
             assert_eq!(parsed.is_ok(), raw.is_some(), "{query}");
-            if let Ok((size, _, _)) = parsed {
+            if let Ok(cogzilla_tiler::pgstac_ops::PartSize::Query { max_size: size, .. }) = parsed {
                 assert_eq!(size, raw.filter(|&n| n != 0 && !query.is_empty()));
             }
         }

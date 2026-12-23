@@ -342,26 +342,40 @@ fn item_route_reads_and_query_filtering() {
         "algorithm_params"
     ));
 
-    let stripped = without_search_options(
-        "assets=red&pixel_selection=first&items_limit=10&algorithm_params=%7B%7D&rescale=0,1",
-        |k| k.to_ascii_lowercase(),
-    );
-    assert_eq!(stripped, "assets=red&rescale=0,1");
-
-    let with_alg = without_search_options(
-        "assets=red&algorithm=hillshade&algorithm_params=%7B%7D&skipcovered=true",
-        |k| k.to_ascii_lowercase(),
-    );
-    assert_eq!(
-        with_alg,
-        "assets=red&algorithm=hillshade&algorithm_params=%7B%7D"
-    );
+    for (query, want) in [
+        (
+            "assets=red&pixel_selection=first&items_limit=10&algorithm_params=%7B%7D&rescale=0,1",
+            "assets=red&rescale=0,1",
+        ),
+        (
+            "assets=red&pixel_selection=first&items_limit=10&scan_limit=50&time_limit=5&exitwhenfull=false&skipcovered=false&algorithm_params=%7B%7D&rescale=0,255",
+            "assets=red&rescale=0,255",
+        ),
+        (
+            "assets=red%7Cexpression=b1*2&pixel_selection=count&items_limit=many&rescale=0,9&scan_limit=-1&algorithm_params={}",
+            "assets=red%7Cexpression=b1*2&rescale=0,9",
+        ),
+        // `algorithm_params` stays while `algorithm` is there to read it.
+        (
+            "assets=red&algorithm=hillshade&algorithm_params=%7B%7D&skipcovered=true",
+            "assets=red&algorithm=hillshade&algorithm_params=%7B%7D",
+        ),
+        (
+            "algorithm=hillshade&algorithm_params=%7B%7D&scan_limit=10",
+            "algorithm=hillshade&algorithm_params=%7B%7D",
+        ),
+        (
+            "algorithm=hillshade&algorithm_params={}",
+            "algorithm=hillshade&algorithm_params={}",
+        ),
+    ] {
+        assert_eq!(without_search_options(query), want, "{query}");
+    }
 
     let filtered = filter_item_search_query(
         "assets=red&coord_crs=EPSG:4326&width=64&nodata=0&items_limit=5",
         false,
         &["preview.png"],
-        |k| k.to_ascii_lowercase(),
     );
     assert_eq!(filtered, "assets=red&width=64&nodata=0");
 }
@@ -606,46 +620,29 @@ fn fixup_item_json_doc_handles_info_point_and_tilejson() {
 #[test]
 fn is_item_picture_by_asset_detects_delegation_cases() {
     let tile = &["tiles", "WebMercatorQuad", "0", "0", "0.png"];
-    assert!(!is_item_picture_by_asset(
-        &["info"],
-        &[],
-        |_| false,
-        |_| false
-    ));
+    assert!(!is_item_picture_by_asset(&["info"], &[],));
     assert!(is_item_picture_by_asset(
         &["tiles", "WebMercatorQuad", "0", "0", "0.npy"],
         &[],
-        |_| false,
-        |_| false
     ));
     assert!(is_item_picture_by_asset(
         &["tiles", "WebMercatorQuad", "0", "0", "0"],
         &pairs(&[("format", "tif")]),
-        |_| false,
-        |_| false
     ));
     assert!(is_item_picture_by_asset(
         tile,
         &pairs(&[("assets", "red|expression=b1*2")]),
-        |_| false,
-        |_| false
     ));
     assert!(is_item_picture_by_asset(
         tile,
         &pairs(&[("assets", "red|bidx=1"), ("assets", "green")]),
-        |_| false,
-        |_| false
     ));
     assert!(!is_item_picture_by_asset(
         tile,
         &pairs(&[("assets", "red|bidx=1")]),
-        |_| false,
-        |_| false
     ));
     assert!(is_item_picture_by_asset(
         &["bbox", "0,0,1,1", "0x128.png"],
         &[],
-        |_| false,
-        |_| true
     ));
 }

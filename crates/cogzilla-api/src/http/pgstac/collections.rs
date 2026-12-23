@@ -183,7 +183,6 @@ pub(super) fn wmts(
         },
         source.default_layers,
         pairs,
-        |k| crate::http::query_key(k).into_owned(),
     ) {
         Ok(xml) => xml,
         Err(e) => return param_error(e),

@@ -1,16 +1,17 @@
 use super::*;
 use crate::http::pgstac::collections::{WmtsSource, collection_search, wmts};
-use crate::http::pgstac::items::{grid_extent, item_picture_by_asset, without_search_options};
+use crate::http::pgstac::items::grid_extent;
 use crate::http::pgstac::point::point_asset_math;
 use crate::http::pgstac::search::{split_register_body, tile_polygon};
 use crate::http::pgstac::stats::stats_options;
 use crate::http::pgstac::validation::{
     check_mosaic_query, normalized_index_as_band_math, parse_assets, parse_limits, parse_zxy,
-    part_grid, part_size_from_query, planes_read_all, point_coords, renderer_assets,
-    tileset_format_error, wants_planes,
+    part_size_from_query, planes_read_all, point_coords, renderer_assets, tileset_format_error,
+    wants_planes,
 };
 use crate::http::query::QueryDialect;
-use crate::pgstac_http::query_params::request_expression;
+use crate::pgstac_http::item_meta::is_item_picture_by_asset;
+use crate::pgstac_http::query_params::{request_expression, sample_grid_for_part};
 use crate::pgstac_http::search_meta::{encoded_query, quote_plus};
 use bytes::Bytes;
 use cogzilla_proj::lonlat_deg_to_mercator;
@@ -1257,7 +1258,7 @@ fn part_sizes_follow_rio_tiler() {
         (PartSize::Exact(5000, 10), bbox, None),
         (PartSize::Exact(64, 48), [0.0, 0.0, 0.0, 1.0], None),
     ] {
-        assert_eq!(part_grid(sz, b), want);
+        assert_eq!(sample_grid_for_part(sz, b), want);
     }
     assert!(grid(64, 48).is_some());
     assert_eq!(
@@ -1810,21 +1811,11 @@ fn item_pictures_with_options_on_assets_go_to_the_search_routes() {
         ),
     ];
     for &(r, q) in yes {
-        assert!(item_picture_by_asset(r, &query_pairs(q)), "{r:?} {q}");
+        assert!(is_item_picture_by_asset(r, &query_pairs(q)), "{r:?} {q}");
     }
     for &(r, q) in no {
-        assert!(!item_picture_by_asset(r, &query_pairs(q)), "{r:?} {q}");
+        assert!(!is_item_picture_by_asset(r, &query_pairs(q)), "{r:?} {q}");
     }
-    assert_eq!(
-        without_search_options(
-            "assets=red%7Cexpression=b1*2&pixel_selection=count&items_limit=many&rescale=0,9&scan_limit=-1&algorithm_params={}"
-        ),
-        "assets=red%7Cexpression=b1*2&rescale=0,9"
-    );
-    assert_eq!(
-        without_search_options("algorithm=hillshade&algorithm_params={}"),
-        "algorithm=hillshade&algorithm_params={}"
-    );
 }
 #[test]
 fn an_array_asked_for_as_a_geotiff_is_one() {

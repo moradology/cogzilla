@@ -1,5 +1,6 @@
 use super::*;
 use crate::http::query::{QueryParseError, parse_query as parse_query_opt};
+use crate::pgstac_http::query_params::sample_grid_for_part;
 use bytes::Bytes;
 
 fn parse_query(raw: &str) -> ParsedQuery {
@@ -175,9 +176,9 @@ fn limits_lookup_grids_tms_and_resample_parsing() {
     let pq = parse_query("tile_size=512");
     assert!(tile_grid(None, &pq).is_some());
     assert!(tile_grid(Some(2), &pq).is_some());
-    assert!(part_grid(PartSize::Exact(128, 64), [0.0, 0.0, 1.0, 1.0]).is_some());
+    assert!(sample_grid_for_part(PartSize::Exact(128, 64), [0.0, 0.0, 1.0, 1.0]).is_some());
     assert!(
-        part_grid(
+        sample_grid_for_part(
             PartSize::Query {
                 max_size: Some(256),
                 width: None,

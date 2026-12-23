@@ -48,11 +48,19 @@ fn parse_part_size_from_query_rejects_width_height_over_4096() {
     let pairs = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
     assert_eq!(
         parse_part_size_from_query(&pairs("width", "4096")).unwrap(),
-        (None, Some(4096), None)
+        PartSize::Query {
+            max_size: None,
+            width: Some(4096),
+            height: None,
+        }
     );
     assert_eq!(
         parse_part_size_from_query(&pairs("height", "4096")).unwrap(),
-        (None, None, Some(4096))
+        PartSize::Query {
+            max_size: None,
+            width: None,
+            height: Some(4096),
+        }
     );
 
     for key in ["width", "height"] {

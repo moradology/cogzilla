@@ -6,6 +6,7 @@ use super::item_meta::CHECKED_PARAMS;
 use super::search_meta::{list_item_links, quote_plus, search_json};
 use crate::api::parsing::{QueryErrorKind, QueryParseError};
 use cogzilla_pgstac::{Lookup, SearchField, SearchLimits, SearchOrder, SearchRecord};
+use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize};
 
 /// Structured parameter validation error (mapped to HTTP 400/404/422 by the HTTP shell).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -135,9 +136,6 @@ pub fn parse_lookup(pairs: &[(String, String)]) -> Result<Lookup, ParamError> {
     }
 }
 
-/// Parsed raw asset specification: `(name, optional_bidx, optional_expression)`.
-pub type RawAssetSpec = (String, Option<Vec<u16>>, Option<String>);
-
 pub(super) fn asset_entries(pairs: &[(String, String)]) -> impl Iterator<Item = &str> {
     pairs
         .iter()
@@ -178,8 +176,8 @@ pub(super) fn validate_explicit_asset_bidx<'a>(
     Ok(())
 }
 
-/// Parse only `assets=name|bidx=1,2|expression=...` entries into `(name, indexes, expression)`.
-pub fn parse_assets_only_raw(pairs: &[(String, String)]) -> Result<Vec<RawAssetSpec>, ParamError> {
+/// Parse only `assets=name|bidx=1,2|expression=...` entries.
+pub fn parse_assets_only_raw(pairs: &[(String, String)]) -> Result<Vec<AssetSpec>, ParamError> {
     let bad = |msg: &str| ParamError::invalid("query", "assets", format!("Value error, {msg}"));
     asset_entries(pairs)
         .map(|entry| {
@@ -220,7 +218,11 @@ pub fn parse_assets_only_raw(pairs: &[(String, String)]) -> Result<Vec<RawAssetS
                     _ => {}
                 }
             }
-            Ok((name.to_string(), indexes, expression))
+            Ok(AssetSpec {
+                name: name.to_string(),
+                indexes,
+                expression,
+            })
         })
         .collect()
 }
@@ -289,24 +291,24 @@ fn parse_top_bidx(pairs: &[(String, String)]) -> Result<Option<Vec<u16>>, ParamE
     Ok((!out.is_empty()).then_some(out))
 }
 
-/// Parse `assets=name|bidx=1,2|expression=...` entries into `(name, indexes, expression)`,
-/// merging `asset_bidx=name|1,2` and top-level `bidx=1,2` into each asset's band selection
-/// (precedence: inline `|bidx=` > `asset_bidx` > `bidx`).
+/// Parse `assets=name|bidx=1,2|expression=...` entries, merging `asset_bidx=name|1,2` and
+/// top-level `bidx=1,2` into each asset's band selection (precedence: inline `|bidx=` >
+/// `asset_bidx` > `bidx`).
 /// Rejects `asset_bidx` entries whose asset name is not among the requested `assets` with HTTP 400.
-pub fn parse_assets_raw(pairs: &[(String, String)]) -> Result<Vec<RawAssetSpec>, ParamError> {
+pub fn parse_assets_raw(pairs: &[(String, String)]) -> Result<Vec<AssetSpec>, ParamError> {
     let mut specs = parse_assets_only_raw(pairs)?;
     let by_name = parse_asset_bidx_entries(pairs)?;
     let top_bidx = parse_top_bidx(pairs)?;
     if specs.is_empty() {
         return Ok(specs);
     }
-    validate_explicit_asset_bidx(&by_name, specs.iter().map(|(name, _, _)| name.as_str()))?;
-    for (name, indexes, _) in &mut specs {
-        if indexes.is_none() {
-            if let Some((_, bands)) = by_name.iter().find(|(n, _)| n == name) {
-                *indexes = Some(bands.clone());
+    validate_explicit_asset_bidx(&by_name, specs.iter().map(|spec| spec.name.as_str()))?;
+    for spec in &mut specs {
+        if spec.indexes.is_none() {
+            if let Some((_, bands)) = by_name.iter().find(|(n, _)| *n == spec.name) {
+                spec.indexes = Some(bands.clone());
             } else if let Some(ref bidx) = top_bidx {
-                *indexes = Some(bidx.clone());
+                spec.indexes = Some(bidx.clone());
             }
         }
     }
@@ -506,18 +508,12 @@ pub fn tile_bounds_error(pairs: &[(String, String)]) -> Option<ParamError> {
     None
 }
 
-/// Raw part-size fields `(max_size, width, height, exact)` parsed from a path segment.
-pub type RawPathPartSize = (Option<u32>, Option<u32>, Option<u32>, bool);
-
-/// Raw part-size query dimensions `(width, height, max_size)`.
-pub type RawQueryPartSize = (Option<u32>, Option<u32>, Option<u32>);
-
-/// Parse `{width}x{height}[.{format}]` into `(exact_or_query_dims, ext)`.
-/// Returns `(max_size, width, height, exact)` tuple fields to avoid coupling `PartSize`.
+/// Parse `{width}x{height}[.{format}]` into `(size, ext)`. A side of `0` follows the other one, and
+/// `0x0` takes `max_size` from the query.
 pub fn parse_path_size<'a>(
     dims: &'a str,
     pairs: &[(String, String)],
-) -> Result<(RawPathPartSize, Option<&'a str>), ParamError> {
+) -> Result<(PartSize, Option<&'a str>), ParamError> {
     let (sides, ext) = match dims.split_once('.') {
         Some((sides, ext)) => (sides, Some(ext)),
         None => (dims, None),
@@ -533,14 +529,16 @@ pub fn parse_path_size<'a>(
     if w > 4096 || h > 4096 {
         return Err(ParamError::NotFound);
     }
+    let query = |max_size, width, height| PartSize::Query {
+        max_size,
+        width,
+        height,
+    };
     let size = match (w, h) {
-        (0, 0) => {
-            let max_size = parse_max_size(pairs)?;
-            (max_size, None, None, false)
-        }
-        (w, 0) => (None, Some(w), None, false),
-        (0, h) => (None, None, Some(h), false),
-        (w, h) => (None, Some(w), Some(h), true),
+        (0, 0) => query(parse_max_size(pairs)?, None, None),
+        (w, 0) => query(None, Some(w), None),
+        (0, h) => query(None, None, Some(h)),
+        (w, h) => PartSize::Exact(w, h),
     };
     Ok((size, ext))
 }
@@ -561,9 +559,7 @@ fn parse_max_size(pairs: &[(String, String)]) -> Result<Option<u32>, ParamError>
 }
 
 /// Parse `width`, `height`, and `max_size` from query pairs.
-pub fn parse_part_size_from_query(
-    pairs: &[(String, String)],
-) -> Result<RawQueryPartSize, ParamError> {
+pub fn parse_part_size_from_query(pairs: &[(String, String)]) -> Result<PartSize, ParamError> {
     let int = |name: &'static str, max: Option<u32>| -> Result<Option<u32>, ParamError> {
         match query_value(pairs, name) {
             None => Ok(None),
@@ -593,17 +589,15 @@ pub fn parse_part_size_from_query(
     } else {
         parse_max_size(pairs)?
     };
-    Ok((max_size, width, height))
+    Ok(PartSize::Query {
+        max_size,
+        width,
+        height,
+    })
 }
 
 /// Where a `bbox` or `feature` image samples its box (returns `None` when native resolution is used).
-pub fn sample_grid_for_part(
-    exact: Option<(u32, u32)>,
-    width: Option<u32>,
-    height: Option<u32>,
-    max_size: Option<u32>,
-    bbox: [f64; 4],
-) -> Option<cogzilla_pgstac::SampleGrid> {
+pub fn sample_grid_for_part(size: PartSize, bbox: [f64; 4]) -> Option<cogzilla_pgstac::SampleGrid> {
     let ratio = (bbox[3] - bbox[1]) / (bbox[2] - bbox[0]);
     if !(ratio.is_finite() && ratio > 0.0) {
         return None;
@@ -613,13 +607,20 @@ pub fn sample_grid_for_part(
             .ceil()
             .clamp(1.0, f64::from(u32::MAX)) as u32
     };
-    let (w, h) = match (exact, width, height, max_size.filter(|&m| m != 0)) {
-        (Some((w, h)), _, _, _) | (None, Some(w), Some(h), _) => (w, h),
-        (None, Some(w), None, _) => (w, scaled(w, ratio)),
-        (None, None, Some(h), _) => (scaled(h, 1.0 / ratio), h),
-        (None, None, None, Some(m)) if ratio > 1.0 => (scaled(m, 1.0 / ratio), m),
-        (None, None, None, Some(m)) => (m, scaled(m, ratio)),
-        _ => return None,
+    let (w, h) = match size {
+        PartSize::Exact(w, h) => (w, h),
+        PartSize::Query {
+            max_size,
+            width,
+            height,
+        } => match (width, height, max_size.filter(|&m| m != 0)) {
+            (Some(w), Some(h), _) => (w, h),
+            (Some(w), None, _) => (w, scaled(w, ratio)),
+            (None, Some(h), _) => (scaled(h, 1.0 / ratio), h),
+            (None, None, Some(m)) if ratio > 1.0 => (scaled(m, 1.0 / ratio), m),
+            (None, None, Some(m)) => (m, scaled(m, ratio)),
+            (None, None, None) => return None,
+        },
     };
     cogzilla_pgstac::SampleGrid::for_image(w, h, false)
 }
@@ -637,12 +638,10 @@ pub fn validate_tileset_format(pairs: &[(String, String)]) -> Option<ParamError>
 }
 
 /// Validate `colormap_name` (lowercase and known).
-pub fn validate_colormap_name(
-    pairs: &[(String, String)],
-    is_known: impl Fn(&str) -> bool,
-) -> Option<ParamError> {
+pub fn validate_colormap_name(pairs: &[(String, String)]) -> Option<ParamError> {
     let name = query_value(pairs, "colormap_name")?;
-    (!is_known(name) || name.chars().any(char::is_uppercase)).then(|| ParamError::Literal {
+    let known = name.parse::<cogzilla_tiler::ColormapName>().is_ok();
+    (!known || name.chars().any(char::is_uppercase)).then(|| ParamError::Literal {
         loc: "query",
         name: "colormap_name",
         msg: "Input should be the name of a colour map (see /colorMaps)".into(),

@@ -11,8 +11,9 @@ use super::search_meta::{
 use crate::api::ogc_docs::{
     OgcTilesetSpec, TILING_SCHEME_REL, build_ogc_tileset_doc, build_ogc_tilesets_list_doc,
 };
-use crate::api::parsing::QueryParseError;
+use crate::api::parsing::{QueryParseError, parse_y_scale_ext, percent_decode, query_key};
 use cogzilla_pgstac::{MosaicItem, PgStac, PgStacError, SearchRecord};
+use cogzilla_tiler::pgstac_ops::AssetSpec;
 
 /// Parameters for [`build_wmts_xml`].
 #[derive(Debug, Clone, Copy)]
@@ -31,7 +32,6 @@ pub fn build_wmts_xml(
     req: &PgStacWmtsRequest<'_>,
     default_layers: Vec<(String, String)>,
     pairs: &[(String, String)],
-    query_key_norm: impl Fn(&str) -> String,
 ) -> Result<String, ParamError> {
     let PgStacWmtsRequest {
         host,
@@ -115,7 +115,7 @@ pub fn build_wmts_xml(
                 .split('&')
                 .filter(|kv| {
                     kv.split_once('=')
-                        .is_none_or(|(k, _)| query_key_norm(k) != "tilesize")
+                        .is_none_or(|(k, _)| query_key(k) != "tilesize")
                 })
                 .collect();
             (name, qs.join("&"), (minzoom, maxzoom))
@@ -386,7 +386,7 @@ pub async fn register_temporal_window_search(
 /// Validated raw mosaic query fields (independent of `cogzilla-kernel` / `cogzilla-catalog`).
 #[derive(Debug, Clone)]
 pub struct ValidatedMosaicRaw {
-    pub assets: Vec<(String, Option<Vec<u16>>, Option<String>)>,
+    pub assets: Vec<AssetSpec>,
     pub asset_as_band: bool,
     pub limits: cogzilla_pgstac::SearchLimits,
     pub lookup: cogzilla_pgstac::Lookup,
@@ -407,7 +407,6 @@ pub struct MosaicQueryRawInput<'a> {
 pub fn validate_mosaic_query_raw(
     input: &MosaicQueryRawInput<'_>,
     pairs: &[(String, String)],
-    is_valid_colormap: impl Fn(&str) -> bool,
 ) -> Result<ValidatedMosaicRaw, ParamError> {
     let MosaicQueryRawInput {
         has_assets,
@@ -428,7 +427,7 @@ pub fn validate_mosaic_query_raw(
             "Could not parse the colormap value.".into(),
         ));
     }
-    if let Some(err) = super::query_params::validate_colormap_name(pairs, is_valid_colormap) {
+    if let Some(err) = super::query_params::validate_colormap_name(pairs) {
         return Err(err);
     }
     if let Some(e) = first_non_own_error {
@@ -606,12 +605,9 @@ pub fn validate_item_path_errors(
     rest: &[&str],
     pairs: &[(String, String)],
     pq_errors: &[QueryParseError],
-    is_known_tms: impl Fn(&str) -> bool,
-    parse_y_ext: impl Fn(&str) -> Option<(u32, Option<&str>)>,
-    decode_seg: impl Fn(&str) -> String,
 ) -> Option<ParamError> {
     let unknown_tms = |tms: &str| {
-        (!is_known_tms(tms)).then(|| {
+        cogzilla_tiler::lookup_tms(tms).is_none().then(|| {
             ParamError::invalid(
                 "path",
                 "tileMatrixSetId",
@@ -620,20 +616,22 @@ pub fn validate_item_path_errors(
         })
     };
     let of_path = match rest {
-        ["tiles", tms, zs, xs, ys] => unknown_tms(tms).or_else(|| match parse_y_ext(ys) {
+        ["tiles", tms, zs, xs, ys] => unknown_tms(tms).or_else(|| match parse_y_scale_ext(ys) {
             None => Some(ParamError::invalid(
                 "path",
                 "y",
                 "Input should be a valid integer",
             )),
-            Some((y, ext)) => super::query_params::parse_zxy_raw(zs, xs, y)
-                .err()
-                .or_else(|| {
-                    super::query_params::validate_format_ext(ext.filter(|_| ys.contains('.')))
-                }),
+            Some((y, _, ext)) => {
+                super::query_params::parse_zxy_raw(zs, xs, y)
+                    .err()
+                    .or_else(|| {
+                        super::query_params::validate_format_ext(ext.filter(|_| ys.contains('.')))
+                    })
+            }
         }),
         ["tiles", tms] | [tms, "tilejson.json" | "map.html"] => unknown_tms(tms),
-        ["point", at] => super::query_params::parse_point_coords(&decode_seg(at)).err(),
+        ["point", at] => super::query_params::parse_point_coords(&percent_decode(at)).err(),
         ["bbox", _, dims] => match super::query_params::parse_path_size(dims, pairs) {
             Err(e @ ParamError::Invalid { .. }) => Some(e),
             _ => super::query_params::validate_format_ext(dims.split_once('.').map(|(_, ext)| ext)),

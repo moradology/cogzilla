@@ -2,8 +2,7 @@ use super::BandAlgorithmParseExt;
 use crate::http::Resp;
 use crate::http::pgstac::search::collect_named_scenes;
 use crate::http::pgstac::validation::{
-    MosaicQuery, check_coord_crs, check_mosaic_query, drawn_in_mercator, part_grid,
-    part_size_from_query,
+    MosaicQuery, check_coord_crs, check_mosaic_query, drawn_in_mercator, part_size_from_query,
 };
 use crate::http::pgstac::{
     Ctx, MAX_SCENES_PER_TILE, MosaicSource, PixelItemsQuery, db_error, detail, engine_error,
@@ -14,6 +13,7 @@ use crate::pgstac_http::mosaic_meta::{build_statistics_feature, build_statistics
 use crate::pgstac_http::query_params::parse_raw_stats_params;
 use crate::pgstac_http::query_params::{
     error_parameter, extract_posted_geometries, parse_feature_or_fc_capped, query_value,
+    sample_grid_for_part,
 };
 use crate::pgstac_http::search_meta::bbox_polygon;
 use crate::stats::PolygonMask;
@@ -102,7 +102,7 @@ async fn feature_statistics(
     let sampled = if req.mercator {
         None
     } else {
-        part_grid(req.size, bbox)
+        sample_grid_for_part(req.size, bbox)
     };
     let search_box = bbox_polygon(bbox);
     let on_grid = |lon: f64, lat: f64| {

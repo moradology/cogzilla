@@ -37,16 +37,16 @@ use super::stats::stats_options;
 use super::tile::checked_tile_side;
 use super::validation::{
     MosaicQuery, check_coord_crs, check_temporal_mosaic_query, format_error, in_degrees,
-    parse_feature_body, parse_feature_path, parse_limits, part_grid, part_size_from_query,
-    path_size, point_coords, point_query_error, render_query_error, resolve_coord_crs,
-    resolve_dst_crs, resolve_pg_part_bboxes, tile_bounds_error, tile_grid,
+    parse_feature_body, parse_feature_path, parse_limits, part_size_from_query, path_size,
+    point_coords, point_query_error, render_query_error, resolve_coord_crs, resolve_dst_crs,
+    resolve_pg_part_bboxes, tile_bounds_error, tile_grid,
 };
 use super::{
     Ctx, MAX_SCENES_PER_POINT, MAX_SCENES_PER_TILE, bbox_polygon, db_error, detail, engine_error,
     invalid_param, item_name, json_resp, no_content, parse_bbox4, per_window_scene_cap, placed,
     placed_as, query_value,
 };
-use crate::pgstac_http::query_params::{error_parameter, own_size_error};
+use crate::pgstac_http::query_params::{error_parameter, own_size_error, sample_grid_for_part};
 
 struct WindowPlan {
     range: DatetimeRange,
@@ -626,7 +626,7 @@ async fn handle_temporal_part(
         &rw,
         &geom,
         rw.query.limits,
-        part_grid(size, wgs_bbox),
+        sample_grid_for_part(size, wgs_bbox),
         rw.query.lookup,
     )
     .await?;
@@ -742,7 +742,7 @@ async fn handle_temporal_stats(
             &rw,
             &feature["geometry"],
             rw.query.limits,
-            part_grid(size, wgs_b),
+            sample_grid_for_part(size, wgs_b),
             rw.query.lookup,
         )
         .await?;

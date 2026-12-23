@@ -61,9 +61,6 @@ fn validate_item_path_errors_is_message_invariant() {
         &["bbox", "0,0,1,1.png"],
         &[("dst_crs".into(), "bogus".into())],
         &errs,
-        |_| true,
-        |_| None,
-        |s| s.to_string(),
     )
     .unwrap();
     assert!(matches!(

@@ -3,8 +3,8 @@ use crate::http::parsing::parse_pq_ext_format;
 use crate::http::pgstac::search::collect_scenes;
 use crate::http::pgstac::validation::{
     check_mosaic_query, expression_names, format_error, normalized_index_as_band_math,
-    parse_feature_body, parse_feature_path, part_grid, planes_read_all, renderer_assets,
-    resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, wants_planes,
+    parse_feature_body, parse_feature_path, planes_read_all, renderer_assets, resolve_coord_crs,
+    resolve_dst_crs, resolve_pg_part_bboxes, wants_planes,
 };
 use crate::http::pgstac::{
     CrsMosaicTarget, Ctx, MosaicSource, PixelItemsQuery, build_crs_mosaic_params, db_error, detail,
@@ -12,7 +12,7 @@ use crate::http::pgstac::{
 };
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::plain_resp;
-use crate::pgstac_http::query_params::{own_size_error, query_value};
+use crate::pgstac_http::query_params::{own_size_error, query_value, sample_grid_for_part};
 use crate::pgstac_http::search_meta::bbox_polygon;
 use crate::stats::PolygonMask;
 use bytes::Bytes;
@@ -102,7 +102,7 @@ pub(super) async fn part_image_of(
         }
         let whole_box = matches!(format, Some((OutputFormat::Jpeg { .. }, _))) && pq.rescale.is_empty();
         let mask = (!whole_box).then_some(mask).flatten();
-        let grid = if mercator || arbitrary_crs || pq.nodata.is_some() { None } else { part_grid(size, bbox) };
+        let grid = if mercator || arbitrary_crs || pq.nodata.is_some() { None } else { sample_grid_for_part(size, bbox) };
         let items = pixel_items(ctx, pg, &PixelItemsQuery { geometry, source, limits: query.limits, names: &names, grid, lookup: query.lookup }).await.map_err(|e| db_error(&e))?;
         if items.is_empty() { return Ok(no_content()); }
         if !query.named_bands.is_empty() {
