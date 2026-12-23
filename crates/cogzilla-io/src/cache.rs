@@ -23,7 +23,7 @@ use rustc_hash::FxHashMap as FlightMap;
 use std::collections::HashMap as FlightMap;
 
 use crate::backend::IoError;
-use crate::budget::{ByteBudget, EvictTarget, SampledCandidates, StampedMapEvictTarget};
+use crate::budget::{ByteBudget, StampedMapEvictTarget};
 use crate::sync_map::SyncMap;
 
 #[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
@@ -727,7 +727,7 @@ impl SingleflightBlockCache {
     pub fn set_max_bytes(&self, max_bytes: usize) {
         self.budget.set_max_bytes(max_bytes as u64);
         self.budget
-            .evict_with_limit(self, || self.effective_limit());
+            .evict_with_limit(&self.evict_target(), || self.effective_limit());
     }
 
     fn put_ready_locked(&self, block: ViewBlock, tile: Arc<DecodedTile>) -> (u64, u64) {
@@ -750,7 +750,7 @@ impl SingleflightBlockCache {
         let limit = self.effective_limit();
         if now_bytes > limit {
             self.budget
-                .evict_after_insert(self, || self.effective_limit(), stamp);
+                .evict_after_insert(&self.evict_target(), || self.effective_limit(), stamp);
         }
     }
 
@@ -901,31 +901,6 @@ impl SingleflightBlockCache {
             |e| &e.last_used,
             |e| tile_bytes(&e.tile) as u64,
         )
-    }
-}
-
-impl EvictTarget for SingleflightBlockCache {
-    type Key = BlockKey;
-
-    fn candidates(&self) -> Vec<(u64, BlockKey)> {
-        self.evict_target().candidates()
-    }
-
-    fn sample_candidates(
-        &self,
-        start_shard: usize,
-        shard_count: usize,
-    ) -> Option<SampledCandidates<BlockKey>> {
-        self.evict_target()
-            .sample_candidates(start_shard, shard_count)
-    }
-
-    fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {
-        self.evict_target().remove_if_cold(key, expected_stamp)
-    }
-
-    fn remove_now(&self, key: &BlockKey) -> Option<u64> {
-        self.evict_target().remove_now(key)
     }
 }
 
@@ -1126,8 +1101,11 @@ impl RawBlockCache {
             if reservation.commit(old.map_or(0, |entry| entry.bytes.len() as u64))
                 > self.budget.max_bytes()
             {
-                self.budget
-                    .evict_after_insert(self, || self.budget.max_bytes(), stamp);
+                self.budget.evict_after_insert(
+                    &self.evict_target(),
+                    || self.budget.max_bytes(),
+                    stamp,
+                );
             }
         }
         // Run peer decoded-cache eviction outside `publish_lock` to avoid lock ordering cycles.
@@ -1135,7 +1113,7 @@ impl RawBlockCache {
             && peer.budget.current_bytes_acquire() > peer.effective_limit()
         {
             peer.budget
-                .evict_with_limit(&*peer, || peer.effective_limit());
+                .evict_with_limit(&peer.evict_target(), || peer.effective_limit());
         }
     }
 
@@ -1161,41 +1139,12 @@ impl RawBlockCache {
         });
     }
 
-    fn eviction_target(&self) -> crate::budget::StampedMapEvictTarget<'_, BlockKey, RawEntry> {
-        crate::budget::StampedMapEvictTarget::byte_bounded(
-            &self.map,
-            |e| &e.last_used,
-            |e| e.bytes.len() as u64,
-        )
+    fn evict_target(&self) -> StampedMapEvictTarget<'_, BlockKey, RawEntry> {
+        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes.len() as u64)
     }
 
     pub fn current_bytes(&self) -> usize {
         self.budget.current_bytes_acquire() as usize
-    }
-}
-
-impl EvictTarget for RawBlockCache {
-    type Key = BlockKey;
-
-    fn candidates(&self) -> Vec<(u64, BlockKey)> {
-        self.eviction_target().candidates()
-    }
-
-    fn sample_candidates(
-        &self,
-        start_shard: usize,
-        shard_count: usize,
-    ) -> Option<SampledCandidates<BlockKey>> {
-        self.eviction_target()
-            .sample_candidates(start_shard, shard_count)
-    }
-
-    fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {
-        self.eviction_target().remove_if_cold(key, expected_stamp)
-    }
-
-    fn remove_now(&self, key: &BlockKey) -> Option<u64> {
-        self.eviction_target().remove_now(key)
     }
 }
 

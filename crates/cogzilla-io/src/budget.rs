@@ -814,7 +814,7 @@ impl<V> SingleflightLruCache<V> {
         );
         if reservation.commit(replaced.map_or(0, |entry| entry.bytes)) > self.budget.max_bytes() {
             self.budget
-                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
+                .evict_after_insert(&self.evict_target(), || self.budget.max_bytes(), stamp);
         }
     }
 
@@ -952,6 +952,10 @@ impl<V> SingleflightLruCache<V> {
         self.budget.max_bytes()
     }
 
+    fn evict_target(&self) -> StampedMapEvictTarget<'_, Arc<str>, LruEntry<V>> {
+        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
+    }
+
     /// Resize the cache budget in place, evicting excess `Ready` entries while preserving
     /// in-flight singleflight locks.
     pub fn set_max_bytes(&self, max_bytes: u64) {
@@ -959,7 +963,7 @@ impl<V> SingleflightLruCache<V> {
         if max_bytes == 0 {
             self.clear();
         } else {
-            self.budget.evict_to_budget(self);
+            self.budget.evict_to_budget(&self.evict_target());
         }
     }
 
@@ -1066,33 +1070,6 @@ impl<K: Eq + Hash + Clone, E> EvictTarget for StampedMapEvictTarget<'_, K, E> {
         self.map
             .remove(key)
             .map(|(_, v)| self.units.map_or(1, |u| u(&v)))
-    }
-}
-
-impl<V> EvictTarget for SingleflightLruCache<V> {
-    type Key = Arc<str>;
-
-    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
-        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes).candidates()
-    }
-
-    fn sample_candidates(
-        &self,
-        start_shard: usize,
-        shard_count: usize,
-    ) -> Option<SampledCandidates<Arc<str>>> {
-        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
-            .sample_candidates(start_shard, shard_count)
-    }
-
-    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
-            .remove_if_cold(key, expected_stamp)
-    }
-
-    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
-        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
-            .remove_now(key)
     }
 }
 
