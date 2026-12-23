@@ -936,9 +936,10 @@ async fn strict_vs_preview_bounds_union_error_and_partial_success() {
         None
     );
 
-    let mut non_finite = BoundsUnionAccumulator::new();
-    non_finite.include([f64::INFINITY, 0.0, 1.0, 1.0]);
-    assert_eq!(non_finite.finish(), None);
+    assert_eq!(
+        combine_all_bounds([[f64::INFINITY, 0.0, 1.0, 1.0]], EpochFootprintMode::Union),
+        None
+    );
     let calls = AtomicUsize::new(0);
     let prog = ExprProgram::compile("b1 + 1").expect("compile");
     let _ = build_expr_stats_style(prog.clone(), false, &|_| {

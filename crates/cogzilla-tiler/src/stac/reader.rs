@@ -110,7 +110,7 @@ fn compute_assets_info_with_ortho<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     Ok(combined)
 }
 
-fn combine_bounds(mode: EpochFootprintMode, cur: [f64; 4], ab: [f64; 4]) -> [f64; 4] {
+pub(super) fn combine_bounds(mode: EpochFootprintMode, cur: [f64; 4], ab: [f64; 4]) -> [f64; 4] {
     match mode {
         EpochFootprintMode::Union => [
             cur[0].min(ab[0]),

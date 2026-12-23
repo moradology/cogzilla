@@ -24,7 +24,8 @@ use crate::stac::item::EpochFootprintMode;
 use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_with_ortho};
 use crate::stac::native_assets::NativeStacAsset;
 use crate::stac::server_helpers::{
-    empty_alg_stats_map, empty_expr_stats_map, raw_f32_planes_to_stats_map, resolve_query_dims,
+    combine_all_bounds, empty_alg_stats_map, empty_expr_stats_map, raw_f32_planes_to_stats_map,
+    resolve_query_dims,
 };
 use crate::statistics::{
     compute_statistics_with_options, compute_statistics_with_options_and_ortho,
@@ -394,51 +395,6 @@ fn bbox_stats_req_from_render<'a>(
         description,
         stats_opts,
         ortho: req.ortho,
-    }
-}
-
-/// Pure accumulator for computing the union of `[min_x, min_y, max_x, max_y]` bounding boxes.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BoundsUnionAccumulator {
-    acc: [f64; 4],
-}
-
-impl Default for BoundsUnionAccumulator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BoundsUnionAccumulator {
-    pub(crate) const fn new() -> Self {
-        Self {
-            acc: [
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ],
-        }
-    }
-
-    pub(crate) fn include(&mut self, b: [f64; 4]) {
-        self.acc = [
-            self.acc[0].min(b[0]),
-            self.acc[1].min(b[1]),
-            self.acc[2].max(b[2]),
-            self.acc[3].max(b[3]),
-        ];
-    }
-
-    pub(crate) fn finish(self) -> Option<[f64; 4]> {
-        self.acc.iter().all(|v| v.is_finite()).then_some(self.acc)
-    }
-
-    /// Union of every bounds in `all`; `None` when empty or not finite.
-    pub(crate) fn union_of(all: impl IntoIterator<Item = [f64; 4]>) -> Option<[f64; 4]> {
-        let mut bounds = Self::new();
-        all.into_iter().for_each(|b| bounds.include(b));
-        bounds.finish()
     }
 }
 
@@ -826,7 +782,7 @@ pub fn union_native_assets_bounds<S: CogBlockStore>(
         .iter()
         .map(|asset| asset.wgs84_bounds_with_ortho(ctx, ortho))
         .collect::<Result<Vec<_>, _>>()?;
-    BoundsUnionAccumulator::union_of(all)
+    combine_all_bounds(all, EpochFootprintMode::Union)
         .ok_or_else(|| TilerError::BadRequest("STAC item has no valid bounds".into()))
 }
 

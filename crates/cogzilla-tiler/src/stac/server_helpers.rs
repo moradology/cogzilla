@@ -51,46 +51,25 @@ pub fn list_item_asset_keys(items: &[Arc<StacItem>]) -> Vec<String> {
     }
 }
 
+/// Combine every box in `all`; `None` when there are none or the result is not finite.
+pub(crate) fn combine_all_bounds(
+    all: impl IntoIterator<Item = [f64; 4]>,
+    mode: EpochFootprintMode,
+) -> Option<[f64; 4]> {
+    all.into_iter()
+        .reduce(|a, b| super::reader::combine_bounds(mode, a, b))
+        .filter(|b| b.iter().all(|v| v.is_finite()))
+}
+
 pub fn combine_epoch_bboxes(
     per_epoch: &[[f64; 4]],
     mode: EpochFootprintMode,
 ) -> Result<[f64; 4], TilerError> {
-    let mut acc = match mode {
-        EpochFootprintMode::Intersection => [
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-            f64::INFINITY,
-            f64::INFINITY,
-        ],
-        EpochFootprintMode::Union => [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ],
-    };
-    for b in per_epoch {
-        acc = match mode {
-            EpochFootprintMode::Intersection => [
-                acc[0].max(b[0]),
-                acc[1].max(b[1]),
-                acc[2].min(b[2]),
-                acc[3].min(b[3]),
-            ],
-            EpochFootprintMode::Union => [
-                acc[0].min(b[0]),
-                acc[1].min(b[1]),
-                acc[2].max(b[2]),
-                acc[3].max(b[3]),
-            ],
-        };
-    }
-    if !acc.iter().all(|v| v.is_finite()) || acc[0] >= acc[2] || acc[1] >= acc[3] {
-        return Err(TilerError::OutOfBounds(
-            "multi-epoch STAC items have no spatial overlap".into(),
-        ));
-    }
-    Ok(acc)
+    combine_all_bounds(per_epoch.iter().copied(), mode)
+        .filter(|b| b[0] < b[2] && b[1] < b[3])
+        .ok_or_else(|| {
+            TilerError::OutOfBounds("multi-epoch STAC items have no spatial overlap".into())
+        })
 }
 
 pub fn check_epoch_bounds_overlap(
