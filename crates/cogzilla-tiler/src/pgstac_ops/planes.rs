@@ -111,7 +111,7 @@ pub struct Look<'a> {
     pub mapped: bool,
 }
 
-/// Parameters for [`Window::read`].
+/// Parameters for reading one window.
 #[derive(Debug)]
 pub struct WindowReadParams<'a> {
     pub href: &'a str,

@@ -66,7 +66,7 @@ pub(crate) fn push_key_field(out: &mut String, s: &str) {
 /// Cache key of a multi-window temporal mosaic tile: the request's `base_key`, then each window
 /// with its URLs (capped at 64 per window to match compositing).
 ///
-/// Every variable-length field is length-prefixed ([`push_key_field`]) and every list carries its
+/// Every variable-length field is length-prefixed (`push_key_field`) and every list carries its
 /// count, so two different requests can never share a key, whatever `,`, `&`, `=`, `;`, `|`,
 /// empty strings or Unicode the URLs contain.
 pub fn cache_key_for_windows(
