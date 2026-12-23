@@ -6,6 +6,13 @@ use cogzilla_io::is_local_or_non_remote_uri;
 use parqour::{CompressionCodec, PhysicalType, Repetition};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(super) async fn open<S: ByteStore>(
+    io: &Arc<S>,
+    uri: &str,
+) -> Result<Arc<GeoparquetCatalog<S>>, CatalogError> {
+    GeoparquetCatalog::open(Arc::clone(io), uri, GeoparquetOptions::default()).await
+}
+
 fn build_three_rg_stac_geoparquet(href_rg1: &str, href_rg2: &str) -> (Vec<u8>, usize, usize) {
     let (pfile, spans) = build_custom_stac_geoparquet(&[
         ([50.0, 10.0, 60.0, 20.0], "https://cdn.example/distant.tif"),
@@ -86,11 +93,7 @@ async fn geoparquet_prunes_rowgroups_stops_on_coverage_and_blocks_ssrf() {
         build_three_rg_stac_geoparquet("file:///etc/passwd", "https://cdn.example/ok.tif");
     let tmp = std::env::temp_dir().join("cogzilla_gp_ssrf_test.parquet");
     std::fs::write(&tmp, &bad_pfile).unwrap();
-    let bad_local_uri = tmp.to_string_lossy().to_string();
-    let cat_local =
-        GeoparquetCatalog::open(Arc::clone(&io), bad_local_uri, GeoparquetOptions::default())
-            .await
-            .unwrap();
+    let cat_local = open(&io, &tmp.to_string_lossy()).await.unwrap();
     assert!(is_local_or_non_remote_uri("file:///etc/passwd"));
     let _ = cat_local;
     let _ = std::fs::remove_file(&tmp);
@@ -246,26 +249,16 @@ async fn partitioned_manifest_prunes_partitions_and_rowgroups_with_cql2_and_isol
     let io = Arc::new(CogStore::new(4 * 1024 * 1024));
 
     // 1. SSRF rejection on remote manifest referencing file:///etc/passwd
-    let err = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        format!("{base}/ssrf_manifest.json"),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .expect_err("remote manifest referencing file:// must be rejected");
+    let err = open(&io, &format!("{base}/ssrf_manifest.json"))
+        .await
+        .expect_err("remote manifest referencing file:// must be rejected");
     assert!(
         err.is_fatal(),
         "expected fatal SSRF Forbidden error, got {err}"
     );
 
     // 2. Open valid manifest (0 Parquet footer requests during open!)
-    let cat = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        format!("{base}/manifest.json"),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat = open(&io, &format!("{base}/manifest.json")).await.unwrap();
     assert_eq!(cat.partition_count(), 2);
     assert_eq!(cat.len(), 5);
     assert_eq!(may_hits.load(Ordering::Relaxed), 0);
@@ -378,13 +371,9 @@ async fn hive_and_iceberg_metadata_partitions_prune_and_resolve() {
     std::fs::write(&jun_file, &p_jun).unwrap();
 
     let io = Arc::new(CogStore::new(4 * 1024 * 1024));
-    let hive_cat = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        format!("{}/", hive_dir.display()),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let hive_cat = open(&io, &format!("{}/", hive_dir.display()))
+        .await
+        .unwrap();
     assert_eq!(hive_cat.partition_count(), 2);
 
     // Corrupt may_file on disk to prove Hive pruning skips opening it completely!
@@ -471,13 +460,7 @@ async fn hive_and_iceberg_metadata_partitions_prune_and_resolve() {
     )
     .unwrap();
 
-    let ice_cat = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        meta_file.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let ice_cat = open(&io, &meta_file.to_string_lossy()).await.unwrap();
     assert_eq!(ice_cat.partition_count(), 2);
     assert_eq!(ice_cat.len(), 2);
     let ice_scenes = ice_cat.query_scenes_3857_async(&q).await.unwrap();
@@ -532,32 +515,27 @@ async fn catalog_handles_3d_bbox_and_rejects_projected_utm_crs_and_unsafe_rg_sta
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let io = Arc::new(CogStore::new(4 * 1024 * 1024));
 
+    let open_with_geometry = async |file: &str, geometry: serde_json::Value| {
+        let geo = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": { "geometry": geometry }
+        });
+        let path = tmp_dir.join(file);
+        let bytes = build_minimal_geoparquet(Some(&geo.to_string()), false, false);
+        std::fs::write(&path, bytes).unwrap();
+        open(&io, &path.to_string_lossy()).await
+    };
+
     // 1. 6-element 3D bbox [xmin, ymin, zmin, xmax, ymax, zmax] yields [xmin, ymin, xmax, ymax]
-    let geo_3d = serde_json::json!({
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {
-            "geometry": {
-                "encoding": "WKB",
-                "crs": "EPSG:4326",
-                "bbox": [-120.5, 35.25, 100.0, -119.5, 36.75, 2500.0]
-            }
-        }
-    })
-    .to_string();
-    let path_3d = tmp_dir.join("bbox3d.parquet");
-    std::fs::write(
-        &path_3d,
-        build_minimal_geoparquet(Some(&geo_3d), false, false),
-    )
-    .unwrap();
-    let cat_3d = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        path_3d.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let geometry = serde_json::json!({
+        "encoding": "WKB",
+        "crs": "EPSG:4326",
+        "bbox": [-120.5, 35.25, 100.0, -119.5, 36.75, 2500.0]
+    });
+    let cat_3d = open_with_geometry("bbox3d.parquet", geometry)
+        .await
+        .unwrap();
     assert_eq!(
         cat_3d.bounds_wgs84(),
         Some([-120.5, 35.25, -119.5, 36.75]),
@@ -565,183 +543,63 @@ async fn catalog_handles_3d_bbox_and_rejects_projected_utm_crs_and_unsafe_rg_sta
     );
 
     // 2. OGC:CRS84 is accepted
-    let geo_crs84 = serde_json::json!({
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {
-            "geometry": {
-                "encoding": "WKB",
-                "crs": {
-                    "type": "GeographicCRS",
-                    "name": "WGS 84 (CRS84)",
-                    "id": { "authority": "OGC", "code": "CRS84" }
-                }
-            }
+    let geometry = serde_json::json!({
+        "encoding": "WKB",
+        "crs": {
+            "type": "GeographicCRS",
+            "name": "WGS 84 (CRS84)",
+            "id": { "authority": "OGC", "code": "CRS84" }
         }
-    })
-    .to_string();
-    let path_crs84 = tmp_dir.join("crs84.parquet");
-    std::fs::write(
-        &path_crs84,
-        build_minimal_geoparquet(Some(&geo_crs84), false, false),
-    )
-    .unwrap();
-    assert!(
-        GeoparquetCatalog::open(
-            Arc::clone(&io),
-            path_crs84.to_string_lossy().to_string(),
-            GeoparquetOptions::default(),
-        )
-        .await
-        .is_ok()
-    );
+    });
+    assert!(open_with_geometry("crs84.parquet", geometry).await.is_ok());
 
     // 3. ProjectedCRS "WGS 84 / UTM zone 33N" without EPSG id MUST be rejected
-    let geo_utm_projjson = serde_json::json!({
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {
-            "geometry": {
-                "encoding": "WKB",
-                "crs": {
-                    "type": "ProjectedCRS",
-                    "name": "WGS 84 / UTM zone 33N"
-                }
-            }
-        }
-    })
-    .to_string();
-    let path_utm_proj = tmp_dir.join("utm_projjson.parquet");
-    std::fs::write(
-        &path_utm_proj,
-        build_minimal_geoparquet(Some(&geo_utm_projjson), false, false),
-    )
-    .unwrap();
-    let err_proj = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        path_utm_proj.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .expect_err("ProjectedCRS WGS 84 / UTM zone 33N must be rejected");
+    let geometry = serde_json::json!({
+        "encoding": "WKB",
+        "crs": { "type": "ProjectedCRS", "name": "WGS 84 / UTM zone 33N" }
+    });
+    let err_proj = open_with_geometry("utm_projjson.parquet", geometry)
+        .await
+        .expect_err("ProjectedCRS WGS 84 / UTM zone 33N must be rejected");
     assert!(
         matches!(err_proj, CatalogError::BadRequest(_)),
         "expected BadRequest, got {err_proj:?}"
     );
 
     // 4. Raw string "WGS 84 / UTM zone 33N" MUST also be rejected
-    let geo_utm_str = serde_json::json!({
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {
-            "geometry": {
-                "encoding": "WKB",
-                "crs": "WGS 84 / UTM zone 33N"
-            }
-        }
-    })
-    .to_string();
-    let path_utm_str = tmp_dir.join("utm_str.parquet");
-    std::fs::write(
-        &path_utm_str,
-        build_minimal_geoparquet(Some(&geo_utm_str), false, false),
-    )
-    .unwrap();
-    let err_str = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        path_utm_str.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .expect_err("raw string WGS 84 / UTM zone 33N must be rejected");
+    let geometry = serde_json::json!({ "encoding": "WKB", "crs": "WGS 84 / UTM zone 33N" });
+    let err_str = open_with_geometry("utm_str.parquet", geometry)
+        .await
+        .expect_err("raw string WGS 84 / UTM zone 33N must be rejected");
     assert!(
         matches!(err_str, CatalogError::BadRequest(_)),
         "expected BadRequest, got {err_str:?}"
     );
 
     // 5. Omitted CRS (GeoParquet 1.1 default OGC:CRS84) is accepted
-    let geo_default = serde_json::json!({
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {
-            "geometry": {
-                "encoding": "WKB"
-            }
-        }
-    })
-    .to_string();
-    let path_default = tmp_dir.join("default_crs84.parquet");
-    std::fs::write(
-        &path_default,
-        build_minimal_geoparquet(Some(&geo_default), false, false),
-    )
-    .unwrap();
+    let geometry = serde_json::json!({ "encoding": "WKB" });
     assert!(
-        GeoparquetCatalog::open(
-            Arc::clone(&io),
-            path_default.to_string_lossy().to_string(),
-            GeoparquetOptions::default(),
-        )
-        .await
-        .is_ok(),
+        open_with_geometry("default_crs84.parquet", geometry)
+            .await
+            .is_ok(),
         "omitted CRS (default OGC:CRS84) must be accepted"
     );
 
     // 6. Explicit `"crs": null` (GeoParquet 1.1 unknown CRS) MUST be rejected
-    let geo_null = serde_json::json!({
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {
-            "geometry": {
-                "encoding": "WKB",
-                "crs": null
-            }
-        }
-    })
-    .to_string();
-    let path_null = tmp_dir.join("unknown_crs_null.parquet");
-    std::fs::write(
-        &path_null,
-        build_minimal_geoparquet(Some(&geo_null), false, false),
-    )
-    .unwrap();
-    let err_null = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        path_null.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .expect_err("explicit '\"crs\": null' (unknown CRS) must be rejected");
+    let geometry = serde_json::json!({ "encoding": "WKB", "crs": null });
+    let err_null = open_with_geometry("unknown_crs_null.parquet", geometry)
+        .await
+        .expect_err("explicit '\"crs\": null' (unknown CRS) must be rejected");
     assert!(
         matches!(err_null, CatalogError::BadRequest(_)),
         "expected BadRequest for unknown CRS, got {err_null:?}"
     );
 
     // 7. Invalid `"crs"` metadata type (e.g. number) MUST be rejected
-    let geo_invalid = serde_json::json!({
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {
-            "geometry": {
-                "encoding": "WKB",
-                "crs": 4326
-            }
-        }
-    })
-    .to_string();
-    let path_invalid = tmp_dir.join("invalid_crs.parquet");
-    std::fs::write(
-        &path_invalid,
-        build_minimal_geoparquet(Some(&geo_invalid), false, false),
-    )
-    .unwrap();
-    let err_invalid = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        path_invalid.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .expect_err("invalid numeric 'crs' must be rejected");
+    let geometry = serde_json::json!({ "encoding": "WKB", "crs": 4326 });
+    let err_invalid = open_with_geometry("invalid_crs.parquet", geometry)
+        .await
+        .expect_err("invalid numeric 'crs' must be rejected");
     assert!(
         matches!(err_invalid, CatalogError::BadRequest(_)),
         "expected BadRequest for invalid CRS, got {err_invalid:?}"
@@ -750,24 +608,12 @@ async fn catalog_handles_3d_bbox_and_rejects_projected_utm_crs_and_unsafe_rg_sta
     // 5. Legacy min/max stats and all-null row groups must NOT produce RG bbox bounds
     let path_legacy = tmp_dir.join("legacy_stats.parquet");
     std::fs::write(&path_legacy, build_minimal_geoparquet(None, true, false)).unwrap();
-    let cat_legacy = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        path_legacy.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat_legacy = open(&io, &path_legacy.to_string_lossy()).await.unwrap();
     assert_eq!(cat_legacy.bounds_wgs84(), None);
 
     let path_null = tmp_dir.join("all_null_rg.parquet");
     std::fs::write(&path_null, build_minimal_geoparquet(None, false, true)).unwrap();
-    let cat_null = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        path_null.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat_null = open(&io, &path_null.to_string_lossy()).await.unwrap();
     assert_eq!(cat_null.bounds_wgs84(), None);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -800,13 +646,7 @@ async fn query_bbox_3857_in_datetime_preserves_subsecond_precision() {
     std::fs::write(&pq_path, bytes).unwrap();
 
     let io = Arc::new(CogStore::new(4 * 1024 * 1024));
-    let cat = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        pq_path.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat = open(&io, &pq_path.to_string_lossy()).await.unwrap();
 
     let [min_x, min_y, max_x, max_y] = crate::catalog::wgs84_bbox_to_3857([-2.0, -2.0, 2.0, 2.0]);
 
@@ -980,13 +820,7 @@ async fn json_and_geoparquet_backend_parity_assets_utc_order_and_datetime_filter
         }]]),
     )
     .unwrap();
-    let gp_cat_assets = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        pq_assets.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let gp_cat_assets = open(&io, &pq_assets.to_string_lossy()).await.unwrap();
 
     let json_hrefs = json_cat_assets
         .query_bbox_3857_async(bbox_3857[0], bbox_3857[1], bbox_3857[2], bbox_3857[3], None)
@@ -1378,13 +1212,7 @@ async fn hive_listing_is_complete_or_an_error() {
             Vec::<u8>::new(),
         );
     }
-    let catalog = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://hive/",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let catalog = open(&store, "mem://hive/").await.unwrap();
     assert_eq!(catalog.partition_count(), 1001);
 
     for i in 1001..=HIVE_MAX_KEYS {
@@ -1393,7 +1221,7 @@ async fn hive_listing_is_complete_or_an_error() {
             Vec::<u8>::new(),
         );
     }
-    let over = GeoparquetCatalog::open(store, "mem://hive/", GeoparquetOptions::default()).await;
+    let over = open(&store, "mem://hive/").await;
     assert!(
         matches!(&over, Err(CatalogError::BadRequest(message)) if message.contains("more than 10000")),
         "{:?}",
@@ -1945,13 +1773,7 @@ async fn unknown_rg_stats_and_unknown_partition_bounds_never_false_prune_1697() 
         ([-1.0, -1.0, 1.0, 1.0], "hit", "https://cdn.example/hit.tif"),
     );
     store.insert("mem://partial_rg.parquet", bytes);
-    let cat = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://partial_rg.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat = open(&store, "mem://partial_rg.parquet").await.unwrap();
     // Aggregate bounds across [KnownOuterBound, Unknown] MUST be Unknown (None), never RG0's partial union.
     assert_eq!(cat.bounds_wgs84(), None);
 
@@ -1986,13 +1808,7 @@ async fn unknown_rg_stats_and_unknown_partition_bounds_never_false_prune_1697() 
     });
     store.insert("mem://man/catalog.json", manifest.to_string().into_bytes());
 
-    let mcat = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://man/catalog.json",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let mcat = open(&store, "mem://man/catalog.json").await.unwrap();
     assert_eq!(
         mcat.bounds_wgs84(),
         None,
@@ -2016,13 +1832,7 @@ async fn unknown_rg_stats_and_unknown_partition_bounds_never_false_prune_1697() 
         "mem://man/catalog_empty.json",
         manifest_with_empty.to_string().into_bytes(),
     );
-    let mcat_empty = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://man/catalog_empty.json",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let mcat_empty = open(&store, "mem://man/catalog_empty.json").await.unwrap();
     assert_eq!(mcat_empty.bounds_wgs84(), Some([100.0, 10.0, 110.0, 20.0]));
 }
 
@@ -2064,13 +1874,7 @@ async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697()
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert("mem://null_bbox.parquet", bytes);
-    let cat = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://null_bbox.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat = open(&store, "mem://null_bbox.parquet").await.unwrap();
     // Row group has null_count=1 on optional bbox columns -> evidence MUST be Unknown
     assert_eq!(cat.bounds_wgs84(), None);
 
@@ -2130,13 +1934,7 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert("mem://wkb_envelopes.parquet", bytes);
-    let cat = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://wkb_envelopes.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat = open(&store, "mem://wkb_envelopes.parquet").await.unwrap();
     let q_no_cov = CatalogQuery {
         allow_coverage_pruning: false,
         ..Default::default()
@@ -2205,13 +2003,7 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
     let bad_bytes =
         write_geoparquet_raw_meta(&bad_cols, &geo, ParquetWriterOptions::default()).unwrap();
     store.insert("mem://truncated_wkb.parquet", bad_bytes);
-    let bad_cat = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://truncated_wkb.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let bad_cat = open(&store, "mem://truncated_wkb.parquet").await.unwrap();
     let err = bad_cat
         .query_scenes_wgs84_with_opts([-5.0, -5.0, 5.0, 5.0], None, &q_no_cov)
         .await
@@ -2333,13 +2125,7 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
         "omitted null_value_counts must yield Unknown"
     );
 
-    let cat = GeoparquetCatalog::open(
-        Arc::clone(&io),
-        meta_omitted.to_string_lossy().to_string(),
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat = open(&io, &meta_omitted.to_string_lossy()).await.unwrap();
     let hits = cat
         .query_scenes_wgs84_with_opts(
             [1.0, 1.0, 4.0, 4.0],
@@ -2507,9 +2293,7 @@ async fn parquet_nan_bbox_row_beside_distant_finite_bbox_is_not_pruned() {
     for (label, nan_count_opt) in [("explicit_nan_1", Some(1)), ("omitted_nan", None)] {
         let uri = format!("mem://nan_bbox_{label}.parquet");
         store.insert(uri.clone(), build_nan_parquet(nan_count_opt));
-        let cat = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
-            .await
-            .unwrap();
+        let cat = open(&store, &uri).await.unwrap();
         let hits = cat
             .query_scenes_wgs84_with_opts([1.0, 1.0, 4.0, 4.0], None, &q_no_cov)
             .await
@@ -2570,13 +2354,7 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
     )
     .unwrap();
     store.insert("mem://trunc_with_bbox.parquet", bytes_trunc);
-    let cat_trunc = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://trunc_with_bbox.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat_trunc = open(&store, "mem://trunc_with_bbox.parquet").await.unwrap();
     let err = cat_trunc
         .query_scenes_wgs84_with_opts([1.0, 1.0, 4.0, 4.0], None, &q_no_cov)
         .await
@@ -2623,13 +2401,9 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
     )
     .unwrap();
     store.insert("mem://trailing_with_bbox.parquet", bytes_trailing);
-    let cat_trailing = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://trailing_with_bbox.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat_trailing = open(&store, "mem://trailing_with_bbox.parquet")
+        .await
+        .unwrap();
     let err = cat_trailing
         .query_scenes_wgs84_with_opts([1.0, 1.0, 4.0, 4.0], None, &q_no_cov)
         .await
@@ -2776,9 +2550,7 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
     // resume read outside cached tail -> must surface SourceChanged, never splice A and B.
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert(uri, bytes_a.clone());
-    let cat = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
-        .await
-        .unwrap();
+    let cat = open(&store, uri).await.unwrap();
 
     store.insert(uri, bytes_b_equal);
     let err = cat
@@ -2830,9 +2602,7 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
         b'C',
     );
     store.insert(uri, bytes_a_assets);
-    let cat2 = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
-        .await
-        .unwrap();
+    let cat2 = open(&store, uri).await.unwrap();
     assert_eq!(cat2.bounds_wgs84(), Some([0.0, 0.0, 10.0, 10.0]));
     assert_eq!(cat2.len(), 1);
     assert_eq!(cat2.asset_names(), vec!["visual"]);
@@ -2915,9 +2685,7 @@ async fn geoparquet_source_changed_rotates_generation_and_evicts_warm_cache_1701
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert(uri, bytes_a);
-    let cat = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
-        .await
-        .unwrap();
+    let cat = open(&store, uri).await.unwrap();
     let gen_a = cat.cache_generation();
 
     // Warm bbox 1 on revision A.
@@ -2972,13 +2740,7 @@ async fn geoparquet_local_filesystem_equal_size_replacement_outside_tail_detecte
 
     let store = Arc::new(cogzilla_io::CogStore::new(1024 * 1024));
     let target_str = target.to_string_lossy().into_owned();
-    let cat = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        &target_str,
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat = open(&store, &target_str).await.unwrap();
 
     // Equal-sized atomic rename replacement between open and column read outside the 64 KiB tail.
     std::fs::write(&staging, &bytes_b).unwrap();
@@ -3009,9 +2771,7 @@ async fn geoparquet_concurrent_cold_opens_share_winning_partition_1701() {
     let bytes = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "cold1", b'A');
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert(uri, bytes);
-    let cat = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
-        .await
-        .unwrap();
+    let cat = open(&store, uri).await.unwrap();
     cat.invalidate();
 
     let epoch = cat.current_epoch();
@@ -3040,48 +2800,28 @@ async fn geoparquet_result_cache_uses_exact_f64_bits_around_lon_zero_1701() {
     let q_pos = [0.0000002, 0.5, 0.0000002, 0.5];
 
     // Cold ground-truth results on fresh catalogs.
-    let cold_neg = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://edge_zero.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap()
-    .query_wgs84(q_neg, None)
-    .await
-    .unwrap();
-    let cold_pos = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://edge_zero.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap()
-    .query_wgs84(q_pos, None)
-    .await
-    .unwrap();
+    let cold_neg = open(&store, "mem://edge_zero.parquet")
+        .await
+        .unwrap()
+        .query_wgs84(q_neg, None)
+        .await
+        .unwrap();
+    let cold_pos = open(&store, "mem://edge_zero.parquet")
+        .await
+        .unwrap()
+        .query_wgs84(q_pos, None)
+        .await
+        .unwrap();
     assert!(cold_neg.is_empty(), "lon -0.0000002 is outside [0.0, 1.0]");
     assert_eq!(cold_pos, vec!["https://cdn.example/east_of_zero.tif"]);
 
     // Order 1: negative then positive on one catalog.
-    let cat1 = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://edge_zero.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat1 = open(&store, "mem://edge_zero.parquet").await.unwrap();
     assert_eq!(cat1.query_wgs84(q_neg, None).await.unwrap(), cold_neg);
     assert_eq!(cat1.query_wgs84(q_pos, None).await.unwrap(), cold_pos);
 
     // Order 2: positive then negative on one catalog.
-    let cat2 = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://edge_zero.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat2 = open(&store, "mem://edge_zero.parquet").await.unwrap();
     assert_eq!(cat2.query_wgs84(q_pos, None).await.unwrap(), cold_pos);
     assert_eq!(cat2.query_wgs84(q_neg, None).await.unwrap(), cold_neg);
 
@@ -3102,27 +2842,9 @@ async fn geoparquet_cache_generation_unique_across_instances_and_invalidation_17
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert("mem://gen.parquet", pfile);
 
-    let cat1 = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://gen.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
-    let cat2 = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://gen.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
-    let cat3 = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://gen.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat1 = open(&store, "mem://gen.parquet").await.unwrap();
+    let cat2 = open(&store, "mem://gen.parquet").await.unwrap();
+    let cat3 = open(&store, "mem://gen.parquet").await.unwrap();
 
     let g1 = cat1.cache_generation();
     let g2 = cat2.cache_generation();
@@ -3216,9 +2938,7 @@ async fn spatial_queries_respect_wrapped_boxes_geometry_ownership_and_spherical_
                 ..Default::default()
             };
             store.insert(uri.clone(), write_parquet(&cols, &options).unwrap());
-            let cat = GeoparquetCatalog::open(store.clone(), &uri, Default::default())
-                .await
-                .unwrap();
+            let cat = open(&store, &uri).await.unwrap();
             assert_eq!(
                 cat.query_wgs84(query, None).await.unwrap().len(),
                 expected,
@@ -3317,9 +3037,7 @@ async fn sorted_scan_limit_counts_contributions_and_extents_use_timestamp_units(
     let uri = "mem://sorted.parquet";
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert(uri, build_rich_stac_geoparquet(&[rows], false).0);
-    let cat = GeoparquetCatalog::open(store.clone(), uri, Default::default())
-        .await
-        .unwrap();
+    let cat = open(&store, uri).await.unwrap();
     let q = CatalogQuery {
         scan_limit: Some(1),
         sort_by_datetime: Some(true),
@@ -3391,9 +3109,7 @@ async fn temporal_filters_keep_offset_equivalents_open_intervals_and_null_dateti
         Some("2024-01-01T01:00:00+01:00")
     );
 
-    let cat = GeoparquetCatalog::open(store.clone(), uri, Default::default())
-        .await
-        .unwrap();
+    let cat = open(&store, uri).await.unwrap();
     let q = CatalogQuery {
         datetime: Some("1970-01-01T00:00:01Z".into()),
         ..Default::default()
@@ -3424,9 +3140,7 @@ async fn temporal_filters_keep_offset_equivalents_open_intervals_and_null_dateti
         "mem://time/manifest.json",
         serde_json::to_vec(&manifest).unwrap(),
     );
-    let cat = GeoparquetCatalog::open(store, "mem://time/manifest.json", Default::default())
-        .await
-        .unwrap();
+    let cat = open(&store, "mem://time/manifest.json").await.unwrap();
     let q = CatalogQuery {
         filter: Some("datetime IS NULL".into()),
         ..Default::default()
@@ -3469,17 +3183,8 @@ async fn utf8_datetime_manifest_matches_row_only_and_utc_oracle() {
             "mem://time/manifest.json",
             serde_json::to_vec(&manifest).unwrap(),
         );
-        let direct = GeoparquetCatalog::open(
-            store.clone(),
-            "mem://time/items.parquet",
-            Default::default(),
-        )
-        .await
-        .unwrap();
-        let indexed =
-            GeoparquetCatalog::open(store, "mem://time/manifest.json", Default::default())
-                .await
-                .unwrap();
+        let direct = open(&store, "mem://time/items.parquet").await.unwrap();
+        let indexed = open(&store, "mem://time/manifest.json").await.unwrap();
         for (literal, target) in instants {
             for (op, expected) in [
                 (">", actual > target),
@@ -3540,9 +3245,7 @@ async fn utf8_datetime_lexical_ranges_cannot_exclude_utc_matches() {
         ..Default::default()
     };
     for uri in ["mem://time/items.parquet", "mem://time/manifest.json"] {
-        let cat = GeoparquetCatalog::open(store.clone(), uri, Default::default())
-            .await
-            .unwrap();
+        let cat = open(&store, uri).await.unwrap();
         let hits = cat
             .query_scenes_wgs84_with_opts([0., 0., 1., 1.], None, &q)
             .await
@@ -3557,9 +3260,7 @@ async fn hive_partition_only_properties_reach_cql2_rows() {
     let bbox = [0., 0., 1., 1.];
     let (file, _) = build_custom_stac_geoparquet(&[(bbox, "https://example.org/hit.tif")]);
     store.insert("mem://hive/collection=landsat/year=2024/part.parquet", file);
-    let cat = GeoparquetCatalog::open(store, "mem://hive/", Default::default())
-        .await
-        .unwrap();
+    let cat = open(&store, "mem://hive/").await.unwrap();
     for filter in [
         "collection = 'landsat'",
         "properties.collection = 'landsat' AND year = 2024",
@@ -3586,9 +3287,7 @@ async fn hive_decodes_metadata_once_and_opens_original_key() {
         "mem://hive/collection=Sentinel%202/%74ag=a+b%2Fc%3D%2520/part.parquet",
         file,
     );
-    let cat = GeoparquetCatalog::open(store, "mem://hive/", Default::default())
-        .await
-        .unwrap();
+    let cat = open(&store, "mem://hive/").await.unwrap();
     let q = CatalogQuery {
         collections: vec!["Sentinel 2".into()],
         filter: Some("tag = 'a+b/c=%20'".into()),
@@ -3620,9 +3319,7 @@ async fn hive_constant_does_not_replace_physical_null() {
         "mem://hive/collection=landsat/part.parquet",
         write_parquet(&cols, &Default::default()).unwrap(),
     );
-    let cat = GeoparquetCatalog::open(store, "mem://hive/", Default::default())
-        .await
-        .unwrap();
+    let cat = open(&store, "mem://hive/").await.unwrap();
     let q = CatalogQuery {
         filter: Some("collection IS NULL".into()),
         ..Default::default()
@@ -3664,9 +3361,7 @@ async fn hive_partition_strings_reach_cql2_unchanged() {
                 write_parquet(&cols, &Default::default()).unwrap(),
             );
         }
-        let cat = GeoparquetCatalog::open(store, "mem://hive/", Default::default())
-            .await
-            .unwrap();
+        let cat = open(&store, "mem://hive/").await.unwrap();
         let q = CatalogQuery {
             filter: Some(filter.into()),
             ..Default::default()
@@ -3712,9 +3407,7 @@ async fn bboxless_null_geometry_never_matches_spatial_queries_3250() {
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     let uri = "mem://nullable.parquet";
     store.insert(uri, bytes);
-    let cat = GeoparquetCatalog::open(store, uri, GeoparquetOptions::default())
-        .await
-        .unwrap();
+    let cat = open(&store, uri).await.unwrap();
     let q = CatalogQuery {
         allow_coverage_pruning: false,
         ..Default::default()
@@ -3770,7 +3463,7 @@ async fn bboxless_native_point_geometry_is_rejected_3250() {
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     let uri = "mem://native.parquet";
     store.insert(uri, fb.finish().0);
-    let result = GeoparquetCatalog::open(store, uri, GeoparquetOptions::default()).await;
+    let result = open(&store, uri).await;
     assert!(
         matches!(result,Err(CatalogError::BadRequest(msg)) if msg.contains("no bbox covering columns or WKB geometry column"))
     );

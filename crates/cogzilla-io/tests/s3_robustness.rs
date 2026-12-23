@@ -9,6 +9,22 @@ use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 use cogzilla_io::{CogSource, IoMetrics};
 use tokio::net::TcpListener;
 
+fn open(uri: &str, cfg: Option<S3Config>) -> CogSource {
+    let metrics = Arc::new(IoMetrics::default());
+    CogSource::open_remote(uri, reqwest::Client::new(), cfg, metrics).unwrap()
+}
+
+fn signed_cfg(endpoint: String, access_key: &str, secret_key: &str) -> S3Config {
+    S3Config {
+        access_key: access_key.to_string(),
+        secret_key: secret_key.to_string(),
+        region: "us-east-1".to_string(),
+        endpoint_url: Some(endpoint),
+        force_path_style: true,
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn s3_sigv4_signs_session_token_requester_pays_and_special_keys() {
     let seen_uri = Arc::new(parking_lot::Mutex::new(String::new()));
@@ -43,16 +59,11 @@ async fn s3_sigv4_signs_session_token_requester_pays_and_special_keys() {
         max_retries: 2,
     };
 
-    let client = reqwest::Client::new();
-    let metrics = Arc::new(IoMetrics::default());
     // Test /vsis3/ alias AND special chars (spaces, +, :, =) in key!
-    let src = CogSource::open_remote(
+    let src = open(
         "/vsis3/usgs-landsat/2025-06-15T18:45:00Z/tile name+1=ok.tif",
-        client,
         Some(cfg),
-        metrics,
-    )
-    .unwrap();
+    );
 
     let data = src.fetch_range(0, 12).await.unwrap();
     assert_eq!(&data[..], b"HELLO_S3_COG");
@@ -88,22 +99,9 @@ async fn s3_auto_discovers_and_caches_bucket_region_on_301() {
     })
     .await;
 
-    let cfg = S3Config {
-        access_key: "AKIA_TEST".to_string(),
-        secret_key: "SECRET_TEST".to_string(),
-        region: "us-east-1".to_string(),
-        endpoint_url: Some(srv.url()),
-        force_path_style: true,
-        ..Default::default()
-    };
+    let cfg = signed_cfg(srv.url(), "AKIA_TEST", "SECRET_TEST");
 
-    let src = CogSource::open_remote(
-        "s3://region-discovery-test-bucket/scene.tif",
-        reqwest::Client::new(),
-        Some(cfg),
-        Arc::new(IoMetrics::default()),
-    )
-    .unwrap();
+    let src = open("s3://region-discovery-test-bucket/scene.tif", Some(cfg));
 
     // First fetch: 1st request gets 301 + x-amz-bucket-region: eu-central-1, 2nd succeeds (2 calls total)
     let d1 = src.fetch_range(0, 7).await.unwrap();
@@ -136,14 +134,7 @@ async fn s3_auto_discovers_and_caches_bucket_region_on_307() {
     })
     .await;
 
-    let cfg = S3Config {
-        access_key: "AKIA_TEST".to_string(),
-        secret_key: "SECRET_TEST".to_string(),
-        region: "us-east-1".to_string(),
-        endpoint_url: Some(srv.url()),
-        force_path_style: true,
-        ..Default::default()
-    };
+    let cfg = signed_cfg(srv.url(), "AKIA_TEST", "SECRET_TEST");
 
     let no_redirect_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -191,13 +182,7 @@ async fn s3_retries_transient_503_slowdown_and_supports_no_sign_request() {
         ..Default::default()
     };
 
-    let src = CogSource::open_remote(
-        "s3://public-bucket/tile.tif",
-        reqwest::Client::new(),
-        Some(cfg),
-        Arc::new(IoMetrics::default()),
-    )
-    .unwrap();
+    let src = open("s3://public-bucket/tile.tif", Some(cfg));
 
     let data = src.fetch_range(0, 9).await.unwrap();
     assert_eq!(&data[..], b"RECOVERED");
@@ -335,13 +320,7 @@ fn anon_cfg(endpoint: String) -> S3Config {
 async fn s3_retries_connection_reset_mid_body() {
     let (endpoint, calls) =
         spawn_flaky_server(FirstAttempt::ResetMidBody, b"0123456789ABCDEF").await;
-    let src = CogSource::open_remote(
-        "s3://flaky-bucket/reset.tif",
-        reqwest::Client::new(),
-        Some(anon_cfg(endpoint)),
-        Arc::new(IoMetrics::default()),
-    )
-    .unwrap();
+    let src = open("s3://flaky-bucket/reset.tif", Some(anon_cfg(endpoint)));
     let data = src.fetch_range(0, 16).await.unwrap();
     assert_eq!(&data[..], b"0123456789ABCDEF");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -351,13 +330,7 @@ async fn s3_retries_connection_reset_mid_body() {
 async fn s3_retries_connection_closed_before_response() {
     let (endpoint, calls) =
         spawn_flaky_server(FirstAttempt::CloseBeforeResponse, b"0123456789ABCDEF").await;
-    let src = CogSource::open_remote(
-        "s3://flaky-bucket/closed.tif",
-        reqwest::Client::new(),
-        Some(anon_cfg(endpoint)),
-        Arc::new(IoMetrics::default()),
-    )
-    .unwrap();
+    let src = open("s3://flaky-bucket/closed.tif", Some(anon_cfg(endpoint)));
     let data = src.fetch_range(0, 16).await.unwrap();
     assert_eq!(&data[..], b"0123456789ABCDEF");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -389,13 +362,7 @@ async fn s3_read_timeout_turns_a_stalled_body_into_a_retry() {
 async fn http_retries_connection_reset_mid_body() {
     let (endpoint, calls) =
         spawn_flaky_server(FirstAttempt::ResetMidBody, b"0123456789ABCDEF").await;
-    let src = CogSource::open_remote(
-        &format!("{endpoint}/plain/reset.tif"),
-        reqwest::Client::new(),
-        None,
-        Arc::new(IoMetrics::default()),
-    )
-    .unwrap();
+    let src = open(&format!("{endpoint}/plain/reset.tif"), None);
     let data = src.fetch_range(0, 16).await.unwrap();
     assert_eq!(&data[..], b"0123456789ABCDEF");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -413,16 +380,13 @@ async fn s3_gives_up_after_max_retries_on_persistent_transport_errors() {
             drop(stream);
         }
     });
-    let src = CogSource::open_remote(
+    let src = open(
         "s3://flaky-bucket/gone.tif",
-        reqwest::Client::new(),
         Some(S3Config {
             max_retries: 1,
             ..anon_cfg(format!("http://{addr}"))
         }),
-        Arc::new(IoMetrics::default()),
-    )
-    .unwrap();
+    );
     assert!(src.fetch_range(0, 16).await.is_err());
     server.abort();
 }
@@ -454,14 +418,12 @@ async fn s3_list_region_redirect_succeeds_with_zero_max_retries() {
     let endpoint = srv.url();
 
     let cfg = S3Config {
-        access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
-        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-        region: "us-east-1".to_string(),
-        endpoint_url: Some(endpoint),
-        force_path_style: true,
-        no_sign_request: false,
         max_retries: 0,
-        ..Default::default()
+        ..signed_cfg(
+            endpoint,
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        )
     };
     let client = reqwest::Client::new();
     let ctx = cogzilla_io::s3::S3RequestContext {
@@ -552,14 +514,12 @@ async fn s3_list_503_then_region_redirect_then_200_reuses_confirmed_region_and_r
     let endpoint = srv.url();
 
     let cfg = S3Config {
-        access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
-        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-        region: "us-east-1".to_string(),
-        endpoint_url: Some(endpoint),
-        force_path_style: true,
-        no_sign_request: false,
         max_retries: 1,
-        ..Default::default()
+        ..signed_cfg(
+            endpoint,
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        )
     };
     let limiter = Arc::new(cogzilla_io::limiter::AimdLimiter::new(1, 1));
     let client = reqwest::Client::new();

@@ -635,9 +635,14 @@ pub fn build_icechunk_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> V
 }
 
 #[cfg(test)]
-pub(crate) fn little_endian_bytes() -> crate::CodecSpec {
+pub(crate) fn codec(name: &str, configuration: serde_json::Value) -> crate::CodecSpec {
     crate::CodecSpec {
-        name: "bytes".into(),
-        configuration: serde_json::json!({"endian":"little"}),
+        name: name.into(),
+        configuration,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn little_endian_bytes() -> crate::CodecSpec {
+    codec("bytes", serde_json::json!({"endian":"little"}))
 }

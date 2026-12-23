@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::Value;
 
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
+use crate::error::chunk_too_large;
+use crate::geo::collect_coord_attr_names;
 pub use crate::store::{BoxFuture, MaybeSend, MaybeSync, ZarrStore};
 use crate::{ArrayMeta, ZarrError, ZarrVersion, object_map};
 
@@ -453,12 +455,13 @@ impl ZarrHierarchy {
                 path: group_path.unwrap_or("").to_string(),
             });
         }
-        let var_path = join_group_child(&group_norm, var_name);
+        let var_path = join_path(&group_norm, var_name);
         if matches!(self.nodes.get(&var_path), Some(ZarrNode::Array(_))) {
             return Ok(false);
         }
 
         let mut total_meta_bytes: usize = 0;
+        let cap = MAX_HIERARCHY_METADATA_BYTES;
 
         // 1. If a non-root subgroup was requested and isn't in `nodes` yet, probe it directly.
         if !group_norm.is_empty() && !self.nodes.contains_key(&group_norm) {
@@ -470,7 +473,7 @@ impl ZarrHierarchy {
                             path: group_path.unwrap_or("").to_string(),
                         });
                     };
-                    charge_hierarchy_meta_bytes(&mut total_meta_bytes, raw.len())?;
+                    charge_hierarchy_meta_bytes(&mut total_meta_bytes, raw.len(), cap)?;
                     let val: Value = serde_json::from_slice(&raw)?;
                     let nt = val
                         .get("node_type")
@@ -495,7 +498,7 @@ impl ZarrHierarchy {
                             path: group_path.unwrap_or("").to_string(),
                         });
                     };
-                    charge_hierarchy_meta_bytes(&mut total_meta_bytes, raw.len())?;
+                    charge_hierarchy_meta_bytes(&mut total_meta_bytes, raw.len(), cap)?;
                     validate_v2_group(&raw)?;
                     let attrs = fetch_v2_attrs(store, &group_norm).await?;
                     self.nodes.insert(
@@ -515,7 +518,7 @@ impl ZarrHierarchy {
                 available: Vec::new(),
             });
         };
-        charge_hierarchy_meta_bytes(&mut total_meta_bytes, var_bytes)?;
+        charge_hierarchy_meta_bytes(&mut total_meta_bytes, var_bytes, cap)?;
 
         // 3. Collect sibling coordinate & grid_mapping candidate names referenced by the variable.
         let mut candidates = BTreeSet::new();
@@ -526,25 +529,11 @@ impl ZarrHierarchy {
                 }
             }
         }
-        match var_meta.attributes.get("coordinates") {
-            Some(Value::String(coords_str)) => {
-                for tok in coords_str.split_whitespace() {
-                    if is_safe_relative_name(tok) {
-                        candidates.insert(tok.to_string());
-                    }
-                }
-            }
-            Some(Value::Array(arr)) => {
-                for item in arr {
-                    if let Some(tok) = item.as_str()
-                        && is_safe_relative_name(tok)
-                    {
-                        candidates.insert(tok.to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
+        candidates.extend(
+            collect_coord_attr_names(&var_meta)
+                .into_iter()
+                .filter(|name| is_safe_relative_name(name)),
+        );
         if let Some(gm_str) = var_meta
             .attributes
             .get("grid_mapping")
@@ -566,7 +555,7 @@ impl ZarrHierarchy {
             .min(MAX_HIERARCHY_NODES.saturating_sub(self.nodes.len().saturating_add(1)));
         let sibling_paths: Vec<String> = candidates
             .into_iter()
-            .map(|name| join_group_child(&group_norm, &name))
+            .map(|name| join_path(&group_norm, &name))
             .filter(|path| !self.nodes.contains_key(path))
             .take(max_siblings)
             .collect();
@@ -583,7 +572,7 @@ impl ZarrHierarchy {
         while let Some(res) = fetches.next().await {
             let (path, meta_opt) = res?;
             if let Some((meta, meta_bytes)) = meta_opt {
-                charge_hierarchy_meta_bytes(&mut total_meta_bytes, meta_bytes)?;
+                charge_hierarchy_meta_bytes(&mut total_meta_bytes, meta_bytes, cap)?;
                 probed_siblings.push((path, meta));
             }
         }
@@ -606,13 +595,13 @@ impl ZarrHierarchy {
 const MAX_PROBE_SIBLINGS: usize = 64;
 const MAX_PROBE_CONCURRENCY: usize = 8;
 
-fn charge_hierarchy_meta_bytes(total: &mut usize, add: usize) -> Result<(), ZarrError> {
+fn charge_hierarchy_meta_bytes(total: &mut usize, add: usize, cap: usize) -> Result<(), ZarrError> {
     *total = total.saturating_add(add);
-    if *total > MAX_HIERARCHY_METADATA_BYTES {
+    if *total > cap {
         return Err(ZarrError::CapExceeded {
             kind: "hierarchy metadata bytes",
             computed: *total,
-            cap: MAX_HIERARCHY_METADATA_BYTES,
+            cap,
         });
     }
     Ok(())
@@ -629,14 +618,6 @@ fn is_safe_relative_name(name: &str) -> bool {
 
 fn is_safe_relative_path(path: &str) -> bool {
     !path.is_empty() && path.split('/').all(is_safe_relative_name)
-}
-
-fn join_group_child(group_norm: &str, child: &str) -> String {
-    if group_norm.is_empty() {
-        child.to_string()
-    } else {
-        format!("{group_norm}/{child}")
-    }
 }
 
 /// Extract grid-mapping variable name(s) from a CF `grid_mapping` attribute
@@ -783,17 +764,7 @@ impl<'a> GroupView<'a> {
         let mut referenced_coords: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for meta in arrays.values() {
-            if let Some(coords) = meta.attributes.get("coordinates").and_then(Value::as_str) {
-                for tok in coords.split_whitespace() {
-                    referenced_coords.insert(tok.to_string());
-                }
-            } else if let Some(arr) = meta.attributes.get("coordinates").and_then(Value::as_array) {
-                for v in arr {
-                    if let Some(tok) = v.as_str() {
-                        referenced_coords.insert(tok.to_string());
-                    }
-                }
-            }
+            referenced_coords.extend(collect_coord_attr_names(meta));
         }
         let is_spatial_coord_attr = |name: &str, meta: &ArrayMeta| -> bool {
             let axis = meta.attributes.get("axis").and_then(Value::as_str);
@@ -888,17 +859,6 @@ async fn walk_group_bounded(
     let mut stack = vec![prefix.to_string()];
     let mut meta_bytes = 0usize;
 
-    let charge_bytes = |meta_bytes: &mut usize, added: usize| -> Result<(), ZarrError> {
-        *meta_bytes = meta_bytes.saturating_add(added);
-        if *meta_bytes > max_meta_bytes {
-            return Err(ZarrError::CapExceeded {
-                kind: "hierarchy metadata bytes",
-                computed: *meta_bytes,
-                cap: max_meta_bytes,
-            });
-        }
-        Ok(())
-    };
     let check_node_cap = |len: usize| -> Result<(), ZarrError> {
         if len >= max_nodes {
             return Err(ZarrError::CapExceeded {
@@ -924,7 +884,7 @@ async fn walk_group_bounded(
                         continue;
                     };
                     check_node_cap(nodes.len())?;
-                    charge_bytes(&mut meta_bytes, raw.len())?;
+                    charge_hierarchy_meta_bytes(&mut meta_bytes, raw.len(), max_meta_bytes)?;
                     let val: Value = serde_json::from_slice(&raw)?;
                     let nt = val
                         .get("node_type")
@@ -968,7 +928,7 @@ async fn walk_group_bounded(
                     let added = raw
                         .len()
                         .saturating_add(zattrs.as_ref().map_or(0, Vec::len));
-                    charge_bytes(&mut meta_bytes, added)?;
+                    charge_hierarchy_meta_bytes(&mut meta_bytes, added, max_meta_bytes)?;
                     if is_array {
                         let meta = ArrayMeta::from_v2_listed(&raw, zattrs.as_deref())?;
                         nodes.insert(child_path, ZarrNode::Array(meta));
@@ -1286,17 +1246,13 @@ fn fs_io_err(key: &str, e: std::io::Error) -> ZarrError {
 
 fn validate_fs_len(key: &str, len: u64, cap: usize) -> Result<usize, ZarrError> {
     if len > cap as u64 {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: key.to_string(),
-            bytes: usize::try_from(len).unwrap_or(usize::MAX),
+        return Err(chunk_too_large(
+            key,
+            usize::try_from(len).unwrap_or(usize::MAX),
             cap,
-        });
+        ));
     }
-    usize::try_from(len).map_err(|_| ZarrError::ChunkTooLarge {
-        chunk_key: key.to_string(),
-        bytes: usize::MAX,
-        cap,
-    })
+    usize::try_from(len).map_err(|_| chunk_too_large(key, usize::MAX, cap))
 }
 
 fn open_fs_optional(path: &Path, key: &str) -> Result<Option<std::fs::File>, ZarrError> {
@@ -1318,11 +1274,7 @@ fn read_fs_exact_at(
         .map_err(|e| fs_io_err(key, e))?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(len)
-        .map_err(|_| ZarrError::ChunkTooLarge {
-            chunk_key: key.to_string(),
-            bytes: len,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        })?;
+        .map_err(|_| chunk_too_large(key, len, MAX_DECODED_CHUNK_BYTES))?;
     buf.resize(len, 0);
     f.read_exact(&mut buf).map_err(|e| fs_io_err(key, e))?;
     Ok(buf)
@@ -1376,20 +1328,12 @@ fn read_fs_whole_capped(
     let init_cap = validate_fs_len(key, meta.len(), max_bytes)?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(init_cap)
-        .map_err(|_| ZarrError::ChunkTooLarge {
-            chunk_key: key.to_string(),
-            bytes: init_cap,
-            cap: max_bytes,
-        })?;
+        .map_err(|_| chunk_too_large(key, init_cap, max_bytes))?;
     f.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| fs_io_err(key, e))?;
     if buf.len() > max_bytes {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: key.to_string(),
-            bytes: buf.len(),
-            cap: max_bytes,
-        });
+        return Err(chunk_too_large(key, buf.len(), max_bytes));
     }
     Ok(buf)
 }

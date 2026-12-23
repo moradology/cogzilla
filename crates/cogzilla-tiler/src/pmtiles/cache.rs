@@ -344,10 +344,6 @@ impl PmTilesArchiveCache {
 impl EvictTarget for PmTilesArchiveCache {
     type Key = String;
 
-    fn current_usage(&self) -> Option<u64> {
-        Some(self.map.len() as u64)
-    }
-
     fn candidates(&self) -> Vec<(u64, Self::Key)> {
         self.map
             .iter()

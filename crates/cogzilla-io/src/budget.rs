@@ -3,8 +3,8 @@
 //! `DiskBlockCache`, `CogStore`'s URI cache, and downstream byte- or entry-bounded caches.
 //!
 //! All caches share:
-//! - atomic usage accounting (`add` / batched saturating `sub`) or live target-reported count
-//!   (`EvictTarget::current_usage`),
+//! - atomic usage accounting ([`ByteBudget`]: `add` / batched saturating `sub`) or a live entry
+//!   count supplied by the caller ([`EntryBudget`]),
 //! - a shared logical recency clock (`touch` / zero-write `touch_hit`),
 //! - a single-evictor guard with explicit idle, running and rerun-requested transitions so
 //!   concurrent writers stay lock-free,
@@ -49,13 +49,6 @@ pub type SampledCandidates<K> = (Vec<(u64, K)>, usize);
 /// Operations a cache exposes to [`ByteBudget::evict_to_budget`].
 pub trait EvictTarget {
     type Key;
-
-    /// Optional live usage (e.g. `DashMap::len() as u64` for count-bounded caches).
-    /// When `None` (default), [`ByteBudget`] tracks usage via its own atomic counter.
-    /// The accounting mode must remain the same throughout a drain.
-    fn current_usage(&self) -> Option<u64> {
-        None
-    }
 
     /// Snapshot `(last_used_stamp, key)` for every currently evictable entry.
     fn candidates(&self) -> Vec<(u64, Self::Key)>;
@@ -489,19 +482,7 @@ impl ByteBudget {
     /// Drain against a live ceiling, including on passes requested by concurrent writers.
     pub fn evict_with_limit<T: EvictTarget>(&self, target: &T, limit_fn: impl Fn() -> u64) {
         // A maintenance pass has no triggering insert to protect.
-        let protect = u64::MAX;
-        // Legacy targets can report a live count. Select the ledger once for this drain.
-        if target.current_usage().is_some() {
-            self.policy.drain(
-                target,
-                limit_fn,
-                protect,
-                || target.current_usage().unwrap_or(0),
-                None,
-            );
-        } else {
-            self.evict_after_insert(target, limit_fn, protect);
-        }
+        self.evict_after_insert(target, limit_fn, u64::MAX);
     }
 
     /// Drain against the live limit, protecting the triggering insert during the cold pass.
@@ -814,7 +795,7 @@ impl<V> SingleflightLruCache<V> {
         );
         if reservation.commit(replaced.map_or(0, |entry| entry.bytes)) > self.budget.max_bytes() {
             self.budget
-                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
+                .evict_after_insert(&self.evict_target(), || self.budget.max_bytes(), stamp);
         }
     }
 
@@ -952,6 +933,10 @@ impl<V> SingleflightLruCache<V> {
         self.budget.max_bytes()
     }
 
+    fn evict_target(&self) -> StampedMapEvictTarget<'_, Arc<str>, LruEntry<V>> {
+        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
+    }
+
     /// Resize the cache budget in place, evicting excess `Ready` entries while preserving
     /// in-flight singleflight locks.
     pub fn set_max_bytes(&self, max_bytes: u64) {
@@ -959,7 +944,7 @@ impl<V> SingleflightLruCache<V> {
         if max_bytes == 0 {
             self.clear();
         } else {
-            self.budget.evict_to_budget(self);
+            self.budget.evict_to_budget(&self.evict_target());
         }
     }
 
@@ -989,7 +974,8 @@ pub struct StampedMapEvictTarget<'a, K, E> {
 }
 
 impl<'a, K, E> StampedMapEvictTarget<'a, K, E> {
-    /// Count-bounded eviction target (`current_usage() == Some(map.len() as u64)`, 1 unit per entry).
+    /// Count-bounded eviction target (1 unit per entry). Drain it through [`EntryBudget`] with the
+    /// map length; a [`ByteBudget`] would compare its own byte counter with the limit instead.
     #[inline]
     pub fn count_bounded(map: &'a SyncMap<K, E>, stamp: fn(&E) -> &AtomicU64) -> Self {
         Self {
@@ -999,7 +985,7 @@ impl<'a, K, E> StampedMapEvictTarget<'a, K, E> {
         }
     }
 
-    /// Byte- or weight-bounded eviction target (`current_usage() == None`, `units(entry)` freed per entry).
+    /// Byte- or weight-bounded eviction target (`units(entry)` freed per entry).
     #[inline]
     pub fn byte_bounded(
         map: &'a SyncMap<K, E>,
@@ -1025,10 +1011,6 @@ impl<K: Eq + Hash, E> std::fmt::Debug for StampedMapEvictTarget<'_, K, E> {
 
 impl<K: Eq + Hash + Clone, E> EvictTarget for StampedMapEvictTarget<'_, K, E> {
     type Key = K;
-
-    fn current_usage(&self) -> Option<u64> {
-        self.units.is_none().then(|| self.map.len() as u64)
-    }
 
     fn candidates(&self) -> Vec<(u64, K)> {
         let stamp = self.stamp;
@@ -1066,33 +1048,6 @@ impl<K: Eq + Hash + Clone, E> EvictTarget for StampedMapEvictTarget<'_, K, E> {
         self.map
             .remove(key)
             .map(|(_, v)| self.units.map_or(1, |u| u(&v)))
-    }
-}
-
-impl<V> EvictTarget for SingleflightLruCache<V> {
-    type Key = Arc<str>;
-
-    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
-        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes).candidates()
-    }
-
-    fn sample_candidates(
-        &self,
-        start_shard: usize,
-        shard_count: usize,
-    ) -> Option<SampledCandidates<Arc<str>>> {
-        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
-            .sample_candidates(start_shard, shard_count)
-    }
-
-    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
-            .remove_if_cold(key, expected_stamp)
-    }
-
-    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
-        StampedMapEvictTarget::byte_bounded(&self.map, |e| &e.last_used, |e| e.bytes)
-            .remove_now(key)
     }
 }
 

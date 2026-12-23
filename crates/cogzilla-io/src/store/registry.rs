@@ -207,10 +207,6 @@ pub(super) struct CogStoreInner {
 impl crate::budget::EvictTarget for CogStore {
     type Key = String;
 
-    fn current_usage(&self) -> Option<u64> {
-        Some(self.open_uri_count() as u64)
-    }
-
     fn candidates(&self) -> Vec<(u64, Self::Key)> {
         self.uri_evict_target().candidates()
     }

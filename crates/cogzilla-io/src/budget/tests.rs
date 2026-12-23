@@ -17,8 +17,8 @@ struct InstrumentedTarget {
     /// Optional hook invoked inside `candidates()` (after the evictor has entered the guard
     /// and observed `cur > limit`).
     on_candidates: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    /// Optional hook invoked inside `current_usage()` when `use_live_count` is true, or
-    /// after `remove_if_cold` returns, to deterministically widen the evictor-exit race.
+    /// Optional hook invoked after `remove_if_cold` returns, to deterministically widen the
+    /// evictor-exit race.
     on_after_remove: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pinned: AtomicBool,
 }
@@ -54,7 +54,9 @@ impl InstrumentedTarget {
                 },
             );
             if (self.map.len() as u64) > self.budget.max_bytes() {
-                self.budget.evict_to_budget(self);
+                self.budget
+                    .policy
+                    .evict_after_insert(self, || self.map.len() as u64, u64::MAX);
             }
         } else {
             let charge = self.budget.reserve(bytes);
@@ -100,10 +102,6 @@ impl InstrumentedTarget {
 
 impl EvictTarget for InstrumentedTarget {
     type Key = u64;
-
-    fn current_usage(&self) -> Option<u64> {
-        self.use_live_count.then(|| self.map.len() as u64)
-    }
 
     fn candidates(&self) -> Vec<(u64, u64)> {
         self.record_evictor_enter();
@@ -1708,7 +1706,7 @@ async fn singleflight_lru_enrollment_during_clear_with_cannot_overwrite_post_cle
 #[test]
 fn stamped_map_evict_target_count_bounded_evicts_coldest() {
     let map: SyncMap<u64, TestEntry> = SyncMap::new();
-    let budget = ByteBudget::new(3);
+    let budget = EntryBudget::new(3);
     for k in 0..3u64 {
         let s = budget.touch();
         map.insert(
@@ -1730,7 +1728,7 @@ fn stamped_map_evict_target_count_bounded_evicts_coldest() {
         },
     );
     let target = StampedMapEvictTarget::count_bounded(&map, |e| &e.last_used);
-    budget.evict_to_budget(&target);
+    budget.evict_after_insert(&target, || map.len() as u64, u64::MAX);
     assert!(map.len() <= 3);
     assert!(!map.contains_key(&1));
     assert!(map.contains_key(&0));

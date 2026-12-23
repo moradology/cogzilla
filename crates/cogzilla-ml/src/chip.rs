@@ -1606,13 +1606,12 @@ fn encode_modality_geotiff(
             .map(|&v| if v != 0 { 255u8 } else { 0u8 })
             .collect::<Vec<u8>>()
     });
-    encode_chip_geotiff_with_mask(
+    encode_chip_geotiff(
         patch,
         GeoTiffSample::F32,
         m.channels,
         nodata.as_deref(),
         GeoTiffLayout::Chunky,
-        chip_tiff_options(),
         alpha_mask,
         |dst| {
             for (i, &valid) in m.valid_mask.iter().enumerate() {
@@ -1682,7 +1681,7 @@ fn encode_label_geotiff(
         bands,
         None,
         GeoTiffLayout::Planar,
-        chip_tiff_options(),
+        None,
         |dst| dst.extend_from_slice(&raw_bytes),
     )
 }
@@ -1695,14 +1694,12 @@ fn chip_tiff_options() -> GeoTiffWriteOptions {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_chip_geotiff_with_mask(
+fn encode_chip_geotiff(
     patch: &ManifestPatch,
     sample: GeoTiffSample,
     bands: usize,
     nodata: Option<&str>,
     layout: GeoTiffLayout,
-    options: GeoTiffWriteOptions,
     alpha_mask: Option<Vec<u8>>,
     write_pixels: impl FnOnce(&mut bytes::BytesMut),
 ) -> Result<bytes::Bytes, MlError> {
@@ -1725,32 +1722,11 @@ fn encode_chip_geotiff_with_mask(
     try_write_geotiff_affine_with_options_and_mask(
         &spec,
         patch.affine,
-        options,
+        chip_tiff_options(),
         alpha_mask,
         write_pixels,
     )
     .map_err(|e| MlError::Raster(format!("failed to encode chip GeoTIFF: {e}")))
-}
-
-fn encode_chip_geotiff(
-    patch: &ManifestPatch,
-    sample: GeoTiffSample,
-    bands: usize,
-    nodata: Option<&str>,
-    layout: GeoTiffLayout,
-    options: GeoTiffWriteOptions,
-    write_pixels: impl FnOnce(&mut bytes::BytesMut),
-) -> Result<bytes::Bytes, MlError> {
-    encode_chip_geotiff_with_mask(
-        patch,
-        sample,
-        bands,
-        nodata,
-        layout,
-        options,
-        None,
-        write_pixels,
-    )
 }
 
 fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> Result<(), MlError> {

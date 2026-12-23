@@ -3,6 +3,7 @@ use super::super::test_fixtures::{
     StacFixtureRow, build_custom_stac_geoparquet, build_rich_stac_geoparquet,
     build_rich_stac_geoparquet_with_datetime_null_counts,
 };
+use super::super::tests::open;
 use super::*;
 use crate::datetime::parse_rfc3339_to_utc_ns;
 use cogzilla_io::MemoryByteStore;
@@ -134,54 +135,23 @@ fn bounded_query_cache_handles_hit_miss_update_and_fifo_eviction() {
 
 #[test]
 fn partition_matches_prunes_by_bbox_datetime_collections_and_cql2() {
+    let part_bbox = [10.0, 20.0, 30.0, 40.0];
+    let matches_bbox =
+        |part: &PartitionSource, bbox| partition_matches(part, bbox, None, &[], None);
+    let matches_filter = |part: &PartitionSource, filter: &Cql2Filter| {
+        partition_matches(part, part_bbox, None, &[], Some(filter))
+    };
     let mut part = empty_partition_source();
     // No metadata -> cannot prune
-    assert!(partition_matches(
-        &part,
-        [0.0, 0.0, 10.0, 10.0],
-        None,
-        &[],
-        None
-    ));
+    assert!(matches_bbox(&part, [0.0, 0.0, 10.0, 10.0]));
 
     // Bbox pruning (all 4 disjoint directions + touching edge)
-    part.bbox_wgs84 =
-        parqour::geoparquet::SpatialBoundEvidence::KnownOuterBound([10.0, 20.0, 30.0, 40.0]);
-    assert!(!partition_matches(
-        &part,
-        [31.0, 20.0, 40.0, 40.0],
-        None,
-        &[],
-        None
-    )); // east
-    assert!(!partition_matches(
-        &part,
-        [0.0, 20.0, 9.0, 40.0],
-        None,
-        &[],
-        None
-    )); // west
-    assert!(!partition_matches(
-        &part,
-        [10.0, 41.0, 30.0, 50.0],
-        None,
-        &[],
-        None
-    )); // north
-    assert!(!partition_matches(
-        &part,
-        [10.0, 0.0, 30.0, 19.0],
-        None,
-        &[],
-        None
-    )); // south
-    assert!(partition_matches(
-        &part,
-        [30.0, 40.0, 35.0, 45.0],
-        None,
-        &[],
-        None
-    )); // touching corner
+    part.bbox_wgs84 = parqour::geoparquet::SpatialBoundEvidence::KnownOuterBound(part_bbox);
+    assert!(!matches_bbox(&part, [31.0, 20.0, 40.0, 40.0])); // east
+    assert!(!matches_bbox(&part, [0.0, 20.0, 9.0, 40.0])); // west
+    assert!(!matches_bbox(&part, [10.0, 41.0, 30.0, 50.0])); // north
+    assert!(!matches_bbox(&part, [10.0, 0.0, 30.0, 19.0])); // south
+    assert!(matches_bbox(&part, [30.0, 40.0, 35.0, 45.0])); // touching corner
 
     // Datetime pruning
     let (t1, _) = parse_rfc3339_to_utc_ns("2025-05-01T00:00:00Z").unwrap();
@@ -189,33 +159,21 @@ fn partition_matches_prunes_by_bbox_datetime_collections_and_cql2() {
     part.datetime_ns = Some((t1, t2));
     let june = DatetimeRange::parse("2025-06-01T00:00:00Z/2025-06-30T23:59:59Z").unwrap();
     let may = DatetimeRange::parse("2025-05-15T00:00:00Z/2025-05-16T00:00:00Z").unwrap();
-    assert!(!partition_matches(
-        &part,
-        [10.0, 20.0, 30.0, 40.0],
-        Some(june),
-        &[],
-        None
-    ));
-    assert!(partition_matches(
-        &part,
-        [10.0, 20.0, 30.0, 40.0],
-        Some(may),
-        &[],
-        None
-    ));
+    assert!(!partition_matches(&part, part_bbox, Some(june), &[], None));
+    assert!(partition_matches(&part, part_bbox, Some(may), &[], None));
 
     // Collection pruning
     part.collections = Some(vec!["s2-l2a".into(), "landsat".into()]);
     assert!(!partition_matches(
         &part,
-        [10.0, 20.0, 30.0, 40.0],
+        part_bbox,
         None,
         &["naip".into()],
         None
     ));
     assert!(partition_matches(
         &part,
-        [10.0, 20.0, 30.0, 40.0],
+        part_bbox,
         None,
         &["naip".into(), "landsat".into()],
         None
@@ -234,66 +192,24 @@ fn partition_matches_prunes_by_bbox_datetime_collections_and_cql2() {
     let f_cloud_miss = Cql2Filter::parse("eo:cloud_cover < 20", None).unwrap();
     let f_cloud_prefixed_miss = Cql2Filter::parse("properties.eo:cloud_cover < 20", None).unwrap();
     let f_cloud_hit = Cql2Filter::parse("eo:cloud_cover <= 50", None).unwrap();
-    assert!(!partition_matches(
-        &part,
-        [10.0, 20.0, 30.0, 40.0],
-        None,
-        &[],
-        Some(&f_cloud_miss)
-    ));
-    assert!(!partition_matches(
-        &part,
-        [10.0, 20.0, 30.0, 40.0],
-        None,
-        &[],
-        Some(&f_cloud_prefixed_miss)
-    ));
-    assert!(partition_matches(
-        &part,
-        [10.0, 20.0, 30.0, 40.0],
-        None,
-        &[],
-        Some(&f_cloud_hit)
-    ));
+    assert!(!matches_filter(&part, &f_cloud_miss));
+    assert!(!matches_filter(&part, &f_cloud_prefixed_miss));
+    assert!(matches_filter(&part, &f_cloud_hit));
 
     // CQL2 pruning via synthetic datetime stat from part.datetime_ns
     let f_dt_miss =
         Cql2Filter::parse("datetime > TIMESTAMP('2025-07-01T00:00:00Z')", None).unwrap();
-    assert!(!partition_matches(
-        &part,
-        [10.0, 20.0, 30.0, 40.0],
-        None,
-        &[],
-        Some(&f_dt_miss)
-    ));
+    assert!(!matches_filter(&part, &f_dt_miss));
 
     // CQL2 pruning via synthetic collection stat from part.collections
     let f_col_miss = Cql2Filter::parse("collection = 'naip'", None).unwrap();
     let f_col_hit = Cql2Filter::parse("collection = 's2-l2a'", None).unwrap();
-    assert!(!partition_matches(
-        &part,
-        [10.0, 20.0, 30.0, 40.0],
-        None,
-        &[],
-        Some(&f_col_miss)
-    ));
-    assert!(partition_matches(
-        &part,
-        [10.0, 20.0, 30.0, 40.0],
-        None,
-        &[],
-        Some(&f_col_hit)
-    ));
+    assert!(!matches_filter(&part, &f_col_miss));
+    assert!(matches_filter(&part, &f_col_hit));
 
     // Unknown property -> cannot prune (PossibleMatch)
     let f_unknown = Cql2Filter::parse("sun_elevation > 45", None).unwrap();
-    assert!(partition_matches(
-        &part,
-        [10.0, 20.0, 30.0, 40.0],
-        None,
-        &[],
-        Some(&f_unknown)
-    ));
+    assert!(matches_filter(&part, &f_unknown));
 }
 
 #[tokio::test]
@@ -326,13 +242,7 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
     let (pfile, _) = build_rich_stac_geoparquet(&rows, false);
     let store = Arc::new(MemoryByteStore::new());
     store.insert("mem://rg/items.parquet", pfile);
-    let cat = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://rg/items.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat = open(&store, "mem://rg/items.parquet").await.unwrap();
     let epoch = cat.current_epoch();
     let opened = epoch.opened_partitions[0].get().unwrap().clone();
     let opened = opened.as_ref();
@@ -390,13 +300,7 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
     let (pfile_nulls, _) =
         build_rich_stac_geoparquet_with_datetime_null_counts(&rows, false, &[Some(1)]);
     store.insert("mem://rg/items_nulls.parquet", pfile_nulls);
-    let cat_nulls = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://rg/items_nulls.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat_nulls = open(&store, "mem://rg/items_nulls.parquet").await.unwrap();
     let epoch_nulls = cat_nulls.current_epoch();
     let opened_nulls = epoch_nulls.opened_partitions[0].get().unwrap().clone();
     let dl = opened.datetime_leaf.unwrap();
@@ -456,13 +360,7 @@ async fn query_rejects_degenerate_bboxes_without_io_and_handles_missing_asset_er
     let store = Arc::new(MemoryByteStore::new());
     store.insert("mem://deg/items.parquet", pfile);
 
-    let cat = GeoparquetCatalog::open(
-        Arc::clone(&store),
-        "mem://deg/items.parquet",
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat = open(&store, "mem://deg/items.parquet").await.unwrap();
     let reqs_after_open = store.requests();
 
     for bad_bbox in [

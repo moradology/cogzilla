@@ -1,5 +1,5 @@
 use super::*;
-use crate::fixture::ZarrFixtureBuilder;
+use crate::fixture::{ZarrFixtureBuilder, codec, little_endian_bytes};
 use crate::{ChunkKeyEncoding, Endianness, MemoryStore, ZarrVersion};
 use serde_json::json;
 use std::collections::HashMap;
@@ -2358,20 +2358,17 @@ async fn nd_slice_pushdown_density_endian_transposed_and_whole_chunk_validity() 
     // 1) Dense 2-D [Y, X] and singleton [1, Y, X] must return None from PlaneSlicePlan::try_compile
     //    so they stay on the bulk decode path.
     let dense_codecs = vec![
-        CodecSpec {
-            name: "bytes".into(),
-            configuration: serde_json::json!({ "endian": "little" }),
-        },
-        CodecSpec {
-            name: "blosc".into(),
-            configuration: serde_json::json!({
+        little_endian_bytes(),
+        codec(
+            "blosc",
+            serde_json::json!({
                 "cname": "lz4",
                 "clevel": 1,
                 "shuffle": "shuffle",
                 "typesize": 4,
                 "blocksize": 256,
             }),
-        },
+        ),
     ];
     let mk_meta = |shape: Vec<u64>,
                    endianness: Endianness,
@@ -2436,24 +2433,18 @@ async fn nd_slice_pushdown_density_endian_transposed_and_whole_chunk_validity() 
     }
     let blosc_payload = encode_test_blosc_lz4(&wire, 4, 128, true);
     let codecs = vec![
-        CodecSpec {
-            name: "transpose".into(),
-            configuration: serde_json::json!({ "order": [2, 1, 0] }),
-        },
-        CodecSpec {
-            name: "bytes".into(),
-            configuration: serde_json::json!({ "endian": "big" }),
-        },
-        CodecSpec {
-            name: "blosc".into(),
-            configuration: serde_json::json!({
+        codec("transpose", serde_json::json!({ "order": [2, 1, 0] })),
+        codec("bytes", serde_json::json!({ "endian": "big" })),
+        codec(
+            "blosc",
+            serde_json::json!({
                 "cname": "lz4",
                 "clevel": 1,
                 "shuffle": "shuffle",
                 "typesize": 4,
                 "blocksize": 128,
             }),
-        },
+        ),
     ];
     let meta = mk_meta(
         vec![nt as u64, ny as u64, nx as u64],
@@ -2519,10 +2510,7 @@ async fn nd_slice_pushdown_density_endian_transposed_and_whole_chunk_validity() 
     );
 
     // 4) Overlong raw uncompressed chunk must be rejected (matching full-chunk decode).
-    let raw_codecs = vec![CodecSpec {
-        name: "bytes".into(),
-        configuration: serde_json::json!({ "endian": "little" }),
-    }];
+    let raw_codecs = vec![little_endian_bytes()];
     let raw_meta = mk_meta(
         vec![nt as u64, ny as u64, nx as u64],
         Endianness::Little,
@@ -2549,10 +2537,7 @@ async fn nd_slice_pushdown_density_endian_transposed_and_whole_chunk_validity() 
     let mut huge_meta = mk_meta(
         vec![48, 1024, 1024],
         Endianness::Little,
-        vec![CodecSpec {
-            name: "bytes".into(),
-            configuration: serde_json::json!({ "endian": "little" }),
-        }],
+        vec![little_endian_bytes()],
         Some(vec!["time", "y", "x"]),
     );
     huge_meta.fill_value = Some(0.0);
@@ -2575,14 +2560,8 @@ async fn nd_slice_pushdown_density_endian_transposed_and_whole_chunk_validity() 
 
     // 6) Repeated `bytes` stage must be declined by PlaneSlicePlan::try_compile.
     let double_bytes = vec![
-        CodecSpec {
-            name: "bytes".into(),
-            configuration: serde_json::json!({ "endian": "big" }),
-        },
-        CodecSpec {
-            name: "bytes".into(),
-            configuration: serde_json::json!({ "endian": "big" }),
-        },
+        codec("bytes", serde_json::json!({ "endian": "big" })),
+        codec("bytes", serde_json::json!({ "endian": "big" })),
     ];
     let dbl_meta = mk_meta(
         vec![nt as u64, ny as u64, nx as u64],

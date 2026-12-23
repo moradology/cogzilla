@@ -298,8 +298,8 @@ pub use cogzilla_io::{
 pub use cogzilla_io::{CogSource, CogStore, DiskBlockCache};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{
-    CogSourceVersion, EvictTarget, InvalidationDelta, SampledCandidates, SyncMap,
-    UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
+    CogSourceVersion, EvictTarget, InvalidationDelta, SampledCandidates, StampedMapEvictTarget,
+    SyncMap, UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
     UpstreamWaitObserver, UpstreamWaitTracker, UriFreshness, check_uri_allowed,
     current_upstream_wait_tracker, is_remote_uri, maybe_scope_upstream_wait, scope_upstream_wait,
     strip_file_uri_prefix, track_upstream_wait,

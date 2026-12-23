@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
-use cogzilla_tiler::{ByteBudget, CogSourceVersion, EvictTarget, SampledCandidates, SyncMap};
+use cogzilla_tiler::{ByteBudget, CogSourceVersion, StampedMapEvictTarget, SyncMap};
 use dashmap::DashMap;
 use hyper::header::{HeaderName, HeaderValue};
 use tokio::sync::watch;
@@ -775,8 +775,13 @@ impl TileCache {
             .unwrap_or(0);
 
         if reservation.commit(old_len) > self.budget.max_bytes() {
+            let target = StampedMapEvictTarget::byte_bounded(
+                &self.ready,
+                |e| &e.last_used,
+                |e| e.byte_len as u64,
+            );
             self.budget
-                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
+                .evict_after_insert(&target, || self.budget.max_bytes(), stamp);
         }
         true
     }
@@ -1093,43 +1098,6 @@ impl TileCache {
                 }
             }
         }
-    }
-}
-
-impl EvictTarget for TileCache {
-    type Key = Arc<str>;
-
-    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
-        self.ready
-            .collect_candidates(|k, r| (r.last_used.load(Ordering::Relaxed), Arc::clone(k)))
-    }
-
-    fn sample_candidates(
-        &self,
-        start_shard: usize,
-        shard_count: usize,
-    ) -> Option<SampledCandidates<Arc<str>>> {
-        if self.ready.shard_count() <= 1 {
-            return None;
-        }
-        Some(
-            self.ready
-                .collect_candidates_in_shards(start_shard, shard_count, |k, r| {
-                    (r.last_used.load(Ordering::Relaxed), Arc::clone(k))
-                }),
-        )
-    }
-
-    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        let (_, entry) = self.ready.remove_if(key, |_, e| {
-            e.last_used.load(Ordering::Relaxed) == expected_stamp
-        })?;
-        Some(entry.byte_len as u64)
-    }
-
-    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
-        let (_, entry) = self.ready.remove(key)?;
-        Some(entry.byte_len as u64)
     }
 }
 

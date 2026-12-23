@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use serde_json::Value;
 use twox_hash::XxHash32;
 
+use crate::error::{chunk_too_large, codec_err};
 use crate::scientific::{self, native_endian};
 use crate::{ArrayMeta, CodecSpec, Endianness, SampleType, StringDtype, ZarrError, ZarrVersion};
 
@@ -146,18 +147,11 @@ fn decompress_bytes_stage(
     if let Some(exp) = exact_expected
         && exp > cap
     {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.into(),
-            bytes: exp,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        });
+        return Err(chunk_too_large(chunk_key, exp, MAX_DECODED_CHUNK_BYTES));
     }
     let run_capped = |codec: &str, decoder: CompressionCodec| {
-        let map_codec_err = |e: cogzilla_codec::CodecError| ZarrError::Codec {
-            codec: codec.into(),
-            chunk_key: chunk_key.into(),
-            detail: e.to_string(),
-        };
+        let map_codec_err =
+            |e: cogzilla_codec::CodecError| codec_err(codec, chunk_key, e.to_string());
         match exact_expected {
             Some(exp) => decoder.decode_exact(buf, exp).map_err(map_codec_err),
             None => decoder.decompress(buf, cap).map_err(map_codec_err),
@@ -173,11 +167,11 @@ fn decompress_bytes_stage(
         Compressor::Blosc => decompress_blosc(buf, exact_expected.unwrap_or(cap), chunk_key),
     }?;
     if out.len() > *decompress_budget {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.into(),
-            bytes: out.len(),
-            cap: MAX_DECODED_CHUNK_BYTES,
-        });
+        return Err(chunk_too_large(
+            chunk_key,
+            out.len(),
+            MAX_DECODED_CHUNK_BYTES,
+        ));
     }
     *decompress_budget -= out.len();
     Ok(out)
@@ -186,11 +180,7 @@ fn decompress_bytes_stage(
 fn blosc_err(chunk_key: &str, e: blosc_decode::Error) -> ZarrError {
     use blosc_decode::Error as E;
     match e {
-        E::DecodedLimitExceeded { declared, limit } => ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.into(),
-            bytes: declared,
-            cap: limit,
-        },
+        E::DecodedLimitExceeded { declared, limit } => chunk_too_large(chunk_key, declared, limit),
         E::WorkingLimitExceeded { required, limit } => ZarrError::CapExceeded {
             kind: "Blosc working memory (bytes)",
             computed: required,
@@ -201,11 +191,7 @@ fn blosc_err(chunk_key: &str, e: blosc_decode::Error) -> ZarrError {
             chunk_key: chunk_key.into(),
             supported: SUPPORTED_CODECS,
         },
-        _ => ZarrError::Codec {
-            codec: "blosc".into(),
-            chunk_key: chunk_key.into(),
-            detail: e.to_string(),
-        },
+        _ => codec_err("blosc", chunk_key, e.to_string()),
     }
 }
 
@@ -324,11 +310,7 @@ fn decode_plan(
             StageOp::Shuffle(explicit) => {
                 let elem_size = explicit.unwrap_or(stage.itemsize);
                 if elem_size == 0 {
-                    return Err(ZarrError::Codec {
-                        codec: "shuffle".into(),
-                        chunk_key: chunk_key.into(),
-                        detail: "elementsize must be >= 1".into(),
-                    });
+                    return Err(codec_err("shuffle", chunk_key, "elementsize must be >= 1"));
                 }
                 if elem_size > 1 && !buf.is_empty() {
                     match &mut buf {
@@ -352,11 +334,11 @@ fn decode_plan(
             StageOp::BitShuffle(explicit) => {
                 let elem_size = explicit.unwrap_or(stage.itemsize);
                 if elem_size == 0 {
-                    return Err(ZarrError::Codec {
-                        codec: "bitshuffle".into(),
-                        chunk_key: chunk_key.into(),
-                        detail: "elementsize must be >= 1".into(),
-                    });
+                    return Err(codec_err(
+                        "bitshuffle",
+                        chunk_key,
+                        "elementsize must be >= 1",
+                    ));
                 }
                 if !buf.is_empty() {
                     match &mut buf {
@@ -508,25 +490,20 @@ pub fn decode_string_chunk(
     }
     let mut chunk_elems = 1usize;
     for &d in &meta.chunk_shape {
-        let du = usize::try_from(d).map_err(|_| ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.to_string(),
-            bytes: usize::MAX,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        })?;
-        chunk_elems = chunk_elems
-            .checked_mul(du)
-            .ok_or(ZarrError::ChunkTooLarge {
-                chunk_key: chunk_key.to_string(),
-                bytes: usize::MAX,
-                cap: MAX_DECODED_CHUNK_BYTES,
-            })?;
+        let du = usize::try_from(d)
+            .map_err(|_| chunk_too_large(chunk_key, usize::MAX, MAX_DECODED_CHUNK_BYTES))?;
+        chunk_elems = chunk_elems.checked_mul(du).ok_or(chunk_too_large(
+            chunk_key,
+            usize::MAX,
+            MAX_DECODED_CHUNK_BYTES,
+        ))?;
     }
     if valid_elems > chunk_elems {
-        return Err(ZarrError::Codec {
-            codec: "string".into(),
-            chunk_key: chunk_key.to_string(),
-            detail: format!("valid_elems {valid_elems} exceeds chunk elems {chunk_elems}"),
-        });
+        return Err(codec_err(
+            "string",
+            chunk_key,
+            format!("valid_elems {valid_elems} exceeds chunk elems {chunk_elems}"),
+        ));
     }
 
     let mut decompress_budget = MAX_DECODED_CHUNK_BYTES;
@@ -565,30 +542,24 @@ fn decode_string_leaf(
     let fixed_spec = match sd {
         StringDtype::FixedBytes(n) => Some((*n, 1usize, Endianness::Little)),
         StringDtype::FixedUtf32 { len, endianness } => {
-            let elem_bytes = len.checked_mul(4).ok_or(ZarrError::ChunkTooLarge {
-                chunk_key: chunk_key.to_string(),
-                bytes: usize::MAX,
-                cap: MAX_DECODED_CHUNK_BYTES,
-            })?;
+            let elem_bytes = len.checked_mul(4).ok_or(chunk_too_large(
+                chunk_key,
+                usize::MAX,
+                MAX_DECODED_CHUNK_BYTES,
+            ))?;
             Some((elem_bytes, 4usize, *endianness))
         }
         StringDtype::VlenUtf8 => None,
     };
 
     let fixed_expected = if let Some((str_bytes, _, _)) = fixed_spec {
-        let bytes = chunk_elems
-            .checked_mul(str_bytes)
-            .ok_or(ZarrError::ChunkTooLarge {
-                chunk_key: chunk_key.to_string(),
-                bytes: usize::MAX,
-                cap: MAX_DECODED_CHUNK_BYTES,
-            })?;
+        let bytes = chunk_elems.checked_mul(str_bytes).ok_or(chunk_too_large(
+            chunk_key,
+            usize::MAX,
+            MAX_DECODED_CHUNK_BYTES,
+        ))?;
         if bytes > MAX_DECODED_CHUNK_BYTES {
-            return Err(ZarrError::ChunkTooLarge {
-                chunk_key: chunk_key.to_string(),
-                bytes,
-                cap: MAX_DECODED_CHUNK_BYTES,
-            });
+            return Err(chunk_too_large(chunk_key, bytes, MAX_DECODED_CHUNK_BYTES));
         }
         Some(bytes)
     } else {
@@ -651,10 +622,12 @@ fn decode_string_leaf(
             let mut out = Vec::with_capacity(valid_elems);
             for slot in buf.chunks_exact(*n).take(valid_elems) {
                 let end = slot.iter().position(|&b| b == 0).unwrap_or(slot.len());
-                let s = std::str::from_utf8(&slot[..end]).map_err(|e| ZarrError::Codec {
-                    codec: "string".into(),
-                    chunk_key: chunk_key.to_string(),
-                    detail: format!("invalid UTF-8 in fixed-byte string: {e}"),
+                let s = std::str::from_utf8(&slot[..end]).map_err(|e| {
+                    codec_err(
+                        "string",
+                        chunk_key,
+                        format!("invalid UTF-8 in fixed-byte string: {e}"),
+                    )
                 })?;
                 out.push(s.to_string());
             }
@@ -673,10 +646,12 @@ fn decode_string_leaf(
                 let mut cps: Vec<char> = Vec::with_capacity(*len);
                 for c in slot.chunks_exact(4) {
                     let cp = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-                    let ch = char::from_u32(cp).ok_or_else(|| ZarrError::Codec {
-                        codec: "string".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!("invalid Unicode scalar value 0x{cp:x}"),
+                    let ch = char::from_u32(cp).ok_or_else(|| {
+                        codec_err(
+                            "string",
+                            chunk_key,
+                            format!("invalid Unicode scalar value 0x{cp:x}"),
+                        )
                     })?;
                     cps.push(ch);
                 }
@@ -690,50 +665,54 @@ fn decode_string_leaf(
         }
         StringDtype::VlenUtf8 => {
             let Some((count_bytes, _)) = buf.split_first_chunk::<4>() else {
-                return Err(ZarrError::Codec {
-                    codec: "vlen-utf8".into(),
-                    chunk_key: chunk_key.to_string(),
-                    detail: format!("truncated vlen-utf8 header ({} < 4 bytes)", buf.len()),
-                });
+                return Err(codec_err(
+                    "vlen-utf8",
+                    chunk_key,
+                    format!("truncated vlen-utf8 header ({} < 4 bytes)", buf.len()),
+                ));
             };
             let count = u32::from_le_bytes(*count_bytes) as usize;
             if count < valid_elems || count > chunk_elems {
-                return Err(ZarrError::Codec {
-                    codec: "vlen-utf8".into(),
-                    chunk_key: chunk_key.to_string(),
-                    detail: format!(
+                return Err(codec_err(
+                    "vlen-utf8",
+                    chunk_key,
+                    format!(
                         "vlen-utf8 item count {count} invalid (valid_elems={valid_elems}, chunk_elems={chunk_elems})"
                     ),
-                });
+                ));
             }
             let mut pos = 4usize;
             let mut out = Vec::with_capacity(valid_elems);
             for i in 0..count {
                 let Some(&slen_bytes) = buf.get(pos..).and_then(|s| s.first_chunk::<4>()) else {
-                    return Err(ZarrError::Codec {
-                        codec: "vlen-utf8".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!("truncated item {i} length prefix in vlen-utf8"),
-                    });
+                    return Err(codec_err(
+                        "vlen-utf8",
+                        chunk_key,
+                        format!("truncated item {i} length prefix in vlen-utf8"),
+                    ));
                 };
                 let slen = u32::from_le_bytes(slen_bytes) as usize;
                 pos += 4;
                 let end = pos
                     .checked_add(slen)
                     .filter(|&e| e <= buf.len())
-                    .ok_or_else(|| ZarrError::Codec {
-                        codec: "vlen-utf8".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "vlen-utf8 item {i} length {slen} exceeds payload len {}",
-                            buf.len()
-                        ),
+                    .ok_or_else(|| {
+                        codec_err(
+                            "vlen-utf8",
+                            chunk_key,
+                            format!(
+                                "vlen-utf8 item {i} length {slen} exceeds payload len {}",
+                                buf.len()
+                            ),
+                        )
                     })?;
                 if i < valid_elems {
-                    let s = std::str::from_utf8(&buf[pos..end]).map_err(|e| ZarrError::Codec {
-                        codec: "vlen-utf8".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!("invalid UTF-8 in item {i}: {e}"),
+                    let s = std::str::from_utf8(&buf[pos..end]).map_err(|e| {
+                        codec_err(
+                            "vlen-utf8",
+                            chunk_key,
+                            format!("invalid UTF-8 in item {i}: {e}"),
+                        )
                     })?;
                     out.push(s.to_string());
                 }
@@ -751,11 +730,11 @@ fn ensure_exact_len(
     chunk_key: &str,
 ) -> Result<(), ZarrError> {
     if buf.len() != expected {
-        return Err(ZarrError::Codec {
-            codec: codec.to_string(),
-            chunk_key: chunk_key.to_string(),
-            detail: format!("expected {expected} decoded bytes, got {}", buf.len()),
-        });
+        return Err(codec_err(
+            codec,
+            chunk_key,
+            format!("expected {expected} decoded bytes, got {}", buf.len()),
+        ));
     }
     Ok(())
 }
@@ -780,11 +759,7 @@ fn convert_endian_to_native(buf: &mut [u8], elem_size: usize, stored: Endianness
 /// 4-byte little-endian uncompressed-length-prefixed raw LZ4 block.
 pub fn decompress_lz4(src: &[u8], expected: usize, chunk_key: &str) -> Result<Vec<u8>, ZarrError> {
     if src.len() < 4 {
-        return Err(ZarrError::Codec {
-            codec: "lz4".into(),
-            chunk_key: chunk_key.into(),
-            detail: "truncated lz4 payload".into(),
-        });
+        return Err(lz4_error(chunk_key, "truncated lz4 payload"));
     }
     // Standard LZ4 frame magic: 0x184D2204 little-endian
     if src[0..4] == [0x04, 0x22, 0x4D, 0x18] {
@@ -793,52 +768,41 @@ pub fn decompress_lz4(src: &[u8], expected: usize, chunk_key: &str) -> Result<Ve
     // Numcodecs format: 4-byte LE uncompressed size + raw LZ4 block
     let declared = u32::from_le_bytes([src[0], src[1], src[2], src[3]]) as usize;
     if declared > expected || declared > MAX_DECODED_CHUNK_BYTES {
-        return Err(ZarrError::Codec {
-            codec: "lz4".into(),
-            chunk_key: chunk_key.into(),
-            detail: format!(
+        return Err(lz4_error(
+            chunk_key,
+            format!(
                 "lz4 header declares {declared} bytes, exceeding expected chunk size {expected}"
             ),
-        });
+        ));
     }
     // An LZ4 block expands at most 255 times, so a larger claim is false whatever the block holds.
     if declared > (src.len() - 4).saturating_mul(255) {
-        return Err(ZarrError::Codec {
-            codec: "lz4".into(),
-            chunk_key: chunk_key.into(),
-            detail: format!(
+        return Err(lz4_error(
+            chunk_key,
+            format!(
                 "lz4 header declares {declared} bytes, more than {} input bytes can decode to",
                 src.len() - 4
             ),
-        });
+        ));
     }
     let mut out = Vec::new();
     out.try_reserve_exact(declared)
-        .map_err(|e| ZarrError::Codec {
-            codec: "lz4".into(),
-            chunk_key: chunk_key.into(),
-            detail: e.to_string(),
-        })?;
+        .map_err(|e| lz4_error(chunk_key, e.to_string()))?;
     decompress_lz4_block(&src[4..], &mut out, declared, chunk_key)?;
     if out.len() != declared {
-        return Err(ZarrError::Codec {
-            codec: "lz4".into(),
-            chunk_key: chunk_key.into(),
-            detail: format!(
+        return Err(lz4_error(
+            chunk_key,
+            format!(
                 "lz4 decoded {} bytes, header declared {declared}",
                 out.len()
             ),
-        });
+        ));
     }
     Ok(out)
 }
 
 fn lz4_error(chunk_key: &str, detail: impl Into<String>) -> ZarrError {
-    ZarrError::Codec {
-        codec: "lz4".into(),
-        chunk_key: chunk_key.into(),
-        detail: detail.into(),
-    }
+    codec_err("lz4", chunk_key, detail)
 }
 
 /// Decode one LZ4 frame. The container is parsed here and each block is decoded straight into
@@ -1034,15 +998,15 @@ fn untranspose<T: Default + Clone>(
     let dims: Vec<usize> = chunk_shape.iter().map(|&d| d as usize).collect();
     let total_elems: usize = dims.iter().product();
     if total_elems * elem_size != src.len() {
-        return Err(ZarrError::Codec {
-            codec: "transpose".into(),
-            chunk_key: chunk_key.into(),
-            detail: format!(
+        return Err(codec_err(
+            "transpose",
+            chunk_key,
+            format!(
                 "transpose buffer len {} != {} * {elem_size}",
                 src.len(),
                 total_elems
             ),
-        });
+        ));
     }
 
     // Compute C-order strides for the stored (transposed) layout.
@@ -1093,11 +1057,11 @@ impl Checksum {
             (_, Some(v)) if v == "start" => true,
             (_, Some(v)) if v == "end" => false,
             (_, Some(v)) => {
-                return Err(ZarrError::Codec {
-                    codec: "crc32c".into(),
-                    chunk_key: key.into(),
-                    detail: format!("invalid checksum location {v}"),
-                });
+                return Err(codec_err(
+                    "crc32c",
+                    key,
+                    format!("invalid checksum location {v}"),
+                ));
             }
         };
         Ok(Self::Crc32c { prefix })
@@ -1114,11 +1078,7 @@ impl Checksum {
         } else {
             raw.split_last_chunk::<4>()
         };
-        let err = |detail| ZarrError::Codec {
-            codec: name.into(),
-            chunk_key: key.into(),
-            detail,
-        };
+        let err = |detail| codec_err(name, key, detail);
         let (body, checksum) = parts.ok_or_else(|| err(format!("truncated {name} payload")))?;
         let expected = u32::from_le_bytes(*checksum);
         let actual = compute(body);
@@ -1364,15 +1324,15 @@ impl PlaneSlicePlan {
             chunk_key,
         )?;
         if out.len() != self.wire_total_bytes {
-            return Err(ZarrError::Codec {
-                codec: "chunk".into(),
-                chunk_key: chunk_key.to_string(),
-                detail: format!(
+            return Err(codec_err(
+                "chunk",
+                chunk_key,
+                format!(
                     "decoded chunk len {} smaller than expected {}",
                     out.len(),
                     self.wire_total_bytes
                 ),
-            });
+            ));
         }
         Ok(out)
     }
@@ -1505,11 +1465,7 @@ impl PlaneSlicePlan {
             Some(Compressor::Zstd) => {
                 let Some(decoded) = cogzilla_codec::CompressionCodec::Zstd
                     .decode_prefix(prefix, end_bytes, self.wire_total_bytes)
-                    .map_err(|e| ZarrError::Codec {
-                        codec: "zstd".into(),
-                        chunk_key: chunk_key.into(),
-                        detail: e.to_string(),
-                    })?
+                    .map_err(|e| codec_err("zstd", chunk_key, e.to_string()))?
                 else {
                     return Ok(None);
                 };
@@ -1601,10 +1557,12 @@ impl PlaneSlicePlan {
         block_range: std::ops::RangeInclusive<usize>,
         chunk_key: &str,
     ) -> Result<DecodedPrefix, ZarrError> {
-        let incomplete = || ZarrError::Codec {
-            codec: "blosc".into(),
-            chunk_key: chunk_key.into(),
-            detail: "incomplete decoded block range for requested plane".into(),
+        let incomplete = || {
+            codec_err(
+                "blosc",
+                chunk_key,
+                "incomplete decoded block range for requested plane",
+            )
         };
         if dec.nblocks() == 0 || dec.header().nbytes() != self.wire_total_bytes {
             return Err(incomplete());
@@ -1731,15 +1689,15 @@ impl PlaneSlicePlan {
                 let dec = blosc_decode::Chunk::open(payload, blosc_limits(self.wire_total_bytes))
                     .map_err(|e| blosc_err(chunk_key, e))?;
                 if dec.header().nbytes() != self.wire_total_bytes {
-                    return Err(ZarrError::Codec {
-                        codec: "blosc".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
+                    return Err(codec_err(
+                        "blosc",
+                        chunk_key,
+                        format!(
                             "decoded blosc chunk len {} does not match expected {}",
                             dec.header().nbytes(),
                             self.wire_total_bytes
                         ),
-                    });
+                    ));
                 }
                 if let Some(mc) = dec.stored_bytes() {
                     return Ok(self.gather_plane_bytes(mc, self.base_bytes));

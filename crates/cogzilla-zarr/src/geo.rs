@@ -8,11 +8,11 @@
 
 use std::sync::Arc;
 
-use cogzilla_proj::{LonDomain, normalize_geographic_lon};
+use cogzilla_proj::{CrsModel, LonDomain, Projection, normalize_geographic_lon};
 use cogzilla_raster::Affine2D;
 use serde_json::Value;
 
-use crate::crs::{ZarrCrs, resolve_crs, resolve_crs_with_units_inner};
+use crate::crs::{ZarrCrs, has_longitude_x, resolve_crs, resolve_crs_with_units_inner};
 use crate::curvilinear::CurvilinearGrid2D;
 use crate::{
     ArrangedDims, ArrayMeta, GroupView, SampleType, ZarrCaps, ZarrError, ZarrStore, arrange_dims,
@@ -400,12 +400,7 @@ impl ZarrGeo {
         match &self.grid {
             ZarrGrid::Regular(aff) => self.crs.model.lon_domain(aff, self.width),
             ZarrGrid::Rectilinear1D(rect) => {
-                if !self.crs.model.is_geographic()
-                    && !matches!(
-                        self.crs.model.projection(),
-                        cogzilla_proj::Projection::RotatedPole(_)
-                    )
-                {
+                if !has_longitude_x(&self.crs.model) {
                     return LonDomain::Unwrapped;
                 }
                 LonDomain::from_bounds(rect.x.min_val, rect.x.max_val, self.width)
@@ -416,12 +411,7 @@ impl ZarrGeo {
 
     /// Only geographically separable longitude axes have circular neighbours.
     pub fn longitude_axis(&self) -> Option<cogzilla_raster::LongitudeAxis> {
-        if !self.crs.model.is_geographic()
-            && !matches!(
-                self.crs.model.projection(),
-                cogzilla_proj::Projection::RotatedPole(_)
-            )
-        {
+        if !has_longitude_x(&self.crs.model) {
             return None;
         }
         let w = f64::from(self.width);
@@ -1041,29 +1031,16 @@ fn try_resolve_spatial_convention_geo(
 
     let mut lon_0_360 = false;
     let mut lon_wrap_shift = 0u32;
-    if crs.model.is_geographic()
-        || matches!(
-            crs.model.projection(),
-            cogzilla_proj::Projection::RotatedPole(_)
-        )
-    {
-        let x_min = x_first.min(x_last);
-        let x_max = x_first.max(x_last);
-        let max_allowed = if matches!(
-            crs.model.projection(),
-            cogzilla_proj::Projection::RotatedPole(_)
-        ) {
-            540.0
-        } else {
-            360.0 + a.abs()
-        };
-        if x_min >= -1e-6 && x_max > 180.0 && x_max <= max_allowed {
+    match zero_to_360_axis(&crs.model, x_first, x_last, a.abs()) {
+        Some(ZeroTo360::Past180) => {
             lon_0_360 = true;
-            if x_min >= 180.0 - 1e-6 {
-                if let Some(norm_first) = normalize_geographic_lon(x_first) {
-                    x_origin = norm_first - 0.5 * a;
-                }
-            } else if a > 0.0 {
+            if let Some(norm_first) = normalize_geographic_lon(x_first) {
+                x_origin = norm_first - 0.5 * a;
+            }
+        }
+        Some(ZeroTo360::Crosses180) => {
+            lon_0_360 = true;
+            if a > 0.0 {
                 let mut split = ((180.0 - x_first) / a).ceil().max(0.0) as u32;
                 while split > 0 && x_first + (split - 1) as f64 * a >= 180.0 {
                     split -= 1;
@@ -1076,6 +1053,7 @@ fn try_resolve_spatial_convention_geo(
                 }
             }
         }
+        None => {}
     }
 
     let affine = Affine2D {
@@ -1108,6 +1086,37 @@ fn try_resolve_spatial_convention_geo(
         lon_0_360,
         lon_wrap_shift,
     }))
+}
+
+/// Where a `0..360` longitude axis lies relative to the antimeridian.
+enum ZeroTo360 {
+    /// Every center is at or past 180.
+    Past180,
+    /// The axis starts before 180 and ends past it.
+    Crosses180,
+}
+
+/// Classify an axis from its first and last centers, or `None` when it is not a `0..360`
+/// longitude axis. `end_step` is the center spacing at the ends of the axis.
+fn zero_to_360_axis(model: &CrsModel, first: f64, last: f64, end_step: f64) -> Option<ZeroTo360> {
+    if !has_longitude_x(model) {
+        return None;
+    }
+    let x_min = first.min(last);
+    let x_max = first.max(last);
+    let max_allowed = if matches!(model.projection(), Projection::RotatedPole(_)) {
+        540.0
+    } else {
+        360.0 + end_step
+    };
+    if !(x_min >= -1e-6 && x_max > 180.0 && x_max <= max_allowed) {
+        return None;
+    }
+    Some(if x_min >= 180.0 - 1e-6 {
+        ZeroTo360::Past180
+    } else {
+        ZeroTo360::Crosses180
+    })
 }
 
 /// Reject the implicit `EPSG:4326` default when the store declares no CRS metadata and the
@@ -1208,42 +1217,22 @@ fn derive_1d_geo(
 
         let mut lon_0_360 = false;
         let mut lon_wrap_shift = 0u32;
-        if crs.model.is_geographic()
-            || matches!(
-                crs.model.projection(),
-                cogzilla_proj::Projection::RotatedPole(_)
-            )
-        {
-            let x_min = x_vals
-                .first()
-                .copied()
-                .unwrap_or(0.0)
-                .min(x_vals.last().copied().unwrap_or(0.0));
-            let x_max = x_vals
-                .first()
-                .copied()
-                .unwrap_or(0.0)
-                .max(x_vals.last().copied().unwrap_or(0.0));
-            let max_allowed = if matches!(
-                crs.model.projection(),
-                cogzilla_proj::Projection::RotatedPole(_)
-            ) {
-                540.0
-            } else {
-                360.0 + dx.abs()
-            };
-            if x_min >= -1e-6 && x_max > 180.0 && x_max <= max_allowed {
+        match zero_to_360_axis(&crs.model, x_vals[0], x_vals[x_vals.len() - 1], dx.abs()) {
+            Some(ZeroTo360::Past180) => {
                 lon_0_360 = true;
-                if x_min >= 180.0 - 1e-6 {
-                    if let Some(norm_first) = normalize_geographic_lon(x_vals[0]) {
-                        x_origin = norm_first - 0.5 * dx;
-                    }
-                } else if dx > 0.0
+                if let Some(norm_first) = normalize_geographic_lon(x_vals[0]) {
+                    x_origin = norm_first - 0.5 * dx;
+                }
+            }
+            Some(ZeroTo360::Crosses180) => {
+                lon_0_360 = true;
+                if dx > 0.0
                     && let Some(split) = x_vals.iter().position(|&lon| lon >= 180.0)
                 {
                     lon_wrap_shift = split as u32;
                 }
             }
+            None => {}
         }
 
         let affine = Affine2D {
@@ -1286,46 +1275,25 @@ fn derive_1d_geo(
     let y_axis = y.rectilinear()?;
     let mut lon_0_360 = false;
     let mut lon_wrap_shift = 0u32;
-    if crs.model.is_geographic()
-        || matches!(
-            crs.model.projection(),
-            cogzilla_proj::Projection::RotatedPole(_)
-        )
-    {
-        let x_min = x_axis
-            .centers
-            .first()
-            .copied()
-            .unwrap_or(0.0)
-            .min(x_axis.centers.last().copied().unwrap_or(0.0));
-        let x_max = x_axis
-            .centers
-            .first()
-            .copied()
-            .unwrap_or(0.0)
-            .max(x_axis.centers.last().copied().unwrap_or(0.0));
-        let end_step = (x_axis.centers[1] - x_axis.centers[0]).abs().max(
-            (x_axis.centers[x_axis.centers.len() - 1] - x_axis.centers[x_axis.centers.len() - 2])
-                .abs(),
-        );
-        let max_allowed = if matches!(
-            crs.model.projection(),
-            cogzilla_proj::Projection::RotatedPole(_)
-        ) {
-            540.0
-        } else {
-            360.0 + end_step
-        };
-        if x_min >= -1e-6 && x_max > 180.0 && x_max <= max_allowed {
+    let centers = &x_axis.centers;
+    let last = centers.len() - 1;
+    let end_step = (centers[1] - centers[0])
+        .abs()
+        .max((centers[last] - centers[last - 1]).abs());
+    match zero_to_360_axis(&crs.model, centers[0], centers[last], end_step) {
+        Some(ZeroTo360::Past180) => {
             lon_0_360 = true;
-            if x_min >= 180.0 - 1e-6 {
-                x_axis.shift(-360.0);
-            } else if x_axis.ascending
-                && let Some(split) = x_axis.centers.iter().position(|&lon| lon >= 180.0)
+            x_axis.shift(-360.0);
+        }
+        Some(ZeroTo360::Crosses180) => {
+            lon_0_360 = true;
+            if x_axis.ascending
+                && let Some(split) = centers.iter().position(|&lon| lon >= 180.0)
             {
                 lon_wrap_shift = split as u32;
             }
         }
+        None => {}
     }
 
     let bounds = if crs.model.is_wgs84_degrees() && x_axis.max_val - x_axis.min_val >= 360.0 - 1e-6
@@ -2038,7 +2006,8 @@ fn coord_matches_spatial_shape(arr: &ArrayMeta, h: usize, w: usize) -> bool {
             || (arr.shape[0] as usize == w && arr.shape[1] as usize == h))
 }
 
-fn collect_coord_attr_names(meta: &ArrayMeta) -> Vec<String> {
+/// Names listed by a CF `coordinates` attribute, written as a string or as a JSON array.
+pub(crate) fn collect_coord_attr_names(meta: &ArrayMeta) -> Vec<String> {
     if let Some(s) = meta.attributes.get("coordinates").and_then(Value::as_str) {
         return s.split_whitespace().map(str::to_string).collect();
     }

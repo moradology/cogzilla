@@ -198,6 +198,11 @@ pub(crate) fn resolve_crs_with_units_inner(
     ))
 }
 
+/// Whether the X axis holds longitudes: geographic CRSs and rotated-pole grids.
+pub(crate) fn has_longitude_x(model: &CrsModel) -> bool {
+    model.is_geographic() || matches!(model.projection(), Projection::RotatedPole(_))
+}
+
 fn finalize_epsg_crs(
     crs: &mut ZarrCrs,
     cf_gm: Option<(&str, &BTreeMap<String, Value>)>,
@@ -205,9 +210,7 @@ fn finalize_epsg_crs(
     y_units: Option<&str>,
     gm_attrs: Option<&BTreeMap<String, Value>>,
 ) -> Result<(), ZarrError> {
-    let explicit_linear_unit = if crs.model.is_geographic()
-        || matches!(crs.model.projection(), Projection::RotatedPole(_))
-    {
+    let explicit_linear_unit = if has_longitude_x(&crs.model) {
         None
     } else {
         let height_m = match crs.model.projection() {
