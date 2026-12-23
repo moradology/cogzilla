@@ -156,19 +156,14 @@ pub fn parse_sel_params(params: &[String]) -> Result<Vec<SelDimSpec>, ZarrError>
         }
 
         let (method, val_str) = if let Some((m_str, v_str)) = rhs.split_once("::") {
-            let m = match m_str.trim().to_ascii_lowercase().as_str() {
-                "exact" => SelMethod::Exact,
-                "nearest" => SelMethod::Nearest,
-                "pad" | "ffill" => SelMethod::Pad,
-                "backfill" | "bfill" => SelMethod::Backfill,
-                other => {
-                    return Err(ZarrError::InvalidSel {
-                        detail: format!(
-                            "unsupported sel method {other:?} on dimension {dim:?} (expected exact, nearest, pad, ffill, backfill, bfill)"
-                        ),
-                    });
-                }
-            };
+            let method_name = m_str.trim().to_ascii_lowercase();
+            let m = method_name
+                .parse::<SelMethod>()
+                .map_err(|_| ZarrError::InvalidSel {
+                    detail: format!(
+                        "unsupported sel method {method_name:?} on dimension {dim:?} (expected exact, nearest, pad, ffill, backfill, bfill)"
+                    ),
+                })?;
             (m, v_str.trim())
         } else {
             (SelMethod::Exact, rhs.trim())
@@ -1283,6 +1278,31 @@ fn julian_date(days: i64) -> Option<(i32, u32, u32)> {
     Some((year, m as u32, (doy - starts[m - 1] + 1) as u32))
 }
 
+/// Day number in a calendar whose years all have the same length, `month_starts[12]`.
+fn fixed_year_days(
+    y: i32,
+    m: u32,
+    d: u32,
+    month_starts: &[i64; 13],
+    calendar: &str,
+) -> Result<i64, ZarrError> {
+    let max_d = (month_starts[m as usize] - month_starts[(m - 1) as usize]) as u32;
+    if d == 0 || d > max_d {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("day {d} invalid for {y:04}-{m:02} in {calendar} calendar"),
+        });
+    }
+    Ok((y as i64) * month_starts[12] + month_starts[(m - 1) as usize] + (d as i64 - 1))
+}
+
+fn fixed_year_date(days: i64, month_starts: &[i64; 13]) -> Option<(i32, u32, u32)> {
+    let y = i32::try_from(days.div_euclid(month_starts[12])).ok()?;
+    let doy = days.rem_euclid(month_starts[12]);
+    let m = month_starts.partition_point(|&s| s <= doy);
+    let d = doy - month_starts[m - 1] + 1;
+    Some((y, m as u32, d as u32))
+}
+
 fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrError> {
     if !(1..=12).contains(&m) {
         return Err(ZarrError::InvalidSel {
@@ -1311,26 +1331,8 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
                 d,
             ))
         }
-        CfCalendar::NoLeap => {
-            let max_d =
-                (NOLEAP_MONTH_STARTS[m as usize] - NOLEAP_MONTH_STARTS[(m - 1) as usize]) as u32;
-            if d == 0 || d > max_d {
-                return Err(ZarrError::InvalidSel {
-                    detail: format!("day {d} invalid for {y:04}-{m:02} in noleap calendar"),
-                });
-            }
-            Ok((y as i64) * 365 + NOLEAP_MONTH_STARTS[(m - 1) as usize] + (d as i64 - 1))
-        }
-        CfCalendar::AllLeap => {
-            let max_d =
-                (ALLLEAP_MONTH_STARTS[m as usize] - ALLLEAP_MONTH_STARTS[(m - 1) as usize]) as u32;
-            if d == 0 || d > max_d {
-                return Err(ZarrError::InvalidSel {
-                    detail: format!("day {d} invalid for {y:04}-{m:02} in all_leap calendar"),
-                });
-            }
-            Ok((y as i64) * 366 + ALLLEAP_MONTH_STARTS[(m - 1) as usize] + (d as i64 - 1))
-        }
+        CfCalendar::NoLeap => fixed_year_days(y, m, d, &NOLEAP_MONTH_STARTS, "noleap"),
+        CfCalendar::AllLeap => fixed_year_days(y, m, d, &ALLLEAP_MONTH_STARTS, "all_leap"),
         CfCalendar::Days360 => {
             if d == 0 || d > 30 {
                 return Err(ZarrError::InvalidSel {
@@ -1354,20 +1356,8 @@ fn days_to_date(days: i64, cal: CfCalendar) -> Option<(i32, u32, u32)> {
             let year = i32::try_from(year).ok()?;
             Some((year, month, day))
         }
-        CfCalendar::NoLeap => {
-            let y = i32::try_from(days.div_euclid(365)).ok()?;
-            let doy = days.rem_euclid(365);
-            let m = NOLEAP_MONTH_STARTS.partition_point(|&s| s <= doy);
-            let d = doy - NOLEAP_MONTH_STARTS[m - 1] + 1;
-            Some((y, m as u32, d as u32))
-        }
-        CfCalendar::AllLeap => {
-            let y = i32::try_from(days.div_euclid(366)).ok()?;
-            let doy = days.rem_euclid(366);
-            let m = ALLLEAP_MONTH_STARTS.partition_point(|&s| s <= doy);
-            let d = doy - ALLLEAP_MONTH_STARTS[m - 1] + 1;
-            Some((y, m as u32, d as u32))
-        }
+        CfCalendar::NoLeap => fixed_year_date(days, &NOLEAP_MONTH_STARTS),
+        CfCalendar::AllLeap => fixed_year_date(days, &ALLLEAP_MONTH_STARTS),
         CfCalendar::Days360 => {
             let y = i32::try_from(days.div_euclid(360)).ok()?;
             let doy = days.rem_euclid(360);
