@@ -301,3 +301,190 @@ fn band_algorithm_parse_ext_validates_params() {
         BandAlgorithm::parse("hillshade", Some(r#"{"azimuth": "not_a_number"}"#)).unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)));
 }
+
+/// A Postgres that accepts connections and never answers, and a client for it. A connection is
+/// handed over on the channel so the caller can close it.
+async fn stalled_pgstac() -> (
+    Arc<PgStac>,
+    tokio::sync::mpsc::UnboundedReceiver<tokio::net::TcpStream>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = listener.accept().await {
+            if tx.send(conn).is_err() {
+                break;
+            }
+        }
+    });
+    let cfg = cogzilla_pgstac::PgStacConfig::from_connection_string(&format!(
+        "postgresql://u:p@127.0.0.1:{port}/db"
+    ))
+    .unwrap();
+    (Arc::new(PgStac::new(cfg).unwrap()), rx)
+}
+
+#[tokio::test]
+async fn requests_blocked_on_postgres_are_waiting_not_running_3479() {
+    use crate::aimd::{AimdLimiter, WorkloadClass};
+    use crate::http::test_support::send;
+
+    let (pg, mut conns) = stalled_pgstac().await;
+    let engine = Arc::new(
+        TileEngine::new(8 * 1024 * 1024).with_aimd(AimdLimiter::new(true, 16, 4, 32, 150)),
+    );
+    engine.set_pgstac(pg);
+    for (method, uri, body) in [
+        (
+            Method::GET,
+            "/searches/abc/tiles/WebMercatorQuad/0/0/0.png?assets=red",
+            "",
+        ),
+        (
+            Method::GET,
+            "/collections/c/tiles/WebMercatorQuad/0/0/0.png?assets=red",
+            "",
+        ),
+        (Method::GET, "/collections/c/items/i/info?assets=red", ""),
+        (
+            Method::POST,
+            "/searches/register",
+            r#"{"collections":["c"]}"#,
+        ),
+    ] {
+        let request = send(&engine, method, uri, &[], body);
+        let mut request = std::pin::pin!(request);
+        let conn = tokio::select! {
+            resp = &mut request => panic!("{uri} answered without Postgres: {resp:?}"),
+            conn = conns.recv() => conn.unwrap(),
+        };
+        let class = WorkloadClass::classify_path(uri.split('?').next().unwrap());
+        let snap = engine.aimd.snapshot_class(class);
+        assert_eq!((snap.in_flight, snap.waiting), (1, 1), "{uri}");
+
+        // Postgres goes away: the error leaves no wait open and gives no latency sample.
+        drop(conn);
+        let resp = tokio::select! {
+            resp = &mut request => resp,
+            () = async { while conns.recv().await.is_some() {} } => unreachable!(),
+        };
+        assert!(resp.status().is_server_error(), "{uri}: {resp:?}");
+        let snap = engine.aimd.snapshot_class(class);
+        assert_eq!((snap.in_flight, snap.waiting), (0, 0), "{uri}");
+        assert_eq!(engine.aimd.rtt_sample_count(class), 0, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn postgres_wait_is_not_local_work_3479() {
+    use crate::aimd::{AimdLimiter, WorkloadClass};
+    use crate::pgstac_http::mosaic_meta::{
+        TemporalWindowQuery, query_temporal_window_items, register_temporal_windows,
+    };
+    use std::time::{Duration, Instant};
+
+    let rec = Arc::new(sample_search_record("abc"));
+    let geometry = bbox_polygon([0.0, 0.0, 1.0, 1.0]);
+    let names = ["red".to_string()];
+    let windows = [(Arc::clone(&rec), true)];
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    let ctx = Ctx {
+        engine: &engine,
+        host: "http://localhost:8080",
+        forwarded_prefix: "",
+        path: "/searches",
+        raw_query: "",
+        query_pairs: &[],
+        if_none_match: None,
+        only: None,
+    };
+    let limits = crate::http::pgstac::validation::parse_limits(&[]).unwrap();
+    let (pg, mut conns) = stalled_pgstac().await;
+    let pixels = |source| PixelItemsQuery {
+        geometry: &geometry,
+        source,
+        limits,
+        names: &names,
+        grid: None,
+        lookup: Lookup::Lean,
+    };
+    let registered = pixels(MosaicSource::Registered(&rec));
+    let ephemeral = pixels(MosaicSource::Ephemeral(&rec));
+    let temporal = TemporalWindowQuery {
+        windows: &windows,
+        geometry: &geometry,
+        base_limits: limits,
+        asset_names: &names,
+        grid: None,
+        lookup: Lookup::Lean,
+        is_intersection: false,
+        referenced_epochs: &[1],
+    };
+    // Each call resolves to whether it failed, as it must once Postgres hangs up.
+    let calls: [(&str, futures_util::future::LocalBoxFuture<'_, bool>); 5] = [
+        (
+            "registered items",
+            Box::pin(async { registered.fetch(&pg).await.is_err() }),
+        ),
+        (
+            "compiled items",
+            Box::pin(async { ephemeral.fetch(&pg).await.is_err() }),
+        ),
+        (
+            "window items",
+            Box::pin(async { query_temporal_window_items(&pg, &temporal).await.is_err() }),
+        ),
+        (
+            "window searches",
+            Box::pin(async {
+                register_temporal_windows(&pg, &rec, &["2024-01-01/2024-01-31"])
+                    .await
+                    .is_err()
+            }),
+        ),
+        (
+            "search list",
+            Box::pin(async {
+                crate::http::pgstac::search::list(&ctx, &pg, &[])
+                    .await
+                    .status()
+                    .is_server_error()
+            }),
+        ),
+    ];
+    for (name, call) in calls {
+        let lim = AimdLimiter::new(true, 16, 4, 32, 150);
+        let started = Instant::now();
+        let mut permit = lim.try_acquire_class(WorkloadClass::Tile).unwrap();
+        let tracker = permit.track_upstream_waits();
+        let mut call = std::pin::pin!(cogzilla_tiler::scope_upstream_wait(
+            Arc::clone(&tracker),
+            call
+        ));
+        let conn = tokio::select! {
+            _ = &mut call => panic!("{name} answered without Postgres"),
+            conn = conns.recv() => conn.unwrap(),
+        };
+        assert_eq!(lim.snapshot().waiting, 1, "{name}");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(conn);
+        let failed = tokio::select! {
+            failed = &mut call => failed,
+            () = async { while conns.recv().await.is_some() {} } => unreachable!(),
+        };
+        assert!(failed, "{name}");
+        assert_eq!(lim.snapshot().waiting, 0, "{name}");
+
+        let waited = tracker.elapsed();
+        assert!(waited >= Duration::from_millis(30), "{name}: {waited:?}");
+        drop(permit);
+        let local_work =
+            Duration::from_micros(lim.latency_snapshot_class(WorkloadClass::Tile).0.sum);
+        assert_eq!(lim.rtt_sample_count(WorkloadClass::Tile), 1, "{name}");
+        assert!(
+            local_work < waited && waited + local_work <= started.elapsed(),
+            "{name}: waited {waited:?}, local work {local_work:?}"
+        );
+    }
+}

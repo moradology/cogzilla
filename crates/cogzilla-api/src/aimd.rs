@@ -570,6 +570,9 @@ struct PermitCore {
     class: WorkloadClass,
     started: Instant,
     tracker: Option<Arc<UpstreamWaitTracker>>,
+    /// Local work fixed by [`AimdPermit::freeze_local_work`], reported in place of the time up to
+    /// the release of the slot.
+    frozen: Option<Duration>,
     feedback: Feedback,
 }
 
@@ -579,14 +582,20 @@ impl PermitCore {
             class,
             started: Instant::now(),
             tracker: None,
+            frozen: None,
             feedback,
         }
     }
 
-    fn settle(self, limiter: &AimdLimiter) {
+    /// Close the wait tracker and return the time since admission not spent in upstream waits.
+    fn local_work(&self) -> Duration {
         let rtt = self.started.elapsed();
         let tracked = self.tracker.as_ref().map_or(Duration::ZERO, |t| t.finish());
-        let local_work = rtt.saturating_sub(tracked);
+        rtt.saturating_sub(tracked)
+    }
+
+    fn settle(self, limiter: &AimdLimiter) {
+        let local_work = self.frozen.unwrap_or_else(|| self.local_work());
         let record_rtt = matches!(self.feedback, Feedback::Rtt | Feedback::RttIfEof(true));
         limiter.release(self.class, local_work, record_rtt);
     }
@@ -613,6 +622,8 @@ impl OwnedAimdPermit {
         &self.engine
     }
 
+    /// Release the slot of a response that was produced in full: a stream read to its end or a
+    /// compressed body. Dropping the permit instead releases the slot without a latency sample.
     pub(crate) fn finish_stream(mut self) {
         if let Some(core) = &mut self.core
             && let Feedback::RttIfEof(reached_eof) = &mut core.feedback
@@ -671,6 +682,16 @@ impl<'a> AimdPermit<'a> {
             core.tracker = Some(Arc::clone(&tracker));
         }
         tracker
+    }
+
+    /// Fix the local work this permit will report at what it is now, so the slot can be held
+    /// through response compression without that time counting (#1691). Upstream waits end here:
+    /// a fetch left behind by the request cannot make it look like it is waiting while it
+    /// compresses.
+    pub(crate) fn freeze_local_work(&mut self) {
+        if let Some(core) = &mut self.core {
+            core.frozen = Some(core.local_work());
+        }
     }
 
     pub(crate) fn into_owned(mut self, engine: Arc<crate::engine::TileEngine>) -> OwnedAimdPermit {

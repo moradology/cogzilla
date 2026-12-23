@@ -9,6 +9,7 @@ use crate::pgstac_http::mosaic_meta::resolve_asset_hrefs;
 use crate::pgstac_http::query_params::query_value;
 use crate::pgstac_http::query_params::{build_list_searches_response, parse_list_searches_query};
 use crate::pgstac_http::search_meta::register_links;
+use crate::pgstac_http::track_pgstac_wait;
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
 pub(super) use cogzilla_tiler::pgstac_ops::tile_polygon_wgs84 as tile_polygon;
 use cogzilla_tiler::pgstac_ops::tms_tile_polygon_wgs84;
@@ -50,7 +51,7 @@ where
     ) {
         return engine_error(&e);
     }
-    match pg.register_search(&search, &metadata).await {
+    match track_pgstac_wait(pg.register_search(&search, &metadata)).await {
         Ok(rec) => json_resp(
             StatusCode::OK,
             &json!({ "id": rec.hash, "links": register_links(ctx.host, &rec) }),
@@ -64,10 +65,11 @@ pub(super) async fn list(ctx: &Ctx<'_>, pg: &PgStac, pairs: &[(String, String)])
         Ok(v) => v,
         Err(e) => return param_error(e),
     };
-    let (searches, matched) = match pg.list_searches(limit, offset, &order, &wanted).await {
-        Ok(page) => page,
-        Err(e) => return db_error(&e),
-    };
+    let (searches, matched) =
+        match track_pgstac_wait(pg.list_searches(limit, offset, &order, &wanted)).await {
+            Ok(page) => page,
+            Err(e) => return db_error(&e),
+        };
     json_resp(
         StatusCode::OK,
         &build_list_searches_response(ctx.host, pairs, limit, offset, &searches, matched),
@@ -75,7 +77,7 @@ pub(super) async fn list(ctx: &Ctx<'_>, pg: &PgStac, pairs: &[(String, String)])
 }
 
 pub(super) async fn find_search(pg: &PgStac, id: &str) -> Result<Arc<SearchRecord>, Resp> {
-    match pg.get_search_cached(id).await {
+    match track_pgstac_wait(pg.get_search_cached(id)).await {
         Ok(Some(rec)) => Ok(rec),
         Ok(None) => Err(detail(
             StatusCode::NOT_FOUND,

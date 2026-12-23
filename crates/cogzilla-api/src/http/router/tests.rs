@@ -244,6 +244,7 @@ async fn compress_body_sync_and_async_respect_encoding_and_threshold() {
         None,
     )
     .await
+    .0
     .unwrap();
     assert_eq!(gz_name, "gzip");
     assert!(gz.len() < small.len());
@@ -258,6 +259,7 @@ async fn compress_body_sync_and_async_respect_encoding_and_threshold() {
         None,
     )
     .await
+    .0
     .unwrap();
     assert_eq!(br_name, "br");
     assert!(br.len() < large.len());
@@ -1066,4 +1068,176 @@ async fn preflight_timing_multiline_accept_and_post_route_encoding() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(h[CONTENT_ENCODING], "gzip");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_responses_give_one_latency_sample_like_identity_3479() {
+    use crate::aimd::{AimdLimiter, WorkloadClass};
+
+    let engine =
+        Arc::new(TileEngine::new(1024 * 1024).with_aimd(AimdLimiter::new(true, 16, 4, 32, 60_000)));
+    let etag = send(&engine, Method::GET, "/colorMaps/viridis", &[], "")
+        .await
+        .headers()[ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let etag = etag.as_str();
+    let (get, head, ok) = (Method::GET, Method::HEAD, StatusCode::OK);
+    // `/openapi.json` compresses on the blocking pool, `/conformance` inline.
+    for (method, uri, headers, status, encoding, samples) in [
+        (
+            &get,
+            "/openapi.json",
+            &[("accept-encoding", "identity")][..],
+            ok,
+            None,
+            1,
+        ),
+        (
+            &get,
+            "/openapi.json",
+            &[("accept-encoding", "gzip")],
+            ok,
+            Some("gzip"),
+            1,
+        ),
+        (
+            &get,
+            "/openapi.json",
+            &[("accept-encoding", "br")],
+            ok,
+            Some("br"),
+            1,
+        ),
+        (
+            &head,
+            "/openapi.json",
+            &[("accept-encoding", "gzip")],
+            ok,
+            Some("gzip"),
+            1,
+        ),
+        (
+            &get,
+            "/conformance",
+            &[("accept-encoding", "gzip")],
+            ok,
+            Some("gzip"),
+            1,
+        ),
+        (
+            &get,
+            "/colorMaps/viridis",
+            &[("accept-encoding", "gzip"), ("if-none-match", etag)],
+            StatusCode::NOT_MODIFIED,
+            None,
+            0,
+        ),
+        (
+            &get,
+            "/colorMaps/no-such-map",
+            &[("accept-encoding", "gzip")],
+            StatusCode::NOT_FOUND,
+            None,
+            0,
+        ),
+        (
+            &get,
+            "/openapi.json",
+            &[("accept-encoding", "identity;q=0")],
+            StatusCode::NOT_ACCEPTABLE,
+            None,
+            0,
+        ),
+    ] {
+        let sampled = || {
+            let hist = engine
+                .aimd
+                .latency_snapshot_class(WorkloadClass::Metadata)
+                .0;
+            hist.bins.iter().sum::<u64>() + hist.overflow
+        };
+        let before = sampled();
+        let resp = send(&engine, method.clone(), uri, headers, "").await;
+        let case = format!("{method} {uri} {headers:?}");
+        assert_eq!(resp.status(), status, "{case}");
+        let got = resp.headers().get(CONTENT_ENCODING);
+        assert_eq!(got.map(|v| v.to_str().unwrap()), encoding, "{case}");
+        assert_eq!(sampled() - before, samples, "{case}");
+        assert_eq!(engine.aimd.snapshot().in_flight, 0, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn body_that_does_not_compress_is_sent_raw_and_sampled_3479() {
+    use crate::aimd::WorkloadClass;
+    use crate::http::test_support::TempTestFile;
+
+    // Noise: gzip can only store it, and its framing outweighs what the NPY header saves.
+    let mut seed = 1u32;
+    let noise: Vec<f64> = (0..40 * 40)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            f64::from(seed >> 24)
+        })
+        .collect();
+    let bounds = [0.0, 0.0, 1.0, 1.0];
+    let u8s = cogzilla_tiler::SampleType::Uint8;
+    let tif = TempTestFile::write_geotiff("noise_3479", 4326, bounds, 1, u8s, &noise, 40, 40);
+    let uri = format!("/cog/preview.npy?url={}&return_mask=false", tif.url());
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let class = WorkloadClass::classify_path("/cog/preview.npy");
+    let gzip = [("accept-encoding", "gzip")];
+    let resp = send(&engine, Method::GET, &uri, &gzip, "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "{resp:?}");
+    let ct = resp.headers()[CONTENT_TYPE].to_str().unwrap();
+    assert!(is_compressible_content_type(ct), "{ct}");
+    let raw = resp.body();
+    let (gz, _) = compress_body_sync(raw, PreferredEncoding::Gzip).unwrap();
+    assert!(
+        raw.len() >= 500 && gz.len() >= raw.len(),
+        "{} -> {}",
+        raw.len(),
+        gz.len()
+    );
+    assert!(resp.headers().get(CONTENT_ENCODING).is_none());
+    assert_eq!(engine.aimd.rtt_sample_count(class), 1);
+    assert_eq!(engine.aimd.snapshot().in_flight, 0);
+}
+
+#[test]
+fn request_cancelled_during_blocking_compression_keeps_its_slot_and_gives_no_sample_3479() {
+    use crate::aimd::WorkloadClass;
+
+    // One blocking thread, held by `gate`, so compression is queued until the test lets it run.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || gate.recv());
+        let request = Request::builder()
+            .uri("/openapi.json")
+            .header("accept-encoding", "gzip")
+            .body(Bytes::new())
+            .unwrap();
+        let mut request = Box::pin(handle_bytes_request(Arc::clone(&engine), request));
+        assert!(futures_util::FutureExt::now_or_never(request.as_mut()).is_none());
+        drop(request);
+        // Only the compression task can still hold the slot of the dropped request.
+        assert_eq!(engine.aimd.snapshot().in_flight, 1);
+
+        release.send(()).unwrap();
+        held.await.unwrap().unwrap();
+        // Runs after the compression task, which was queued first.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!(engine.aimd.snapshot().in_flight, 0);
+        assert_eq!(engine.aimd.rtt_sample_count(WorkloadClass::Metadata), 0);
+    });
 }

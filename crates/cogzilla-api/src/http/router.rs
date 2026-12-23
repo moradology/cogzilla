@@ -180,6 +180,8 @@ fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'
     }
 }
 
+/// Compress `raw`, holding `permit` meanwhile and handing it back so the caller can settle it once
+/// the response is known.
 async fn compress_body(
     store: &cogzilla_tiler::CogStore,
     raw: Bytes,
@@ -187,32 +189,12 @@ async fn compress_body(
     permit: Option<crate::aimd::OwnedAimdPermit>,
     lease: Option<cogzilla_tiler::WorkingMemoryLease>,
     large_comp_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-) -> Option<(Bytes, &'static str)> {
-    if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
-        // Gate large-body compression through `heavy_cpu_sem` (moving the owned AIMD permit,
-        // bulk-compression slot, and working-memory lease into `spawn_blocking`) so cancelled
-        // HTTP requests cannot release permits or memory credit while compression is still running.
-        let probe = cogzilla_tiler::cancellation::current_probe();
-        store
-            .run_heavy_cpu(move || {
-                let _permit = permit;
-                let _large_comp_permit = large_comp_permit;
-                probe.check().ok()?;
-                let res = compress_body_sync(&raw, enc);
-                probe.check().ok()?;
-                res.map(|(buf, name)| {
-                    let b = match lease {
-                        Some(l) => cogzilla_tiler::attach_lease_to_bytes(Bytes::from(buf), l),
-                        None => Bytes::from(buf),
-                    };
-                    (b, name)
-                })
-            })
-            .await
-            .ok()
-            .flatten()
-    } else {
-        let _permit = permit;
+) -> (
+    Option<(Bytes, &'static str)>,
+    Option<crate::aimd::OwnedAimdPermit>,
+) {
+    let on_blocking_pool = raw.len() >= BLOCKING_COMPRESS_THRESHOLD;
+    let compress = move || {
         let _large_comp_permit = large_comp_permit;
         compress_body_sync(&raw, enc).map(|(buf, name)| {
             let b = match lease {
@@ -221,6 +203,25 @@ async fn compress_body(
             };
             (b, name)
         })
+    };
+    if on_blocking_pool {
+        // Gate large-body compression through `heavy_cpu_sem` (moving the owned AIMD permit,
+        // bulk-compression slot, and working-memory lease into `spawn_blocking`) so cancelled
+        // HTTP requests cannot release permits or memory credit while compression is still running.
+        let probe = cogzilla_tiler::cancellation::current_probe();
+        store
+            .run_heavy_cpu(move || {
+                let compressed = probe
+                    .check()
+                    .ok()
+                    .and_then(|()| compress())
+                    .filter(|_| probe.check().is_ok());
+                (compressed, permit)
+            })
+            .await
+            .unwrap_or_default()
+    } else {
+        (compress(), permit)
     }
 }
 
@@ -556,7 +557,7 @@ where
                 is_tiff && cogzilla_tiler::geotiff::is_geotiff_compressed(&raw);
             let within_comp_cap = is_text_like
                 || crate::config::Config::global().within_binary_compression_cap(raw.len());
-            let compressed = if !already_compressed_tiff
+            let (compressed, compress_permit) = if !already_compressed_tiff
                 && (raw.len() >= 500 || !identity_allowed)
                 && within_comp_cap
             {
@@ -598,10 +599,11 @@ where
                     Some(cogzilla_tiler::WorkingMemoryLease::inert())
                 };
                 if let Some(lease) = comp_lease {
-                    // Keep the concurrency slot held through blocking compression without polluting
-                    // AIMD handler RTT samples with gzip/Brotli compression time (#1691).
+                    // Keep the concurrency slot held through compression, but report only the
+                    // local work done before it (#1691, #3479).
                     let owned_permit = aimd_permit.take().map(|mut p| {
-                        p.ignore_rtt();
+                        p.freeze_local_work();
+                        p.record_rtt();
                         p.into_owned(Arc::clone(&engine))
                     });
                     compress_body(
@@ -614,10 +616,10 @@ where
                     )
                     .await
                 } else {
-                    None
+                    (None, None)
                 }
             } else {
-                None
+                (None, None)
             };
             if let Some((enc_bytes, enc_name)) =
                 compressed.filter(|(b, _)| !identity_allowed || b.len() < raw.len())
@@ -639,6 +641,12 @@ where
                 resp = Response::from_parts(parts, RespBody::Full(Full::new(raw)));
             } else {
                 resp = not_acceptable_encoding_resp(&parts.headers);
+            }
+            // A 406 drops the permit unfinished: errors give no latency sample.
+            if resp.status() == StatusCode::OK
+                && let Some(permit) = compress_permit
+            {
+                permit.finish_stream();
             }
         } else {
             let already_encoded = resp.headers().contains_key(hyper::header::CONTENT_ENCODING);

@@ -556,7 +556,9 @@ fn aimd_permit_linear_settlement_and_feedback_sequences() {
     // 2) Borrowed drop with ignore_rtt (0 samples)
     // 3) Borrowed with overlapping upstream waits + transfer -> finish_stream (1 sample)
     // 4) Transfer -> drop before EOF with an outstanding wait + late exit (0 samples, no leak)
-    // 5) ignore_rtt -> transfer -> drop without finish_stream (blocking compression: 0 samples)
+    // 5) freeze_local_work -> transfer -> finish_stream (compressed response: 1 sample of the
+    //    frozen local work)
+    // 6) freeze_local_work -> transfer -> drop (cancelled or 406 while compressing: 0 samples)
     let mut engine_val = crate::engine::TileEngine::new(16 * 1024 * 1024);
     engine_val.aimd = AimdLimiter::new(true, 16, 4, 32, 150);
     let engine = Arc::new(engine_val);
@@ -643,21 +645,84 @@ fn aimd_permit_linear_settlement_and_feedback_sequences() {
     assert_eq!(engine.aimd.snapshot().waiting, 0);
     assert_eq!(sample_count(), 2);
 
-    // 5. ignore_rtt -> transfer -> drop without finish_stream (blocking compression path) -> 0 samples.
-    {
+    // 5. freeze_local_work -> transfer -> finish_stream (compressed response) -> 1 sample of the
+    // local work before compression; upstream waits before it stay excluded.
+    // 6. The same permit dropped unfinished (cancelled or 406 while compressing) -> 0 samples.
+    for finished in [true, false] {
+        let sum_us = || {
+            engine
+                .aimd
+                .latency_snapshot_class(WorkloadClass::Tile)
+                .0
+                .sum
+        };
+        let (samples, sum_before) = (sample_count(), sum_us());
         let mut p = engine
             .aimd
             .try_acquire_class(WorkloadClass::Tile)
-            .expect("admit 5");
-        p.ignore_rtt();
-        let _owned = p.into_owned(Arc::clone(&engine));
+            .expect("admit 5 and 6");
+        let tracker = p.track_upstream_waits();
+        tracker.enter();
+        std::thread::sleep(Duration::from_millis(20));
+        tracker.exit();
+        p.freeze_local_work();
+        let core = p.core.as_ref().unwrap();
+        let frozen = core.frozen.unwrap();
+        assert!(frozen + tracker.elapsed() <= core.started.elapsed());
+        let owned = p.into_owned(Arc::clone(&engine));
+        // The slot stays held while the body is compressed.
+        std::thread::sleep(Duration::from_millis(20));
         assert_eq!(total_in_flight(), 1);
+        assert_eq!(sample_count(), samples);
+        let expected_us = if finished {
+            owned.finish_stream();
+            frozen.as_micros() as u64
+        } else {
+            drop(owned);
+            0
+        };
+        assert_eq!(engine.aimd.snapshot().in_flight, 0);
+        assert_eq!(total_in_flight(), 0);
+        assert_eq!(engine.aimd.snapshot().waiting, 0);
+        assert_eq!(sample_count() - samples, u64::from(finished));
+        assert_eq!(sum_us() - sum_before, expected_us);
     }
-    assert_eq!(engine.aimd.snapshot().in_flight, 0);
-    assert_eq!(total_in_flight(), 0);
-    assert_eq!(engine.aimd.snapshot().waiting, 0);
-    assert_eq!(sample_count(), 2);
-    assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).admitted, 5);
+    assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).admitted, 6);
+}
+
+#[test]
+fn freezing_local_work_closes_an_open_upstream_wait_3479() {
+    let lim = AimdLimiter::new(true, 16, 4, 32, 150);
+    let counts = || {
+        let snap = lim.snapshot_class(WorkloadClass::Tile);
+        (snap.in_flight, snap.waiting)
+    };
+    let mut permit = lim.try_acquire_class(WorkloadClass::Tile).unwrap();
+    let tracker = permit.track_upstream_waits();
+    // A fetch task the request left behind still has its wait open.
+    tracker.enter();
+    let waiting_since = Instant::now();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(counts(), (1, 1));
+    let waited = waiting_since.elapsed();
+
+    permit.freeze_local_work();
+    assert_eq!(counts(), (1, 0), "compressing is running, not waiting");
+    let core = permit.core.as_ref().unwrap();
+    let frozen = core.frozen.unwrap();
+    assert!(frozen + waited <= core.started.elapsed());
+
+    // Neither the task's later waits nor the time spent compressing change anything.
+    tracker.exit();
+    tracker.enter();
+    assert_eq!(counts(), (1, 0));
+    std::thread::sleep(Duration::from_millis(5));
+    drop(permit);
+    tracker.exit();
+    assert_eq!(counts(), (0, 0));
+    let hist = lim.latency_snapshot_class(WorkloadClass::Tile).0;
+    assert_eq!(hist.bins.iter().sum::<u64>() + hist.overflow, 1);
+    assert_eq!(hist.sum, frozen.as_micros() as u64);
 }
 
 #[test]

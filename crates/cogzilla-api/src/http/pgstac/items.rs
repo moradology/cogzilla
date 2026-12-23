@@ -22,6 +22,7 @@ use crate::pgstac_http::item_meta::{
     validate_item_readable_assets,
 };
 use crate::pgstac_http::query_params::error_parameter;
+use crate::pgstac_http::track_pgstac_wait;
 use crate::stac::{StacItem, stac_item_from_json};
 use bytes::Bytes;
 use cogzilla_pgstac::SearchRecord;
@@ -328,7 +329,7 @@ pub(in crate::http) async fn item_route(
     }
     let base = format!("/collections/{collection}/items/{item_id}");
     let (collection, item_id) = (percent_decode(collection), percent_decode(item_id));
-    let doc = match pg.get_item_cached(&collection, &item_id).await {
+    let doc = match track_pgstac_wait(pg.get_item_cached(&collection, &item_id)).await {
         Ok(Some(doc)) => doc,
         Ok(None) => {
             return Done(detail(

@@ -369,7 +369,7 @@ pub async fn register_temporal_window_search(
     let mut s_obj = rec.search.as_object().cloned().unwrap_or_default();
     s_obj.insert("datetime".into(), Value::String(datetime.to_string()));
     let key = format!("twin|{}|{datetime}", rec.hash);
-    pg.compile_search_cached(&key, &Value::Object(s_obj), &rec.metadata)
+    super::track_pgstac_wait(pg.compile_search_cached(&key, &Value::Object(s_obj), &rec.metadata))
         .await
 }
 
@@ -499,9 +499,15 @@ pub async fn query_temporal_window_items(
             lim.skipcovered = false;
             None
         };
-        let items = pg
-            .items_for_search_pixels(geometry, search_rec, lim, asset_names, win_grid, lookup)
-            .await?;
+        let items = super::track_pgstac_wait(pg.items_for_search_pixels(
+            geometry,
+            search_rec,
+            lim,
+            asset_names,
+            win_grid,
+            lookup,
+        ))
+        .await?;
         per_win.push(items);
     }
     let empty = if is_intersection {
