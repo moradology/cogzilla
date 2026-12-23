@@ -468,6 +468,14 @@ pub(crate) mod wasm_impl {
         }
     }
 
+    /// The method or global function `name` of `obj`, if it has one.
+    fn js_fn(obj: &JsValue, name: &str) -> Option<js_sys::Function> {
+        js_sys::Reflect::get(obj, &JsValue::from_str(name))
+            .ok()?
+            .dyn_into()
+            .ok()
+    }
+
     async fn yield_microtask() {
         let p = js_sys::Promise::resolve(&JsValue::UNDEFINED);
         let _ = JsFuture::from(p).await;
@@ -485,9 +493,7 @@ pub(crate) mod wasm_impl {
     /// - Falls back to `setTimeout(cb, 0)` or a microtask tick otherwise.
     pub(crate) async fn yield_macrotask() {
         let global = js_sys::global();
-        if let Ok(set_immediate) = js_sys::Reflect::get(&global, &JsValue::from_str("setImmediate"))
-            .and_then(|v| v.dyn_into::<js_sys::Function>())
-        {
+        if let Some(set_immediate) = js_fn(&global, "setImmediate") {
             let promise = js_sys::Promise::new(&mut |resolve, _reject| {
                 let g2 = global.clone();
                 let si2 = set_immediate.clone();
@@ -503,13 +509,11 @@ pub(crate) mod wasm_impl {
             return;
         }
 
-        if let Ok(mc_ctor) = js_sys::Reflect::get(&global, &JsValue::from_str("MessageChannel"))
-            .and_then(|v| v.dyn_into::<js_sys::Function>())
+        if let Some(mc_ctor) = js_fn(&global, "MessageChannel")
             && let Ok(ch) = js_sys::Reflect::construct(&mc_ctor, &js_sys::Array::new())
             && let Ok(port1) = js_sys::Reflect::get(&ch, &JsValue::from_str("port1"))
             && let Ok(port2) = js_sys::Reflect::get(&ch, &JsValue::from_str("port2"))
-            && let Ok(post_fn) = js_sys::Reflect::get(&port2, &JsValue::from_str("postMessage"))
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
+            && let Some(post_fn) = js_fn(&port2, "postMessage")
         {
             let promise = js_sys::Promise::new(&mut |resolve, _reject| {
                 let p1_cleanup = port1.clone();
@@ -520,16 +524,10 @@ pub(crate) mod wasm_impl {
                         &JsValue::from_str("onmessage"),
                         &JsValue::NULL,
                     );
-                    if let Ok(close1) =
-                        js_sys::Reflect::get(&p1_cleanup, &JsValue::from_str("close"))
-                            .and_then(|v| v.dyn_into::<js_sys::Function>())
-                    {
+                    if let Some(close1) = js_fn(&p1_cleanup, "close") {
                         let _ = close1.call0(&p1_cleanup);
                     }
-                    if let Ok(close2) =
-                        js_sys::Reflect::get(&p2_cleanup, &JsValue::from_str("close"))
-                            .and_then(|v| v.dyn_into::<js_sys::Function>())
-                    {
+                    if let Some(close2) = js_fn(&p2_cleanup, "close") {
                         let _ = close2.call0(&p2_cleanup);
                     }
                     let _ = resolve.call0(&JsValue::UNDEFINED);
@@ -541,30 +539,13 @@ pub(crate) mod wasm_impl {
             return;
         }
 
-        let Ok(set_timeout) = js_sys::Reflect::get(&global, &JsValue::from_str("setTimeout"))
-            .and_then(|v| v.dyn_into::<js_sys::Function>())
-        else {
-            yield_microtask().await;
-            return;
-        };
-        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-            let cb = Closure::once_into_js(move || {
-                let _ = resolve.call0(&JsValue::UNDEFINED);
-            });
-            let _ = set_timeout.call2(&global, &cb, &JsValue::from_f64(0.0));
-        });
-        let _ = JsFuture::from(promise).await;
+        set_timeout_turn(0).await;
     }
 
-    async fn sleep_ms(ms: u32) {
-        if ms == 0 {
-            yield_microtask().await;
-            return;
-        }
+    /// Wait `ms` through `setTimeout`, or one microtask tick where there is none.
+    async fn set_timeout_turn(ms: u32) {
         let global = js_sys::global();
-        let Ok(set_timeout) = js_sys::Reflect::get(&global, &JsValue::from_str("setTimeout"))
-            .and_then(|v| v.dyn_into::<js_sys::Function>())
-        else {
+        let Some(set_timeout) = js_fn(&global, "setTimeout") else {
             yield_microtask().await;
             return;
         };
@@ -577,22 +558,25 @@ pub(crate) mod wasm_impl {
         let _ = JsFuture::from(promise).await;
     }
 
+    async fn sleep_ms(ms: u32) {
+        if ms == 0 {
+            yield_microtask().await;
+            return;
+        }
+        set_timeout_turn(ms).await;
+    }
+
     pub(crate) fn create_abort_controller() -> Option<(JsValue, JsValue)> {
         let global = js_sys::global();
-        let ctor = js_sys::Reflect::get(&global, &JsValue::from_str("AbortController"))
-            .ok()?
-            .dyn_into::<js_sys::Function>()
-            .ok()?;
+        let ctor = js_fn(&global, "AbortController")?;
         let ac = js_sys::Reflect::construct(&ctor, &js_sys::Array::new()).ok()?;
         let signal = js_sys::Reflect::get(&ac, &JsValue::from_str("signal")).ok()?;
         Some((ac, signal))
     }
 
     pub(crate) fn abort_controller(ac: &JsValue) {
-        if let Ok(abort_fn) = js_sys::Reflect::get(ac, &JsValue::from_str("abort"))
-            && let Ok(f) = abort_fn.dyn_into::<js_sys::Function>()
-        {
-            let _ = f.call0(ac);
+        if let Some(abort) = js_fn(ac, "abort") {
+            let _ = abort.call0(ac);
         }
     }
 
@@ -601,32 +585,6 @@ pub(crate) mod wasm_impl {
     /// fallback and standard `FetchByteStore` paths.
     #[allow(clippy::too_many_arguments)]
     fn finish_buffered_span<F>(
-        uri: &str,
-        span_start: u64,
-        span_len: u64,
-        rr: &RangeResponse,
-        span_waiters: &[(TileByteReq, Rc<RefCell<WaiterState>>)],
-        range_cache: &Rc<RefCell<CompressedRangeCache>>,
-        fetch_handle: Option<&RangeFetchHandle>,
-        on_remote_bytes: &F,
-    ) where
-        F: Fn(u64),
-    {
-        finish_buffered_span_with_eof(
-            uri,
-            span_start,
-            span_len,
-            rr,
-            None,
-            span_waiters,
-            range_cache,
-            fetch_handle,
-            on_remote_bytes,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn finish_buffered_span_with_eof<F>(
         uri: &str,
         span_start: u64,
         span_len: u64,
@@ -714,9 +672,7 @@ pub(crate) mod wasm_impl {
             (JsValue::UNDEFINED, custom)
         } else {
             let global = js_sys::global();
-            let Ok(fetch_fn) = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
-            else {
+            let Some(fetch_fn) = js_fn(&global, "fetch") else {
                 return Ok(false);
             };
             (global.into(), fetch_fn)
@@ -773,8 +729,7 @@ pub(crate) mod wasm_impl {
             if let Ok(body) = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
                 && !body.is_null()
                 && !body.is_undefined()
-                && let Ok(cancel) = js_sys::Reflect::get(&body, &JsValue::from_str("cancel"))
-                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                && let Some(cancel) = js_fn(&body, "cancel")
                 && let Ok(p) = cancel.call0(&body)
                 && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
             {
@@ -787,11 +742,8 @@ pub(crate) mod wasm_impl {
         let resp_headers =
             js_sys::Reflect::get(&resp_val, &JsValue::from_str("headers")).unwrap_or(JsValue::NULL);
         let hdrs = cogzilla_tiler::BrowserResponseHeaders::from_lookup(status, |name| {
-            let f = js_sys::Reflect::get(&resp_headers, &JsValue::from_str("get"))
-                .ok()?
-                .dyn_into::<js_sys::Function>()
-                .ok()?;
-            f.call1(&resp_headers, &JsValue::from_str(name))
+            js_fn(&resp_headers, "get")?
+                .call1(&resp_headers, &JsValue::from_str(name))
                 .ok()?
                 .as_string()
         });
@@ -856,8 +808,7 @@ pub(crate) mod wasm_impl {
             }
             // Reuse the already-fetched 206/200 `Response` via `arrayBuffer()` instead of issuing a
             // duplicate GET through `FetchByteStore`.
-            if let Ok(ab_fn) = js_sys::Reflect::get(&resp_val, &JsValue::from_str("arrayBuffer"))
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
+            if let Some(ab_fn) = js_fn(&resp_val, "arrayBuffer")
                 && let Ok(p) = ab_fn.call0(&resp_val)
                 && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
             {
@@ -880,7 +831,7 @@ pub(crate) mod wasm_impl {
                     last_modified,
                     total_size: eof.total_size,
                 };
-                finish_buffered_span_with_eof(
+                finish_buffered_span(
                     uri,
                     span_start,
                     span_len,
@@ -909,6 +860,21 @@ pub(crate) mod wasm_impl {
         let total_size = extent.total_size();
         let max_slot_alloc = usize::try_from(extent.max_body_len()).unwrap_or(usize::MAX);
         let fixed_extent = extent.expected_body_len().is_some();
+        // Build a response and cache it under this fetch before any waiter sees it.
+        let publish = |offset: u64, bytes: Bytes, total_size: Option<u64>| {
+            let rr = RangeResponse {
+                bytes,
+                etag: etag.clone(),
+                last_modified: last_modified.clone(),
+                total_size,
+            };
+            if let Some(fh) = fetch_handle {
+                range_cache
+                    .borrow_mut()
+                    .insert_for_fetch(uri, offset, &rr, fh);
+            }
+            rr
+        };
         let mut slot_index: FxHashMap<(u64, usize), usize> = FxHashMap::default();
         let mut slots: Vec<StreamSlot> = Vec::with_capacity(span_waiters.len());
         let add_waiter = |req: TileByteReq,
@@ -923,17 +889,7 @@ pub(crate) mod wasm_impl {
                 u64::from(req.len).min(t.saturating_sub(req.offset))
             }) as usize;
             if expected_len == 0 && total_size.is_some() {
-                let empty = RangeResponse {
-                    bytes: Bytes::new(),
-                    etag: etag.clone(),
-                    last_modified: last_modified.clone(),
-                    total_size,
-                };
-                if let Some(fh) = fetch_handle {
-                    range_cache
-                        .borrow_mut()
-                        .insert_for_fetch(uri, req.offset, &empty, fh);
-                }
+                let empty = publish(req.offset, Bytes::new(), total_size);
                 complete_waiter(w, Ok(empty));
                 return false;
             }
@@ -1070,17 +1026,7 @@ pub(crate) mod wasm_impl {
                     active = active.saturating_sub(1);
                     protocol.mark_prefix_delivered();
                     let completed_bytes = Bytes::from(slot.buf.take().unwrap_or_default());
-                    let rr = RangeResponse {
-                        bytes: completed_bytes,
-                        etag: etag.clone(),
-                        last_modified: last_modified.clone(),
-                        total_size,
-                    };
-                    if let Some(fh) = fetch_handle {
-                        range_cache
-                            .borrow_mut()
-                            .insert_for_fetch(uri, slot.start, &rr, fh);
-                    }
+                    let rr = publish(slot.start, completed_bytes, total_size);
                     for w in &slot.waiters {
                         complete_waiter(w, Ok(rr.clone()));
                     }
@@ -1128,34 +1074,16 @@ pub(crate) mod wasm_impl {
             match &eof_res {
                 Ok(eof) => {
                     if slot.written >= slot.len {
-                        let rr = RangeResponse {
-                            bytes: Bytes::from(slot.buf.unwrap_or_default()),
-                            etag: etag.clone(),
-                            last_modified: last_modified.clone(),
-                            total_size: eof.total_size,
-                        };
-                        if let Some(fh) = fetch_handle {
-                            range_cache
-                                .borrow_mut()
-                                .insert_for_fetch(uri, slot.start, &rr, fh);
-                        }
+                        let bytes = Bytes::from(slot.buf.unwrap_or_default());
+                        let rr = publish(slot.start, bytes, eof.total_size);
                         for w in &live_waiters {
                             complete_waiter(w, Ok(rr.clone()));
                         }
                     } else if eof.allow_short_eof {
                         let mut buf = slot.buf.unwrap_or_default();
                         buf.truncate(slot.written);
-                        if let Some(fh) = fetch_handle {
-                            let fence = RangeResponse {
-                                bytes: Bytes::new(),
-                                etag: etag.clone(),
-                                last_modified: last_modified.clone(),
-                                total_size: eof.total_size,
-                            };
-                            range_cache
-                                .borrow_mut()
-                                .insert_for_fetch(uri, slot.start, &fence, fh);
-                        }
+                        // Short bytes are never cached; an empty entry still fences older fetches.
+                        let _ = publish(slot.start, Bytes::new(), eof.total_size);
                         let rr = RangeResponse {
                             bytes: Bytes::from(buf),
                             etag: etag.clone(),
@@ -1334,20 +1262,13 @@ pub(crate) mod wasm_impl {
                 struct AbortOnDrop(Option<JsValue>);
                 impl Drop for AbortOnDrop {
                     fn drop(&mut self) {
-                        if let Some(ac) = self.0.take()
-                            && let Ok(abort_fn) =
-                                js_sys::Reflect::get(&ac, &JsValue::from_str("abort"))
-                            && let Ok(f) = abort_fn.dyn_into::<js_sys::Function>()
-                        {
-                            let _ = f.call0(&ac);
+                        if let Some(ac) = self.0.take() {
+                            abort_controller(&ac);
                         }
                     }
                 }
                 let _permit = self.concurrency_gate.acquire(max_concurrency, None).await;
-                let (ac, sig) = match create_abort_controller() {
-                    Some((a, s)) => (Some(a), Some(s)),
-                    None => (None, None),
-                };
+                let (ac, sig) = create_abort_controller().unzip();
                 let mut abort_guard = AbortOnDrop(ac);
                 let rr = inner
                     .get_range_validated_with_signal(
@@ -1478,10 +1399,7 @@ pub(crate) mod wasm_impl {
                 let span_len = span.end.saturating_sub(span.start);
                 let use_streaming = cfg.streaming;
 
-                let (ac, sig) = match create_abort_controller() {
-                    Some((a, s)) => (Some(a), Some(s)),
-                    None => (None, None),
-                };
+                let (ac, sig) = create_abort_controller().unzip();
                 let flight = SpanFlight::new(span_waiters.len(), ac);
                 for (_, w) in &span_waiters {
                     w.borrow_mut().attach_flight(Rc::clone(&flight));
@@ -1579,6 +1497,7 @@ pub(crate) mod wasm_impl {
                                 span_start,
                                 span_len,
                                 &rr,
+                                None,
                                 &span_waiters,
                                 &range_cache_c,
                                 fetch_handle_c.as_ref(),

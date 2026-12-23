@@ -406,10 +406,7 @@ impl WasmByteStore {
             hit
         } else {
             self.telemetry.write(|t| t.cache_misses += 1);
-            let (ac, sig) = match create_abort_controller() {
-                Some((a, s)) => (Some(a), Some(s)),
-                None => (None, None),
-            };
+            let (ac, sig) = create_abort_controller().unzip();
             let telemetry = self.telemetry.clone();
             let in_flight = Rc::clone(&self.backend.in_flight);
             let key_w = key.clone();
