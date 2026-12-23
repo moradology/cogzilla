@@ -312,14 +312,6 @@ macro_rules! private_layout_tests {
             } => EXPR_WGSL(1, 0);
         }
     };
-    (batch) => {
-        $crate::layout_reflection_tests::layout_tests! {
-            layout_batch_params: BatchParams {
-                src_w, src_h, src_stride, tile_w, tile_h, batch_size, mode, nodata_merged, rescale_min,
-                inv_range_255, rescale_max, _pad1,
-            } => BATCH_TILE_WGSL(0, 0);
-        }
-    };
     (weighted_stats) => {
         $crate::layout_reflection_tests::layout_tests! {
             layout_weighted_expr_params: WeightedExprParams {
@@ -385,9 +377,8 @@ layout_tests! {
 
 #[test]
 fn all_composed_wgsl_shaders_pass_naga_validator() {
-    let shaders: [(&str, &str); 11] = [
+    let shaders: [(&str, &str); 10] = [
         ("COLORMAP_WGSL", crate::shaders::COLORMAP_WGSL),
-        ("BATCH_TILE_WGSL", crate::shaders::BATCH_TILE_WGSL),
         ("TERRAIN_WGSL", crate::shaders::TERRAIN_WGSL),
         ("EXPR_WGSL", crate::shaders::EXPR_WGSL.as_str()),
         ("SPECKLE_WGSL", crate::shaders::SPECKLE_WGSL),

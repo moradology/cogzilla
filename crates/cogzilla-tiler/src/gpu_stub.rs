@@ -239,18 +239,6 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub fn try_render_single_band_batch(
-        &self,
-        _source_id: CogBandSourceId,
-        _tile_size: usize,
-        _tile_uvs: &[(&[f32], &[f32], cogzilla_proj::PlanOrigin)],
-        _src: &BandSource<'_>,
-        _style: &SingleBandStyle,
-    ) -> Option<Vec<Bytes>> {
-        None
-    }
-
-    #[inline(always)]
     pub fn try_reduce_f32_stats(
         &self,
         _pixels: &[f32],

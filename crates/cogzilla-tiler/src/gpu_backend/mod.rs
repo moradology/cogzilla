@@ -28,8 +28,8 @@ use cogzilla_gpu::{
     CoalescedJob, DispatchPolicy, DispatchReason, DispatchRequest, GpuCoalescer, GpuColormapMode,
     GpuContext, GpuError, GpuJpegEncoder, GpuMosaicCompositor, GpuMultiBandCache, GpuOp,
     GpuPixelOutput, GpuSlab, GpuSlabCache, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
-    GpuTileBatcher, GpuWeightedStatsReducer, JpegDctPipeline, MultiBandSlabKey, OwnedCoordPlan,
-    PolicyOverride, SlabKey,
+    GpuWeightedStatsReducer, JpegDctPipeline, MultiBandSlabKey, OwnedCoordPlan, PolicyOverride,
+    SlabKey,
 };
 #[cfg(test)]
 use cogzilla_kernel::DemAlgorithm;
@@ -38,7 +38,7 @@ use cogzilla_kernel::png_fast::{
 };
 use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, CustomColormapLookup, LuptonParams, OutputFormat,
-    ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr, encode_rgba_tile,
+    ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
 };
 
 /// Cost-policy dispatch gate inputs shared by single-band and multi-band slab resolution.
@@ -306,7 +306,6 @@ pub struct GpuBackend {
     pub multi_slab_cache: GpuMultiBandCache,
     pub coalescer: GpuCoalescer,
     mosaic: Mutex<GpuMosaicCompositor>,
-    batcher: Mutex<GpuTileBatcher>,
     jpeg: Mutex<GpuJpegEncoder>,
     stats: Mutex<GpuStatsReducer>,
     weighted_stats: Mutex<GpuWeightedStatsReducer>,
@@ -1176,7 +1175,6 @@ impl GpuBackend {
         let coalescer =
             GpuCoalescer::with_jpeg_pipeline(&ctx, 32, coalesce_us, Arc::clone(&jpeg_pipeline));
         let mosaic = Mutex::new(GpuMosaicCompositor::new(&ctx));
-        let batcher = Mutex::new(GpuTileBatcher::new(&ctx));
         let jpeg = Mutex::new(GpuJpegEncoder::with_pipeline(&ctx, jpeg_pipeline));
         let stats = Mutex::new(GpuStatsReducer::new(&ctx));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
@@ -1188,7 +1186,6 @@ impl GpuBackend {
             multi_slab_cache: GpuMultiBandCache::new(slab_cache_bytes),
             coalescer,
             mosaic,
-            batcher,
             jpeg,
             stats,
             weighted_stats,

@@ -16,17 +16,16 @@
 //!   [`GpuOptions::allow_software`]. Command-line applications can load settings via [`GpuOptions::from_env`].
 //! - [`GpuCoalescer`] — heterogeneous command-buffer micro-batcher that amortizes GPU submission
 //!   overhead across concurrent single-band, RGB/SAR/pansharpening, band-math ([`expr`]), DEM
-//!   terrain, and speckle-filtering jobs (complemented by [`GpuTileBatcher`] for homogeneous 3D
-//!   batches).
+//!   terrain, and speckle-filtering jobs.
 //! - [`DispatchPolicy`] & [`PolicyOverride`] — startup-calibrated CPU-vs-GPU cost model that
 //!   decides whether a given [`DispatchRequest`] is faster on GPU or CPU, with a per-context
 //!   override via [`GpuOptions::policy`].
 //!
 //! ## Modules
 //!
-//! - **Tile rendering & resampling** ([`coalesce`], [`batch`], [`resample`], [`colormap`],
-//!   [`expr`]): micro-batched and 3D-batched resampling, colormaps, band-math expressions, DEM
-//!   derivatives, and SAR speckle filtering.
+//! - **Tile rendering & resampling** ([`coalesce`], [`resample`], [`colormap`], [`expr`]):
+//!   micro-batched resampling, colormaps, band-math expressions, DEM derivatives, and SAR speckle
+//!   filtering.
 //! - **Compositing & reductions** ([`mosaic`], [`stats`], [`weighted_stats`], [`temporal`]):
 //!   multi-scene mosaic compositing, 3-stage histogram/percentile statistics, polygon-weighted
 //!   zonal statistics, and temporal stack reductions.
@@ -40,7 +39,6 @@
 //! | Initialize a `wgpu` device, adapter info, & software opt-in | [`GpuContext`], [`GpuContext::new`], [`GpuOptions`], [`GpuAdapterInfo`], [`gpu_required_by_env`] |
 //! | Decide CPU vs. GPU dispatch via startup calibration | [`DispatchPolicy`], [`PolicyOverride`], [`DispatchRequest`], [`DispatchDecision`], [`GpuOp`], [`GpuProfile`], [`GPU_POLICY_ENV`] |
 //! | Micro-batch heterogeneous render, expression, DEM, & speckle jobs | [`GpuCoalescer`], [`CoalescedJob`], [`CoalescedOutput`], [`OwnedCoordPlan`], [`CoalescerStats`], [`CoalescerTelemetrySnapshot`] |
-//! | Dispatch homogeneous 3D tile batches | [`GpuTileBatcher`], [`BatchRenderOptions`], [`TileCoordSlice`] |
 //! | Manage VRAM-resident single-band & multi-band slab caches | [`GpuSlab`], [`GpuMultiBandSlab`], [`GpuSlabCache`], [`GpuMultiBandCache`], [`SlabKey`], [`MultiBandSlabKey`], [`GpuCacheStats`] |
 //! | Configure colormaps, band-math bytecode, color formulas, & speckle | [`GpuColormapMode`], [`GpuPixelOutput`], [`pack_rgb_lut`], [`GpuInstr`], [`GpuColorFormula`], [`GpuSpecklePost`] |
 //! | Composite multi-scene mosaics on GPU | [`GpuMosaicCompositor`], [`GpuPixelSelection`], [`MosaicUpload`], [`MosaicCompositeResult`] |
@@ -83,7 +81,6 @@
 #![warn(missing_debug_implementations, unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
-pub mod batch;
 pub mod cache;
 pub mod coalesce;
 pub mod colormap;
@@ -104,7 +101,6 @@ mod layout_reflection_tests;
 #[cfg(test)]
 mod wire_modes;
 
-pub use batch::{BatchRenderOptions, GpuTileBatcher, TileCoordSlice};
 pub use cache::{GpuCacheStats, GpuMultiBandCache, GpuSlabCache, MultiBandSlabKey, SlabKey};
 pub use coalesce::{
     COALESCER_BATCH_SIZE_BOUNDS, COALESCER_QUEUE_WAIT_US_BOUNDS, COALESCER_READBACK_US_BOUNDS,
