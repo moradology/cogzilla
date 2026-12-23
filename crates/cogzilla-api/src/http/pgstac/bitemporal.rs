@@ -23,10 +23,9 @@ use serde_json::{Value, json};
 use crate::engine::TileEngine;
 use crate::http::Resp;
 use crate::http::array_resolve::attach_x_assets;
-use crate::http::band_request::apply_unscale_cogs;
 use crate::http::mosaic_bitemporal::{TemporalOutputSpec, encode_temporal_selected_output};
 use crate::http::ogc::{TileRequestParams, build_tile_request};
-use crate::http::parsing::{parse_pq_ext_format, parse_y_scale_ext, reads_whole_numbers};
+use crate::http::parsing::{parse_pq_ext_format, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
 use crate::http::responses::to_http_response_cached;
 use crate::stats::{PolygonMask, extract_geojson_crs};
@@ -235,16 +234,7 @@ async fn composite_pg_windows_raster(
         poly_mask,
         max_scenes_per_tile: per_win_cap,
     };
-    composite_windows_raster(
-        &engine.tiler,
-        &windows,
-        &params,
-        |req, cogs| {
-            apply_unscale_cogs(req, cogs, None);
-        },
-        |req, st| reads_whole_numbers(pq.unscale, req, st),
-    )
-    .await
+    composite_windows_raster(&engine.tiler, &windows, &params).await
 }
 
 pub(super) struct PgTemporalMosaicReq<'a> {

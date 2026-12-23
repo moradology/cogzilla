@@ -104,8 +104,8 @@ async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
 
     // Nearest read selects requested band
     let win = make_part_window(bbox, 4, 4, None, false);
-    let (planes, st) = win
-        .read(
+    let (planes, st, _) = win
+        .read_typed::<f32, _>(
             &tiler,
             &WindowReadParams {
                 href: uri,
@@ -116,6 +116,7 @@ async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
                 pool: false,
                 nodata: None,
             },
+            &MosaicHeaders::default(),
         )
         .await
         .expect("nearest read");
@@ -125,8 +126,8 @@ async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
     assert!(planes[0].iter().all(|&v| (v - 200.0).abs() < 1e-3));
 
     // Bilinear read (takes resampled_planes path)
-    let (planes_bi, _) = win
-        .read(
+    let (planes_bi, _, _) = win
+        .read_typed::<f32, _>(
             &tiler,
             &WindowReadParams {
                 href: uri,
@@ -137,6 +138,7 @@ async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
                 pool: false,
                 nodata: None,
             },
+            &MosaicHeaders::default(),
         )
         .await
         .expect("bilinear read");
@@ -145,8 +147,8 @@ async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
 
     // Out-of-bounds bbox returns all-NaN planes rather than failing
     let oob_win = make_part_window([50.0, 50.0, 51.0, 51.0], 4, 4, None, false);
-    let (oob_planes, _) = oob_win
-        .read(
+    let (oob_planes, _, _) = oob_win
+        .read_typed::<f32, _>(
             &tiler,
             &WindowReadParams {
                 href: uri,
@@ -157,6 +159,7 @@ async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
                 pool: false,
                 nodata: None,
             },
+            &MosaicHeaders::default(),
         )
         .await
         .expect("oob read");
@@ -164,7 +167,7 @@ async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
 
     // Exceeding max_values returns BadRequest
     let too_big = win
-        .read(
+        .read_typed::<f32, _>(
             &tiler,
             &WindowReadParams {
                 href: uri,
@@ -175,6 +178,7 @@ async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
                 pool: false,
                 nodata: None,
             },
+            &MosaicHeaders::default(),
         )
         .await
         .expect_err("max_values exceeded");
@@ -219,12 +223,12 @@ async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
         pool: false,
         nodata: None,
     };
-    let (masked_1, _) = masked_win
-        .read(&tiler, &params)
+    let (masked_1, _, _) = masked_win
+        .read_typed::<f32, _>(&tiler, &params, &MosaicHeaders::default())
         .await
         .expect("masked read 1");
-    let (masked_2, _) = masked_win
-        .read(&tiler, &params)
+    let (masked_2, _, _) = masked_win
+        .read_typed::<f32, _>(&tiler, &params, &MosaicHeaders::default())
         .await
         .expect("masked read 2");
     assert_eq!(
@@ -283,8 +287,8 @@ async fn window_read_tile_and_read_f64_precision() {
 
     // Window::Tile nearest read
     let tile_win = Window::Tile(make_tile_request(2, 1, 1, 16, false));
-    let (tile_planes, st) = tile_win
-        .read(
+    let (tile_planes, st, _) = tile_win
+        .read_typed::<f32, _>(
             &tiler,
             &WindowReadParams {
                 href: uri_3857,
@@ -295,6 +299,7 @@ async fn window_read_tile_and_read_f64_precision() {
                 pool: false,
                 nodata: None,
             },
+            &MosaicHeaders::default(),
         )
         .await
         .expect("tile read");
@@ -304,7 +309,7 @@ async fn window_read_tile_and_read_f64_precision() {
 
     // Window::Tile max_values guard
     let tile_err = tile_win
-        .read(
+        .read_typed::<f32, _>(
             &tiler,
             &WindowReadParams {
                 href: uri_3857,
@@ -315,15 +320,16 @@ async fn window_read_tile_and_read_f64_precision() {
                 pool: false,
                 nodata: None,
             },
+            &MosaicHeaders::default(),
         )
         .await
         .expect_err("tile max_values");
     assert!(matches!(tile_err, TilerError::BadRequest(_)));
 
-    // Window::read_f64 preserves precision beyond f32's 24-bit significand
+    // An `f64` read preserves precision beyond f32's 24-bit significand
     let f64_win = make_part_window([0.0, 0.0, 1.0, 1.0], 4, 4, None, false);
-    let (planes_f64, st64) = f64_win
-        .read_f64(
+    let (planes_f64, st64, _) = f64_win
+        .read_typed::<f64, _>(
             &tiler,
             &WindowReadParams {
                 href: uri_f64,
@@ -334,9 +340,10 @@ async fn window_read_tile_and_read_f64_precision() {
                 pool: false,
                 nodata: None,
             },
+            &MosaicHeaders::default(),
         )
         .await
-        .expect("read_f64");
+        .expect("f64 read");
     assert_eq!(st64, SampleType::Float64);
     assert!(planes_f64[0].iter().all(|&v| (v - exact_val).abs() == 0.0));
 }
@@ -383,7 +390,11 @@ async fn planes_tile_asset_and_item_stacking_math_and_guards() {
         make_part_window(bbox, 4, 4, None, false),
     );
     let item = pt
-        .item(&tiler, &[uri_u8.into(), uri_u16.into()])
+        .item_typed::<f32, _>(
+            &tiler,
+            &[uri_u8.into(), uri_u16.into()],
+            &MosaicHeaders::default(),
+        )
         .await
         .expect("stacked item");
     assert_eq!(item.stacked, 2);
@@ -410,7 +421,11 @@ async fn planes_tile_asset_and_item_stacking_math_and_guards() {
     );
     pt_expr.expression = Some("b1 + b2".into());
     let expr_item = pt_expr
-        .item(&tiler, &[uri_u8.into(), uri_u16.into()])
+        .item_typed::<f32, _>(
+            &tiler,
+            &[uri_u8.into(), uri_u16.into()],
+            &MosaicHeaders::default(),
+        )
         .await
         .expect("expr item");
     assert_eq!(expr_item.bands.len(), 1);
@@ -428,7 +443,12 @@ async fn planes_tile_asset_and_item_stacking_math_and_guards() {
     );
     pt_as_band.as_band = true;
     let err = pt_as_band
-        .asset(&tiler, uri_multi, &pt_as_band.assets[0])
+        .asset_typed::<f32, _>(
+            &tiler,
+            uri_multi,
+            &pt_as_band.assets[0],
+            &MosaicHeaders::default(),
+        )
         .await
         .expect_err("as_band multiband");
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -444,7 +464,7 @@ async fn planes_tile_asset_and_item_stacking_math_and_guards() {
     let too_many_hrefs: Vec<String> = (0..=MAX_BANDS_PER_ITEM).map(|_| uri_u8.into()).collect();
     let pt_many = make_planes_tile(too_many_specs, make_part_window(bbox, 2, 2, None, false));
     let many_err = pt_many
-        .item(&tiler, &too_many_hrefs)
+        .item_typed::<f32, _>(&tiler, &too_many_hrefs, &MosaicHeaders::default())
         .await
         .expect_err("exceeds MAX_BANDS_PER_ITEM");
     assert!(matches!(many_err, TilerError::BadRequest(_)));

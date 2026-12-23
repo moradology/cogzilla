@@ -1,8 +1,6 @@
 //! Pure array/band/dtype resolution and painted-array encoding shared across `/cog`,
 //! `/stac`, and `/mosaicjson` route families (compatible with `wasm32`).
 
-use std::future::Future;
-
 use crate::shims::GeoTiffWriteOptions;
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Selected, Selection};
@@ -73,37 +71,6 @@ impl<Q> ArrayAsked<Q> {
             other => other,
         }
     }
-
-    pub fn shown_nodata(&self, nodata: impl FnOnce(&Q) -> Option<f64>) -> Option<f64> {
-        match self {
-            Self::Shown(pq) => nodata(pq),
-            Self::Typed(..) => None,
-        }
-    }
-
-    pub fn expr_and_nodata(
-        &self,
-        pq_expr: impl FnOnce(&Q) -> Option<String>,
-        pq_nodata: impl FnOnce(&Q) -> Option<f64>,
-    ) -> (&Q, Option<String>, Option<f64>) {
-        match self {
-            Self::Typed(_, _, e, _, _, _, pq) => (pq.as_ref(), e.clone(), None),
-            Self::Shown(pq) => (pq.as_ref(), pq_expr(pq), pq_nodata(pq)),
-        }
-    }
-}
-
-/// Apply an async retyping step to a rendered `(Bytes, content_type, etag)` tile result.
-pub async fn tile_in_its_type<E, F, Fut>(
-    rendered: impl Future<Output = Result<(Bytes, &'static str, Option<String>), E>>,
-    retype: F,
-) -> Result<(Bytes, &'static str, Option<String>), E>
-where
-    F: FnOnce(Bytes) -> Fut,
-    Fut: Future<Output = Result<Bytes, E>>,
-{
-    let (data, ct, etag) = rendered.await?;
-    Ok((retype(data).await?, ct, etag))
 }
 
 /// Rescale a staged numeric GeoTIFF without reducing its bands to RGB.

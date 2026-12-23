@@ -1044,57 +1044,24 @@ fn write_raster_planes_le(out: &mut bytes::BytesMut, planes: &RasterPlanes, coun
 
 #[cfg(feature = "writer")]
 fn write_mask_plane_le(out: &mut bytes::BytesMut, alpha: &[u8], sample: GeoTiffSample) {
+    macro_rules! put {
+        ($on:literal, $off:literal) => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { $on } else { $off }).to_le_bytes());
+            }
+        };
+    }
     match sample {
-        GeoTiffSample::U8 => {
-            for &a in alpha {
-                out.extend_from_slice(&[if a != 0 { 255u8 } else { 0u8 }]);
-            }
-        }
-        GeoTiffSample::I8 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 127i8 } else { 0i8 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::U16 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255u16 } else { 0u16 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::I16 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255i16 } else { 0i16 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::U32 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255u32 } else { 0u32 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::I32 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255i32 } else { 0i32 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::U64 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255u64 } else { 0u64 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::I64 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255i64 } else { 0i64 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::F32 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255.0f32 } else { 0.0f32 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::F64 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255.0f64 } else { 0.0f64 }).to_le_bytes());
-            }
-        }
+        GeoTiffSample::U8 => put!(255u8, 0u8),
+        GeoTiffSample::I8 => put!(127i8, 0i8),
+        GeoTiffSample::U16 => put!(255u16, 0u16),
+        GeoTiffSample::I16 => put!(255i16, 0i16),
+        GeoTiffSample::U32 => put!(255u32, 0u32),
+        GeoTiffSample::I32 => put!(255i32, 0i32),
+        GeoTiffSample::U64 => put!(255u64, 0u64),
+        GeoTiffSample::I64 => put!(255i64, 0i64),
+        GeoTiffSample::F32 => put!(255.0f32, 0.0f32),
+        GeoTiffSample::F64 => put!(255.0f64, 0.0f64),
     }
 }
 
@@ -1564,6 +1531,18 @@ fn numeric_histogram_from_json(
         let counts: Vec<f64> = raw_counts.iter().filter_map(|x| x.as_f64()).collect();
         Some(BandHistogram::NumericFloat(counts, edges))
     }
+}
+
+/// Typed [`DatasetStatistics`] from a JSON object of per-band statistics.
+#[cfg(feature = "zonal")]
+pub(crate) fn json_to_dataset_stats(v: &serde_json::Value) -> DatasetStatistics {
+    let bands = v
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), json_to_band_stats(v)))
+        .collect();
+    DatasetStatistics { bands }
 }
 
 /// Convert a TiTiler-compatible per-band JSON statistics object into a typed [`BandStats`],

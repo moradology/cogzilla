@@ -116,23 +116,6 @@ impl<Z: cogzilla_io::ByteStore> AssetSlotSource for StacRasterAsset<Z> {
 }
 
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
-pub async fn sample_slot_plane<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
-    ctx: &TilerContext<S>,
-    asset: &StacRasterAsset<Z>,
-    params: &SlotPlaneParams<'_>,
-) -> Result<Vec<f32>, TilerError> {
-    sample_slot_plane_mode(ctx, asset, params, None).await
-}
-
-pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
-    ctx: &TilerContext<S>,
-    asset: &StacRasterAsset<Z>,
-    params: &SlotPlaneParams<'_>,
-    complex_mode: Option<cogzilla_raster::ComplexMode>,
-) -> Result<Vec<f32>, TilerError> {
-    sample_slot_plane_mode_inner(ctx, asset, params, complex_mode, None, true).await
-}
-
 async fn sample_slot_plane_mode_inner<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,

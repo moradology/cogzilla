@@ -5,8 +5,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::OpenedCog;
-#[cfg(test)]
-use cogzilla_tiler::contours::{PixelCenterContourRequest, encode_pixel_center_contours};
 use cogzilla_tiler::contours::{
     decode_scalar_f32_vec, encode_pixel_center_contours_values, extract_cog_contours,
     extract_cog_vector_tile, resolve_contour_wgs_and_dst_bbox, resolve_contours_route_format,

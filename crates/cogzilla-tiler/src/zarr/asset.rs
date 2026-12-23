@@ -1,7 +1,5 @@
 //! Opened Zarr asset representation, plane/footprint sampling, point query, and stats.
 
-#[cfg(feature = "zonal")]
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::PolygonMask;
@@ -28,7 +26,7 @@ use crate::plan::{DatasetInfo, PointResult};
 #[cfg(feature = "zonal")]
 use crate::plan::{DatasetStatistics, DatasetStatsOpts};
 #[cfg(feature = "zonal")]
-use crate::reader::json_to_band_stats;
+use crate::reader::json_to_dataset_stats;
 
 use super::cache::{ZarrCaches, ZarrSourceRevision};
 use super::ctx::ZarrVarCtx;
@@ -694,13 +692,7 @@ pub async fn compute_zarr_asset_stats_typed<S: ByteStore>(
         &opts.stats,
     )
     .await?;
-    let mut bands = BTreeMap::new();
-    if let Some(obj) = val.as_object() {
-        for (k, v) in obj {
-            bands.insert(k.clone(), json_to_band_stats(v));
-        }
-    }
-    Ok(DatasetStatistics { bands })
+    Ok(json_to_dataset_stats(&val))
 }
 
 /// Exact analytical coverage-weighted zonal statistics JSON for an [`OpenedZarrAsset`].

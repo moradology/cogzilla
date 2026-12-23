@@ -1,10 +1,68 @@
 use super::*;
 use crate::mosaic::temporal_test_support::{
-    TemporalTestCatalog, TimedScene, make_const_wgs84_cog, make_window, ts_ns,
+    TemporalTestCatalog, make_const_wgs84_cog, make_window, timed_scene,
 };
 
 use cogzilla_catalog::catalog::wgs84_bbox_to_3857;
 use cogzilla_io::MemoryByteStore;
+
+/// Center of the one-degree test scenes.
+const PT: (f64, f64) = (-9.5, 40.5);
+
+/// Query [`PT`] without unscaling or a quality expression.
+async fn point(
+    ctx: &TilerContext<MemoryByteStore>,
+    catalog: &TemporalTestCatalog,
+    windows: &[TemporalWindow],
+    expr: &str,
+    bidx: &[u16],
+    nodata: Option<f64>,
+) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
+    let mercator = lonlat_deg_to_mercator(PT.0, PT.1);
+    query_temporal_mosaic_point_native(
+        ctx,
+        catalog,
+        windows,
+        &[],
+        expr,
+        PT,
+        PT,
+        mercator,
+        bidx,
+        false,
+        nodata,
+        None,
+    )
+    .await
+}
+
+/// Sample `pts` with nearest resampling and at most 64 blocks.
+async fn matrix(
+    ctx: &TilerContext<MemoryByteStore>,
+    catalog: &TemporalTestCatalog,
+    windows: &[TemporalWindow],
+    expr: &str,
+    pts: &[(f64, f64)],
+    bidx: &[u16],
+    ds_m: Option<f64>,
+) -> Result<(SampledPointMatrix, String, Vec<String>, Vec<String>), TilerError> {
+    sample_temporal_mosaic_matrix_native(
+        ctx,
+        catalog,
+        windows,
+        &[],
+        expr,
+        pts,
+        bidx,
+        ResampleMode::Nearest,
+        false,
+        None,
+        None,
+        64,
+        ds_m,
+    )
+    .await
+}
 
 #[tokio::test]
 async fn temporal_point_and_batch_share_integer_mean_and_header_score_nodata() {
@@ -36,11 +94,11 @@ async fn temporal_point_and_batch_share_integer_mean_and_header_score_nodata() {
                 &values.into_iter().map(f64::from).collect::<Vec<_>>(),
             );
         store.insert(&uri, bytes);
-        scenes.push(TimedScene {
+        scenes.push(timed_scene(
             uri,
-            bbox_3857: wgs84_bbox_to_3857(bbox),
-            ts_ns: ts_ns(&format!("2024-0{month}-15T00:00:00Z")),
-        });
+            wgs84_bbox_to_3857(bbox),
+            &format!("2024-0{month}-15T00:00:00Z"),
+        ));
     }
     let ctx = TilerContext::new(store, 1 << 20);
     let catalog = TemporalTestCatalog::new(scenes);
@@ -100,42 +158,26 @@ async fn query_temporal_mosaic_point_two_window_diff_and_multipart() {
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
     let cat = TemporalTestCatalog::new(vec![
-        TimedScene {
-            uri: u1.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-01-15T00:00:00Z"),
-        },
-        TimedScene {
-            uri: u2.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-07-15T00:00:00Z"),
-        },
+        timed_scene(u1, bbox_3857, "2024-01-15T00:00:00Z"),
+        timed_scene(u2, bbox_3857, "2024-07-15T00:00:00Z"),
     ]);
     let windows = vec![
         make_window("2024-01", Selection::First),
         make_window("2024-07", Selection::First),
     ];
 
-    let (lon, lat) = (-9.5, 40.5);
-    let (mx, my) = lonlat_deg_to_mercator(lon, lat);
-    let (val, assets, _) = query_temporal_mosaic_point_native(
+    let (val, assets, _) = point(
         &ctx,
         &cat,
         &windows,
-        &[],
         "t2_b1 - t1_b1; t2_b2 - t1_b2",
-        (lon, lat),
-        (lon, lat),
-        (mx, my),
         &[],
-        false,
-        None,
         None,
     )
     .await
     .expect("point query succeeds");
 
-    assert_eq!(val["coordinates"], json!([lon, lat]));
+    assert_eq!(val["coordinates"], json!([PT.0, PT.1]));
     assert_eq!(val["values"], json!([50.0, 60.0]));
     assert_eq!(val["band_names"], json!(["b1", "b2"]));
     assert_eq!(
@@ -145,41 +187,15 @@ async fn query_temporal_mosaic_point_two_window_diff_and_multipart() {
     assert_eq!(assets, vec![format!("t1:{u1}"), format!("t2:{u2}")]);
 
     // Subsetting with bidx = &[2] maps band 2 of each window to t1_b1 / t2_b1.
-    let (val_sub, _, _) = query_temporal_mosaic_point_native(
-        &ctx,
-        &cat,
-        &windows,
-        &[],
-        "t2_b1 - t1_b1",
-        (lon, lat),
-        (lon, lat),
-        (mx, my),
-        &[2],
-        false,
-        None,
-        None,
-    )
-    .await
-    .expect("bidx subsetting succeeds");
+    let (val_sub, _, _) = point(&ctx, &cat, &windows, "t2_b1 - t1_b1", &[2], None)
+        .await
+        .expect("bidx subsetting succeeds");
     assert_eq!(val_sub["values"], json!([60.0]));
 
     // Out-of-range bidx returns BadRequest.
-    let err = query_temporal_mosaic_point_native(
-        &ctx,
-        &cat,
-        &windows,
-        &[],
-        "t2_b1 - t1_b1",
-        (lon, lat),
-        (lon, lat),
-        (mx, my),
-        &[3],
-        false,
-        None,
-        None,
-    )
-    .await
-    .unwrap_err();
+    let err = point(&ctx, &cat, &windows, "t2_b1 - t1_b1", &[3], None)
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)));
 }
 
@@ -200,38 +216,21 @@ async fn query_temporal_mosaic_point_selection_modes_union_and_errors() {
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
     let cat_t1_only = TemporalTestCatalog::new(vec![
-        TimedScene {
-            uri: u1a.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-01-10T00:00:00Z"),
-        },
-        TimedScene {
-            uri: u1b.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-01-20T00:00:00Z"),
-        },
+        timed_scene(u1a, bbox_3857, "2024-01-10T00:00:00Z"),
+        timed_scene(u1b, bbox_3857, "2024-01-20T00:00:00Z"),
     ]);
     let windows_mean = vec![
         make_window("2024-01", Selection::Mean),
         make_window("2024-07", Selection::First),
     ];
 
-    let (lon, lat) = (-9.5, 40.5);
-    let (mx, my) = lonlat_deg_to_mercator(lon, lat);
-
     // 1. Intersection mode with missing window 2 -> NoContent.
-    let err = query_temporal_mosaic_point_native(
+    let err = point(
         &ctx,
         &cat_t1_only,
         &windows_mean,
-        &[],
         "t2_b1 - t1_b1",
-        (lon, lat),
-        (lon, lat),
-        (mx, my),
         &[],
-        false,
-        None,
         None,
     )
     .await
@@ -239,18 +238,12 @@ async fn query_temporal_mosaic_point_selection_modes_union_and_errors() {
     assert!(matches!(err, TilerError::Empty));
 
     // 2. Union mode with missing window 2 -> evaluates mean(10, 30) = 20 via fallback branch.
-    let (val_union, _, _) = query_temporal_mosaic_point_native(
+    let (val_union, _, _) = point(
         &ctx,
         &cat_t1_only,
         &windows_mean,
-        &[],
         "where(isfinite(t2_b1), t2_b1, t1_b1)",
-        (lon, lat),
-        (lon, lat),
-        (mx, my),
         &[],
-        false,
-        None,
         None,
     )
     .await
@@ -262,18 +255,12 @@ async fn query_temporal_mosaic_point_selection_modes_union_and_errors() {
         make_window("2024-01", Selection::LastBandHigh),
         make_window("2024-07", Selection::First),
     ];
-    let err = query_temporal_mosaic_point_native(
+    let err = point(
         &ctx,
         &cat_t1_only,
         &windows_last,
-        &[],
         "where(isfinite(t2_b1), t2_b1, t1_b1)",
-        (lon, lat),
-        (lon, lat),
-        (mx, my),
         &[],
-        false,
-        None,
         None,
     )
     .await
@@ -282,34 +269,20 @@ async fn query_temporal_mosaic_point_selection_modes_union_and_errors() {
 
     // 4. Intersection mode where window 2 is all nodata -> output is null -> NoContent.
     let cat_with_nd = TemporalTestCatalog::new(vec![
-        TimedScene {
-            uri: u1a.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-01-10T00:00:00Z"),
-        },
-        TimedScene {
-            uri: u2_nd.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-07-10T00:00:00Z"),
-        },
+        timed_scene(u1a, bbox_3857, "2024-01-10T00:00:00Z"),
+        timed_scene(u2_nd, bbox_3857, "2024-07-10T00:00:00Z"),
     ]);
     let windows_first = vec![
         make_window("2024-01", Selection::First),
         make_window("2024-07", Selection::First),
     ];
-    let err = query_temporal_mosaic_point_native(
+    let err = point(
         &ctx,
         &cat_with_nd,
         &windows_first,
-        &[],
         "t2_b1 - t1_b1",
-        (lon, lat),
-        (lon, lat),
-        (mx, my),
         &[],
-        false,
         Some(-9999.0),
-        None,
     )
     .await
     .unwrap_err();
@@ -333,26 +306,10 @@ async fn sample_temporal_mosaic_matrix_batch_mean_count_lastband_and_union() {
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
     let cat = TemporalTestCatalog::new(vec![
-        TimedScene {
-            uri: u1a.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-01-10T00:00:00Z"),
-        },
-        TimedScene {
-            uri: u1b.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-01-20T00:00:00Z"),
-        },
-        TimedScene {
-            uri: u2a.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-07-10T00:00:00Z"),
-        },
-        TimedScene {
-            uri: u2b.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-07-20T00:00:00Z"),
-        },
+        timed_scene(u1a, bbox_3857, "2024-01-10T00:00:00Z"),
+        timed_scene(u1b, bbox_3857, "2024-01-20T00:00:00Z"),
+        timed_scene(u2a, bbox_3857, "2024-07-10T00:00:00Z"),
+        timed_scene(u2b, bbox_3857, "2024-07-20T00:00:00Z"),
     ]);
 
     let pts = [(-9.75, 40.25), (-9.25, 40.75)];
@@ -362,19 +319,13 @@ async fn sample_temporal_mosaic_matrix_batch_mean_count_lastband_and_union() {
         make_window("2024-01", Selection::Mean),
         make_window("2024-07", Selection::LastBandHigh),
     ];
-    let (mat, rewritten, assets, _) = sample_temporal_mosaic_matrix_native(
+    let (mat, rewritten, assets, _) = matrix(
         &ctx,
         &cat,
         &windows,
-        &[],
         "t2_b1 - t1_b1",
         &pts,
         &[],
-        ResampleMode::Nearest,
-        false,
-        None,
-        None,
-        64,
         Some(500.0),
     )
     .await
@@ -395,19 +346,13 @@ async fn sample_temporal_mosaic_matrix_batch_mean_count_lastband_and_union() {
         make_window("2024-01", Selection::Count),
         make_window("2024-07", Selection::Count),
     ];
-    let (mat_cnt, _, _, _) = sample_temporal_mosaic_matrix_native(
+    let (mat_cnt, _, _, _) = matrix(
         &ctx,
         &cat,
         &windows_count,
-        &[],
         "t2_b1 + t1_b1",
         &pts,
         &[1],
-        ResampleMode::Nearest,
-        false,
-        None,
-        None,
-        64,
         None,
     )
     .await
@@ -418,67 +363,38 @@ async fn sample_temporal_mosaic_matrix_batch_mean_count_lastband_and_union() {
     }
 
     // 3. LastBandHigh with bidx=&[1] (only 1 band) -> BadRequest.
-    let err = sample_temporal_mosaic_matrix_native(
-        &ctx,
-        &cat,
-        &windows,
-        &[],
-        "t2_b1 - t1_b1",
-        &pts,
-        &[1],
-        ResampleMode::Nearest,
-        false,
-        None,
-        None,
-        64,
-        None,
-    )
-    .await
-    .unwrap_err();
+    let err = matrix(&ctx, &cat, &windows, "t2_b1 - t1_b1", &pts, &[1], None)
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // 4. Intersection mode with missing window 2 -> NotFound; Union mode fills NaN.
-    let cat_t1_only = TemporalTestCatalog::new(vec![TimedScene {
-        uri: u1a.into(),
-        bbox_3857,
-        ts_ns: ts_ns("2024-01-10T00:00:00Z"),
-    }]);
+    let cat_t1_only =
+        TemporalTestCatalog::new(vec![timed_scene(u1a, bbox_3857, "2024-01-10T00:00:00Z")]);
     let windows_first = vec![
         make_window("2024-01", Selection::First),
         make_window("2024-07", Selection::First),
     ];
-    let err = sample_temporal_mosaic_matrix_native(
+    let err = matrix(
         &ctx,
         &cat_t1_only,
         &windows_first,
-        &[],
         "t2_b1 - t1_b1",
         &pts,
         &[1],
-        ResampleMode::Nearest,
-        false,
-        None,
-        None,
-        64,
         None,
     )
     .await
     .unwrap_err();
     assert!(matches!(err, TilerError::NotFound(_)));
 
-    let (mat_union, _, _, _) = sample_temporal_mosaic_matrix_native(
+    let (mat_union, _, _, _) = matrix(
         &ctx,
         &cat_t1_only,
         &windows_first,
-        &[],
         "where(isfinite(t2_b1), t2_b1, t1_b1)",
         &pts,
         &[1],
-        ResampleMode::Nearest,
-        false,
-        None,
-        None,
-        64,
         None,
     )
     .await
@@ -499,11 +415,7 @@ async fn discretize_temporal_profile_native_grid_and_geodesic_paths() {
     store.insert(u1, make_const_wgs84_cog(16, 16, bbox, &[12.0], None));
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
-    let cat = TemporalTestCatalog::new(vec![TimedScene {
-        uri: u1.into(),
-        bbox_3857,
-        ts_ns: ts_ns("2024-01-15T00:00:00Z"),
-    }]);
+    let cat = TemporalTestCatalog::new(vec![timed_scene(u1, bbox_3857, "2024-01-15T00:00:00Z")]);
     let first_win = make_window("2024-01", Selection::First);
 
     // 1. NativeGrid inside bounds returns (profile, None) with sampled points.
@@ -538,11 +450,11 @@ async fn discretize_temporal_profile_native_grid_and_geodesic_paths() {
     assert!(matches!(err, TilerError::OutOfBounds(_)));
 
     // 3. NativeGrid when catalog points to a missing COG surfaces fetch error.
-    let broken_cat = TemporalTestCatalog::new(vec![TimedScene {
-        uri: "mem://bitemp_pts/prof_missing.tif".into(),
+    let broken_cat = TemporalTestCatalog::new(vec![timed_scene(
+        "mem://bitemp_pts/prof_missing.tif",
         bbox_3857,
-        ts_ns: ts_ns("2024-01-15T00:00:00Z"),
-    }]);
+        "2024-01-15T00:00:00Z",
+    )]);
     assert!(
         discretize_temporal_profile_native(
             &ctx,

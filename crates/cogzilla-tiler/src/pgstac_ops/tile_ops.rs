@@ -14,6 +14,7 @@ use crate::cog::{TileRequest, TilerContext};
 use crate::error::TilerError;
 use crate::mosaic::fold::{add_f32_le_bytes_to_fold, add_f64_le_bytes_to_fold, rgba_is_grey};
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
+use crate::output::finalize::{FinalDestination, FinalGrid, StagedInput, finalize_staged};
 use crate::output::select::{
     JxlStyling, ScientificJxlKind, has_source_palette, is_unstyled, parse_ext_format_with_quality,
     scientific_jxl_kind,
@@ -128,8 +129,8 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             content_type: &'static str,
         },
         Serial {
-            input: crate::output::finalize::StagedInput,
-            dst: crate::output::finalize::FinalDestination<'static>,
+            input: StagedInput,
+            dst: FinalDestination<'static>,
         },
         Rgba {
             rgba: Vec<u8>,
@@ -508,70 +509,25 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                         ScientificJxlKind::Float32
                     },
                 );
-                let dim_u32 = dim as u32;
-                let input = match treq.format {
-                    OutputFormat::RawRgba => crate::output::finalize::StagedInput::Rgba8 {
-                        bytes: made,
-                        width: dim_u32,
-                        height: dim_u32,
-                    },
-                    OutputFormat::RawF32 => crate::output::finalize::StagedInput::RawF32 {
-                        bytes: made,
-                        width: dim_u32,
-                        height: dim_u32,
-                    },
-                    OutputFormat::RawF64 => crate::output::finalize::StagedInput::RawF64 {
-                        bytes: made,
-                        width: dim_u32,
-                        height: dim_u32,
-                    },
-                    OutputFormat::Npy | OutputFormat::NpyF64 => {
-                        crate::output::finalize::StagedInput::Npy {
-                            bytes: made,
-                            width: dim_u32,
-                            height: dim_u32,
-                        }
-                    }
-                    _ => crate::output::finalize::StagedInput::Final {
-                        bytes: made,
-                        content_type,
-                    },
-                };
-                let dst = if content_type == crate::encode::GEOTIFF_CONTENT_TYPE {
-                    crate::output::finalize::FinalDestination::GeoTiff {
-                        grid: crate::output::finalize::FinalGrid {
-                            width: dim_u32,
-                            height: dim_u32,
-                            bbox: lies,
-                            epsg: 3857,
-                            return_mask: p.return_mask,
-                            tiff_options: p.geotiff_opts,
-                        },
-                        nodata: None,
-                    }
-                } else if content_type == "image/png"
-                    && matches!(treq.format, OutputFormat::Npy | OutputFormat::RawF32)
-                {
-                    crate::output::finalize::FinalDestination::Png16 {
+                let dim = dim as u32;
+                let input =
+                    StagedInput::from_output_format(made, treq.format, content_type, dim, dim);
+                let dst = FinalDestination::from_route_output(
+                    content_type,
+                    treq.format,
+                    jxl_kind,
+                    false,
+                    FinalGrid {
+                        width: dim,
+                        height: dim,
+                        bbox: lies,
+                        epsg: 3857,
                         return_mask: p.return_mask,
-                    }
-                } else if content_type == "image/jxl"
-                    && matches!(treq.format, OutputFormat::Npy | OutputFormat::RawF32)
-                {
-                    let kind = jxl_kind.ok_or_else(|| {
-                        TilerError::BadRequest(
-                            "missing explicit ScientificJxlKind for staged scientific JXL output"
-                                .into(),
-                        )
-                    })?;
-                    crate::output::finalize::FinalDestination::ScientificJxl {
-                        kind,
-                        return_mask: p.return_mask,
-                        nodata: None,
-                    }
-                } else {
-                    crate::output::finalize::FinalDestination::Passthrough(content_type)
-                };
+                        tiff_options: p.geotiff_opts,
+                    },
+                    p.jpeg_quality,
+                    None,
+                )?;
                 return Ok(TileStaged::Serial { input, dst });
             }
             treq.format = OutputFormat::RawRgba;
@@ -606,14 +562,14 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             content_type,
         } => {
             if p.tiff {
-                crate::output::finalize::finalize_staged(
-                    crate::output::finalize::StagedInput::Npy {
+                finalize_staged(
+                    StagedInput::Npy {
                         bytes,
                         width: dim,
                         height: dim,
                     },
-                    crate::output::finalize::FinalDestination::GeoTiff {
-                        grid: crate::output::finalize::FinalGrid {
+                    FinalDestination::GeoTiff {
+                        grid: FinalGrid {
                             width: dim,
                             height: dim,
                             bbox: lies,
@@ -628,7 +584,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 Ok((bytes, content_type))
             }
         }
-        TileStaged::Serial { input, dst } => crate::output::finalize::finalize_staged(input, dst),
+        TileStaged::Serial { input, dst } => finalize_staged(input, dst),
         TileStaged::Rgba {
             mut rgba,
             dim,

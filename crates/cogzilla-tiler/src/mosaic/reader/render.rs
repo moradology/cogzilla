@@ -825,6 +825,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             w as u32,
                             h as u32,
                             is_npy,
+                            None,
                             plan.return_mask,
                         ),
                         content_type: raster_content_type(if is_npy {

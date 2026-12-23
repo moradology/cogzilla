@@ -7,6 +7,7 @@ use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_kernel::{ColorFormula, CustomColormapLookup, OutputFormat};
 
+use crate::bbox::cpu_render::slab_from_planes;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::encode::encode_rgba_output;
@@ -111,10 +112,7 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
     };
     match bands {
         RenderStyle::SingleBand { band_1based, .. } | RenderStyle::Complex { band_1based, .. } => {
-            let mut slab = AlignedF32Slab::new_uninit(npix);
-            slab.as_mut_slice()
-                .copy_from_slice(&ev.get_plane(*band_1based)[..npix]);
-            Ok((slab, 1))
+            Ok((slab_from_planes(&[ev.get_plane(*band_1based)], npix), 1))
         }
         RenderStyle::Dem { band_1based, .. } => match ev.dem {
             DemOutput::ShadedRgba(srgba) => {
@@ -137,9 +135,7 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
                     DemOutput::Scalar(derived) => derived.as_slice(),
                     _ => ev.get_plane(*band_1based),
                 };
-                let mut slab = AlignedF32Slab::new_uninit(npix);
-                slab.as_mut_slice().copy_from_slice(&p[..npix]);
-                Ok((slab, 1))
+                Ok((slab_from_planes(&[p], npix), 1))
             }
         },
         RenderStyle::Terrain {
@@ -232,12 +228,7 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
         }
         RenderStyle::Speckle { .. } => {
             let outs = ev.speckle_outputs.unwrap_or(&[]);
-            let mut slab = AlignedF32Slab::new_uninit(outs.len() * npix);
-            let dst = slab.as_mut_slice();
-            for (c, plane) in outs.iter().enumerate() {
-                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
-            }
-            Ok((slab, outs.len().max(1)))
+            Ok((slab_from_planes(outs, npix), outs.len().max(1)))
         }
         RenderStyle::ComplexCoherence { .. } => {
             let p = ev
@@ -333,6 +324,20 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
         }
         .paint_into(rgba);
     };
+    let paint_scalar = |rgba: &mut [u8], plane: &[f32], rescale, colormap| {
+        paint_picture(
+            rgba,
+            &[plane],
+            crate::output::post::PostPaint::Scalar {
+                rescale,
+                colormap,
+                custom_lut,
+                color_formula,
+                return_mask,
+            },
+            crate::output::post::PostFinish::Complete,
+        );
+    };
     match bands {
         RenderStyle::SingleBand {
             band_1based,
@@ -345,18 +350,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             colormap,
             ..
         } => {
-            paint_picture(
-                &mut rgba,
-                &[ev.get_plane(*band_1based)],
-                crate::output::post::PostPaint::Scalar {
-                    rescale: *rescale,
-                    colormap: *colormap,
-                    custom_lut,
-                    color_formula,
-                    return_mask,
-                },
-                crate::output::post::PostFinish::Complete,
-            );
+            paint_scalar(&mut rgba, ev.get_plane(*band_1based), *rescale, *colormap);
             formula_applied = true;
         }
         RenderStyle::ComplexCoherence {
@@ -367,18 +361,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 .and_then(|s| s.first())
                 .map(|p| &p[..npix])
                 .unwrap_or(&[]);
-            paint_picture(
-                &mut rgba,
-                &[p],
-                crate::output::post::PostPaint::Scalar {
-                    rescale: *rescale,
-                    colormap: *colormap,
-                    custom_lut,
-                    color_formula,
-                    return_mask,
-                },
-                crate::output::post::PostFinish::Complete,
-            );
+            paint_scalar(&mut rgba, p, *rescale, *colormap);
             formula_applied = true;
         }
         RenderStyle::Dem {
@@ -393,18 +376,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                     DemOutput::Scalar(derived) => derived.as_slice(),
                     _ => ev.get_plane(*band_1based),
                 };
-                paint_picture(
-                    &mut rgba,
-                    &[p],
-                    crate::output::post::PostPaint::Scalar {
-                        rescale: *rescale,
-                        colormap: *colormap,
-                        custom_lut,
-                        color_formula,
-                        return_mask,
-                    },
-                    crate::output::post::PostFinish::Complete,
-                );
+                paint_scalar(&mut rgba, p, *rescale, *colormap);
                 formula_applied = true;
             }
         },

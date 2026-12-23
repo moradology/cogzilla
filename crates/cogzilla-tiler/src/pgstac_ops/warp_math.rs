@@ -270,50 +270,6 @@ pub fn band_math_f64(expression: &str, bands: &[Vec<f64>]) -> Result<Vec<Vec<f64
     band_math_typed(expression, bands, f64::NAN, |v| v)
 }
 
-/// A fold for a pixel selection, refused before anything is read when holding every scene
-/// or working through them would take too much.
-pub fn fold_within_limits<T: Sample>(
-    method: Selection,
-    quality_expr: Option<&str>,
-    scenes: usize,
-    bands: usize,
-    pixels: usize,
-    of_a_tile: bool,
-) -> Result<Fold<T>, TilerError> {
-    fold_within_limits_with_score_bands(
-        method,
-        quality_expr,
-        scenes,
-        bands,
-        bands,
-        pixels,
-        of_a_tile,
-    )
-}
-
-/// Like [`fold_within_limits`], with a distinct `score_bands` count for `quality_expr`
-/// when a top-level expression reduces or reshapes the raw input band stack.
-pub fn fold_within_limits_with_score_bands<T: Sample>(
-    method: Selection,
-    quality_expr: Option<&str>,
-    scenes: usize,
-    bands: usize,
-    score_bands: usize,
-    pixels: usize,
-    of_a_tile: bool,
-) -> Result<Fold<T>, TilerError> {
-    create_fold(
-        method,
-        quality_expr,
-        scenes,
-        bands,
-        score_bands,
-        pixels,
-        of_a_tile,
-        &mut FoldMemory::Standalone,
-    )
-}
-
 #[cfg_attr(not(feature = "native-io"), allow(dead_code))]
 pub(crate) enum FoldMemory<'a> {
     Standalone,
@@ -335,6 +291,11 @@ impl<'a> FoldMemory<'a> {
     }
 }
 
+/// A fold for a pixel selection, refused before anything is read when holding every scene
+/// or working through them would take too much. `score_bands` is the band count `quality_expr`
+/// reads, which differs from `bands` when a top-level expression reduces or reshapes the raw
+/// input band stack.
+#[cfg_attr(not(feature = "native-io"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_fold<T: Sample>(
     method: Selection,

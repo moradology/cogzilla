@@ -1,12 +1,8 @@
 //! Multi-window temporal mosaic compositing (raster & point) for pgSTAC routes.
 
-use std::sync::Arc;
-
-use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 use serde_json::Value;
 
@@ -15,11 +11,10 @@ use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::mosaic::bitemporal::{
     PointWindowAcc, TemporalComposite, TemporalRasterSpec, TemporalRasterWindow, WindowByteLimits,
-    composite_temporal_raster_core, eval_temporal_window_point,
+    composite_temporal_raster_core, eval_temporal_window_point, push_key_field,
 };
 use crate::mosaic::fold::SceneErrorTracker;
 use crate::ortho::OrthoOptions;
-use crate::plan::RenderStyle;
 use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
 use crate::stac::EpochFootprintMode;
 
@@ -59,8 +54,6 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     windows: &[TemporalWindowScenes],
     p: &TemporalRasterParams<'_>,
-    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-    reads_whole: impl Fn(&RenderStyle, SampleType) -> bool,
 ) -> Result<TemporalComposite, TilerError> {
     let n_epochs = windows.len().max(1);
     let limits = WindowByteLimits {
@@ -100,18 +93,11 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
         limits,
         empty_err: || TilerError::Empty,
     };
-    composite_temporal_raster_core(
-        tiler,
-        &core_windows,
-        &spec,
-        |cog| {
-            let same_crs = cog.index.geo_keys.projected_cs_type == Some(p.dst_epsg)
-                || (p.dst_epsg == 4326 && cog.index.geo_keys.projected_cs_type.is_none());
-            if same_crs { p.resampling } else { p.reproject }
-        },
-        apply_unscale,
-        reads_whole,
-    )
+    composite_temporal_raster_core(tiler, &core_windows, &spec, |cog| {
+        let same_crs = cog.index.geo_keys.projected_cs_type == Some(p.dst_epsg)
+            || (p.dst_epsg == 4326 && cog.index.geo_keys.projected_cs_type.is_none());
+        if same_crs { p.resampling } else { p.reproject }
+    })
     .await
 }
 
@@ -224,95 +210,39 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     Ok((out_vals, names, descs, used_assets))
 }
 
-pub use crate::encode::encode_raw_f32_or_npy;
 pub use crate::mosaic::bitemporal::compute_temporal_feature_stats;
 
 /// One temporal window's contribution to the tile cache signature: the normalised datetime key,
 /// the pixel-selection name, and every scene as `(item_name, ordered resolved asset hrefs)`.
 pub type TemporalWindowSig = (String, String, Vec<(String, Vec<String>)>);
 
-/// Structural cache key for one resolved pgSTAC scene within a temporal window.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TemporalSceneKey {
-    pub item_name: String,
-    pub asset_hrefs: Box<[String]>,
-}
-
-/// Structural cache key for one pgSTAC temporal window (`t1`..`t4`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PgTemporalWindowKey {
-    pub datetime_key: String,
-    pub selection: String,
-    pub scenes: Box<[TemporalSceneKey]>,
-}
-
-/// Structural cache key for a list of pgSTAC temporal windows.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PgTemporalWindowsKey {
-    pub windows: Box<[PgTemporalWindowKey]>,
-}
-
-impl PgTemporalWindowsKey {
-    /// Construct a structural key from [`TemporalWindowSig`] entries.
-    pub fn from_sigs(entries: &[TemporalWindowSig]) -> Self {
-        let windows = entries
-            .iter()
-            .map(|(dt_key, sel_name, scenes)| PgTemporalWindowKey {
-                datetime_key: dt_key.clone(),
-                selection: sel_name.clone(),
-                scenes: scenes
-                    .iter()
-                    .map(|(name, hrefs)| TemporalSceneKey {
-                        item_name: name.clone(),
-                        asset_hrefs: hrefs.clone().into_boxed_slice(),
-                    })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self { windows }
-    }
-
-    /// Encode this structural key into an injective, length-prefixed string.
-    ///
-    /// Every variable-length field is length-prefixed (`{len}:{value}`) and every list carries its
-    /// count, so no two distinct [`PgTemporalWindowsKey`] values can encode to the same string
-    /// whatever characters the IDs or URLs contain.
-    pub fn encode_canonical(&self) -> String {
-        use std::fmt::Write as _;
-        fn field(out: &mut String, s: &str) {
-            let _ = write!(out, "{}:{s}", s.len());
-        }
-        let mut out = String::new();
-        for (i, win) in self.windows.iter().enumerate() {
-            let _ = write!(out, "t{}(dt=", i + 1);
-            field(&mut out, &win.datetime_key);
-            out.push_str(",ps=");
-            field(&mut out, &win.selection);
-            let _ = write!(out, ",scenes={}[", win.scenes.len());
-            for scene in &win.scenes {
-                out.push('(');
-                field(&mut out, &scene.item_name);
-                let _ = write!(out, ",hrefs={}[", scene.asset_hrefs.len());
-                for h in &scene.asset_hrefs {
-                    field(&mut out, h);
-                }
-                out.push_str("])");
-            }
-            out.push_str("]);");
-        }
-        out
-    }
-}
-
 /// Build the per-window cache signature for temporal mosaic tiles.
 ///
 /// The signature covers each scene's ordered resolved asset hrefs, not just its item name, so an
-/// item whose asset moves to another URL gets a new key. Delegates to
-/// [`PgTemporalWindowsKey::encode_canonical`].
+/// item whose asset moves to another URL gets a new key. Every variable-length field is
+/// length-prefixed (`{len}:{value}`) and every list carries its count, so no two distinct inputs
+/// can encode to the same string whatever characters the IDs or URLs contain.
 pub fn temporal_window_cache_sig(entries: &[TemporalWindowSig]) -> String {
-    PgTemporalWindowsKey::from_sigs(entries).encode_canonical()
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (i, (datetime_key, selection, scenes)) in entries.iter().enumerate() {
+        let _ = write!(out, "t{}(dt=", i + 1);
+        push_key_field(&mut out, datetime_key);
+        out.push_str(",ps=");
+        push_key_field(&mut out, selection);
+        let _ = write!(out, ",scenes={}[", scenes.len());
+        for (item_name, hrefs) in scenes {
+            out.push('(');
+            push_key_field(&mut out, item_name);
+            let _ = write!(out, ",hrefs={}[", hrefs.len());
+            for h in hrefs {
+                push_key_field(&mut out, h);
+            }
+            out.push_str("])");
+        }
+        out.push_str("]);");
+    }
+    out
 }
 
 /// Resolve output dimensions for a temporal bbox/feature composite from the first COG's resolution

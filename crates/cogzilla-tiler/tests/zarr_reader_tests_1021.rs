@@ -985,14 +985,14 @@ async fn greenwich_sampling_3031() {
         );
         assert!(buf.mask().is_all_valid());
         let asset = &reader.asset;
-        let batch = cogzilla_tiler::point_batch::sample_zarr_points(
+        let batch = cogzilla_tiler::point_batch::sample_zarr_points_bands(
             &asset.store,
             &asset.store_prefix,
             &asset.meta,
             asset.dims.x_axis,
             asset.dims.y_axis,
             &asset.geo,
-            None,
+            &[("b1".to_string(), None)],
             &[(center, 0.)],
             mode,
             false,

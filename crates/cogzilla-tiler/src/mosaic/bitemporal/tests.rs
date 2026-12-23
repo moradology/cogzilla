@@ -1,6 +1,6 @@
 use super::*;
 use crate::mosaic::temporal_test_support::{
-    TemporalTestCatalog, TimedScene, make_const_wgs84_cog, make_window, ts_ns,
+    TemporalTestCatalog, make_const_wgs84_cog, make_window, timed_scene,
 };
 
 use cogzilla_io::MemoryByteStore;
@@ -54,7 +54,6 @@ async fn composite_4x4(
         None,
         || TilerError::NotFound("empty".into()),
         |_| ResampleMode::Nearest,
-        |_, _| {},
     )
     .await
 }
@@ -76,28 +75,29 @@ fn square_mask(west: f64, south: f64, east: f64, north: f64) -> PolygonMask {
 }
 
 #[test]
+fn cache_key_for_windows_keeps_its_exact_format() {
+    let windows = [
+        make_window("2024-01", Selection::First),
+        make_window("2024-07", Selection::Mean),
+    ];
+    let urls = [vec!["s3://a.tif".to_string(), String::new()], vec![]];
+    assert_eq!(
+        cache_key_for_windows("tile:z0", &windows, &urls),
+        "7:tile:z0|twin=2[\
+         t1(dt=39:1704067200000000000/1706745599999999999,ps=5:first,u=2[10:s3://a.tif0:]);\
+         t2(dt=39:1719792000000000000/1722470399999999999,ps=4:mean,u=0[]);]"
+    );
+}
+
+#[test]
 fn cache_key_for_windows_formats_and_caps_at_64_urls() {
     let w1 = make_window("2024-01", Selection::First);
     let w2 = make_window("2024-07", Selection::Mean);
     let urls_1: Vec<String> = (0..70).map(|i| format!("mem://bitemp/u{i}.tif")).collect();
     let urls_2 = vec!["mem://bitemp/v0.tif".to_string()];
 
-    let struct_key = TemporalKey::from_windows(
-        "tile:z0",
-        &[w1.clone(), w2.clone()],
-        &[urls_1.clone(), urls_2.clone()],
-    );
-    assert_eq!(struct_key.windows.len(), 2);
-    assert_eq!(struct_key.windows[0].urls.len(), 64);
-    assert_eq!(struct_key.windows[0].urls[0], "mem://bitemp/u0.tif");
-    assert_eq!(struct_key.windows[0].urls[63], "mem://bitemp/u63.tif");
-    assert_eq!(
-        struct_key.windows[1].urls.as_ref(),
-        &["mem://bitemp/v0.tif"]
-    );
-
     let key = cache_key_for_windows("tile:z0", &[w1.clone(), w2.clone()], &[urls_1, urls_2]);
-    assert_eq!(key, struct_key.encode_canonical());
+    assert!(key.contains(",u=64["));
     assert!(key.contains("mem://bitemp/u0.tif"));
     assert!(key.contains("mem://bitemp/u63.tif"));
     assert!(!key.contains("mem://bitemp/u64.tif"));
@@ -117,7 +117,7 @@ fn cache_key_for_windows_formats_and_caps_at_64_urls() {
 }
 
 #[test]
-fn temporal_key_and_canonical_encoding_never_collide_on_delimiters_or_unicode() {
+fn cache_key_for_windows_never_collides_on_delimiters_or_unicode() {
     use std::collections::HashSet;
 
     type Case<'a> = (&'a str, Vec<TemporalWindow>, Vec<Vec<String>>);
@@ -190,16 +190,11 @@ fn temporal_key_and_canonical_encoding_never_collide_on_delimiters_or_unicode() 
         ("", vec![w], vec![vec!["tile".into()]]),
     ];
 
-    let mut struct_set = HashSet::new();
     let mut encoded_set = HashSet::new();
     for (base, wins, urls) in &cases {
-        let tk = TemporalKey::from_windows(base, wins, urls);
         let enc = cache_key_for_windows(base, wins, urls);
-        assert_eq!(tk.encode_canonical(), enc);
-        assert!(struct_set.insert(tk), "structural TemporalKey collision");
-        assert!(encoded_set.insert(enc), "encoded TemporalKey collision");
+        assert!(encoded_set.insert(enc), "temporal cache key collision");
     }
-    assert_eq!(struct_set.len(), cases.len());
     assert_eq!(encoded_set.len(), cases.len());
 }
 
@@ -295,7 +290,8 @@ fn encode_temporal_raw_f32_and_npy_outputs() {
         bands: 2,
         values: vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
     };
-    let raw = encode_temporal_raw_f32_or_npy(&sel, 2, 2, false, false);
+    let raw =
+        crate::encode::encode_raw_f32_or_npy(&sel.values, sel.bands, 2, 2, false, None, false);
     assert_eq!(raw.len(), 2 * 4 * 4);
     let decoded: Vec<f32> = raw
         .chunks_exact(4)
@@ -303,7 +299,7 @@ fn encode_temporal_raw_f32_and_npy_outputs() {
         .collect();
     assert_eq!(decoded, sel.values);
 
-    let npy = encode_temporal_raw_f32_or_npy(&sel, 2, 2, true, false);
+    let npy = crate::encode::encode_raw_f32_or_npy(&sel.values, sel.bands, 2, 2, true, None, false);
     assert!(npy.starts_with(b"\x93NUMPY"));
     assert!(npy.len() > raw.len());
 }
@@ -335,23 +331,15 @@ async fn query_catalog_windows_forwards_grid_only_for_first_and_propagates_error
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
     let cat = TemporalTestCatalog::new(vec![
-        TimedScene {
-            uri: "mem://bitemp/q_jan.tif".into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-01-15T00:00:00Z"),
-        },
-        TimedScene {
-            uri: "mem://bitemp/q_jul.tif".into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-07-15T00:00:00Z"),
-        },
+        timed_scene("mem://bitemp/q_jan.tif", bbox_3857, "2024-01-15T00:00:00Z"),
+        timed_scene("mem://bitemp/q_jul.tif", bbox_3857, "2024-07-15T00:00:00Z"),
     ]);
     let windows = vec![
         make_window("2024-01", Selection::First),
         make_window("2024-07", Selection::Mean),
     ];
     let grid = SampleGrid::for_image(256, 256, true);
-    let res = query_catalog_windows(&cat, &windows, bbox_3857, grid)
+    let res = query_catalog_windows_with_assets(&cat, &windows, bbox_3857, grid, &[])
         .await
         .expect("catalog query succeeds");
     assert_eq!(res.len(), 2);
@@ -370,9 +358,15 @@ async fn query_catalog_windows_forwards_grid_only_for_first_and_propagates_error
     );
 
     // Catalog without datetime support wraps CatalogError::BadRequest as TilerError::Catalog.
-    let err = query_catalog_windows(&UnsupportedDatetimeCatalog, &windows, bbox_3857, grid)
-        .await
-        .unwrap_err();
+    let err = query_catalog_windows_with_assets(
+        &UnsupportedDatetimeCatalog,
+        &windows,
+        bbox_3857,
+        grid,
+        &[],
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, TilerError::Catalog(_)));
 }
 
@@ -380,16 +374,16 @@ async fn query_catalog_windows_forwards_grid_only_for_first_and_propagates_error
 async fn prepare_temporal_tile_plan_validates_inputs_and_resolves_3857_and_4326() {
     let world_3857 = wgs84_bbox_to_3857([-179.0, -80.0, 179.0, 80.0]);
     let cat = TemporalTestCatalog::new(vec![
-        TimedScene {
-            uri: "mem://bitemp/plan_t1.tif".into(),
-            bbox_3857: world_3857,
-            ts_ns: ts_ns("2024-01-10T00:00:00Z"),
-        },
-        TimedScene {
-            uri: "mem://bitemp/plan_t2.tif".into(),
-            bbox_3857: world_3857,
-            ts_ns: ts_ns("2024-07-10T00:00:00Z"),
-        },
+        timed_scene(
+            "mem://bitemp/plan_t1.tif",
+            world_3857,
+            "2024-01-10T00:00:00Z",
+        ),
+        timed_scene(
+            "mem://bitemp/plan_t2.tif",
+            world_3857,
+            "2024-07-10T00:00:00Z",
+        ),
     ]);
     let windows = vec![
         make_window("2024-01", Selection::First),
@@ -543,7 +537,6 @@ async fn temporal_change_retains_uint32_low_bit_and_ignores_physical_alpha() {
         None,
         || TilerError::Empty,
         |_| ResampleMode::Nearest,
-        |_, _| {},
     )
     .await
     .unwrap();
@@ -632,7 +625,6 @@ async fn bitemporal_evaluation_peak_and_retry() {
             None,
             || TilerError::Empty,
             |_| ResampleMode::Nearest,
-            |_, _| {},
         )
         .await
     };
@@ -832,18 +824,9 @@ async fn issue_3015_temporal_native_window_errors_and_tolerance() {
         let mut opts = make_default_opts("t2_b1 - t1_b1");
         opts.quality_expr = quality_expr;
         opts.tolerate_asset_failure = tolerate;
-        composite_temporal_for_bbox(
-            &ctx,
-            catalog,
-            &windows,
-            &opts,
-            bbox,
-            0,
-            None,
-            None,
-            |_| ResampleMode::Nearest,
-            |_, _| {},
-        )
+        composite_temporal_for_bbox(&ctx, catalog, &windows, &opts, bbox, 0, None, None, |_| {
+            ResampleMode::Nearest
+        })
         .await
     };
     let empty = TemporalTestCatalog::new(vec![]);
@@ -851,11 +834,7 @@ async fn issue_3015_temporal_native_window_errors_and_tolerance() {
         Err(TilerError::NotFound(msg)) if msg == "no matching scenes in temporal windows"));
     assert!(matches!(query(&empty, false, Some("b1")).await,
         Err(TilerError::BadRequest(msg)) if msg.contains("quality_expr")));
-    let scene = |uri: &str, date: &str| TimedScene {
-        uri: uri.into(),
-        bbox_3857: wgs84_bbox_to_3857(bbox),
-        ts_ns: ts_ns(date),
-    };
+    let scene = |uri: &str, date: &str| timed_scene(uri, wgs84_bbox_to_3857(bbox), date);
     let catalog = TemporalTestCatalog::new(vec![
         scene("mem://bitemp/missing.tif", "2024-02-01T00:00:00Z"),
         scene(good, "2024-02-02T00:00:00Z"),
@@ -881,16 +860,8 @@ async fn compute_temporal_mask_and_global_stats_native_end_to_end() {
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
     let cat = TemporalTestCatalog::new(vec![
-        TimedScene {
-            uri: u1.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-02-01T00:00:00Z"),
-        },
-        TimedScene {
-            uri: u2.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-08-01T00:00:00Z"),
-        },
+        timed_scene(u1, bbox_3857, "2024-02-01T00:00:00Z"),
+        timed_scene(u2, bbox_3857, "2024-08-01T00:00:00Z"),
     ]);
     let windows = vec![
         make_window("2024-02", Selection::First),
@@ -912,7 +883,6 @@ async fn compute_temporal_mask_and_global_stats_native_end_to_end() {
         Some(4),
         &stats_opts,
         |_| ResampleMode::Nearest,
-        |_, _| {},
     )
     .await
     .expect("empty mask returns empty stats");
@@ -933,7 +903,6 @@ async fn compute_temporal_mask_and_global_stats_native_end_to_end() {
         Some(4),
         &stats_opts,
         |_| ResampleMode::Nearest,
-        |_, _| {},
     )
     .await
     .expect("mask stats succeed");
@@ -955,7 +924,6 @@ async fn compute_temporal_mask_and_global_stats_native_end_to_end() {
         Some(4),
         &stats_opts,
         |_| ResampleMode::Nearest,
-        |_, _| {},
     )
     .await
     .expect("global stats succeed");

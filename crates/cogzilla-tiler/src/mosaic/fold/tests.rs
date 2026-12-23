@@ -267,27 +267,13 @@ fn first_accumulator_preserves_continuous_npy_alpha_across_scenes() {
     // pixel 2 low alpha (alpha=1), pixel 3 opaque (alpha=255).
     let front_vals = [0.0f32, 1000.0, 2000.0, 3000.0];
     let front_alpha = [0.0f32, 128.0, 1.0, 255.0];
-    let front_npy = super::encode_f32_raw_or_npy(
-        &front_vals,
-        1,
-        2,
-        2,
-        cogzilla_kernel::OutputFormat::Npy,
-        Some(&front_alpha),
-        true,
-    );
+    let front_npy =
+        crate::encode::encode_raw_f32_or_npy(&front_vals, 1, 2, 2, true, Some(&front_alpha), true);
     // Rear scene fills pixel 0 with value 5000 and continuous alpha 64.
     let rear_vals = [5000.0f32, 9999.0, 9999.0, 9999.0];
     let rear_alpha = [64.0f32, 255.0, 255.0, 255.0];
-    let rear_npy = super::encode_f32_raw_or_npy(
-        &rear_vals,
-        1,
-        2,
-        2,
-        cogzilla_kernel::OutputFormat::Npy,
-        Some(&rear_alpha),
-        true,
-    );
+    let rear_npy =
+        crate::encode::encode_raw_f32_or_npy(&rear_vals, 1, 2, 2, true, Some(&rear_alpha), true);
 
     let mut acc = super::FirstCanvas::f32(4, None);
     let mut alpha_out = vec![0.0f32; 4];

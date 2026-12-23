@@ -415,7 +415,7 @@ fn make_3band_nodata_i16_cog(
 #[tokio::test]
 async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
     use crate::mosaic::render_ops::{
-        MosaicTileRenderOpts, MosaicTileSpec, render_mosaic_scenes_styled,
+        MosaicTileRenderOpts, render_mosaic_scenes_styled_with_coverage,
     };
     use cogzilla_kernel::pixel_selection::Selection;
 
@@ -504,7 +504,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
             },
             quality_expr: None,
         };
-        let treq = MosaicTileSpec {
+        let treq = crate::plan::tile::ResolvedTileRequest {
             tile,
             tile_size: dim,
             style,
@@ -512,10 +512,19 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
             format: OutputFormat::Npy,
             unscale: false,
         };
-        let mosaic_npy =
-            render_mosaic_scenes_styled(&ctx, &scenes, treq, &opts, false, true, &mut failed)
-                .await
-                .unwrap();
+        let mosaic_npy = render_mosaic_scenes_styled_with_coverage(
+            &ctx,
+            &scenes,
+            treq,
+            &opts,
+            false,
+            true,
+            false,
+            &mut failed,
+        )
+        .await
+        .unwrap()
+        .bytes;
         let mosaic_vals = decode_npy_f32_planes(&mosaic_npy);
         let mosaic_valid = mosaic_vals[3 * n_px..4 * n_px]
             .iter()
@@ -601,11 +610,18 @@ async fn out_of_bounds_first_scene_preserves_dtype_and_leaves_pixels_for_second(
 
     let mut opened = DtypeRule::empty();
     let mut contributions = 0;
-    ctx.mosaic_scene_values_with_rule(&scenes, &req, &mut opened, |data, kind| {
-        assert_eq!(kind, Some(SampleType::Float32));
-        assert_eq!(data, raw.as_ref());
-        contributions += 1;
-    })
+    ctx.stream_mosaic_values(
+        &scenes,
+        &req,
+        OutputFormat::RawF32,
+        None,
+        &mut opened,
+        |data, kind, _| {
+            assert_eq!(kind, Some(SampleType::Float32));
+            assert_eq!(data, raw.as_ref());
+            contributions += 1;
+        },
+    )
     .await
     .unwrap();
     assert_eq!(contributions, 1);
@@ -616,11 +632,18 @@ async fn out_of_bounds_first_scene_preserves_dtype_and_leaves_pixels_for_second(
 
     let mut opened_f64 = DtypeRule::empty();
     let mut contributions_f64 = 0;
-    ctx.mosaic_scene_values_f64(&scenes, &req, &mut opened_f64, |data, kind| {
-        assert_eq!(kind, Some(SampleType::Float32));
-        assert_eq!(data.len(), 2 * n * 8);
-        contributions_f64 += 1;
-    })
+    ctx.stream_mosaic_values(
+        &scenes,
+        &req,
+        OutputFormat::RawF64,
+        None,
+        &mut opened_f64,
+        |data, kind, _| {
+            assert_eq!(kind, Some(SampleType::Float32));
+            assert_eq!(data.len(), 2 * n * 8);
+            contributions_f64 += 1;
+        },
+    )
     .await
     .unwrap();
     assert_eq!(contributions_f64, 1);
@@ -678,7 +701,7 @@ async fn out_of_bounds_multi_cog_scene_carries_empty_receipt() {
 #[tokio::test]
 async fn unscale_cancellation_cog_tile_expression_and_mosaic_selection() {
     use crate::mosaic::render_ops::{
-        MosaicTileRenderOpts, MosaicTileSpec, render_mosaic_scenes_styled,
+        MosaicTileRenderOpts, render_mosaic_scenes_styled_with_coverage,
     };
     use cogzilla_kernel::pixel_selection::Selection;
 
@@ -798,7 +821,7 @@ async fn unscale_cancellation_cog_tile_expression_and_mosaic_selection() {
             },
             quality_expr: None,
         };
-        let treq = MosaicTileSpec {
+        let treq = crate::plan::tile::ResolvedTileRequest {
             tile,
             tile_size: dim,
             style,
@@ -806,10 +829,19 @@ async fn unscale_cancellation_cog_tile_expression_and_mosaic_selection() {
             format: OutputFormat::Npy,
             unscale: true,
         };
-        let mosaic_npy =
-            render_mosaic_scenes_styled(&ctx, &scenes, treq, &opts, false, true, &mut failed)
-                .await
-                .unwrap();
+        let mosaic_npy = render_mosaic_scenes_styled_with_coverage(
+            &ctx,
+            &scenes,
+            treq,
+            &opts,
+            false,
+            true,
+            false,
+            &mut failed,
+        )
+        .await
+        .unwrap()
+        .bytes;
         let mosaic_vals = decode_npy_f32_planes(&mosaic_npy);
 
         assert!(failed.is_empty());

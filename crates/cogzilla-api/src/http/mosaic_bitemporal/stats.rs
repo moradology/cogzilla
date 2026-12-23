@@ -2,7 +2,7 @@
 
 use crate::engine::TileEngine;
 use crate::http::Resp;
-use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
+use crate::http::band_request::resolve_resample;
 use crate::http::mosaic_bitemporal::{parse_window_specs, temporal_raster_opts};
 use crate::http::query::ParsedQuery;
 use crate::stats::PolygonMask;
@@ -69,7 +69,6 @@ where
                     pq_c.height,
                     &opts,
                     |cog| resolve_resample(Some(&eng), &pq_c, Some(cog), 4326),
-                    |b, cogs| apply_unscale_cogs(b, cogs, None),
                 )
                 .await?;
                 sink.extend(failed);
@@ -91,7 +90,6 @@ where
             pq.height,
             &stats_opts,
             |cog| resolve_resample(Some(engine), &pq, Some(cog), 4326),
-            |b, cogs| apply_unscale_cogs(b, cogs, None),
         )
         .await?;
         return Ok(statistics::json_stats_with_assets_resp(

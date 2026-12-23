@@ -1,7 +1,5 @@
 //! [`ZarrReader<S>`] implementing [`DatasetReader`] over any [`ByteStore`].
 
-#[cfg(feature = "zonal")]
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -35,7 +33,7 @@ use crate::plan::{
 use crate::plan::{DatasetStatistics, DatasetStatsOpts};
 use crate::reader::DatasetReader;
 #[cfg(feature = "zonal")]
-use crate::reader::json_to_band_stats;
+use crate::reader::json_to_dataset_stats;
 
 #[cfg(feature = "zonal")]
 use super::asset::compute_zarr_asset_stats_typed;
@@ -1411,13 +1409,7 @@ impl<S: ByteStore> DatasetReader for ZarrReader<S> {
                     .whole_statistics_json(opts.unscale, opts.nodata_override, &opts.stats)
                     .await
                     .map_err(TilerError::Zarr)?;
-                let mut bands = BTreeMap::new();
-                if let Some(obj) = val.as_object() {
-                    for (k, v) in obj {
-                        bands.insert(k.clone(), json_to_band_stats(v));
-                    }
-                }
-                Ok(DatasetStatistics { bands })
+                Ok(json_to_dataset_stats(&val))
             } else {
                 compute_zarr_asset_stats_typed(
                     this.gpu.as_deref(),

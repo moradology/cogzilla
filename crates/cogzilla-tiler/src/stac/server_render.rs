@@ -4,40 +4,7 @@ use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
 
 use crate::error::TilerError;
-use crate::stac::item::{AssetFormat, StacItem};
 use crate::stac::server_helpers::reproject_wgs84_bounds;
-
-/// Collect Zarr asset hrefs from one or more STAC items.
-pub fn collect_zarr_asset_urls<'a>(items: impl Iterator<Item = &'a StacItem>) -> Vec<String> {
-    items
-        .flat_map(|item| {
-            item.assets
-                .values()
-                .filter(|a| a.format == AssetFormat::Zarr)
-                .map(|a| a.href.clone())
-        })
-        .collect()
-}
-
-/// Select `(dst_crs, out_bbox, epsg)` for a `/bbox` request.
-pub fn select_bbox_target(
-    bbox: [f64; 4],
-    wgs_bbox: [f64; 4],
-    resolved_dst_crs: Option<(CrsModel, u16)>,
-    explicit_dst_crs: Option<(CrsModel, u16)>,
-    coord_crs_epsg: Option<u16>,
-    coord_crs_3857: bool,
-) -> Result<(CrsModel, [f64; 4], u16), TilerError> {
-    select_bbox_target_with_coord_crs(
-        bbox,
-        wgs_bbox,
-        None,
-        resolved_dst_crs,
-        explicit_dst_crs,
-        coord_crs_epsg,
-        coord_crs_3857,
-    )
-}
 
 /// Select `(dst_crs, out_bbox, epsg)` for a `/bbox` request, projecting directly from
 /// `coord_crs` to `dst_crs` via [`cogzilla_proj::transform_extent_direct`] whenever `coord_crs`

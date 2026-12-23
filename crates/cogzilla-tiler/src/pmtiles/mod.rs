@@ -52,10 +52,9 @@ pub use self::general::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use self::io::{
-    PmTilesPointResult, PmTilesPointSample, PmTilesPointValues, fetch_and_decode_elevation,
-    fetch_and_decode_raster, fetch_passthrough_tile, fetch_passthrough_tile_with_retry,
-    fetch_raw_tile_payload, fetch_uncompressed_tile_payload, lookup_tile_byte_range, open_pmtiles,
-    sample_pmtiles_point, sample_pmtiles_point_elevation,
+    PmTilesPointResult, PmTilesPointValues, fetch_and_decode_elevation, fetch_and_decode_raster,
+    fetch_passthrough_tile, fetch_raw_tile_payload, fetch_uncompressed_tile_payload,
+    lookup_tile_byte_range, open_pmtiles, sample_pmtiles_point,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use self::render::{PmTilesRenderParams, PmTilesRenderedTile, render_pmtiles_decoded};

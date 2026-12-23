@@ -280,6 +280,33 @@ async fn choose_stac_preview_plan_multi_epoch_projected_geographic_and_same_grid
     assert!(!plan_same_grid.use_default_ortho);
 }
 
+/// Preview plan of one asset over its own bbox, with no epochs, explicit size or style.
+fn native_plan(
+    ctx: &TilerContext<MemoryByteStore>,
+    asset: &NativeStacAsset<MemoryByteStore>,
+    bbox: [f64; 4],
+    max_size: u32,
+    content_type: &'static str,
+    ortho: &OrthoOptions,
+) -> Result<StacPreviewPlan, TilerError> {
+    choose_stac_preview_plan(
+        ctx,
+        std::slice::from_ref(asset),
+        asset,
+        bbox,
+        false,
+        EpochFootprintMode::Intersection,
+        None,
+        None,
+        max_size,
+        None,
+        None,
+        content_type,
+        ortho,
+        |_, _| unreachable!(),
+    )
+}
+
 #[tokio::test]
 async fn choose_stac_preview_plan_geotiff_missing_epsg_and_rpc() {
     let store = MemoryByteStore::new();
@@ -295,21 +322,13 @@ async fn choose_stac_preview_plan_geotiff_missing_epsg_and_rpc() {
         idx.geo_keys.projected_cs_type = Some(32767);
     });
     let no_epsg_asset = NativeStacAsset::Cog(no_epsg_cog);
-    let plan_no_epsg = choose_stac_preview_plan(
+    let plan_no_epsg = native_plan(
         &ctx,
-        std::slice::from_ref(&no_epsg_asset),
         &no_epsg_asset,
         bbox,
-        false,
-        EpochFootprintMode::Intersection,
-        None,
-        None,
         256,
-        None,
-        None,
         GEOTIFF_CONTENT_TYPE,
         &ortho_default,
-        |_, _| unreachable!(),
     )
     .expect("geotiff without epsg");
     assert!(!plan_no_epsg.native_preview);
@@ -325,21 +344,13 @@ async fn choose_stac_preview_plan_geotiff_missing_epsg_and_rpc() {
         idx.georef = cogzilla_tiff::Georef::RpcOnly;
     });
     let rpc_asset = NativeStacAsset::Cog(rpc_cog);
-    let plan_rpc_tif = choose_stac_preview_plan(
+    let plan_rpc_tif = native_plan(
         &ctx,
-        std::slice::from_ref(&rpc_asset),
         &rpc_asset,
         bbox,
-        false,
-        EpochFootprintMode::Intersection,
-        None,
-        None,
         256,
-        None,
-        None,
         GEOTIFF_CONTENT_TYPE,
         &ortho_default,
-        |_, _| unreachable!(),
     )
     .expect("rpc geotiff");
     assert!(!plan_rpc_tif.native_preview);
@@ -351,46 +362,16 @@ async fn choose_stac_preview_plan_geotiff_missing_epsg_and_rpc() {
         rpc_override: Some(true),
         ..OrthoOptions::default()
     };
-    let plan_rpc_png = choose_stac_preview_plan(
-        &ctx,
-        std::slice::from_ref(&rpc_asset),
-        &rpc_asset,
-        bbox,
-        false,
-        EpochFootprintMode::Intersection,
-        None,
-        None,
-        256,
-        None,
-        None,
-        "image/png",
-        &ortho_explicit,
-        |_, _| unreachable!(),
-    )
-    .expect("rpc png with explicit ortho");
+    let plan_rpc_png = native_plan(&ctx, &rpc_asset, bbox, 256, "image/png", &ortho_explicit)
+        .expect("rpc png with explicit ortho");
     assert!(!plan_rpc_png.native_preview);
     assert!(plan_rpc_png.use_primary_resample);
     assert_eq!(plan_rpc_png.out_epsg, 4326);
 
     // 4. Non-RPC COG with explicit rpc_override=Some(true) returns BadRequest.
     let base_asset = NativeStacAsset::Cog(base_cog);
-    let err = choose_stac_preview_plan(
-        &ctx,
-        std::slice::from_ref(&base_asset),
-        &base_asset,
-        bbox,
-        false,
-        EpochFootprintMode::Intersection,
-        None,
-        None,
-        256,
-        None,
-        None,
-        "image/png",
-        &ortho_explicit,
-        |_, _| unreachable!(),
-    )
-    .expect_err("rpc=true on non-rpc cog must fail");
+    let err = native_plan(&ctx, &base_asset, bbox, 256, "image/png", &ortho_explicit)
+        .expect_err("rpc=true on non-rpc cog must fail");
     assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
 }
 
@@ -411,21 +392,13 @@ async fn choose_stac_preview_plan_non_north_up_geotiff_and_default_native() {
         idx.ifds = Arc::from(ifds);
     });
     let south_up_asset = NativeStacAsset::Cog(south_up_cog);
-    let plan_south_tif = choose_stac_preview_plan(
+    let plan_south_tif = native_plan(
         &ctx,
-        std::slice::from_ref(&south_up_asset),
         &south_up_asset,
         bbox,
-        false,
-        EpochFootprintMode::Intersection,
-        None,
-        None,
         256,
-        None,
-        None,
         GEOTIFF_CONTENT_TYPE,
         &ortho,
-        |_, _| unreachable!(),
     )
     .expect("south-up geotiff");
     assert!(!plan_south_tif.native_preview);
@@ -435,44 +408,14 @@ async fn choose_stac_preview_plan_non_north_up_geotiff_and_default_native() {
     assert_eq!(plan_south_tif.out_epsg, 4326);
 
     // Same south-up COG with PNG content type still uses native_preview = true.
-    let plan_south_png = choose_stac_preview_plan(
-        &ctx,
-        std::slice::from_ref(&south_up_asset),
-        &south_up_asset,
-        bbox,
-        false,
-        EpochFootprintMode::Intersection,
-        None,
-        None,
-        256,
-        None,
-        None,
-        "image/png",
-        &ortho,
-        |_, _| unreachable!(),
-    )
-    .expect("south-up png");
+    let plan_south_png =
+        native_plan(&ctx, &south_up_asset, bbox, 256, "image/png", &ortho).expect("south-up png");
     assert!(plan_south_png.native_preview);
 
     // Normal north-up COG with GeoTIFF or PNG uses native_preview = true and scales dims.
     let base_asset = NativeStacAsset::Cog(base_cog);
-    let plan_native = choose_stac_preview_plan(
-        &ctx,
-        std::slice::from_ref(&base_asset),
-        &base_asset,
-        bbox,
-        false,
-        EpochFootprintMode::Intersection,
-        None,
-        None,
-        8,
-        None,
-        None,
-        GEOTIFF_CONTENT_TYPE,
-        &ortho,
-        |_, _| unreachable!(),
-    )
-    .expect("north-up geotiff native preview");
+    let plan_native = native_plan(&ctx, &base_asset, bbox, 8, GEOTIFF_CONTENT_TYPE, &ortho)
+        .expect("north-up geotiff native preview");
     assert!(plan_native.native_preview);
     assert!(!plan_native.use_primary_resample);
     assert!(!plan_native.use_default_ortho);

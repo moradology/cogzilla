@@ -23,13 +23,13 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
-#[cfg(feature = "zonal")]
-use cogzilla_tiler::DatasetStatsOpts;
 use cogzilla_tiler::{
     AssetSpec, DatasetReader, EpochFootprintMode, MosaicDiffReader, MosaicQuery, MosaicWindowSpec,
     PointOpts, ReadOpts, RenderPlan, StacMultiEpochOpenOpts, StacMultiEpochReader, TilerContext,
     TilerOutputFormat, stac_item_from_json,
 };
+#[cfg(feature = "zonal")]
+use cogzilla_tiler::{DatasetStatistics, DatasetStatsOpts, RasterBuffer};
 use cogzilla_tms::GeoBox;
 use common::{band_style, scene_entry};
 
@@ -130,9 +130,198 @@ fn make_stac_item(
 }
 
 #[cfg(feature = "zonal")]
+fn geobox() -> GeoBox {
+    GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap()
+}
+
+/// Values of `reader` at `(lon, CENTER_LAT)`.
+#[cfg(feature = "zonal")]
+async fn point_values(reader: &impl DatasetReader, lon: f64) -> Vec<Option<f64>> {
+    let pt = reader.point(lon, CENTER_LAT, &PointOpts::default()).await;
+    pt.unwrap().values
+}
+
+/// Red falls from 20 to 10: read, render, point and statistics all give -10.
+#[cfg(feature = "zonal")]
+async fn assert_red_diff(diff: &impl DatasetReader) {
+    let buf = diff.read(&geobox(), &ReadOpts::default()).await.unwrap();
+    assert_eq!(buf.bands(), 1);
+    let plane = buf.band_to_f32(0).unwrap();
+    assert!(plane.iter().all(|&v| (v - (-10.0)).abs() < 1e-4));
+
+    let png = diff
+        .render(
+            &geobox(),
+            &RenderPlan::new(
+                band_style(1, (-50.0, 50.0), ColormapName::Viridis),
+                TilerOutputFormat::Raster(OutputFormat::Png),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(png.content_type, "image/png");
+    assert!(png.bytes.starts_with(PNG_MAGIC));
+
+    let values = point_values(diff, CENTER_LON).await;
+    assert_eq!(values.len(), 1);
+    assert!((values[0].unwrap() - (-10.0)).abs() < 1e-4);
+    if let Ok(oob) = diff.point(OOB_LON, OOB_LAT, &PointOpts::default()).await {
+        assert!(oob.values.iter().all(Option::is_none));
+    }
+
+    let stats = diff.statistics(&DatasetStatsOpts::default()).await.unwrap();
+    assert_eq!(stats.bands.len(), 1);
+    let bstat = stats.bands.values().next().unwrap();
+    assert!((bstat.mean.unwrap() - (-10.0)).abs() < 1e-4);
+}
+
+/// Two outputs: red falls by 10 and nir rises by 30.
+#[cfg(feature = "zonal")]
+async fn assert_red_and_nir_diff(diff: &impl DatasetReader) {
+    let buf = diff.read(&geobox(), &ReadOpts::default()).await.unwrap();
+    assert_eq!(buf.bands(), 2);
+    assert!((buf.band_to_f32(0).unwrap()[0] - (-10.0)).abs() < 1e-4);
+    assert!((buf.band_to_f32(1).unwrap()[0] - 30.0).abs() < 1e-4);
+
+    let values = point_values(diff, CENTER_LON).await;
+    assert_eq!(values.len(), 2);
+    assert!((values[0].unwrap() - (-10.0)).abs() < 1e-4);
+    assert!((values[1].unwrap() - 30.0).abs() < 1e-4);
+
+    let stats = diff.statistics(&DatasetStatsOpts::default()).await.unwrap();
+    assert_eq!(stats.bands.len(), 2);
+}
+
+/// dNDVI = NDVI(t2) - NDVI(t1) = 0.8 - 0.5 = 0.3.
+#[cfg(feature = "zonal")]
+async fn assert_ndvi_diff(diff: &impl DatasetReader) {
+    let buf = diff.read(&geobox(), &ReadOpts::default()).await.unwrap();
+    assert_eq!(buf.bands(), 1);
+    let plane = buf.band_to_f32(0).unwrap();
+    assert!(plane.iter().all(|&v| (v - 0.3).abs() < 1e-4));
+
+    let values = point_values(diff, CENTER_LON).await;
+    assert!((values[0].unwrap() - 0.3).abs() < 1e-4);
+
+    let stats = diff.statistics(&DatasetStatsOpts::default()).await.unwrap();
+    let bstat = stats.bands.values().next().unwrap();
+    assert!((bstat.mean.unwrap() - 0.3).abs() < 1e-4);
+}
+
+/// The left half is nodata and the right half is `right`, in the read, points and statistics,
+/// which are returned for further checks.
+#[cfg(feature = "zonal")]
+async fn assert_left_half_nodata(
+    diff: &impl DatasetReader,
+    right: f32,
+) -> (RasterBuffer, DatasetStatistics) {
+    let buf = diff.read(&geobox(), &ReadOpts::default()).await.unwrap();
+    let plane = buf.band_to_f32(0).unwrap();
+    let alpha = buf.mask().to_alpha_vec(buf.pixels());
+    for y in 0..8 {
+        for x in 0..8 {
+            let idx = y * 8 + x;
+            if x < 4 {
+                assert_eq!(alpha[idx], 0, "left half pixel ({x},{y}) must be masked");
+            } else {
+                assert_eq!(alpha[idx], 255, "right half pixel ({x},{y}) must be valid");
+                assert!(
+                    (plane[idx] - right).abs() < 1e-4,
+                    "right half pixel ({x},{y}) expected {right}, got {}",
+                    plane[idx]
+                );
+            }
+        }
+    }
+    drop(plane);
+
+    assert_eq!(point_values(diff, LEFT_LON).await[0], None);
+    let right_pt = point_values(diff, RIGHT_LON).await[0].unwrap();
+    assert!((right_pt - f64::from(right)).abs() < 1e-4);
+
+    let stats = diff.statistics(&DatasetStatsOpts::default()).await.unwrap();
+    let bstat = stats.bands.values().next().unwrap();
+    let valid_px = stat_count_to_f64(bstat.valid_pixels);
+    let masked_px = stat_count_to_f64(bstat.masked_pixels);
+    assert!(valid_px > 0.0 && masked_px > 0.0);
+    assert!((bstat.mean.unwrap() - f64::from(right)).abs() < 1e-4);
+    (buf, stats)
+}
+
+/// Every pixel is valid: `left` where the first epoch is nodata, `right` elsewhere.
+#[cfg(feature = "zonal")]
+async fn assert_union_halves(reader: &impl DatasetReader, left: f32, right: f32) {
+    let buf = reader.read(&geobox(), &ReadOpts::default()).await.unwrap();
+    let plane = buf.band_to_f32(0).unwrap();
+    let alpha = buf.mask().to_alpha_vec(buf.pixels());
+    for y in 0..8 {
+        for x in 0..8 {
+            let idx = y * 8 + x;
+            assert_eq!(alpha[idx], 255);
+            let expected = if x < 4 { left } else { right };
+            assert!(
+                (plane[idx] - expected).abs() < 1e-4,
+                "union pixel ({x},{y}) expected {expected}, got {}",
+                plane[idx]
+            );
+        }
+    }
+}
+
+/// A June scene and a September scene over `BOUNDS`, with one window for each.
+#[cfg(feature = "zonal")]
+fn two_window_catalog(
+    june: &str,
+    september: &str,
+) -> (Arc<InMemoryCatalog>, Vec<MosaicWindowSpec>) {
+    let bbox_3857 = wgs84_bbox_to_3857(BOUNDS);
+    let at = |iso| Some(parse_iso_datetime_bounds_ns(iso).unwrap());
+    let catalog = InMemoryCatalog::new_with_datetimes(vec![
+        (scene_entry(june, bbox_3857, 10), at("2024-06-15T12:00:00Z")),
+        (
+            scene_entry(september, bbox_3857, 20),
+            at("2024-09-15T12:00:00Z"),
+        ),
+    ]);
+    let windows = vec![
+        MosaicWindowSpec::new(
+            "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z",
+            Selection::First,
+        ),
+        MosaicWindowSpec::new(
+            "2024-09-01T00:00:00Z/2024-09-30T23:59:59Z",
+            Selection::First,
+        ),
+    ];
+    (Arc::new(catalog), windows)
+}
+
+#[cfg(feature = "zonal")]
+async fn open_epochs(
+    ctx: &Arc<TilerContext<MemoryByteStore>>,
+    items: &[Arc<cogzilla_tiler::StacItem>],
+    asset_specs: &[AssetSpec],
+    expr_raw: Option<&str>,
+) -> StacMultiEpochReader<MemoryByteStore> {
+    StacMultiEpochReader::from_items(
+        Arc::clone(ctx),
+        items.to_vec(),
+        &StacMultiEpochOpenOpts {
+            asset_specs,
+            asset_bidx_by_name: &[],
+            expr_raw,
+            top_bidx: &[],
+            nodata: None,
+            asset_as_band: false,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn mosaic_diff_change_detection_diff_and_ndvi_diff() {
-    let bbox_3857 = wgs84_bbox_to_3857(BOUNDS);
     let store = MemoryByteStore::new();
     // Band 1 = red, Band 2 = nir:
     //   t1: red=20, nir=60 -> NDVI = (60-20)/(60+20) = 0.5
@@ -146,154 +335,44 @@ async fn mosaic_diff_change_detection_diff_and_ndvi_diff() {
         make_const_cog(16, 16, BOUNDS, &[10.0, 90.0], None),
     );
 
-    let dt_t1 = parse_iso_datetime_bounds_ns("2024-06-15T12:00:00Z").unwrap();
-    let dt_t2 = parse_iso_datetime_bounds_ns("2024-09-15T12:00:00Z").unwrap();
-    let catalog = Arc::new(InMemoryCatalog::new_with_datetimes(vec![
-        (
-            scene_entry("mem://1021/md/t1.tif", bbox_3857, 10),
-            Some(dt_t1),
-        ),
-        (
-            scene_entry("mem://1021/md/t2.tif", bbox_3857, 20),
-            Some(dt_t2),
-        ),
-    ]));
+    let (catalog, windows) = two_window_catalog("mem://1021/md/t1.tif", "mem://1021/md/t2.tif");
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let windows = vec![
-        MosaicWindowSpec::new(
-            "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z",
-            Selection::First,
-        ),
-        MosaicWindowSpec::new(
-            "2024-09-01T00:00:00Z/2024-09-30T23:59:59Z",
-            Selection::First,
-        ),
-    ];
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
+    let open = |expr| {
+        MosaicDiffReader::new(
+            Arc::clone(&ctx),
+            Arc::clone(&catalog),
+            MosaicQuery::default(),
+            windows.clone(),
+            expr,
+        )
+        .unwrap()
+    };
 
     // 1. Single-output difference expression: t2_b1 - t1_b1 = 10 - 20 = -10.0
-    let diff = MosaicDiffReader::new(
-        Arc::clone(&ctx),
-        Arc::clone(&catalog),
-        MosaicQuery::default(),
-        windows.clone(),
-        "t2_b1 - t1_b1",
-    )
-    .unwrap()
-    .with_bounds_wgs84(BOUNDS);
-
+    let diff = open("t2_b1 - t1_b1").with_bounds_wgs84(BOUNDS);
     assert_eq!(diff.footprint_mode(), EpochFootprintMode::Intersection);
     assert_eq!(diff.info().band_count, 1);
     assert_eq!(diff.info().bounds_wgs84, BOUNDS);
     assert_eq!(diff.try_info().unwrap().band_count, 1);
     assert_eq!(diff.try_info().unwrap().bounds_wgs84, BOUNDS);
-
-    let buf = diff.read(&geobox, &ReadOpts::default()).await.unwrap();
-    assert_eq!(buf.bands(), 1);
-    let plane = buf.band_to_f32(0).unwrap();
-    assert!(plane.iter().all(|&v| (v - (-10.0)).abs() < 1e-4));
-
-    let png = diff
-        .render(
-            &geobox,
-            &RenderPlan::new(
-                band_style(1, (-50.0, 50.0), ColormapName::Viridis),
-                TilerOutputFormat::Raster(OutputFormat::Png),
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(png.content_type, "image/png");
-    assert!(png.bytes.starts_with(PNG_MAGIC));
-
-    let pt = diff
-        .point(CENTER_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(pt.values.len(), 1);
-    assert!((pt.values[0].unwrap() - (-10.0)).abs() < 1e-4);
-
-    if let Ok(oob) = diff.point(OOB_LON, OOB_LAT, &PointOpts::default()).await {
-        assert!(oob.values.iter().all(Option::is_none));
-    }
-
-    let stats = diff.statistics(&DatasetStatsOpts::default()).await.unwrap();
-    assert_eq!(stats.bands.len(), 1);
-    let bstat = stats.bands.values().next().unwrap();
-    assert!((bstat.mean.unwrap() - (-10.0)).abs() < 1e-4);
+    assert_red_diff(&diff).await;
 
     // 2. Multi-output difference expression: two semicolon-separated bands (-10.0, +30.0)
-    let multi_diff = MosaicDiffReader::new(
-        Arc::clone(&ctx),
-        Arc::clone(&catalog),
-        MosaicQuery::default(),
-        windows.clone(),
-        "t2_b1 - t1_b1; t2_b2 - t1_b2",
-    )
-    .unwrap();
+    let multi_diff = open("t2_b1 - t1_b1; t2_b2 - t1_b2");
     assert_eq!(multi_diff.info().band_count, 2);
     assert_eq!(multi_diff.try_info().unwrap().band_count, 2);
+    assert_red_and_nir_diff(&multi_diff).await;
 
-    let mbuf = multi_diff
-        .read(&geobox, &ReadOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(mbuf.bands(), 2);
-    assert!((mbuf.band_to_f32(0).unwrap()[0] - (-10.0)).abs() < 1e-4);
-    assert!((mbuf.band_to_f32(1).unwrap()[0] - 30.0).abs() < 1e-4);
-
-    let mpt = multi_diff
-        .point(CENTER_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(mpt.values.len(), 2);
-    assert!((mpt.values[0].unwrap() - (-10.0)).abs() < 1e-4);
-    assert!((mpt.values[1].unwrap() - 30.0).abs() < 1e-4);
-
-    let mstats = multi_diff
-        .statistics(&DatasetStatsOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(mstats.bands.len(), 2);
-
-    // 3. NDVI diff: dNDVI = NDVI(t2) - NDVI(t1) = 0.8 - 0.5 = 0.3
-    let ndvi_diff = MosaicDiffReader::new(
-        ctx,
-        catalog,
-        MosaicQuery::default(),
-        windows,
-        "((t2_b2 - t2_b1) / (t2_b2 + t2_b1)) - ((t1_b2 - t1_b1) / (t1_b2 + t1_b1))",
-    )
-    .unwrap();
+    // 3. NDVI diff
+    let ndvi_diff =
+        open("((t2_b2 - t2_b1) / (t2_b2 + t2_b1)) - ((t1_b2 - t1_b1) / (t1_b2 + t1_b1))");
     assert_eq!(ndvi_diff.info().band_count, 1);
-
-    let nbuf = ndvi_diff.read(&geobox, &ReadOpts::default()).await.unwrap();
-    assert_eq!(nbuf.bands(), 1);
-    assert!(
-        nbuf.band_to_f32(0)
-            .unwrap()
-            .iter()
-            .all(|&v| (v - 0.3).abs() < 1e-4)
-    );
-
-    let npt = ndvi_diff
-        .point(CENTER_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert!((npt.values[0].unwrap() - 0.3).abs() < 1e-4);
-
-    let nstats = ndvi_diff
-        .statistics(&DatasetStatsOpts::default())
-        .await
-        .unwrap();
-    let nbstat = nstats.bands.values().next().unwrap();
-    assert!((nbstat.mean.unwrap() - 0.3).abs() < 1e-4);
+    assert_ndvi_diff(&ndvi_diff).await;
 }
 
 #[cfg(feature = "zonal")]
 #[tokio::test]
 async fn mosaic_diff_nodata_propagation_and_union_where() {
-    let bbox_3857 = wgs84_bbox_to_3857(BOUNDS);
     let store = MemoryByteStore::new();
     let t1_plane = make_left_nodata_plane(16, 16, 10.0);
     store.insert(
@@ -305,111 +384,37 @@ async fn mosaic_diff_nodata_propagation_and_union_where() {
         make_const_cog(16, 16, BOUNDS, &[30.0], Some("-9999")),
     );
 
-    let dt_t1 = parse_iso_datetime_bounds_ns("2024-06-15T12:00:00Z").unwrap();
-    let dt_t2 = parse_iso_datetime_bounds_ns("2024-09-15T12:00:00Z").unwrap();
-    let catalog = Arc::new(InMemoryCatalog::new_with_datetimes(vec![
-        (
-            scene_entry("mem://1021/md_nd/t1.tif", bbox_3857, 10),
-            Some(dt_t1),
-        ),
-        (
-            scene_entry("mem://1021/md_nd/t2.tif", bbox_3857, 20),
-            Some(dt_t2),
-        ),
-    ]));
+    let (catalog, windows) =
+        two_window_catalog("mem://1021/md_nd/t1.tif", "mem://1021/md_nd/t2.tif");
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let windows = vec![
-        MosaicWindowSpec::new(
-            "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z",
-            Selection::First,
-        ),
-        MosaicWindowSpec::new(
-            "2024-09-01T00:00:00Z/2024-09-30T23:59:59Z",
-            Selection::First,
-        ),
-    ];
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
+    let open = |expr| {
+        MosaicDiffReader::new(
+            Arc::clone(&ctx),
+            Arc::clone(&catalog),
+            MosaicQuery::default(),
+            windows.clone(),
+            expr,
+        )
+        .unwrap()
+    };
 
     // 1. Intersection diff propagates nodata from t1's left half.
-    let diff = MosaicDiffReader::new(
-        Arc::clone(&ctx),
-        Arc::clone(&catalog),
-        MosaicQuery::default(),
-        windows.clone(),
-        "t2_b1 - t1_b1",
-    )
-    .unwrap();
+    let diff = open("t2_b1 - t1_b1");
     assert_eq!(diff.footprint_mode(), EpochFootprintMode::Intersection);
-
-    let buf = diff.read(&geobox, &ReadOpts::default()).await.unwrap();
+    let (buf, stats) = assert_left_half_nodata(&diff, 20.0).await;
     let plane = buf.band_to_f32(0).unwrap();
-    let alpha = buf.mask().to_alpha_vec(buf.pixels());
-    for y in 0..8 {
-        for x in 0..8 {
-            let idx = y * 8 + x;
-            if x < 4 {
-                assert_eq!(alpha[idx], 0, "left half pixel ({x},{y}) must be masked");
-                assert!(!plane[idx].is_finite(), "left half pixel must be NaN");
-            } else {
-                assert_eq!(alpha[idx], 255, "right half pixel ({x},{y}) must be valid");
-                assert!(
-                    (plane[idx] - 20.0).abs() < 1e-4,
-                    "right half pixel ({x},{y}) expected 20.0, got {}",
-                    plane[idx]
-                );
-            }
-        }
+    for row in plane.chunks_exact(8) {
+        let left_is_nan = row[..4].iter().all(|v| !v.is_finite());
+        assert!(left_is_nan, "left half pixel must be NaN");
     }
-
-    let left_pt = diff
-        .point(LEFT_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(left_pt.values[0], None);
-    let right_pt = diff
-        .point(RIGHT_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert!((right_pt.values[0].unwrap() - 20.0).abs() < 1e-4);
-
-    let stats = diff.statistics(&DatasetStatsOpts::default()).await.unwrap();
     let bstat = stats.bands.values().next().unwrap();
-    let valid_px = stat_count_to_f64(bstat.valid_pixels);
-    let masked_px = stat_count_to_f64(bstat.masked_pixels);
-    assert!(valid_px > 0.0 && masked_px > 0.0);
-    assert!((bstat.mean.unwrap() - 20.0).abs() < 1e-4);
     assert!((bstat.min.unwrap().as_f64() - 20.0).abs() < 1e-4);
     assert!((bstat.max.unwrap().as_f64() - 20.0).abs() < 1e-4);
 
     // 2. `where(...)` switches to Union mode and falls back to t2 when t1 is NaN.
-    let union_diff = MosaicDiffReader::new(
-        ctx,
-        catalog,
-        MosaicQuery::default(),
-        windows,
-        "where(isfinite(t1_b1), t2_b1 - t1_b1, t2_b1)",
-    )
-    .unwrap();
+    let union_diff = open("where(isfinite(t1_b1), t2_b1 - t1_b1, t2_b1)");
     assert_eq!(union_diff.footprint_mode(), EpochFootprintMode::Union);
-
-    let ubuf = union_diff
-        .read(&geobox, &ReadOpts::default())
-        .await
-        .unwrap();
-    let uplane = ubuf.band_to_f32(0).unwrap();
-    let ualpha = ubuf.mask().to_alpha_vec(ubuf.pixels());
-    for y in 0..8 {
-        for x in 0..8 {
-            let idx = y * 8 + x;
-            assert_eq!(ualpha[idx], 255);
-            let expected = if x < 4 { 30.0 } else { 20.0 };
-            assert!(
-                (uplane[idx] - expected).abs() < 1e-4,
-                "union pixel ({x},{y}) expected {expected}, got {}",
-                uplane[idx]
-            );
-        }
-    }
+    assert_union_halves(&union_diff, 30.0, 20.0).await;
 }
 
 #[tokio::test]
@@ -520,7 +525,7 @@ async fn stac_multi_epoch_diff_ndvi_and_multi_output_expr() {
         make_const_cog(16, 16, BOUNDS, &[90.0], None),
     );
 
-    let item1 = make_stac_item(
+    let june = make_stac_item(
         "se-epoch-1",
         BOUNDS,
         "2024-06-01T00:00:00Z",
@@ -529,7 +534,7 @@ async fn stac_multi_epoch_diff_ndvi_and_multi_output_expr() {
             ("nir", "mem://1021/se/t1_nir.tif"),
         ],
     );
-    let item2 = make_stac_item(
+    let september = make_stac_item(
         "se-epoch-2",
         BOUNDS,
         "2024-09-01T00:00:00Z",
@@ -539,163 +544,39 @@ async fn stac_multi_epoch_diff_ndvi_and_multi_output_expr() {
         ],
     );
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
+    let items = [june, september];
+    let red = [AssetSpec::named("red")];
+    let red_nir = [AssetSpec::named("red"), AssetSpec::named("nir")];
 
     // 1. Single-band diff expression (`t2_red - t1_red` = -10.0)
-    let diff = StacMultiEpochReader::from_items(
-        Arc::clone(&ctx),
-        vec![Arc::clone(&item1), Arc::clone(&item2)],
-        &StacMultiEpochOpenOpts {
-            asset_specs: &[AssetSpec::named("red")],
-            asset_bidx_by_name: &[],
-            expr_raw: Some("t2_red - t1_red"),
-            top_bidx: &[],
-            nodata: None,
-            asset_as_band: false,
-        },
-    )
-    .await
-    .unwrap();
+    let diff = open_epochs(&ctx, &items, &red, Some("t2_red - t1_red")).await;
     assert_eq!(diff.footprint_mode(), EpochFootprintMode::Intersection);
     assert_eq!(diff.info().band_count, 1);
     assert_eq!(diff.info().sample_type, SampleType::Float32);
     assert_eq!(diff.info().band_descriptions, vec!["b1"]);
     assert_eq!(diff.try_info().unwrap().band_count, 1);
+    assert_red_diff(&diff).await;
 
-    let buf = diff.read(&geobox, &ReadOpts::default()).await.unwrap();
-    assert_eq!(buf.bands(), 1);
-    assert!(
-        buf.band_to_f32(0)
-            .unwrap()
-            .iter()
-            .all(|&v| (v - (-10.0)).abs() < 1e-4)
-    );
-
-    let png = diff
-        .render(
-            &geobox,
-            &RenderPlan::new(
-                band_style(1, (-50.0, 50.0), ColormapName::Viridis),
-                TilerOutputFormat::Raster(OutputFormat::Png),
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(png.content_type, "image/png");
-    assert!(png.bytes.starts_with(PNG_MAGIC));
-
-    let pt = diff
-        .point(CENTER_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(pt.values.len(), 1);
-    assert!((pt.values[0].unwrap() - (-10.0)).abs() < 1e-4);
-    if let Ok(oob) = diff.point(OOB_LON, OOB_LAT, &PointOpts::default()).await {
-        assert!(oob.values.iter().all(Option::is_none));
-    }
-
-    let stats = diff.statistics(&DatasetStatsOpts::default()).await.unwrap();
-    assert_eq!(stats.bands.len(), 1);
-    assert!((stats.bands.values().next().unwrap().mean.unwrap() - (-10.0)).abs() < 1e-4);
-
-    // 2. NDVI diff expression: ((t2_nir - t2_red)/(t2_nir + t2_red)) - ((t1_nir - t1_red)/(t1_nir + t1_red)) = 0.3
-    let ndvi_diff = StacMultiEpochReader::from_items(
-        Arc::clone(&ctx),
-        vec![Arc::clone(&item1), Arc::clone(&item2)],
-        &StacMultiEpochOpenOpts {
-            asset_specs: &[AssetSpec::named("red"), AssetSpec::named("nir")],
-            asset_bidx_by_name: &[],
-            expr_raw: Some(
-                "((t2_nir - t2_red) / (t2_nir + t2_red)) - ((t1_nir - t1_red) / (t1_nir + t1_red))",
-            ),
-            top_bidx: &[],
-            nodata: None,
-            asset_as_band: false,
-        },
-    )
-    .await
-    .unwrap();
+    // 2. NDVI diff expression
+    let ndvi = "((t2_nir - t2_red) / (t2_nir + t2_red)) - ((t1_nir - t1_red) / (t1_nir + t1_red))";
+    let ndvi_diff = open_epochs(&ctx, &items, &red_nir, Some(ndvi)).await;
     assert_eq!(ndvi_diff.info().band_count, 1);
     assert_eq!(ndvi_diff.try_info().unwrap().band_count, 1);
+    assert_ndvi_diff(&ndvi_diff).await;
 
-    let nbuf = ndvi_diff.read(&geobox, &ReadOpts::default()).await.unwrap();
-    assert_eq!(nbuf.bands(), 1);
-    assert!(
-        nbuf.band_to_f32(0)
-            .unwrap()
-            .iter()
-            .all(|&v| (v - 0.3).abs() < 1e-4)
-    );
-    let npt = ndvi_diff
-        .point(CENTER_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert!((npt.values[0].unwrap() - 0.3).abs() < 1e-4);
-    let nstats = ndvi_diff
-        .statistics(&DatasetStatsOpts::default())
-        .await
-        .unwrap();
-    assert!((nstats.bands.values().next().unwrap().mean.unwrap() - 0.3).abs() < 1e-4);
-
-    // 3. Multi-output expression (`t2_red - t1_red; t2_nir - t1_nir` -> 2 bands: -10.0, +30.0)
-    let multi_expr = StacMultiEpochReader::from_items(
-        Arc::clone(&ctx),
-        vec![Arc::clone(&item1), Arc::clone(&item2)],
-        &StacMultiEpochOpenOpts {
-            asset_specs: &[AssetSpec::named("red"), AssetSpec::named("nir")],
-            asset_bidx_by_name: &[],
-            expr_raw: Some("t2_red - t1_red; t2_nir - t1_nir"),
-            top_bidx: &[],
-            nodata: None,
-            asset_as_band: false,
-        },
-    )
-    .await
-    .unwrap();
+    // 3. Multi-output expression (2 bands: -10.0, +30.0)
+    let multi = "t2_red - t1_red; t2_nir - t1_nir";
+    let multi_expr = open_epochs(&ctx, &items, &red_nir, Some(multi)).await;
     assert_eq!(multi_expr.info().band_count, 2);
     assert_eq!(multi_expr.info().band_descriptions, vec!["b1", "b2"]);
     assert_eq!(multi_expr.try_info().unwrap().band_count, 2);
-
-    let mbuf = multi_expr
-        .read(&geobox, &ReadOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(mbuf.bands(), 2);
-    assert!((mbuf.band_to_f32(0).unwrap()[0] - (-10.0)).abs() < 1e-4);
-    assert!((mbuf.band_to_f32(1).unwrap()[0] - 30.0).abs() < 1e-4);
-
-    let mpt = multi_expr
-        .point(CENTER_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(mpt.values.len(), 2);
-    assert!((mpt.values[0].unwrap() - (-10.0)).abs() < 1e-4);
-    assert!((mpt.values[1].unwrap() - 30.0).abs() < 1e-4);
-
-    let mstats = multi_expr
-        .statistics(&DatasetStatsOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(mstats.bands.len(), 2);
+    assert_red_and_nir_diff(&multi_expr).await;
 
     // 4. Without `expr_raw`, `info().band_count` reflects all stacked epoch asset slots (2).
-    let stacked = StacMultiEpochReader::from_items(
-        ctx,
-        vec![item1, item2],
-        &StacMultiEpochOpenOpts {
-            asset_specs: &[AssetSpec::named("red")],
-            asset_bidx_by_name: &[],
-            expr_raw: None,
-            top_bidx: &[],
-            nodata: None,
-            asset_as_band: false,
-        },
-    )
-    .await
-    .unwrap();
+    let stacked = open_epochs(&ctx, &items, &red, None).await;
     assert_eq!(stacked.info().band_count, 2);
     assert_eq!(stacked.try_info().unwrap().band_count, 2);
-    let sbuf = stacked.read(&geobox, &ReadOpts::default()).await.unwrap();
+    let sbuf = stacked.read(&geobox(), &ReadOpts::default()).await.unwrap();
     assert_eq!(sbuf.bands(), 2);
 }
 
@@ -713,121 +594,36 @@ async fn stac_multi_epoch_nodata_propagation_and_union_where() {
         make_const_cog(16, 16, BOUNDS, &[75.0], Some("-9999")),
     );
 
-    let item1 = make_stac_item(
+    let june = make_stac_item(
         "se-nd-1",
         BOUNDS,
         "2024-06-01T00:00:00Z",
         &[("red", "mem://1021/se_nd/t1_red.tif")],
     );
-    let item2 = make_stac_item(
+    let september = make_stac_item(
         "se-nd-2",
         BOUNDS,
         "2024-09-01T00:00:00Z",
         &[("red", "mem://1021/se_nd/t2_red.tif")],
     );
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
+    let items = [june, september];
+    let red = [AssetSpec::named("red")];
 
     // 1. Intersection diff propagates nodata from epoch 1's left half.
-    let diff = StacMultiEpochReader::from_items(
-        Arc::clone(&ctx),
-        vec![Arc::clone(&item1), Arc::clone(&item2)],
-        &StacMultiEpochOpenOpts {
-            asset_specs: &[AssetSpec::named("red")],
-            asset_bidx_by_name: &[],
-            expr_raw: Some("t2_red - t1_red"),
-            top_bidx: &[],
-            nodata: None,
-            asset_as_band: false,
-        },
-    )
-    .await
-    .unwrap();
+    let diff = open_epochs(&ctx, &items, &red, Some("t2_red - t1_red")).await;
     assert_eq!(diff.footprint_mode(), EpochFootprintMode::Intersection);
-
-    let buf = diff.read(&geobox, &ReadOpts::default()).await.unwrap();
-    let plane = buf.band_to_f32(0).unwrap();
-    let alpha = buf.mask().to_alpha_vec(buf.pixels());
-    for y in 0..8 {
-        for x in 0..8 {
-            let idx = y * 8 + x;
-            if x < 4 {
-                assert_eq!(alpha[idx], 0, "left half pixel ({x},{y}) must be masked");
-            } else {
-                assert_eq!(alpha[idx], 255, "right half pixel ({x},{y}) must be valid");
-                assert!(
-                    (plane[idx] - 50.0).abs() < 1e-4,
-                    "right half pixel ({x},{y}) expected 50.0, got {}",
-                    plane[idx]
-                );
-            }
-        }
-    }
-
-    let left_pt = diff
-        .point(LEFT_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(left_pt.values[0], None);
-    let right_pt = diff
-        .point(RIGHT_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert!((right_pt.values[0].unwrap() - 50.0).abs() < 1e-4);
-
-    let stats = diff.statistics(&DatasetStatsOpts::default()).await.unwrap();
-    let bstat = stats.bands.values().next().unwrap();
-    let valid_px = stat_count_to_f64(bstat.valid_pixels);
-    let masked_px = stat_count_to_f64(bstat.masked_pixels);
-    assert!(valid_px > 0.0 && masked_px > 0.0);
-    assert!((bstat.mean.unwrap() - 50.0).abs() < 1e-4);
+    assert_left_half_nodata(&diff, 50.0).await;
 
     // 2. `where(...)` expression enables Union mode and recovers t2 where t1 is NaN.
-    let union_reader = StacMultiEpochReader::from_items(
-        ctx,
-        vec![item1, item2],
-        &StacMultiEpochOpenOpts {
-            asset_specs: &[AssetSpec::named("red")],
-            asset_bidx_by_name: &[],
-            expr_raw: Some("where(isfinite(t1_red), t2_red - t1_red, t2_red)"),
-            top_bidx: &[],
-            nodata: None,
-            asset_as_band: false,
-        },
-    )
-    .await
-    .unwrap();
+    let union = "where(isfinite(t1_red), t2_red - t1_red, t2_red)";
+    let union_reader = open_epochs(&ctx, &items, &red, Some(union)).await;
     assert_eq!(union_reader.footprint_mode(), EpochFootprintMode::Union);
-
-    let ubuf = union_reader
-        .read(&geobox, &ReadOpts::default())
-        .await
-        .unwrap();
-    let uplane = ubuf.band_to_f32(0).unwrap();
-    let ualpha = ubuf.mask().to_alpha_vec(ubuf.pixels());
-    for y in 0..8 {
-        for x in 0..8 {
-            let idx = y * 8 + x;
-            assert_eq!(ualpha[idx], 255);
-            let expected = if x < 4 { 75.0 } else { 50.0 };
-            assert!(
-                (uplane[idx] - expected).abs() < 1e-4,
-                "union pixel ({x},{y}) expected {expected}, got {}",
-                uplane[idx]
-            );
-        }
-    }
-
-    let u_left_pt = union_reader
-        .point(LEFT_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert!((u_left_pt.values[0].unwrap() - 75.0).abs() < 1e-4);
-    let u_right_pt = union_reader
-        .point(RIGHT_LON, CENTER_LAT, &PointOpts::default())
-        .await
-        .unwrap();
-    assert!((u_right_pt.values[0].unwrap() - 50.0).abs() < 1e-4);
+    assert_union_halves(&union_reader, 75.0, 50.0).await;
+    let left = point_values(&union_reader, LEFT_LON).await[0].unwrap();
+    assert!((left - 75.0).abs() < 1e-4);
+    let right = point_values(&union_reader, RIGHT_LON).await[0].unwrap();
+    assert!((right - 50.0).abs() < 1e-4);
 }
 
 #[tokio::test]

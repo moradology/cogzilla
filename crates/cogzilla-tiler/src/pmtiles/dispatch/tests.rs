@@ -1,5 +1,6 @@
 use super::*;
 use crate::ExprProgram;
+use crate::test_support::bytes_to_f32s;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats};
 use cogzilla_kernel::{BandSource, DemAlgorithm, SpectralExpr};
 
@@ -63,12 +64,40 @@ fn single_band_src<'a>(band: &'a [Option<&'a DecodedBand>], size: u32) -> BandSo
     BandSource::new(size, size, size, size, 0, 0, 1, 1, band)
 }
 
-fn decode_f32_plane(bytes: &[u8]) -> Vec<f32> {
-    assert_eq!(bytes.len() % 4, 0, "expected f32-aligned byte length");
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+/// One `size` tile sampled nearest, with no nodata override; override fields with struct update.
+fn raster_params<'a>(
+    grid_tiles: &'a [Option<Arc<DecodedTile>>],
+    n_channels: usize,
+    bands: &'a RenderStyle,
+    size: u32,
+    format: OutputFormat,
+) -> RasterDispatchParams<'a> {
+    RasterDispatchParams {
+        grid_tiles,
+        n_channels,
+        bands,
+        layout: single_layout(size),
+        resample: ResampleMode::Nearest,
+        nodata_override: None,
+        format,
+    }
+}
+
+/// One `size` elevation tile of 10 m pixels sampled nearest; override fields with struct update.
+fn terrain_params<'a>(
+    src: &'a BandSource<'a>,
+    bands: &'a RenderStyle,
+    size: u32,
+    format: OutputFormat,
+) -> TerrainDispatchParams<'a> {
+    TerrainDispatchParams {
+        src,
+        bands,
+        layout: single_layout(size),
+        pixel_size_m: 10.0,
+        resample: ResampleMode::Nearest,
+        format,
+    }
 }
 
 fn assert_bad_request(err: TilerError, expected_substr: &str) {
@@ -111,18 +140,14 @@ async fn terrain_dem_slope_and_hillshade_raw_f32_and_png() {
         math: None,
     };
     let params = TerrainDispatchParams {
-        src: &src,
-        bands: &slope_req,
-        layout: single_layout(N as u32),
-        pixel_size_m: 10.0,
         resample: ResampleMode::Bilinear,
-        format: OutputFormat::RawF32,
+        ..terrain_params(&src, &slope_req, N as u32, OutputFormat::RawF32)
     };
     let bytes = dispatch_terrain_n::<N>(None, &stats, &sem, &params)
         .await
         .expect("slope dispatch should succeed");
     assert_eq!(stats.gpu_dispatches.load(Ordering::Relaxed), 0);
-    let plane = decode_f32_plane(&bytes);
+    let plane = bytes_to_f32s(&bytes);
     assert_eq!(plane.len(), N * N);
     // Check interior pixel (away from 1-px finite-difference boundary)
     let center = plane[(N / 2) * N + (N / 2)];
@@ -203,17 +228,14 @@ async fn terrain_dem_with_3x3_neighbor_halo_layout() {
         grid_h: 3,
     };
     let params = TerrainDispatchParams {
-        src: &src,
-        bands: &req,
         layout,
-        pixel_size_m: 10.0,
         resample: ResampleMode::Bilinear,
-        format: OutputFormat::RawF32,
+        ..terrain_params(&src, &req, N as u32, OutputFormat::RawF32)
     };
     let bytes = dispatch_terrain_n::<N>(None, &stats, &sem, &params)
         .await
         .expect("3x3 halo slope dispatch should succeed");
-    let plane = decode_f32_plane(&bytes);
+    let plane = bytes_to_f32s(&bytes);
     // Even edge columns (col 0 and col N-1) have neighbor halo data -> ~45 deg slope
     for &col in &[0, N / 2, N - 1] {
         let v = plane[(N / 2) * N + col];
@@ -242,14 +264,7 @@ async fn terrain_encoding_terrarium_and_terrain_rgb() {
         },
         math: None,
     };
-    let params = TerrainDispatchParams {
-        src: &src,
-        bands: &terrarium_req,
-        layout: single_layout(N as u32),
-        pixel_size_m: 10.0,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawRgba,
-    };
+    let params = terrain_params(&src, &terrarium_req, N as u32, OutputFormat::RawRgba);
     let rgba = dispatch_terrain_n::<N>(None, &stats, &sem, &params)
         .await
         .expect("terrarium dispatch should succeed");
@@ -302,18 +317,11 @@ async fn terrain_single_band_raw_f32_and_colormapped_rgba() {
         rescale: (0.0, 1000.0),
         colormap: ColormapName::Grayscale,
     };
-    let params = TerrainDispatchParams {
-        src: &src,
-        bands: &req,
-        layout: single_layout(N as u32),
-        pixel_size_m: 10.0,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-    };
+    let params = terrain_params(&src, &req, N as u32, OutputFormat::RawF32);
     let f32_bytes = dispatch_terrain_n::<N>(None, &stats, &sem, &params)
         .await
         .expect("single-band RawF32 should succeed");
-    let plane = decode_f32_plane(&f32_bytes);
+    let plane = bytes_to_f32s(&f32_bytes);
     assert!(plane.iter().all(|&v| (v - 500.0).abs() < 1e-5));
 
     let rgba_params = TerrainDispatchParams {
@@ -345,18 +353,11 @@ async fn terrain_custom_expr_valid_b1_and_constant() {
         rescale: (0.0, 200.0),
         colormap: ColormapName::Grayscale,
     };
-    let params = TerrainDispatchParams {
-        src: &src,
-        bands: &req,
-        layout: single_layout(N as u32),
-        pixel_size_m: 10.0,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-    };
+    let params = terrain_params(&src, &req, N as u32, OutputFormat::RawF32);
     let out = dispatch_terrain_n::<N>(None, &stats, &sem, &params)
         .await
         .expect("b1 expr should succeed");
-    let plane = decode_f32_plane(&out);
+    let plane = bytes_to_f32s(&out);
     assert!(plane.iter().all(|&v| (v - 110.0).abs() < 1e-4));
 
     let const_req = RenderStyle::ExprVm {
@@ -371,7 +372,7 @@ async fn terrain_custom_expr_valid_b1_and_constant() {
     let out = dispatch_terrain_n::<N>(None, &stats, &sem, &const_params)
         .await
         .expect("constant expr should succeed");
-    let plane = decode_f32_plane(&out);
+    let plane = bytes_to_f32s(&out);
     assert!(plane.iter().all(|&v| (v - 42.0).abs() < 1e-4));
 }
 
@@ -389,14 +390,7 @@ async fn terrain_custom_expr_rejects_band_gt_1() {
         rescale: (0.0, 200.0),
         colormap: ColormapName::Grayscale,
     };
-    let params = TerrainDispatchParams {
-        src: &src,
-        bands: &req,
-        layout: single_layout(N as u32),
-        pixel_size_m: 10.0,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-    };
+    let params = terrain_params(&src, &req, N as u32, OutputFormat::RawF32);
     let err = dispatch_terrain_n::<N>(None, &stats, &sem, &params)
         .await
         .expect_err("b2 must be rejected on 1-band terrain");
@@ -445,14 +439,7 @@ async fn terrain_rejects_multiband_requests() {
     ];
 
     for req in &unsupported {
-        let params = TerrainDispatchParams {
-            src: &src,
-            bands: req,
-            layout: single_layout(N as u32),
-            pixel_size_m: 10.0,
-            resample: ResampleMode::Nearest,
-            format: OutputFormat::RawRgba,
-        };
+        let params = terrain_params(&src, req, N as u32, OutputFormat::RawRgba);
         let err = dispatch_terrain_n::<N>(None, &stats, &sem, &params)
             .await
             .expect_err("multi-band op should be rejected on terrain PMTiles");
@@ -473,14 +460,7 @@ async fn terrain_dispatch_256_and_512_sizes() {
     let b256 = make_const_band(256, 75.0);
     let refs256 = [Some(&b256)];
     let src256 = single_band_src(&refs256, 256);
-    let p256 = TerrainDispatchParams {
-        src: &src256,
-        bands: &req,
-        layout: single_layout(256),
-        pixel_size_m: 10.0,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-    };
+    let p256 = terrain_params(&src256, &req, 256, OutputFormat::RawF32);
     let out256 = dispatch_terrain_n::<256>(None, &stats, &sem, &p256)
         .await
         .expect("256x256 terrain dispatch");
@@ -489,14 +469,7 @@ async fn terrain_dispatch_256_and_512_sizes() {
     let b512 = make_const_band(512, 75.0);
     let refs512 = [Some(&b512)];
     let src512 = single_band_src(&refs512, 512);
-    let p512 = TerrainDispatchParams {
-        src: &src512,
-        bands: &req,
-        layout: single_layout(512),
-        pixel_size_m: 10.0,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-    };
+    let p512 = terrain_params(&src512, &req, 512, OutputFormat::RawF32);
     let out512 = dispatch_terrain_n::<512>(None, &stats, &sem, &p512)
         .await
         .expect("512x512 terrain dispatch");
@@ -524,19 +497,11 @@ async fn raster_single_band_selection_and_nodata_override() {
             rescale: (0.0, 100.0),
             colormap: ColormapName::Grayscale,
         };
-        let params = RasterDispatchParams {
-            grid_tiles: &grid,
-            n_channels: 3,
-            bands: &req,
-            layout: single_layout(N as u32),
-            resample: ResampleMode::Nearest,
-            nodata_override: None,
-            format: OutputFormat::RawF32,
-        };
+        let params = raster_params(&grid, 3, &req, N as u32, OutputFormat::RawF32);
         let bytes = dispatch_raster_n::<N>(&sem, &params)
             .await
             .expect("single-band raster dispatch should succeed");
-        let plane = decode_f32_plane(&bytes);
+        let plane = bytes_to_f32s(&bytes);
         assert!(
             plane.iter().all(|&v| (v - expected).abs() < 1e-5),
             "band {band_1based} expected {expected}, got {}",
@@ -551,18 +516,13 @@ async fn raster_single_band_selection_and_nodata_override() {
         colormap: ColormapName::Grayscale,
     };
     let params_nd = RasterDispatchParams {
-        grid_tiles: &grid,
-        n_channels: 3,
-        bands: &req_b2,
-        layout: single_layout(N as u32),
-        resample: ResampleMode::Nearest,
         nodata_override: Some(20.0),
-        format: OutputFormat::RawF32,
+        ..raster_params(&grid, 3, &req_b2, N as u32, OutputFormat::RawF32)
     };
     let bytes = dispatch_raster_n::<N>(&sem, &params_nd)
         .await
         .expect("nodata override dispatch should succeed");
-    let plane = decode_f32_plane(&bytes);
+    let plane = bytes_to_f32s(&bytes);
     assert!(
         plane.iter().all(|v| v.is_nan()),
         "expected all pixels to be NaN with nodata_override=20.0"
@@ -585,15 +545,7 @@ async fn raster_single_band_out_of_range_error() {
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
     };
-    let params = RasterDispatchParams {
-        grid_tiles: &grid,
-        n_channels: 3,
-        bands: &req,
-        layout: single_layout(N as u32),
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        format: OutputFormat::RawF32,
-    };
+    let params = raster_params(&grid, 3, &req, N as u32, OutputFormat::RawF32);
     let err = dispatch_raster_n::<N>(&sem, &params)
         .await
         .expect_err("band 4 on 3-channel tile must fail");
@@ -617,15 +569,7 @@ async fn raster_rgb_bands_channel_order_and_bounds_check() {
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
     };
-    let params = RasterDispatchParams {
-        grid_tiles: &grid,
-        n_channels: 3,
-        bands: &req,
-        layout: single_layout(N as u32),
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        format: OutputFormat::RawRgba,
-    };
+    let params = raster_params(&grid, 3, &req, N as u32, OutputFormat::RawRgba);
     let rgba = dispatch_raster_n::<N>(&sem, &params)
         .await
         .expect("RGB dispatch should succeed");
@@ -664,19 +608,11 @@ async fn raster_spectral_1band_db() {
         rescale: (-25.0, 25.0),
         colormap: ColormapName::Grayscale,
     };
-    let params = RasterDispatchParams {
-        grid_tiles: &grid,
-        n_channels: 1,
-        bands: &req,
-        layout: single_layout(N as u32),
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        format: OutputFormat::RawF32,
-    };
+    let params = raster_params(&grid, 1, &req, N as u32, OutputFormat::RawF32);
     let bytes = dispatch_raster_n::<N>(&sem, &params)
         .await
         .expect("1-band SpectralExpr::Db should succeed");
-    let plane = decode_f32_plane(&bytes);
+    let plane = bytes_to_f32s(&bytes);
     // 10 * log10(100) = 20.0 dB (fast_db_from_power uses a polynomial log approximation)
     assert!(
         plane.iter().all(|&v| (v - 20.0).abs() < 0.05),
@@ -723,19 +659,11 @@ async fn raster_spectral_2band_ndvi_ratio_diff() {
             rescale: (-1.0, 5.0),
             colormap: ColormapName::Grayscale,
         };
-        let params = RasterDispatchParams {
-            grid_tiles: &grid,
-            n_channels: 2,
-            bands: &req,
-            layout: single_layout(N as u32),
-            resample: ResampleMode::Nearest,
-            nodata_override: None,
-            format: OutputFormat::RawF32,
-        };
+        let params = raster_params(&grid, 2, &req, N as u32, OutputFormat::RawF32);
         let bytes = dispatch_raster_n::<N>(&sem, &params)
             .await
             .expect("2-band spectral should succeed");
-        let plane = decode_f32_plane(&bytes);
+        let plane = bytes_to_f32s(&bytes);
         assert!(
             plane.iter().all(|&v| (v - expected).abs() < 1e-4),
             "{expr:?}: expected {expected}, got {}",
@@ -751,15 +679,7 @@ async fn raster_spectral_2band_ndvi_ratio_diff() {
     };
     let err = dispatch_raster_n::<N>(
         &sem,
-        &RasterDispatchParams {
-            grid_tiles: &grid,
-            n_channels: 2,
-            bands: &bad_req,
-            layout: single_layout(N as u32),
-            resample: ResampleMode::Nearest,
-            nodata_override: None,
-            format: OutputFormat::RawF32,
-        },
+        &raster_params(&grid, 2, &bad_req, N as u32, OutputFormat::RawF32),
     )
     .await
     .expect_err("out-of-range 2-band spectral must fail");
@@ -784,19 +704,11 @@ async fn raster_spectral_3band_evi() {
         rescale: (-0.2, 0.8),
         colormap: ColormapName::Grayscale,
     };
-    let params = RasterDispatchParams {
-        grid_tiles: &grid,
-        n_channels: 3,
-        bands: &req,
-        layout: single_layout(N as u32),
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        format: OutputFormat::RawF32,
-    };
+    let params = raster_params(&grid, 3, &req, N as u32, OutputFormat::RawF32);
     let bytes = dispatch_raster_n::<N>(&sem, &params)
         .await
         .expect("3-band EVI should succeed");
-    let plane = decode_f32_plane(&bytes);
+    let plane = bytes_to_f32s(&bytes);
     let expected = 1.5f32 / 2.25f32;
     assert!(
         plane.iter().all(|&v| (v - expected).abs() < 1e-4),
@@ -824,19 +736,11 @@ async fn raster_spectral_4band_bsi_and_bounds_check() {
         rescale: (-1.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
-    let params = RasterDispatchParams {
-        grid_tiles: &grid4,
-        n_channels: 4,
-        bands: &req,
-        layout: single_layout(N as u32),
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        format: OutputFormat::RawF32,
-    };
+    let params = raster_params(&grid4, 4, &req, N as u32, OutputFormat::RawF32);
     let bytes = dispatch_raster_n::<N>(&sem, &params)
         .await
         .expect("4-band BSI should succeed");
-    let plane = decode_f32_plane(&bytes);
+    let plane = bytes_to_f32s(&bytes);
     assert!(
         plane.iter().all(|&v| (v - 0.6).abs() < 1e-4),
         "BSI expected 0.6, got {}",
@@ -879,15 +783,7 @@ async fn raster_sar_rgb_dual_pol_and_png_encoding() {
         rescale_min: [-20.0, -20.0, 0.0],
         rescale_max: [0.0, 0.0, 20.0],
     };
-    let params = RasterDispatchParams {
-        grid_tiles: &grid,
-        n_channels: 2,
-        bands: &req,
-        layout: single_layout(N as u32),
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        format: OutputFormat::RawRgba,
-    };
+    let params = raster_params(&grid, 2, &req, N as u32, OutputFormat::RawRgba);
     let rgba = dispatch_raster_n::<N>(&sem, &params)
         .await
         .expect("SAR RGB RawRgba should succeed");
@@ -943,19 +839,11 @@ async fn raster_custom_expr_multiband_nonsequential_order() {
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
     };
-    let params = RasterDispatchParams {
-        grid_tiles: &grid,
-        n_channels: 3,
-        bands: &req,
-        layout: single_layout(N as u32),
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        format: OutputFormat::RawF32,
-    };
+    let params = raster_params(&grid, 3, &req, N as u32, OutputFormat::RawF32);
     let bytes = dispatch_raster_n::<N>(&sem, &params)
         .await
         .expect("custom expr should succeed");
-    let plane = decode_f32_plane(&bytes);
+    let plane = bytes_to_f32s(&bytes);
     assert!(
         plane.iter().all(|&v| (v - 90.0).abs() < 1e-4),
         "expected 90.0 for b3 - b1, got {}",
@@ -1000,15 +888,7 @@ async fn raster_custom_expr_rgb_channel_mapping_nan_alpha_and_png() {
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
     };
-    let params = RasterDispatchParams {
-        grid_tiles: &grid,
-        n_channels: 3,
-        bands: &req,
-        layout: single_layout(N as u32),
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        format: OutputFormat::RawRgba,
-    };
+    let params = raster_params(&grid, 3, &req, N as u32, OutputFormat::RawRgba);
     let rgba = dispatch_raster_n::<N>(&sem, &params)
         .await
         .expect("CustomExprRgb RawRgba should succeed");
@@ -1089,15 +969,7 @@ async fn raster_custom_expr_rgb_constant_preserves_all_nodata_transparency() {
     let nodata_grid = [Some(nodata_tile)];
     let rgba_nd = dispatch_raster_n::<N>(
         &sem,
-        &RasterDispatchParams {
-            grid_tiles: &nodata_grid,
-            n_channels: 1,
-            bands: &const_req,
-            layout: single_layout(N as u32),
-            resample: ResampleMode::Nearest,
-            nodata_override: None,
-            format: OutputFormat::RawRgba,
-        },
+        &raster_params(&nodata_grid, 1, &const_req, N as u32, OutputFormat::RawRgba),
     )
     .await
     .expect("constant CustomExprRgb on all-nodata tile should succeed");
@@ -1112,15 +984,7 @@ async fn raster_custom_expr_rgb_constant_preserves_all_nodata_transparency() {
     let valid_grid = [Some(valid_tile)];
     let rgba_ok = dispatch_raster_n::<N>(
         &sem,
-        &RasterDispatchParams {
-            grid_tiles: &valid_grid,
-            n_channels: 1,
-            bands: &const_req,
-            layout: single_layout(N as u32),
-            resample: ResampleMode::Nearest,
-            nodata_override: None,
-            format: OutputFormat::RawRgba,
-        },
+        &raster_params(&valid_grid, 1, &const_req, N as u32, OutputFormat::RawRgba),
     )
     .await
     .expect("constant CustomExprRgb on valid tile should succeed");
@@ -1145,15 +1009,7 @@ async fn raster_spectral_rejects_zero_band_index() {
     };
     let err = dispatch_raster_n::<N>(
         &sem,
-        &RasterDispatchParams {
-            grid_tiles: &grid,
-            n_channels: 2,
-            bands: &zero_req,
-            layout: single_layout(N as u32),
-            resample: ResampleMode::Nearest,
-            nodata_override: None,
-            format: OutputFormat::RawF32,
-        },
+        &raster_params(&grid, 2, &zero_req, N as u32, OutputFormat::RawF32),
     )
     .await
     .expect_err("band 0 must be rejected instead of mapping to band 1");
@@ -1188,15 +1044,7 @@ async fn raster_unsupported_band_request_returns_bad_request() {
     ];
 
     for req in &unsupported {
-        let params = RasterDispatchParams {
-            grid_tiles: &grid,
-            n_channels: 1,
-            bands: req,
-            layout: single_layout(N as u32),
-            resample: ResampleMode::Nearest,
-            nodata_override: None,
-            format: OutputFormat::RawF32,
-        };
+        let params = raster_params(&grid, 1, req, N as u32, OutputFormat::RawF32);
         let err = dispatch_raster_n::<N>(&sem, &params)
             .await
             .expect_err("unsupported request must fail on raster PMTiles");
@@ -1230,18 +1078,13 @@ async fn raster_sparse_grid_with_missing_neighbor_tiles() {
         grid_h: 2,
     };
     let params = RasterDispatchParams {
-        grid_tiles: &grid,
-        n_channels: 1,
-        bands: &req,
         layout,
-        resample: ResampleMode::Nearest,
-        nodata_override: None,
-        format: OutputFormat::RawF32,
+        ..raster_params(&grid, 1, &req, N as u32, OutputFormat::RawF32)
     };
     let bytes = dispatch_raster_n::<N>(&sem, &params)
         .await
         .expect("sparse grid dispatch should succeed");
-    let plane = decode_f32_plane(&bytes);
+    let plane = bytes_to_f32s(&bytes);
     // Top-left quadrant (0..8, 0..8) has value 77.0; other quadrants are NaN
     assert!((plane[2 * N + 2] - 77.0).abs() < 1e-4);
     assert!(plane[2 * N + 12].is_nan());
@@ -1261,15 +1104,7 @@ async fn raster_dispatch_256_and_512_sizes() {
     let t256 = [Some(make_tile(vec![make_const_band(256, 42.0)]))];
     let out256 = dispatch_raster_n::<256>(
         &sem,
-        &RasterDispatchParams {
-            grid_tiles: &t256,
-            n_channels: 1,
-            bands: &req,
-            layout: single_layout(256),
-            resample: ResampleMode::Nearest,
-            nodata_override: None,
-            format: OutputFormat::RawF32,
-        },
+        &raster_params(&t256, 1, &req, 256, OutputFormat::RawF32),
     )
     .await
     .expect("256x256 raster dispatch");
@@ -1278,15 +1113,7 @@ async fn raster_dispatch_256_and_512_sizes() {
     let t512 = [Some(make_tile(vec![make_const_band(512, 42.0)]))];
     let out512 = dispatch_raster_n::<512>(
         &sem,
-        &RasterDispatchParams {
-            grid_tiles: &t512,
-            n_channels: 1,
-            bands: &req,
-            layout: single_layout(512),
-            resample: ResampleMode::Nearest,
-            nodata_override: None,
-            format: OutputFormat::RawF32,
-        },
+        &raster_params(&t512, 1, &req, 512, OutputFormat::RawF32),
     )
     .await
     .expect("512x512 raster dispatch");
@@ -1316,7 +1143,7 @@ fn render_alpha_plane_constant_spatial_and_buffered() {
     let refs = [Some(&const_band)];
     let src = single_band_src(&refs, N as u32);
     let bytes = render_alpha_plane_n::<N>(&src, single_layout(N as u32), ResampleMode::Nearest);
-    let plane = decode_f32_plane(&bytes);
+    let plane = bytes_to_f32s(&bytes);
     assert_eq!(plane.len(), N * N);
     assert!(plane.iter().all(|&v| (v - 128.0).abs() < 1e-4));
 
@@ -1332,7 +1159,7 @@ fn render_alpha_plane_constant_spatial_and_buffered() {
     let split_src = single_band_src(&split_refs, N as u32);
     let bytes =
         render_alpha_plane_n::<N>(&split_src, single_layout(N as u32), ResampleMode::Nearest);
-    let plane = decode_f32_plane(&bytes);
+    let plane = bytes_to_f32s(&bytes);
     assert!((plane[0] - 0.0).abs() < 1e-4);
     assert!((plane[N - 1] - 255.0).abs() < 1e-4);
 
@@ -1365,7 +1192,7 @@ fn render_alpha_plane_constant_spatial_and_buffered() {
         grid_h: 3,
     };
     let buf_bytes = render_alpha_plane_n::<N>(&grid_src, buffered_layout, ResampleMode::Nearest);
-    let buf_plane = decode_f32_plane(&buf_bytes);
+    let buf_plane = bytes_to_f32s(&buf_bytes);
     // Border pixel (0, 0) comes from neighbor tile (64.0); center pixel (8, 8) comes from center (255.0)
     assert!((buf_plane[0] - 64.0).abs() < 1e-4);
     assert!((buf_plane[8 * N + 8] - 255.0).abs() < 1e-4);

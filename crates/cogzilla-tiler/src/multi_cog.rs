@@ -612,13 +612,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 &opts.ortho,
             )
             .await?;
-            let mut bands = std::collections::BTreeMap::new();
-            if let Some(obj) = json.as_object() {
-                for (k, v) in obj {
-                    bands.insert(k.clone(), crate::reader::json_to_band_stats(v));
-                }
-            }
-            Ok(crate::plan::DatasetStatistics { bands })
+            Ok(crate::reader::json_to_dataset_stats(&json))
         }
     }
 }

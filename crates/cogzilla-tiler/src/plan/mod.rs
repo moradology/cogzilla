@@ -678,7 +678,7 @@ impl RenderStyle {
 /// general CRS bbox renderer.
 ///
 /// Centralizing this check across `CogReader`, `MultiCogReader`, `MosaicReader`, and
-/// `render_mosaic_scenes_styled` keeps all routes aligned on `return_mask == false`
+/// `render_mosaic_scenes_styled_with_coverage` keeps all routes aligned on `return_mask == false`
 /// (including files with alpha/internal masks), `RenderStyle::Speckle`, `RawF64`, and
 /// `NpyF64` (#930).
 #[derive(Debug, Clone, Copy)]

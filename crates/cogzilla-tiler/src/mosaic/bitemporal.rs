@@ -21,6 +21,7 @@ use crate::error::TilerError;
 use crate::mosaic::fold::SceneErrorTracker;
 use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
+use crate::plan::dims::{apply_unscale_cogs, reads_whole_numbers};
 use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
@@ -52,88 +53,45 @@ pub struct TemporalRasterOpts<'a> {
     pub max_median_buffer_bytes: usize,
 }
 
-/// Maximum number of candidate URLs per temporal window included in [`TemporalWindowKey`]
+/// Maximum number of candidate URLs per temporal window included in [`cache_key_for_windows`]
 /// and composited by [`composite_temporal_windows_raster`].
 const MAX_TEMPORAL_WINDOW_URLS: usize = 64;
 
-/// Structural cache key for one temporal mosaic window (`t1`..`t4`).
+/// Append `s` to a cache key as `{len}:{s}`, so no character inside it can be read as a delimiter.
+pub(crate) fn push_key_field(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "{}:{s}", s.len());
+}
+
+/// Cache key of a multi-window temporal mosaic tile: the request's `base_key`, then each window
+/// with its URLs (capped at 64 per window to match compositing).
 ///
-/// Preserves exact URL list boundaries without delimiter joining so URLs containing `,`, `&`,
-/// `=`, `;`, `|`, empty strings, or Unicode can never collide.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TemporalWindowKey {
-    pub datetime_key: String,
-    pub selection: String,
-    pub urls: Box<[String]>,
-}
-
-/// Structural cache key for a multi-window temporal mosaic tile request.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TemporalKey {
-    pub base_key: String,
-    pub windows: Box<[TemporalWindowKey]>,
-}
-
-impl TemporalKey {
-    /// Construct a structural key from a request base key, temporal windows, and per-window URLs
-    /// (capped at 64 URLs per window to match compositing).
-    pub fn from_windows(
-        base_key: &str,
-        windows: &[TemporalWindow],
-        window_urls: &[Vec<String>],
-    ) -> Self {
-        let windows = windows
-            .iter()
-            .zip(window_urls)
-            .map(|(w, urls)| {
-                let cap = urls.len().min(MAX_TEMPORAL_WINDOW_URLS);
-                TemporalWindowKey {
-                    datetime_key: w.range.normalized_key(),
-                    selection: w.selection.name().into_owned(),
-                    urls: urls[..cap].to_vec().into_boxed_slice(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self {
-            base_key: base_key.to_string(),
-            windows,
-        }
-    }
-
-    /// Encode this structural key into an injective, length-prefixed string for string-keyed
-    /// tile caches. Every variable-length field is `{len}:{value}` and every list carries its
-    /// exact element count, so no two distinct [`TemporalKey`] values can produce the same string.
-    pub fn encode_canonical(&self) -> String {
-        use std::fmt::Write as _;
-        fn field(out: &mut String, s: &str) {
-            let _ = write!(out, "{}:{s}", s.len());
-        }
-        let mut out = String::new();
-        field(&mut out, &self.base_key);
-        let _ = write!(out, "|twin={}[", self.windows.len());
-        for (i, w) in self.windows.iter().enumerate() {
-            let _ = write!(out, "t{}(dt=", i + 1);
-            field(&mut out, &w.datetime_key);
-            out.push_str(",ps=");
-            field(&mut out, &w.selection);
-            let _ = write!(out, ",u={}[", w.urls.len());
-            for u in &w.urls {
-                field(&mut out, u);
-            }
-            out.push_str("]);");
-        }
-        out.push(']');
-        out
-    }
-}
-
+/// Every variable-length field is length-prefixed (`push_key_field`) and every list carries its
+/// count, so two different requests can never share a key, whatever `,`, `&`, `=`, `;`, `|`,
+/// empty strings or Unicode the URLs contain.
 pub fn cache_key_for_windows(
     base_key: &str,
     windows: &[TemporalWindow],
     window_urls: &[Vec<String>],
 ) -> String {
-    TemporalKey::from_windows(base_key, windows, window_urls).encode_canonical()
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    push_key_field(&mut out, base_key);
+    let _ = write!(out, "|twin={}[", windows.len().min(window_urls.len()));
+    for (i, (w, urls)) in windows.iter().zip(window_urls).enumerate() {
+        let urls = &urls[..urls.len().min(MAX_TEMPORAL_WINDOW_URLS)];
+        let _ = write!(out, "t{}(dt=", i + 1);
+        push_key_field(&mut out, &w.range.normalized_key());
+        out.push_str(",ps=");
+        push_key_field(&mut out, &w.selection.name());
+        let _ = write!(out, ",u={}[", urls.len());
+        for u in urls {
+            push_key_field(&mut out, u);
+        }
+        out.push_str("]);");
+    }
+    out.push(']');
+    out
 }
 
 pub(crate) fn validate_temporal_assets(assets: &[String]) -> Result<(), TilerError> {
@@ -186,15 +144,6 @@ pub(crate) async fn query_catalog_window_with_assets_wgs84(
             .filter_map(|s| s.first_str().map(str::to_owned))
             .collect())
     }
-}
-
-pub async fn query_catalog_windows(
-    catalog: &dyn SceneCatalog,
-    windows: &[TemporalWindow],
-    bbox_3857: [f64; 4],
-    grid: Option<SampleGrid>,
-) -> Result<Vec<Vec<String>>, TilerError> {
-    query_catalog_windows_with_assets(catalog, windows, bbox_3857, grid, &[]).await
 }
 
 pub(crate) async fn query_catalog_windows_with_assets_wgs84(
@@ -630,8 +579,6 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
     windows: &[TemporalRasterWindow<'_>],
     spec: &TemporalRasterSpec<'_>,
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-    reads_whole: impl Fn(&RenderStyle, cogzilla_raster::SampleType) -> bool,
 ) -> Result<TemporalComposite, TilerError> {
     validate_window_quality_expr(windows.iter().map(|w| w.selection), spec.quality_expr)?;
 
@@ -732,9 +679,9 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
                 };
                 let single = [Arc::clone(cog)];
                 if spec.unscale {
-                    apply_unscale(&mut band_req, &single);
+                    apply_unscale_cogs(&mut band_req, &single, None);
                 }
-                scene_integer &= reads_whole(&band_req, full.sample_type);
+                scene_integer &= reads_whole_numbers(spec.unscale, &band_req, full.sample_type);
                 let rendered = render_bbox_with_request(
                     ctx,
                     &single,
@@ -830,7 +777,6 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     poly_mask: Option<&PolygonMask>,
     empty_err: fn() -> TilerError,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<TemporalComposite, TilerError> {
     let (mode, referenced_epochs) = inspect_temporal_window_expr(opts.expr_raw, windows.len())?;
     validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
@@ -874,15 +820,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
         limits,
         empty_err,
     };
-    composite_temporal_raster_core(
-        ctx,
-        &core_windows,
-        &spec,
-        resolve_resample_for_cog,
-        apply_unscale_for_cog,
-        |style, st| crate::plan::dims::reads_whole_numbers(opts.unscale, style, st),
-    )
-    .await
+    composite_temporal_raster_core(ctx, &core_windows, &spec, resolve_resample_for_cog).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -896,7 +834,6 @@ async fn composite_temporal_for_bbox<S: CogBlockStore>(
     width: Option<u32>,
     height: Option<u32>,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(TemporalComposite, u32, u32), TilerError> {
     validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
@@ -947,7 +884,6 @@ async fn composite_temporal_for_bbox<S: CogBlockStore>(
         None,
         empty_err,
         resolve_resample_for_cog,
-        apply_unscale_for_cog,
     )
     .await?;
     Ok((comp, out_w, out_h))
@@ -968,7 +904,6 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
     height: Option<u32>,
     stats_opts: &StatsOptions,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     validate_temporal_assets(opts.assets)?;
     if mask.is_empty() {
@@ -990,7 +925,6 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
         width,
         height,
         resolve_resample_for_cog,
-        apply_unscale_for_cog,
     )
     .await?;
     let stats = compute_temporal_feature_stats(
@@ -1019,7 +953,6 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
     height: Option<u32>,
     stats_opts: &StatsOptions,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     // Global statistics use the caller's exact extent, including degenerate bboxes.
     let (comp, out_w, out_h) = composite_temporal_for_bbox(
@@ -1032,7 +965,6 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
         width,
         height,
         resolve_resample_for_cog,
-        apply_unscale_for_cog,
     )
     .await?;
     let n_px = (out_w as usize).saturating_mul(out_h as usize);
@@ -1090,24 +1022,6 @@ pub fn compute_temporal_feature_stats(
         mask,
         stats_opts,
     )?)
-}
-
-/// Encode raw f32 / NPY output bytes from a temporal [`Selected`] composite.
-pub fn encode_temporal_raw_f32_or_npy(
-    selected: &Selected,
-    out_w: u32,
-    out_h: u32,
-    is_npy: bool,
-    return_mask: bool,
-) -> bytes::Bytes {
-    crate::encode::encode_raw_f32_or_npy(
-        &selected.values,
-        selected.bands,
-        out_w,
-        out_h,
-        is_npy,
-        return_mask,
-    )
 }
 
 /// Resolved TMS geometry and per-window scene URLs for a temporal mosaic tile request.

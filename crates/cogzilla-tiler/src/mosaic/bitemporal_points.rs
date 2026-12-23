@@ -22,7 +22,7 @@ use crate::ortho::OrthoOptions;
 use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd};
 use crate::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
-    discretize_native_profile, select_cog_profile_ifd,
+    discretize_native_profile, profile_ifd,
 };
 use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
@@ -223,13 +223,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
                     continue;
                 }
             };
-            let ifd_idx = match ds_m {
-                Some(d) if d > 0.0 => {
-                    let crs = ctx.get_or_build_crs(&cog)?;
-                    select_cog_profile_ifd(&cog, &crs, d)
-                }
-                _ => 0,
-            };
+            let ifd_idx = profile_ifd(ctx, &cog, ds_m)?;
             let sampled = sample_cog_points_at_ifd(
                 ctx,
                 &cog,

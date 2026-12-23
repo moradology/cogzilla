@@ -909,44 +909,9 @@ impl ZarrPointProjection {
     }
 }
 
-/// Sample a batch of WGS84 `(lon, lat)` points against a Zarr 2-D/3-D array using sparse
-/// Morton-sorted chunks via [`cogzilla_zarr::SparseChunksRequest`].
-#[cfg(feature = "zarr")]
-#[allow(clippy::too_many_arguments)]
-pub async fn sample_zarr_points(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &cogzilla_zarr::ArrayMeta,
-    x_axis: usize,
-    y_axis: usize,
-    geo: &ZarrGeo,
-    band_idx: Option<u64>,
-    lonlat_pts: &[(f64, f64)],
-    resample: ResampleMode,
-    unscale: bool,
-    nodata_override: Option<f64>,
-    max_blocks: usize,
-) -> Result<SampledPointMatrix, cogzilla_zarr::ZarrError> {
-    let single = [("b1".to_string(), band_idx)];
-    sample_zarr_points_bands(
-        store,
-        array_prefix,
-        meta,
-        x_axis,
-        y_axis,
-        geo,
-        &single,
-        lonlat_pts,
-        resample,
-        unscale,
-        nodata_override,
-        max_blocks,
-    )
-    .await
-}
-
 /// Sample a batch of WGS84 `(lon, lat)` points across one or more `(band_name, band_idx)` slices
-/// of a Zarr 2-D/3-D array using sparse Morton-sorted chunks.
+/// of a Zarr 2-D/3-D array using sparse Morton-sorted chunks via
+/// [`cogzilla_zarr::SparseChunksRequest`].
 #[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_zarr_points_bands(

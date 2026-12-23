@@ -31,7 +31,7 @@ use crate::point_batch::{CogPointSampleOptions, SampledPointMatrix};
 use crate::point_batch::{normalize_batch_coords, sample_zarr_points_bands};
 #[cfg(feature = "zarr")]
 use crate::profile::DiscretizedProfile;
-use crate::profile::select_cog_profile_ifd;
+use crate::profile::profile_ifd;
 #[cfg(feature = "stac")]
 use crate::stac::server_helpers::PointStackMode;
 
@@ -58,13 +58,7 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
 ) -> Result<SampledPointMatrix, TilerError> {
     if cogs.len() == 1 {
         let band_sel = (expr_raw.is_none() && !bidx.is_empty()).then_some(bidx);
-        let ifd_idx = match ds_m {
-            Some(d) if d > 0.0 => {
-                let crs = tiler.get_or_build_crs(&cogs[0])?;
-                select_cog_profile_ifd(&cogs[0], &crs, d)
-            }
-            _ => 0,
-        };
+        let ifd_idx = profile_ifd(tiler, &cogs[0], ds_m)?;
         let mut mat = crate::point_batch::sample_cog_inner(
             tiler,
             &cogs[0],
@@ -88,13 +82,7 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
     } else {
         let n = cogs.len();
         let futs = cogs.into_iter().map(|cog| async move {
-            let ifd_idx = match ds_m {
-                Some(d) if d > 0.0 => {
-                    let crs = tiler.get_or_build_crs(&cog)?;
-                    select_cog_profile_ifd(&cog, &crs, d)
-                }
-                _ => 0,
-            };
+            let ifd_idx = profile_ifd(tiler, &cog, ds_m)?;
             crate::point_batch::sample_cog_inner(
                 tiler,
                 &cog,
@@ -199,13 +187,7 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
         let nodata = opts.nodata;
         let max_blocks = opts.max_batch_blocks;
         async move {
-            let ifd_idx = match ds_m {
-                Some(d) if d > 0.0 => {
-                    let crs = tiler.get_or_build_crs(&cog)?;
-                    select_cog_profile_ifd(&cog, &crs, d)
-                }
-                _ => 0,
-            };
+            let ifd_idx = profile_ifd(tiler, &cog, ds_m)?;
             sample_cog_points_at_ifd_with_ortho(
                 tiler,
                 &cog,
@@ -471,13 +453,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 }
                 Err(e) => return Ok((asset_url, Err(e))),
             };
-            let ifd_idx = match ds_m {
-                Some(d) if d > 0.0 => {
-                    let crs = tiler.get_or_build_crs(&cog)?;
-                    select_cog_profile_ifd(&cog, &crs, d)
-                }
-                _ => 0,
-            };
+            let ifd_idx = profile_ifd(tiler, &cog, ds_m)?;
             let mat = sample_cog_points_at_ifd_with_ortho(
                 tiler,
                 &cog,

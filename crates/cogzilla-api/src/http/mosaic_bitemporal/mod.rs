@@ -13,7 +13,7 @@ use cogzilla_tiler::SampleType;
 use cogzilla_tiler::Selected;
 use cogzilla_tiler::mosaic::bitemporal::{
     TemporalRasterOpts, TemporalWindow, cache_key_for_windows, composite_temporal_windows_raster,
-    encode_temporal_raw_f32_or_npy, prepare_temporal_tile_plan,
+    prepare_temporal_tile_plan,
 };
 use cogzilla_tiler::mosaic::catalog_ops::{
     resolve_catalog_from_uri, resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid,
@@ -29,7 +29,7 @@ use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::TilerError;
 
 use super::Resp;
-use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
+use crate::http::band_request::resolve_resample;
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, ScientificJxlKind};
 use cogzilla_tiler::output::finalize::{FinalDestination, FinalGrid, StagedInput, finalize_staged};
 use crate::http::geo::bbox_to_wgs84;
@@ -196,11 +196,13 @@ pub(in crate::http) fn encode_temporal_selected_output(
         tiff_options: pq.geotiff_write_options(),
     };
     if matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
-        let data = encode_temporal_raw_f32_or_npy(
-            &selected,
+        let data = cogzilla_tiler::encode::encode_raw_f32_or_npy(
+            &selected.values,
+            selected.bands,
             out_w,
             out_h,
-            matches!(fmt, OutputFormat::Npy),
+            fmt == OutputFormat::Npy,
+            None,
             pq.return_mask,
         );
         let jxl_kind = (ct == "image/jxl").then_some(if fmt == OutputFormat::Npy {
@@ -208,27 +210,16 @@ pub(in crate::http) fn encode_temporal_selected_output(
         } else {
             ScientificJxlKind::Float32
         });
-        let input = match fmt {
-            OutputFormat::Npy => StagedInput::Npy {
-                bytes: data,
-                width: out_w,
-                height: out_h,
-            },
-            _ => StagedInput::RawF32 {
-                bytes: data,
-                width: out_w,
-                height: out_h,
-            },
-        };
-        let dst = if ct == GEOTIFF_CONTENT_TYPE {
-            FinalDestination::GeoTiff { grid: final_grid(), nodata: None }
-        } else if ct == "image/png" {
-            FinalDestination::Png16 { return_mask: pq.return_mask }
-        } else if let Some(kind) = jxl_kind {
-            FinalDestination::ScientificJxl { kind, return_mask: pq.return_mask, nodata: None }
-        } else {
-            FinalDestination::Passthrough(ct)
-        };
+        let input = StagedInput::from_output_format(data, fmt, ct, out_w, out_h);
+        let dst = FinalDestination::from_route_output(
+            ct,
+            fmt,
+            jxl_kind,
+            false,
+            final_grid(),
+            pq.jpeg_quality,
+            None,
+        )?;
         return finalize_staged(input, dst);
     }
     if !(selected.bands == 1 || selected.bands == 3) {
@@ -388,7 +379,6 @@ pub(super) async fn render_temporal_mosaic_tile(
                 None,
                 || cogzilla_tiler::TilerError::Empty,
                 |cog| resolve_resample(Some(engine), &pq_owned, Some(cog), dst_epsg),
-                |b, cogs| apply_unscale_cogs(b, cogs, None),
             )
             .await?;
             let used = if comp.used_assets.is_empty() {
@@ -475,7 +465,6 @@ async fn render_temporal_mosaic_bbox(
         poly_mask,
         || cogzilla_tiler::TilerError::NotFound("no matching scenes in temporal windows".into()),
         |cog| resolve_resample(Some(engine), pq, Some(cog), dst_epsg),
-        |b, cogs| apply_unscale_cogs(b, cogs, None),
     )
     .await?;
     let (bytes, ct) = encode_temporal_selected_output(

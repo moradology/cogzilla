@@ -130,10 +130,10 @@ mod io_tests {
     use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
     use cogzilla_pmtiles::{Compression, PMTILES_HEADER_LEN, PmTilesBuilder, TileType};
     use cogzilla_tiler::pmtiles::{
-        PmTilesRenderParams, PmTilesState, clear_pmtiles_cache, fetch_and_decode_elevation,
-        fetch_and_decode_raster, fetch_passthrough_tile, fetch_passthrough_tile_with_retry,
+        PmTilesPointValues, PmTilesRenderParams, PmTilesState, clear_pmtiles_cache,
+        fetch_and_decode_elevation, fetch_and_decode_raster, fetch_passthrough_tile,
         lookup_tile_byte_range, open_pmtiles, pmtiles_stats_json, render_pmtiles_decoded,
-        sample_pmtiles_point_elevation,
+        sample_pmtiles_point,
     };
     use cogzilla_tiler::{EngineStats, RenderStyle, TilerError, encode_rgba_output};
     use serde_json::json;
@@ -249,7 +249,7 @@ mod io_tests {
             .expect("passthrough z0");
         assert_eq!(raw_z0.as_ref(), png_z0.as_slice());
 
-        let raw_z1 = fetch_passthrough_tile_with_retry(&store, &state, uri, &opened, 1, 1, 0)
+        let raw_z1 = fetch_passthrough_tile(&state, &opened, 1, 1, 0)
             .await
             .expect("passthrough z1");
         assert_eq!(raw_z1.as_ref(), png_z1.as_slice());
@@ -330,7 +330,7 @@ mod io_tests {
         assert!(matches!(decode_err, TilerError::BadRequest(_)));
 
         // Point elevation sampling on MVT archives must also be rejected with BadRequest
-        let pt_err = sample_pmtiles_point_elevation(
+        let pt_err = sample_pmtiles_point(
             &store,
             &state,
             uri,
@@ -387,41 +387,29 @@ mod io_tests {
         );
 
         // Point elevation query (in-bounds)
-        let sample = sample_pmtiles_point_elevation(
-            &store, &state, uri, 0.0, 0.0, 0.0, 0.0, None, None, None,
-        )
-        .await
-        .expect("sample point elevation");
+        let sample =
+            sample_pmtiles_point(&store, &state, uri, 0.0, 0.0, 0.0, 0.0, None, None, None)
+                .await
+                .expect("sample point elevation");
         assert_eq!(sample.zoom, 0);
         assert!(
-            (sample.elevation - 500.0).abs() < 0.05,
-            "expected ~500m point sample, got {}",
-            sample.elevation
+            matches!(sample.values, PmTilesPointValues::Elevation(e) if (e - 500.0).abs() < 0.05),
+            "expected ~500m point sample, got {:?}",
+            sample.values
         );
 
         // Point elevation query out-of-zoom -> NotFound
-        let ooz_sample = sample_pmtiles_point_elevation(
-            &store,
-            &state,
-            uri,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            Some(5),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
+        let ooz_sample =
+            sample_pmtiles_point(&store, &state, uri, 0.0, 0.0, 0.0, 0.0, Some(5), None, None)
+                .await
+                .unwrap_err();
         assert!(matches!(ooz_sample, TilerError::OutOfBounds(_)));
 
         // Point elevation query past WebMercator latitude limit -> NotFound
-        let oob_sample = sample_pmtiles_point_elevation(
-            &store, &state, uri, 0.0, 89.0, 0.0, 89.0, None, None, None,
-        )
-        .await
-        .unwrap_err();
+        let oob_sample =
+            sample_pmtiles_point(&store, &state, uri, 0.0, 89.0, 0.0, 89.0, None, None, None)
+                .await
+                .unwrap_err();
         assert!(matches!(oob_sample, TilerError::OutOfBounds(_)));
 
         // Render decoded terrain tile to PNG via render_pmtiles_decoded

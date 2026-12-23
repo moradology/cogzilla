@@ -2,6 +2,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cogzilla_io::MemoryByteStore;
+use cogzilla_raster::SampleType;
 use cogzilla_tms::TmsDef;
 
 use crate::pgstac_ops::warp_math::PartSize;
@@ -33,15 +34,6 @@ fn raster_params<'a>(
         poly_mask: None,
         max_scenes_per_tile: 10,
     }
-}
-
-fn noop_unscale(_req: &mut RenderStyle, _cogs: &[Arc<OpenedCog>]) {}
-
-fn whole_integer(_req: &RenderStyle, st: SampleType) -> bool {
-    !matches!(
-        st,
-        SampleType::Float16 | SampleType::Float32 | SampleType::Float64
-    )
 }
 
 fn sig_win(dt: &str, sel: &str, scenes: &[(&str, &[&str])]) -> TemporalWindowSig {
@@ -107,8 +99,8 @@ fn temporal_window_cache_sig_distinguishes_hrefs_order_and_boundaries() {
         }
     }
 
-    // Structural key equality/hashing and canonical encoding never collide on `&`, `,`, `=`,
-    // empty strings, Unicode, or repeated/reordered items/hrefs.
+    // The encoding never collides on `&`, `,`, `=`, empty strings, Unicode, or
+    // repeated/reordered items/hrefs.
     use std::collections::HashSet;
     let extra = [
         vec![sig_win("d", "first", &[("c/i", &[])])],
@@ -121,16 +113,10 @@ fn temporal_window_cache_sig_distinguishes_hrefs_order_and_boundaries() {
         vec![sig_win("d", "first", &[("c/i,c/j", &["A.tif"])])],
         vec![sig_win("d", "first", &[("c/i", &["A.tif", "A.tif"])])],
     ];
-    let mut struct_set = HashSet::new();
     let mut sig_set = HashSet::new();
     for v in variants.iter().chain(extra.iter()) {
-        let key = PgTemporalWindowsKey::from_sigs(v);
-        let enc = temporal_window_cache_sig(v);
-        assert_eq!(key.encode_canonical(), enc);
-        assert!(struct_set.insert(key));
-        assert!(sig_set.insert(enc));
+        assert!(sig_set.insert(temporal_window_cache_sig(v)));
     }
-    assert_eq!(struct_set.len(), variants.len() + extra.len());
     assert_eq!(sig_set.len(), variants.len() + extra.len());
 }
 
@@ -333,8 +319,6 @@ async fn composite_windows_raster_validation_and_empty_errors() {
             quality_expr: Some("b1"),
             ..raster_params(&assets, &asset_names, "t1_b1", bbox, &CrsModel::WGS84)
         },
-        noop_unscale,
-        whole_integer,
     )
     .await
     .expect_err("quality_expr with Selection::First must fail");
@@ -361,8 +345,6 @@ async fn composite_windows_raster_validation_and_empty_errors() {
             bbox,
             &CrsModel::WGS84,
         ),
-        noop_unscale,
-        whole_integer,
     )
     .await
     .expect_err("empty windows must return NoContent");
@@ -376,8 +358,6 @@ async fn composite_windows_raster_validation_and_empty_errors() {
             bidx: &[2],
             ..raster_params(&assets, &asset_names, "t1_b1", bbox, &CrsModel::WGS84)
         },
-        noop_unscale,
-        whole_integer,
     )
     .await
     .expect_err("out-of-range bidx must fail");
@@ -392,8 +372,6 @@ async fn composite_windows_raster_validation_and_empty_errors() {
         &tiler,
         &windows_last,
         &raster_params(&assets, &asset_names, "t1_b1", bbox, &CrsModel::WGS84),
-        noop_unscale,
-        whole_integer,
     )
     .await
     .expect_err("lastbandhigh with 1 band must fail");
@@ -473,8 +451,6 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
             bbox,
             &CrsModel::WGS84,
         ),
-        noop_unscale,
-        whole_integer,
     )
     .await
     .expect("multi-epoch composite");
@@ -518,15 +494,9 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
             crate::test_support::wgs84_ref(),
         )
     };
-    let partial_comp = composite_windows_raster(
-        &tiler,
-        &windows_partial,
-        &partial_params,
-        noop_unscale,
-        whole_integer,
-    )
-    .await
-    .expect("partial window composite");
+    let partial_comp = composite_windows_raster(&tiler, &windows_partial, &partial_params)
+        .await
+        .expect("partial window composite");
     assert_eq!(partial_comp.selected.bands, 2);
     assert!(
         partial_comp.selected.values[..4]
@@ -555,10 +525,9 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
             selection: Selection::Mean,
             scenes,
         }];
-        let comp =
-            composite_windows_raster(&tiler, &win, &mixed_params, noop_unscale, whole_integer)
-                .await
-                .unwrap();
+        let comp = composite_windows_raster(&tiler, &win, &mixed_params)
+            .await
+            .unwrap();
         assert!(comp.selected.values.iter().all(|&v| (v - 2.5).abs() < 1e-5));
     }
 
@@ -571,15 +540,9 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
             ("ok".into(), vec![uri_t1_a.into()]),
         ],
     }];
-    let resilient = composite_windows_raster(
-        &tiler,
-        &resilient_win,
-        &mixed_params,
-        noop_unscale,
-        whole_integer,
-    )
-    .await
-    .expect("skippable open error should not abort temporal window");
+    let resilient = composite_windows_raster(&tiler, &resilient_win, &mixed_params)
+        .await
+        .expect("skippable open error should not abort temporal window");
     assert!(
         resilient
             .selected
@@ -818,15 +781,9 @@ async fn composite_windows_point_evaluates_epochs_modes_and_errors() {
             &crs_4326,
         )
     };
-    let err_q_ras = composite_windows_raster(
-        &tiler,
-        &windows_empty_q,
-        &raster_params,
-        |_, _| {},
-        |_, _| false,
-    )
-    .await
-    .expect_err("empty quality_high window without quality_expr must fail upfront in raster");
+    let err_q_ras = composite_windows_raster(&tiler, &windows_empty_q, &raster_params)
+        .await
+        .expect_err("empty quality_high window without quality_expr must fail upfront in raster");
     assert!(matches!(err_q_ras, TilerError::BadRequest(_)));
 }
 

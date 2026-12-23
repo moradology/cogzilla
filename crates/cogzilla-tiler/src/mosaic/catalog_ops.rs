@@ -1,5 +1,5 @@
 //! Native MosaicJSON / `SceneCatalog` / GeoParquet resolution, antimeridian-aware scene queries,
-//! catalog registration, and mosaic point querying.
+//! and catalog registration.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -17,19 +17,9 @@ use cogzilla_catalog::geoparquet::{
 use cogzilla_io::{ByteStore, IoError};
 use serde_json::{Value, json};
 
-#[cfg(any(feature = "parquet", feature = "zonal"))]
+#[cfg(feature = "parquet")]
 use crate::block_store::CogBlockStore;
-#[cfg(feature = "zonal")]
-use crate::cog::TilerContext;
 use crate::error::TilerError;
-#[cfg(feature = "zonal")]
-use crate::mosaic::render_ops::open_scene_cogs;
-#[cfg(feature = "zonal")]
-use crate::ortho::OrthoOptions;
-#[cfg(feature = "zonal")]
-use crate::stac::server_helpers::apply_point_filters;
-#[cfg(feature = "zonal")]
-use crate::stac::server_ops::query_cog_point_json;
 
 #[cfg(feature = "parquet")]
 const MAX_CATALOG_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -269,7 +259,7 @@ pub const MAX_GEOPARQUET_CACHE_ENTRIES: usize = 64;
 /// validators.
 ///
 /// Held per [`crate::CatalogCaches`] (and standalone callers) so distinct
-/// [`TilerContext`] instances are completely isolated, clearing the cache clears validators
+/// [`crate::TilerContext`] instances are completely isolated, clearing the cache clears validators
 /// atomically, and inserts at capacity evict only the least-recently-used entry.
 #[cfg(feature = "parquet")]
 pub type BoundedGeoparquetCache<S = cogzilla_io::CogStore> =
@@ -471,143 +461,6 @@ pub async fn resolve_catalog_from_uri<S: ByteStore>(
         return Ok(cat as Arc<dyn SceneCatalog>);
     }
     load_json_catalog_from_store(store.as_ref(), uri).await
-}
-
-/// Parameters for [`query_mosaic_point_native`].
-pub struct MosaicPointQueryParams<'a> {
-    pub mosaic: &'a ResolvedMosaic,
-    pub params: &'a CatalogFilterParams,
-    pub xy: (f64, f64),
-    pub lonlat: (f64, f64),
-    pub mercator: (f64, f64),
-    pub expr_raw: Option<&'a str>,
-    pub bidx: &'a [u16],
-    pub unscale: bool,
-    pub nodata: Option<f64>,
-}
-
-impl std::fmt::Debug for MosaicPointQueryParams<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MosaicPointQueryParams")
-            .field("xy", &self.xy)
-            .field("lonlat", &self.lonlat)
-            .field("mercator", &self.mercator)
-            .field("expr_raw", &self.expr_raw)
-            .field("bidx", &self.bidx)
-            .field("unscale", &self.unscale)
-            .field("nodata", &self.nodata)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Query a point against a [`ResolvedMosaic`] across up to 16 overlapping scenes.
-#[cfg(feature = "zonal")]
-pub async fn query_mosaic_point_native<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
-    p: &MosaicPointQueryParams<'_>,
-) -> Result<Value, TilerError> {
-    let MosaicPointQueryParams {
-        mosaic,
-        params,
-        xy: (x, y),
-        lonlat: (lon, lat),
-        mercator: (mx, my),
-        expr_raw,
-        bidx,
-        unscale,
-        nodata,
-    } = *p;
-    let mut point_params = params.clone();
-    point_params.allow_coverage_pruning = false;
-    let catalog = mosaic.as_catalog();
-    let allow_flat_fallback = !mosaic.supports_named_assets();
-    let q = point_params.to_catalog_query_with_wgs84([mx, my, mx, my], [lon, lat, lon, lat], None);
-    let scenes = catalog.lookup_scenes_3857(&q).await?;
-    let scenes = scenes.into_iter().filter_map(|scene| {
-        let hrefs = scene.resolve_hrefs(&point_params.assets, allow_flat_fallback)?;
-        (!hrefs.is_empty()).then_some((scene, hrefs))
-    });
-    let mut assets_out = Vec::new();
-    let mut open_result = Err(TilerError::Empty);
-    let default_ortho = OrthoOptions::default();
-
-    'scene: for (scene_meta, scene_hrefs) in scenes.take(16) {
-        let cogs = match open_scene_cogs(&ctx.store, &scene_hrefs, nodata).await {
-            Ok(c) => {
-                open_result = Ok(());
-                c
-            }
-            Err(e) if e.is_fatal() => return Err(e),
-            Err(e) => {
-                if open_result.is_err() {
-                    open_result = Err(e);
-                }
-                continue;
-            }
-        };
-        let mut pt = if cogs.len() == 1 {
-            match query_cog_point_json(ctx, &cogs[0], lon, lat, unscale, None, &default_ortho).await
-            {
-                Ok(p) => p,
-                Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => continue,
-                Err(e) => return Err(e),
-            }
-        } else {
-            let mut combined_vals = Vec::with_capacity(cogs.len());
-            let mut combined_names = Vec::with_capacity(cogs.len());
-            let mut combined_descs = Vec::with_capacity(cogs.len());
-            for (bi, cog) in cogs.iter().enumerate() {
-                match query_cog_point_json(ctx, cog, lon, lat, unscale, None, &default_ortho).await
-                {
-                    Ok(p) => {
-                        let val = p["values"]
-                            .as_array()
-                            .and_then(|a| a.first())
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        combined_vals.push(val);
-                        combined_names.push(format!("b{}", bi + 1));
-                        let desc = params
-                            .assets
-                            .get(bi)
-                            .cloned()
-                            .unwrap_or_else(|| format!("b{}", bi + 1));
-                        combined_descs.push(Value::String(desc));
-                    }
-                    Err(e) if e.is_outside_coverage() => continue 'scene,
-                    Err(e) => return Err(e),
-                }
-            }
-            json!({
-                "values": combined_vals,
-                "band_names": combined_names,
-                "band_descriptions": combined_descs,
-            })
-        };
-        apply_point_filters(&mut pt, expr_raw, bidx)?;
-        let vals = pt["values"].clone();
-        let names = pt["band_names"].clone();
-        let descs = pt
-            .get("band_descriptions")
-            .cloned()
-            .unwrap_or_else(|| names.clone());
-        let default_name = if cogs.len() == 1 {
-            scene_hrefs[0].clone()
-        } else {
-            scene_hrefs.join(",")
-        };
-        assets_out.push(json!({
-            "name": scene_meta.id.unwrap_or(default_name),
-            "values": vals,
-            "band_names": names,
-            "band_descriptions": descs,
-        }));
-    }
-    if assets_out.is_empty() {
-        open_result?;
-        return Err(TilerError::Empty);
-    }
-    Ok(json!({ "coordinates": [x, y], "assets": assets_out }))
 }
 
 /// Validate a `/mosaic/register` catalog name.

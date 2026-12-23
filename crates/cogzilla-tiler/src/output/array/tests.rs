@@ -11,8 +11,6 @@ struct MockQuery {
     bidx: Vec<u16>,
     is_resampled: bool,
     is_shown: bool,
-    expr: Option<String>,
-    nodata: Option<f64>,
 }
 
 impl ArrayRuleQuery for MockQuery {
@@ -99,7 +97,7 @@ fn fold_asset_math_expr_folds_default_b1_and_explicit_expr() {
 }
 
 #[test]
-fn build_array_asked_and_accessors_cover_typed_and_shown() {
+fn build_array_asked_covers_typed_and_shown() {
     let q_data = MockQuery::default();
     let asked = build_array_asked(
         &q_data,
@@ -123,16 +121,9 @@ fn build_array_asked_and_accessors_cover_typed_and_shown() {
             _
         ))
     ));
-    let asked = asked.unwrap();
-    assert_eq!(asked.shown_nodata(|q| q.nodata), None);
-    let (_, expr, nd) = asked.expr_and_nodata(|q| q.expr.clone(), |q| q.nodata);
-    assert_eq!(expr, None);
-    assert_eq!(nd, None);
 
     let q_shown = MockQuery {
         is_shown: true,
-        expr: Some("b1+1".into()),
-        nodata: Some(-1.0),
         ..MockQuery::default()
     };
     let shown = build_array_asked(
@@ -146,11 +137,6 @@ fn build_array_asked_and_accessors_cover_typed_and_shown() {
         None,
     );
     assert!(matches!(shown, Some(ArrayAsked::Shown(_))));
-    let shown = shown.unwrap();
-    assert_eq!(shown.shown_nodata(|q| q.nodata), Some(-1.0));
-    let (_, expr, nd) = shown.expr_and_nodata(|q| q.expr.clone(), |q| q.nodata);
-    assert_eq!(expr.as_deref(), Some("b1+1"));
-    assert_eq!(nd, Some(-1.0));
 
     // Non-npy with is_shown returns None
     assert!(
@@ -209,33 +195,6 @@ fn remap_staged_if_needed_reorders_duplicate_and_subset_entries() {
         }
         other => panic!("expected Typed, got {other:?}"),
     }
-}
-
-#[tokio::test]
-async fn tile_in_its_type_applies_async_retype_and_propagates_error() {
-    let ok = tile_in_its_type(
-        async {
-            Ok::<_, &str>((
-                Bytes::from_static(b"abc"),
-                "application/x-binary",
-                Some("e1".into()),
-            ))
-        },
-        |b| async move { Ok(Bytes::from([&b[..], b"!"].concat())) },
-    )
-    .await
-    .unwrap();
-    assert_eq!(ok.0, Bytes::from_static(b"abc!"));
-    assert_eq!(ok.1, "application/x-binary");
-    assert_eq!(ok.2.as_deref(), Some("e1"));
-
-    let err = tile_in_its_type(
-        async { Err::<(Bytes, &'static str, Option<String>), _>("boom") },
-        |b| async move { Ok(b) },
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err, "boom");
 }
 
 #[test]

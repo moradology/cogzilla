@@ -3,9 +3,6 @@
 //!
 //! Polygon statistics select binary or sub-cell coverage via [`crate::CoverageModel::for_pgstac`].
 
-use std::collections::BTreeMap;
-
-use cogzilla_catalog::catalog::CatalogScene;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::point_expr::NumexprProgram as Program;
 use cogzilla_proj::lonlat_deg_to_mercator;
@@ -392,32 +389,6 @@ pub fn validate_renderer_assets(
             }
             Ok((None, None))
         }
-    }
-}
-
-/// Convert raw item fields into a [`CatalogScene`] with asset hrefs resolved relative to `self_href`.
-pub fn mosaic_item_assets_to_catalog_scene(
-    id: &str,
-    collection: Option<&str>,
-    bbox: Option<[f64; 4]>,
-    raw_assets: &BTreeMap<String, Value>,
-    self_href: Option<&str>,
-) -> CatalogScene {
-    let mut assets = BTreeMap::new();
-    for (name, val) in raw_assets {
-        if let Some(raw_href) = val.get("href").and_then(Value::as_str) {
-            let resolved = match self_href {
-                Some(base) if !base.is_empty() => crate::stac::resolve_href(base, raw_href),
-                _ => raw_href.to_string(),
-            };
-            assets.insert(name.clone(), resolved);
-        }
-    }
-    CatalogScene {
-        id: Some(id.to_string()),
-        collection: collection.map(str::to_string),
-        bbox_wgs84: bbox,
-        assets,
     }
 }
 
