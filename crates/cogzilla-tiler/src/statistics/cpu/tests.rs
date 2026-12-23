@@ -2,11 +2,10 @@ use std::sync::Arc;
 
 use crate::ExprProgram;
 use cogzilla_codec::{DecodedTile, PlanarConfig};
-use cogzilla_raster::{GeoKeys, SampleType};
 
 use super::*;
 use crate::statistics::scale_offset_needs_f64;
-use crate::test_support::make_stats_band as make_f32_band;
+use crate::test_support::{make_stats_band as make_f32_band, make_stats_cog as make_opened_cog};
 
 /// [`CpuStatsParams`] with this suite's usual settings; override fields with struct update syntax.
 fn cpu_params<'a>(cog: &'a OpenedCog, opts: &'a StatsOptions) -> CpuStatsParams<'a> {
@@ -19,35 +18,6 @@ fn cpu_params<'a>(cog: &'a OpenedCog, opts: &'a StatsOptions) -> CpuStatsParams<
         opts,
         gpu: None,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_opened_cog(
-    id: u64,
-    width: u32,
-    height: u32,
-    tile_w: u32,
-    tile_h: u32,
-    bands: u16,
-    planar: PlanarConfig,
-    extra_samples: Vec<u16>,
-    scales: Vec<f32>,
-    offsets: Vec<f32>,
-) -> OpenedCog {
-    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(width, height)
-        .tile_size(tile_w, tile_h)
-        .sample_type(SampleType::Float32)
-        .bands(bands)
-        .planar(planar)
-        .photometric(1)
-        .extra_samples(extra_samples)
-        .default_tile_byte_count(1)
-        .build();
-    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
-        .geo_keys(GeoKeys::default())
-        .scales_offsets(scales, offsets)
-        .build();
-    OpenedCog::from_index(id, format!("mem://stats_cpu_{id}.tif"), index)
 }
 
 #[test]

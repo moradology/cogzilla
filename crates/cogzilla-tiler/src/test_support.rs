@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_codec::{DecodedBand, DecodedTile};
+use cogzilla_codec::{DecodedBand, DecodedTile, PlanarConfig};
 use cogzilla_io::{MemoryByteStore, OpenedCog};
 use cogzilla_proj::{CrsModel, RpcCoeffs};
-use cogzilla_raster::{AlignedF32Slab, BandData, BlockStats, SampleType};
+use cogzilla_raster::{AlignedF32Slab, BandData, BlockStats, GeoKeys, SampleType};
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 
 #[cfg(feature = "zarr")]
@@ -227,6 +227,35 @@ pub(crate) async fn open_mem_cog(
     let ctx = crate::TilerContext::new(store, 4 * 1024 * 1024);
     let cog = ctx.open_cog(uri).await.expect("open synthetic COG");
     (ctx, cog)
+}
+
+/// Header-only f32 COG for the statistics accumulators.
+pub(crate) fn make_stats_cog(
+    id: u64,
+    width: u32,
+    height: u32,
+    tile_w: u32,
+    tile_h: u32,
+    bands: u16,
+    planar: PlanarConfig,
+    extra_samples: Vec<u16>,
+    scales: Vec<f32>,
+    offsets: Vec<f32>,
+) -> OpenedCog {
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(width, height)
+        .tile_size(tile_w, tile_h)
+        .sample_type(SampleType::Float32)
+        .bands(bands)
+        .planar(planar)
+        .photometric(1)
+        .extra_samples(extra_samples)
+        .default_tile_byte_count(1)
+        .build();
+    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+        .geo_keys(GeoKeys::default())
+        .scales_offsets(scales, offsets)
+        .build();
+    OpenedCog::from_index(id, format!("mem://stats_{id}.tif"), index)
 }
 
 /// Linear RPC model centred on `(lon, lat)`: `line = -basis[line_term]`, `samp = basis[samp_term]`

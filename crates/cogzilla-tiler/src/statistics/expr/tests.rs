@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use crate::ExprProgram;
 use cogzilla_codec::{DecodedTile, PlanarConfig};
-use cogzilla_raster::{GeoKeys, SampleType};
 
 use super::*;
-use crate::test_support::make_stats_band as make_f32_band;
+use crate::test_support::{make_stats_band as make_f32_band, make_stats_cog as make_opened_cog};
 
 /// [`ExprStatsParams`] with this suite's usual settings; override fields with struct update syntax.
 fn expr_params<'a>(
@@ -28,33 +27,6 @@ fn expr_params<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_opened_cog(
-    id: u64,
-    width: u32,
-    height: u32,
-    tile_w: u32,
-    tile_h: u32,
-    bands: u16,
-    planar: PlanarConfig,
-    scales: Vec<f32>,
-    offsets: Vec<f32>,
-) -> OpenedCog {
-    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(width, height)
-        .tile_size(tile_w, tile_h)
-        .sample_type(SampleType::Float32)
-        .bands(bands)
-        .planar(planar)
-        .photometric(1)
-        .default_tile_byte_count(1)
-        .build();
-    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
-        .geo_keys(GeoKeys::default())
-        .scales_offsets(scales, offsets)
-        .build();
-    OpenedCog::from_index(id, format!("mem://stats_expr_{id}.tif"), index)
-}
-
 fn compile_exprs(raw: &[&str]) -> Vec<(String, ExprProgram)> {
     raw.iter()
         .map(|&s| (s.to_string(), ExprProgram::compile(s).expect("valid expr")))
@@ -71,6 +43,7 @@ fn single_and_multi_expression_statistics_full_metrics() {
         2,
         2,
         PlanarConfig::Chunky,
+        vec![],
         vec![1.0, 1.0],
         vec![0.0, 0.0],
     );
@@ -171,6 +144,7 @@ fn nodata_nan_inf_and_nonfinite_expr_results() {
         2,
         2,
         PlanarConfig::Chunky,
+        vec![],
         vec![1.0, 1.0],
         vec![0.0, 0.0],
     );
@@ -237,6 +211,7 @@ fn where_expression_receives_nan_on_missing_nodata_and_empty_tiles() {
         2,
         2,
         PlanarConfig::Chunky,
+        vec![],
         vec![1.0, 1.0],
         vec![0.0, 0.0],
     );
@@ -317,6 +292,7 @@ fn constant_expression_evaluates_on_empty_and_all_nodata_tiles() {
         2,
         1,
         PlanarConfig::Chunky,
+        vec![],
         vec![1.0],
         vec![0.0],
     );
@@ -345,6 +321,7 @@ fn constant_expression_evaluates_on_empty_and_all_nodata_tiles() {
         2,
         1,
         PlanarConfig::Planar,
+        vec![],
         vec![1.0],
         vec![0.0],
     );
@@ -377,6 +354,7 @@ fn unscale_applies_per_band_scale_offset_after_raw_nodata_check() {
         2,
         2,
         PlanarConfig::Chunky,
+        vec![],
         vec![0.1, 2.0],
         vec![10.0, -5.0],
     );
@@ -436,6 +414,7 @@ fn planar_layout_clips_edge_tiles_and_handles_missing_band_tiles() {
         4,
         2,
         PlanarConfig::Planar,
+        vec![],
         vec![1.0, 1.0],
         vec![0.0, 0.0],
     );
@@ -504,6 +483,7 @@ fn sampling_by_tile_xs_and_ys() {
         4,
         1,
         PlanarConfig::Chunky,
+        vec![],
         vec![1.0],
         vec![0.0],
     );
@@ -559,6 +539,7 @@ fn missing_tiles_report_zero_valid_and_null_metrics() {
         2,
         1,
         PlanarConfig::Chunky,
+        vec![],
         vec![1.0],
         vec![0.0],
     );
@@ -592,6 +573,7 @@ fn histogram_edges_range_and_categorical_options() {
         2,
         1,
         PlanarConfig::Chunky,
+        vec![],
         vec![1.0],
         vec![0.0],
     );
