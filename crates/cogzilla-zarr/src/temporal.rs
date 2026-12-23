@@ -457,6 +457,9 @@ impl TileTemporalAccumulator {
         let need_trend = op == TemporalOp::TrendSlope;
         let need_harmonic = op.is_harmonic();
         let need_theil_sen = op == TemporalOp::TheilSen;
+        let plane = |need: bool, fill: f64| {
+            if need { vec![fill; len] } else { Vec::new() }
+        };
         Self {
             op,
             tw,
@@ -466,87 +469,25 @@ impl TileTemporalAccumulator {
             threshold: params.threshold.unwrap_or(0.0),
             omega: params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI),
             n: vec![0; len],
-            origin_y: if need_harmonic
-                || need_trend
-                || need_last_y
-                || need_m2y
-                || op == TemporalOp::Mean
-            {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            mean_y: if need_mean_y {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            m2_y: if need_m2y { vec![0.0; len] } else { Vec::new() },
-            mean_t: if need_trend {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            m2_t: if need_trend {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            c_ty: if need_trend {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            last_y: if need_last_y {
-                vec![f64::NAN; len]
-            } else {
-                Vec::new()
-            },
-            last_t: if need_last_t {
-                vec![f64::NAN; len]
-            } else {
-                Vec::new()
-            },
-            sum_c: if need_harmonic {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            sum_s: if need_harmonic {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            sum_cc: if need_harmonic {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            sum_cs: if need_harmonic {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            sum_ss: if need_harmonic {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            sum_y: if need_harmonic {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            sum_cy: if need_harmonic {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
-            sum_sy: if need_harmonic {
-                vec![0.0; len]
-            } else {
-                Vec::new()
-            },
+            origin_y: plane(
+                need_harmonic || need_trend || need_last_y || need_m2y || op == TemporalOp::Mean,
+                0.0,
+            ),
+            mean_y: plane(need_mean_y, 0.0),
+            m2_y: plane(need_m2y, 0.0),
+            mean_t: plane(need_trend, 0.0),
+            m2_t: plane(need_trend, 0.0),
+            c_ty: plane(need_trend, 0.0),
+            last_y: plane(need_last_y, f64::NAN),
+            last_t: plane(need_last_t, f64::NAN),
+            sum_c: plane(need_harmonic, 0.0),
+            sum_s: plane(need_harmonic, 0.0),
+            sum_cc: plane(need_harmonic, 0.0),
+            sum_cs: plane(need_harmonic, 0.0),
+            sum_ss: plane(need_harmonic, 0.0),
+            sum_y: plane(need_harmonic, 0.0),
+            sum_cy: plane(need_harmonic, 0.0),
+            sum_sy: plane(need_harmonic, 0.0),
             theil_sen_pts: if need_theil_sen {
                 vec![Vec::new(); len]
             } else {
