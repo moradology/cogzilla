@@ -223,7 +223,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let mut last_asset_err: Option<TilerError> = None;
         let tolerate = self.query.tolerate_asset_failure;
 
-        for scene_meta in scenes.into_iter().take(self.query.max_scenes.clamp(1, 16)) {
+        'scenes: for scene_meta in scenes.into_iter().take(self.query.max_scenes.clamp(1, 16)) {
             probe.check()?;
             let Some(hrefs) = scene_meta.resolve_hrefs(&self.query.assets, true) else {
                 continue;
@@ -231,87 +231,55 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             if hrefs.is_empty() {
                 continue;
             }
-            if hrefs.len() == 1 {
-                let reader = match CogReader::open(Arc::clone(&self.ctx), &hrefs[0]).await {
-                    Ok(r) => r,
-                    Err(e) if tolerate && is_skippable_scene_error(&e) => {
-                        last_asset_err = Some(open_error(&hrefs[0], e));
-                        continue;
-                    }
-                    Err(e) => return Err(open_error(&hrefs[0], e)),
+            let mut points = Vec::with_capacity(hrefs.len());
+            for href in hrefs.iter() {
+                let point = match CogReader::open(Arc::clone(&self.ctx), href).await {
+                    Ok(reader) => match reader.point(lon, lat, opts).await {
+                        Err(e) if e.is_outside_coverage() => continue 'scenes,
+                        point => point,
+                    },
+                    Err(e) => Err(e),
                 };
-                match reader.point(lon, lat, opts).await {
-                    Ok(pt) => {
-                        let band_descriptions = pt.band_names.clone();
-                        out.push(MosaicAssetPoint {
-                            name: scene_meta.id.unwrap_or_else(|| hrefs[0].clone()),
-                            values: pt.values,
-                            exact_values: pt.exact_values,
-                            band_names: pt.band_names,
-                            band_descriptions,
-                        });
-                    }
-                    Err(e) if e.is_outside_coverage() => {
-                        continue;
-                    }
+                match point {
+                    Ok(pt) => points.push(pt),
                     Err(e) if tolerate && is_skippable_scene_error(&e) => {
-                        last_asset_err = Some(open_error(&hrefs[0], e));
-                        continue;
+                        last_asset_err = Some(open_error(href, e));
+                        continue 'scenes;
                     }
-                    Err(e) => return Err(open_error(&hrefs[0], e)),
+                    Err(e) => return Err(open_error(href, e)),
                 }
-            } else {
-                let mut combined_exact = Vec::with_capacity(hrefs.len());
-                let mut combined_vals = Vec::with_capacity(hrefs.len());
-                let mut combined_names = Vec::with_capacity(hrefs.len());
-                let mut combined_descs = Vec::with_capacity(hrefs.len());
-                let mut skip_scene = false;
-                for (bi, href) in hrefs.iter().enumerate() {
-                    let reader = match CogReader::open(Arc::clone(&self.ctx), href).await {
-                        Ok(r) => r,
-                        Err(e) if tolerate && is_skippable_scene_error(&e) => {
-                            last_asset_err = Some(open_error(href, e));
-                            skip_scene = true;
-                            break;
-                        }
-                        Err(e) => return Err(open_error(href, e)),
-                    };
-                    match reader.point(lon, lat, opts).await {
-                        Ok(pt) => {
-                            combined_exact.push(pt.exact_values.first().cloned().flatten());
-                            combined_vals.push(pt.values.first().copied().flatten());
-                            combined_names.push(format!("b{}", bi + 1));
-                            let desc = self
-                                .query
-                                .assets
-                                .get(bi)
-                                .cloned()
-                                .unwrap_or_else(|| format!("b{}", bi + 1));
-                            combined_descs.push(desc);
-                        }
-                        Err(e) if e.is_outside_coverage() => {
-                            skip_scene = true;
-                            break;
-                        }
-                        Err(e) if tolerate && is_skippable_scene_error(&e) => {
-                            last_asset_err = Some(open_error(href, e));
-                            skip_scene = true;
-                            break;
-                        }
-                        Err(e) => return Err(open_error(href, e)),
-                    }
-                }
-                if skip_scene {
-                    continue;
-                }
-                out.push(MosaicAssetPoint {
-                    name: scene_meta.id.unwrap_or_else(|| hrefs.join(",")),
-                    values: combined_vals,
-                    exact_values: combined_exact,
-                    band_names: combined_names,
-                    band_descriptions: combined_descs,
-                });
             }
+            let name = scene_meta.id.unwrap_or_else(|| hrefs.join(","));
+            out.push(match <[PointResult; 1]>::try_from(points) {
+                Ok([pt]) => MosaicAssetPoint {
+                    name,
+                    values: pt.values,
+                    exact_values: pt.exact_values,
+                    band_descriptions: pt.band_names.clone(),
+                    band_names: pt.band_names,
+                },
+                // Several assets: the first band of each.
+                Err(points) => {
+                    let band_names: Vec<_> = (1..=points.len()).map(|b| format!("b{b}")).collect();
+                    MosaicAssetPoint {
+                        name,
+                        values: points
+                            .iter()
+                            .map(|pt| pt.values.first().copied().flatten())
+                            .collect(),
+                        exact_values: points
+                            .iter()
+                            .map(|pt| pt.exact_values.first().cloned().flatten())
+                            .collect(),
+                        band_descriptions: band_names
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| self.query.assets.get(i).unwrap_or(b).clone())
+                            .collect(),
+                        band_names,
+                    }
+                }
+            });
         }
         if out.is_empty() {
             if let Some(err) = last_asset_err {
