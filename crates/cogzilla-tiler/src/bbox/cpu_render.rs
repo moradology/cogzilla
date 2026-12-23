@@ -72,6 +72,16 @@ fn paint_rgb_band_math(
     }
 }
 
+/// Copy the first `npix` samples of each plane into one contiguous `(C, H, W)` slab.
+pub(crate) fn slab_from_planes(planes: &[impl AsRef<[f32]>], npix: usize) -> AlignedF32Slab {
+    let mut slab = AlignedF32Slab::new_uninit(planes.len() * npix);
+    let dst = slab.as_mut_slice();
+    for (c, plane) in planes.iter().enumerate() {
+        dst[c * npix..(c + 1) * npix].copy_from_slice(&plane.as_ref()[..npix]);
+    }
+    slab
+}
+
 pub(crate) fn f32_slab_to_le_bytes(slab: &AlignedF32Slab) -> Bytes {
     let src = slab.as_slice();
     let mut out = BytesMut::with_capacity(src.len() * 4);
@@ -218,20 +228,16 @@ pub(super) fn render_cpu_f32_slab(
             Ok(slab)
         }
         RenderStyle::ExprVm { prog, .. } => {
-            let mut slab = AlignedF32Slab::new_uninit(npix);
             let plane = sampler.eval_expr_plane(prog);
-            slab.as_mut_slice().copy_from_slice(&plane[..npix]);
-            Ok(slab)
+            Ok(slab_from_planes(&[plane], npix))
         }
         RenderStyle::ExprRgb { progs, .. } => render_expressions(progs),
         RenderStyle::ExprMulti { progs } => render_expressions(progs),
         RenderStyle::Spectral {
             expr, bands_1based, ..
         } => {
-            let mut slab = AlignedF32Slab::new_uninit(npix);
             let plane = sampler.eval_spectral_plane(*expr, bands_1based);
-            slab.as_mut_slice().copy_from_slice(&plane[..npix]);
-            Ok(slab)
+            Ok(slab_from_planes(&[plane], npix))
         }
         RenderStyle::LuptonRgb {
             bands_1based,
@@ -320,12 +326,7 @@ pub(super) fn render_cpu_f32_slab(
             ..
         } => {
             let planes = sampler.eval_speckle_planes(bands_1based, *algorithm, *post);
-            let mut slab = AlignedF32Slab::new_uninit(planes.len() * npix);
-            let dst = slab.as_mut_slice();
-            for (c, plane) in planes.iter().enumerate() {
-                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
-            }
-            Ok(slab)
+            Ok(slab_from_planes(&planes, npix))
         }
         RenderStyle::Pansharpen {
             bands_1based,
@@ -336,30 +337,21 @@ pub(super) fn render_cpu_f32_slab(
         } => {
             let planes =
                 sampler.eval_pansharpen_planes(bands_1based, *band_count, params, *ms_resample);
-            let mut slab = AlignedF32Slab::new_uninit(planes.len() * npix);
-            let dst = slab.as_mut_slice();
-            for (c, plane) in planes.iter().enumerate() {
-                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
-            }
-            Ok(slab)
+            Ok(slab_from_planes(&planes, npix))
         }
         RenderStyle::Complex {
             band_1based, mode, ..
         } => {
-            let mut slab = AlignedF32Slab::new_uninit(npix);
             let plane = sampler.eval_complex_plane(*band_1based, *mode);
-            slab.as_mut_slice().copy_from_slice(&plane[..npix]);
-            Ok(slab)
+            Ok(slab_from_planes(&[plane], npix))
         }
         RenderStyle::ComplexCoherence {
             bands_1based,
             window,
             ..
         } => {
-            let mut slab = AlignedF32Slab::new_uninit(npix);
             let plane = sampler.eval_complex_coherence_plane(*bands_1based, *window);
-            slab.as_mut_slice().copy_from_slice(&plane[..npix]);
-            Ok(slab)
+            Ok(slab_from_planes(&[plane], npix))
         }
         RenderStyle::Vector { .. } => Ok(AlignedF32Slab::new_uninit(0)),
     }
