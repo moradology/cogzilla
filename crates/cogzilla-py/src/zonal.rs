@@ -406,31 +406,21 @@ fn flatten_zone_record(
     row
 }
 
-struct ZonalRunOpts {
-    read_opts: ReadOpts,
-    stats_opts: StatsOptions,
-    max_size: u32,
-    id_field: Option<String>,
-    exact: bool,
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn eval_zone_features<R: DatasetReader>(
     reader: &R,
     features: impl IntoIterator<Item = ZoneFeature>,
     crs: Option<&CrsModel>,
     id_field: Option<&str>,
-    row_idx: &mut u64,
     max_size: u32,
     read_opts: &ReadOpts,
     stats_opts: &StatsOptions,
     exact: bool,
-    records: &mut Vec<ZoneStatsRecord>,
-) -> Result<(), cogzilla_tiler::TilerError> {
+) -> Result<Vec<ZoneStatsRecord>, cogzilla_tiler::TilerError> {
     // Resolve ids / properties sequentially so row numbering is deterministic, then evaluate
     // the zones concurrently while preserving input order.
     let mut prepared = Vec::new();
-    for feat in features {
+    for (row_idx, feat) in features.into_iter().enumerate() {
         let props: serde_json::Map<String, serde_json::Value> = feat
             .properties
             .into_iter()
@@ -439,8 +429,7 @@ async fn eval_zone_features<R: DatasetReader>(
         let id = id_field
             .and_then(|k| props.get(k).cloned())
             .or_else(|| feat.id.as_ref().map(zone_value_to_json))
-            .unwrap_or_else(|| serde_json::Value::from(*row_idx));
-        *row_idx += 1;
+            .unwrap_or_else(|| serde_json::Value::from(row_idx as u64));
         let feat_crs = if crs.is_none()
             && let Some(srid) = feat.srid.filter(|&s| s > 0 && s != 4326)
         {
@@ -453,7 +442,7 @@ async fn eval_zone_features<R: DatasetReader>(
         };
         prepared.push((id, props, feat.geometry, feat_crs));
     }
-    let results: Vec<ZoneStatsRecord> = futures_util::stream::iter(prepared)
+    futures_util::stream::iter(prepared)
         .map(|(id, props, geometry, feat_crs)| async move {
             let eff_crs = crs.or(feat_crs.as_ref());
             let (pm, bbox) = PolygonMask::from_zone_geometry_in_crs(&geometry, eff_crs)
@@ -471,24 +460,20 @@ async fn eval_zone_features<R: DatasetReader>(
         })
         .buffered(4)
         .try_collect()
-        .await?;
-    records.extend(results);
-    Ok(())
+        .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_zonal_on_reader<R: DatasetReader + 'static>(
     store: crate::store::PyByteStore,
     reader: Arc<R>,
     zones_input: ZonesInput,
-    opts: ZonalRunOpts,
+    read_opts: ReadOpts,
+    stats_opts: StatsOptions,
+    max_size: u32,
+    id_field: Option<String>,
+    exact: bool,
 ) -> Result<Vec<ZoneStatsRecord>, cogzilla_tiler::TilerError> {
-    let ZonalRunOpts {
-        read_opts,
-        stats_opts,
-        max_size,
-        id_field,
-        exact,
-    } = opts;
     match zones_input {
         ZonesInput::Url(url) => {
             let stream_opts = ZoneStreamOptions {
@@ -509,22 +494,17 @@ async fn run_zonal_on_reader<R: DatasetReader + 'static>(
             .await
         }
         ZonesInput::Features(features, crs) => {
-            let mut records = Vec::with_capacity(features.len());
-            let mut row_idx = 0u64;
             eval_zone_features(
                 reader.as_ref(),
                 features,
                 crs.as_deref(),
                 id_field.as_deref(),
-                &mut row_idx,
                 max_size,
                 &read_opts,
                 &stats_opts,
                 exact,
-                &mut records,
             )
-            .await?;
-            Ok(records)
+            .await
         }
     }
 }
@@ -599,13 +579,11 @@ pub fn zonal_stats(
             store,
             reader,
             zones_input,
-            ZonalRunOpts {
-                read_opts,
-                stats_opts,
-                max_size,
-                id_field,
-                exact,
-            },
+            read_opts,
+            stats_opts,
+            max_size,
+            id_field,
+            exact,
         ),
         tiler_err,
     )?;
