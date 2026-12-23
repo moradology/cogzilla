@@ -22,7 +22,7 @@ Browser/WASM rendering front end: `fetch()`-backed byte stores, a single-threade
 - `src/coalescer.rs` (+ `coalescer/tests.rs`) — single-flight `Promise` coalescing for concurrent tile fetches
 - `src/range_cache.rs` (+ `range_cache/tests.rs`) — `CompressedRangeCache` for compressed byte ranges
 - `src/options.rs` (+ `options/tests.rs`) — render/Zarr option parsing, `build_render_plan`, `resolve_tile_geobox`, `resolve_render_style`
-- `src/export.rs` (+ `export/tests.rs`) — `encode_cog_buffer` and export pixel limits
+- `src/export.rs` (+ `export/tests.rs`, `export/fidelity_tests.rs`) — `encode_cog_buffer` and export pixel limits
 - `src/cancel_registry_tests.rs` — ordering tests for the cancel registry
 - `tests/parity.rs` — parity against native `cogzilla-tiler` output
 - `tests/bytestore_conformance.rs` — `ByteStore` conformance checks

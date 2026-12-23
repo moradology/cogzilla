@@ -39,24 +39,33 @@ fn geotiff_single_band_plan() -> RenderPlan {
 
 #[cfg(feature = "writer")]
 #[test]
-fn encode_raster_buffer_keeps_typed_alpha_when_requested() {
+fn encode_raster_buffer_writes_masks_that_gdal_reads() {
     let geobox = GeoBox::from_bbox([0., 0., 2., 1.], CrsModel::WGS84, 2, 1).unwrap();
     let mut floats = AlignedF32Slab::new_uninit(2);
     floats.as_mut_slice().copy_from_slice(&[1., 2.]);
-    for (data, expected_alpha) in [
-        (RasterPlanes::U8(vec![1, 2]), vec![255, 0]),
-        (RasterPlanes::U16(vec![1, 2]), vec![255, 0, 0, 0]),
-        (
-            RasterPlanes::F32(floats),
-            [255.0_f32.to_le_bytes(), 0.0_f32.to_le_bytes()].concat(),
-        ),
+    // GDAL takes alpha as validity in `UInt8` and `UInt16`, where full opacity is the maximum.
+    let alpha_u16 = [65_535_u16.to_le_bytes(), 0_u16.to_le_bytes()].concat();
+    for (bands, data, expected_alpha) in [
+        (1, RasterPlanes::U8(vec![1, 2]), Some(vec![255, 0])),
+        (1, RasterPlanes::U16(vec![1, 2]), Some(alpha_u16)),
+        (2, RasterPlanes::U8(vec![1, 2, 3, 4]), None),
+        (1, RasterPlanes::I16(vec![1, 2]), None),
+        (1, RasterPlanes::I32(vec![1, 2]), None),
+        (1, RasterPlanes::F32(floats), None),
+        (1, RasterPlanes::F64(vec![1., 2.]), None),
     ] {
         let sample = data.sample_type();
         let buf = RasterBuffer::try_new(
             geobox.clone(),
-            RasterStorage::ContiguousChw { bands: 1, data },
+            RasterStorage::ContiguousChw { bands, data },
             RasterMask::AlphaU8(vec![255, 0]),
-            vec![BandMeta::default()],
+            vec![
+                BandMeta {
+                    nodata: Some(9.),
+                    ..BandMeta::default()
+                };
+                bands
+            ],
         )
         .unwrap();
         for return_mask in [true, false] {
@@ -65,15 +74,23 @@ fn encode_raster_buffer_keeps_typed_alpha_when_requested() {
             let index = cogzilla_tiff::parse_cog(&out.bytes).unwrap();
             let image = index.full_res();
             assert_eq!(image.sample_type, sample);
-            assert!(image.mask_ifd.is_none());
-            if return_mask {
-                assert_eq!(image.samples_per_pixel, 2);
-                assert_eq!(image.extra_samples, [2]);
+            // GDAL would read validity from nodata and ignore the alpha band.
+            assert_eq!(index.nodata_f64, (!return_mask).then_some(9.));
+            let alpha = expected_alpha.as_ref().filter(|_| return_mask);
+            assert_eq!(
+                usize::from(image.samples_per_pixel),
+                bands + usize::from(alpha.is_some())
+            );
+            assert_eq!(image.extra_samples.contains(&2), alpha.is_some());
+            if let Some(expected) = alpha {
                 let (start, len) = image.tile_byte_range(0, 0, 1).unwrap();
-                assert_eq!(&out.bytes[start as usize..][..len as usize], expected_alpha);
-            } else {
-                assert_eq!(image.samples_per_pixel, 1);
-                assert!(image.extra_samples.is_empty());
+                assert_eq!(&out.bytes[start as usize..][..len as usize], expected);
+            }
+            let internal = return_mask && expected_alpha.is_none();
+            assert_eq!(image.mask_ifd.is_some(), internal, "{sample:?}x{bands}");
+            if let Some(mask) = &image.mask_ifd {
+                let (start, _) = mask.tile_byte_range(0).unwrap();
+                assert_eq!(out.bytes[start as usize], 0b1000_0000);
             }
         }
     }
@@ -813,4 +830,51 @@ fn normalize_rescale_keeps_narrow_valid_intervals() {
     assert_eq!(normalize_rescale(5.0, 5.0, 5.0), 0.0);
     assert_eq!(normalize_rescale(1.0, 0.0, f32::INFINITY), 0.0);
     assert_eq!(normalize_rescale(1.0, f32::NAN, 1.0), 0.0);
+}
+
+/// The mask view of a file on disk needs a block index of its own.
+#[cfg(all(feature = "writer", feature = "native-io"))]
+#[tokio::test]
+async fn native_crop_of_a_file_keeps_nan_that_its_mask_shows_3340() {
+    let geobox = GeoBox::from_bbox([0., 0., 64., 64.], CrsModel::WGS84, 64, 64).unwrap();
+    let pixels = 64 * 64;
+    let values = (0..pixels).map(|i| if i % 2 == 0 { f64::NAN } else { 42. });
+    let shown = |i: usize| !i.is_multiple_of(3);
+    let meta = BandMeta {
+        nodata: Some(-9999.),
+        ..BandMeta::default()
+    };
+    let buf = RasterBuffer::try_new(
+        geobox.clone(),
+        RasterStorage::ContiguousChw {
+            bands: 1,
+            data: RasterPlanes::F64(values.collect()),
+        },
+        RasterMask::AlphaU8((0..pixels).map(|i| u8::from(shown(i)) * 255).collect()),
+        vec![meta],
+    )
+    .unwrap();
+    let opts = GeoTiffWriteOptions {
+        tile_size: Some(16),
+        ..GeoTiffWriteOptions::default()
+    };
+    let source =
+        encode_geotiff_from_buffer(&buf, opts, GeoTiffBufferMask::InternalWithNodata).unwrap();
+    let path = std::env::temp_dir().join(format!("cogzilla-mask-nan-{}.tif", std::process::id()));
+    std::fs::write(&path, &source.bytes).unwrap();
+    let ctx = Arc::new(TilerContext::new(
+        cogzilla_io::CogStore::new(1 << 20),
+        1 << 20,
+    ));
+    let reader = CogReader::open(ctx, path.to_str().unwrap()).await;
+    let crop = reader
+        .unwrap()
+        .read_native_crop(&geobox, None, None, &ReadOpts::default())
+        .await;
+    std::fs::remove_file(&path).unwrap();
+    let mut crop = crop.unwrap();
+    let mask = crop.buffer_mut().mask.to_alpha_vec(pixels);
+    for (i, valid) in mask.into_iter().enumerate() {
+        assert_eq!(valid != 0, shown(i), "pixel {i}");
+    }
 }

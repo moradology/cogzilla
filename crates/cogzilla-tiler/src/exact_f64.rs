@@ -248,7 +248,15 @@ pub(crate) async fn sample_exact_array_with_expr<S: CogBlockStore>(
     validate_bands(req.bands_1based, cog.index.full_res().samples_per_pixel)?;
     let kind = cog.index.full_res().sample_type;
     let mut samples = ExactSamples::new(req, bands, kind == req.out_kind);
-    sample_exact_into(engine, cog, req, &mut samples, 0, expr).await?;
+    sample_exact_into(
+        engine,
+        cog,
+        req,
+        ExactPlanes::Samples(&mut samples),
+        0,
+        expr,
+    )
+    .await?;
     if expr.is_some()
         && let ExactSamples::Float(values) = &mut samples
     {
@@ -498,7 +506,16 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
             bands_1based: &[band],
             ..req
         };
-        match sample_exact_into(engine, cog, &sub, &mut stack, plane, None).await {
+        match sample_exact_into(
+            engine,
+            cog,
+            &sub,
+            ExactPlanes::Samples(&mut stack),
+            plane,
+            None,
+        )
+        .await
+        {
             // The stack starts with NaN/None planes. Leave missed slots untouched.
             Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_))
                 if hits > 0 || plane + 1 < slots.len() =>
@@ -521,11 +538,42 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
     Ok(stack)
 }
 
+/// What [`sample_exact_into`] writes for each requested band.
+enum ExactPlanes<'a> {
+    Samples(&'a mut ExactSamples),
+    /// Whether the source pixel nearest to each output pixel holds a value besides `nodata`.
+    #[cfg(feature = "writer")]
+    Present {
+        out: &'a mut [bool],
+        nodata: f64,
+    },
+}
+
+/// Mark the output pixels, per requested band, whose nearest source pixel holds a value besides
+/// `nodata`, be it `NaN`. Decoding turns nodata into `NaN` too, so `cog` must be a view without it.
+#[cfg(feature = "writer")]
+pub(crate) async fn present_samples<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    req: &ExactF64RenderRequest<'_>,
+    nodata: f64,
+) -> Result<Vec<bool>, TilerError> {
+    validate_bands(req.bands_1based, cog.index.full_res().samples_per_pixel)?;
+    let pixels = req.width.clamp(1, 4096) as usize * req.height.clamp(1, 4096) as usize;
+    let mut out = vec![false; pixels * req.bands_1based.len()];
+    let planes = ExactPlanes::Present {
+        out: &mut out,
+        nodata,
+    };
+    sample_exact_into(engine, cog, req, planes, 0, None).await?;
+    Ok(out)
+}
+
 async fn sample_exact_into<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
     req: &ExactF64RenderRequest<'_>,
-    out: &mut ExactSamples,
+    mut out: ExactPlanes<'_>,
     first_plane: usize,
     expr: Option<&crate::ExprProgram>,
 ) -> Result<(), TilerError> {
@@ -685,8 +733,29 @@ async fn sample_exact_into<S: CogBlockStore>(
                     )
                 }
             };
-            match out {
-                ExactSamples::Signed(dst) => sample_integer_band(
+            match &mut out {
+                #[cfg(feature = "writer")]
+                ExactPlanes::Present { out: dst, nodata } => {
+                    // `Float32` files store the nearest value to their nodata text.
+                    let narrow = ifd.sample_type == SampleType::Float32;
+                    let nodata = if narrow {
+                        f64::from(*nodata as f32)
+                    } else {
+                        *nodata
+                    };
+                    for (py, dst_row) in dst[range].chunks_exact_mut(w).enumerate() {
+                        let row = coords.row(py, w);
+                        for (px, slot) in dst_row.iter_mut().enumerate() {
+                            let (u, v) = (row.u[px], row.v[px * row.v_step]);
+                            *slot = u.is_finite()
+                                && v.is_finite()
+                                && src
+                                    .stored_f64(nearest_index_f64(u), nearest_index_f64(v))
+                                    .is_some_and(|sample| sample != nodata);
+                        }
+                    }
+                }
+                ExactPlanes::Samples(ExactSamples::Signed(dst)) => sample_integer_band(
                     src,
                     &coords,
                     w,
@@ -703,7 +772,7 @@ async fn sample_exact_into<S: CogBlockStore>(
                         }
                     },
                 ),
-                ExactSamples::Unsigned(dst) => sample_integer_band(
+                ExactPlanes::Samples(ExactSamples::Unsigned(dst)) => sample_integer_band(
                     src,
                     &coords,
                     w,
@@ -720,7 +789,7 @@ async fn sample_exact_into<S: CogBlockStore>(
                         }
                     },
                 ),
-                ExactSamples::Float(dst) => {
+                ExactPlanes::Samples(ExactSamples::Float(dst)) => {
                     let dst = &mut dst[range];
                     for py in 0..h {
                         let row = coords.row(py, w);
@@ -798,7 +867,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     .await?;
 
     if let Some(prog) = expr
-        && let ExactSamples::Float(values) = out
+        && let ExactPlanes::Samples(ExactSamples::Float(values)) = out
     {
         let mut slots = vec![0.; bands_1based.len()];
         for py in 0..h {

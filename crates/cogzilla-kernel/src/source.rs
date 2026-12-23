@@ -946,6 +946,14 @@ impl<'a> BandSource<'a> {
         native_sample(&blk.data, pidx, self.nodata_override, self.scale_offset)
     }
 
+    /// The decoded sample, before any nodata override or scaling. `None` outside the raster and in
+    /// sparse blocks, which [`Self::sample_f64_checked`] reads as `NaN`, like a stored `NaN`.
+    #[inline]
+    pub fn stored_f64(&self, col: i32, row: i32) -> Option<f64> {
+        let (blk, pidx) = self.resolve_checked(col, row)?;
+        Some(native_sample(&blk.data, pidx, None, None))
+    }
+
     /// Exact `i64` bounds-checked pixel read for `BandData::I64` (`None` if out of bounds,
     /// masked, nodata, or not `BandData::I64`).
     #[inline]

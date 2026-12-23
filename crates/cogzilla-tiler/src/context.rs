@@ -493,6 +493,15 @@ impl ViewKey {
         }
     }
 
+    #[cfg(feature = "writer")]
+    fn mask(parent: u64) -> Self {
+        Self {
+            parent,
+            rpc: false,
+            bits: Box::default(),
+        }
+    }
+
     fn rpc(parent: u64, r: &cogzilla_tiff::RpcCoeffs) -> Self {
         let c = |v: f64| if v == 0.0 { 0 } else { v.to_bits() };
         let mut bits = vec![
@@ -1248,6 +1257,18 @@ impl<S: CogBlockStore> TilerContext<S> {
             return Some(hit);
         }
         let view = Arc::new(cog.nodata_view(nd, None, None)?);
+        self.view_cache.insert(key, Arc::clone(&view));
+        Some(view)
+    }
+
+    /// [`OpenedCog::mask_view`], memoized per `cog.id`.
+    #[cfg(feature = "writer")]
+    pub(crate) fn mask_view(&self, cog: &OpenedCog) -> Option<Arc<OpenedCog>> {
+        let key = ViewKey::mask(cog.id);
+        if let Some(hit) = self.view_cache.get(&key) {
+            return Some(hit);
+        }
+        let view = Arc::new(cog.mask_view()?);
         self.view_cache.insert(key, Arc::clone(&view));
         Some(view)
     }
