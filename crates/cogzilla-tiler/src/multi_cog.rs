@@ -408,212 +408,179 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
         ))
     }
 
-    fn read(
+    async fn read(
         &self,
         geobox: &cogzilla_tms::GeoBox,
         opts: &crate::plan::ReadOpts,
-    ) -> impl std::future::Future<Output = Result<crate::buffer::RasterBuffer, TilerError>>
-    + cogzilla_io::MaybeSend {
-        let mut reader = self.clone();
-        let geobox = geobox.clone();
-        let opts = opts.clone();
-        async move {
-            if reader.cogs.is_empty() {
-                return Err(TilerError::BadRequest(
-                    "MultiCogReader requires at least one COG".into(),
-                ));
-            }
-            let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
-            crate::reader::check_geotiff_render_dims(&geobox)?;
-            let bbox = grid.envelope();
-            let w = geobox.width;
-            let h = geobox.height;
-            let pixels = (w as usize).saturating_mul(h as usize);
-            for cog in &mut reader.cogs {
-                *cog = reader.ctx.with_nodata(cog, opts.nodata_override);
-            }
-
-            let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
-                &opts.bands,
-                reader.cogs.len() as u16,
-                |indices| reader.build_band_meta(indices),
-            )?;
-
-            let (slab, _) = crate::bbox::render_bbox_to_slab_with_ortho_and_affine(
-                &reader.ctx,
-                &reader.cogs,
-                &crate::bbox::BboxRenderRequest {
-                    dst_crs: &geobox.crs,
-                    resample: opts.resample,
-                    return_mask: opts.return_mask,
-                    unscale: opts.unscale,
-                    ortho: &opts.ortho,
-                    ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &style, OutputFormat::RawF32)
-                },
-                grid.general_affine(),
-            )
-            .await?;
-
-            let expected_vals = out_bands.saturating_mul(pixels);
-            if slab.len() != expected_vals {
-                return Err(TilerError::BadRequest(format!(
-                    "f32 slab length mismatch: expected {expected_vals} samples ({out_bands}x{pixels}), got {}",
-                    slab.len()
-                )));
-            }
-            let mask = crate::cog_reader::derive_slab_finite_mask(
-                slab.as_slice(),
-                out_bands,
-                pixels,
-                opts.return_mask,
-            );
-            Ok(crate::buffer::RasterBuffer {
-                geobox,
-                storage: crate::buffer::RasterStorage::ContiguousChw {
-                    bands: out_bands,
-                    data: crate::buffer::RasterPlanes::F32(slab),
-                },
-                mask,
-                band_meta,
-            })
+    ) -> Result<crate::buffer::RasterBuffer, TilerError> {
+        if self.cogs.is_empty() {
+            return Err(TilerError::BadRequest(
+                "MultiCogReader requires at least one COG".into(),
+            ));
         }
+        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
+        crate::reader::check_geotiff_render_dims(geobox)?;
+        let bbox = grid.envelope();
+        let w = geobox.width;
+        let h = geobox.height;
+        let pixels = (w as usize).saturating_mul(h as usize);
+        let mut reader = self.clone();
+        for cog in &mut reader.cogs {
+            *cog = reader.ctx.with_nodata(cog, opts.nodata_override);
+        }
+
+        let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
+            &opts.bands,
+            reader.cogs.len() as u16,
+            |indices| reader.build_band_meta(indices),
+        )?;
+
+        let (slab, _) = crate::bbox::render_bbox_to_slab_with_ortho_and_affine(
+            &reader.ctx,
+            &reader.cogs,
+            &crate::bbox::BboxRenderRequest {
+                dst_crs: &geobox.crs,
+                resample: opts.resample,
+                return_mask: opts.return_mask,
+                unscale: opts.unscale,
+                ortho: &opts.ortho,
+                ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &style, OutputFormat::RawF32)
+            },
+            grid.general_affine(),
+        )
+        .await?;
+
+        let expected_vals = out_bands.saturating_mul(pixels);
+        if slab.len() != expected_vals {
+            return Err(TilerError::BadRequest(format!(
+                "f32 slab length mismatch: expected {expected_vals} samples ({out_bands}x{pixels}), got {}",
+                slab.len()
+            )));
+        }
+        let mask = crate::cog_reader::derive_slab_finite_mask(
+            slab.as_slice(),
+            out_bands,
+            pixels,
+            opts.return_mask,
+        );
+        Ok(crate::buffer::RasterBuffer {
+            geobox: geobox.clone(),
+            storage: crate::buffer::RasterStorage::ContiguousChw {
+                bands: out_bands,
+                data: crate::buffer::RasterPlanes::F32(slab),
+            },
+            mask,
+            band_meta,
+        })
     }
 
-    fn render(
+    async fn render(
         &self,
         geobox: &cogzilla_tms::GeoBox,
         plan: &crate::plan::RenderPlan,
-    ) -> impl std::future::Future<Output = Result<crate::plan::EncodedOutput, TilerError>>
-    + cogzilla_io::MaybeSend {
-        let this = self.clone();
-        let geobox = geobox.clone();
-        let plan = plan.clone();
-        async move {
-            if plan.custom_algorithm.is_some() {
-                return crate::reader::render_via_read(&this, &geobox, &plan).await;
-            }
-            let (out, _) = crate::cog_reader::render_cog_slice_with_receipt(
-                &this.ctx,
-                &this.cogs,
-                &geobox,
-                &plan,
-                crate::cog_reader::CogRenderMode::Multi,
-            )
-            .await?;
-            Ok(out)
-        }
+    ) -> Result<crate::plan::EncodedOutput, TilerError> {
+        Ok(self.render_with_receipt(geobox, plan).await?.0)
     }
 
-    fn point(
+    async fn point(
         &self,
         lon: f64,
         lat: f64,
         opts: &crate::plan::PointOpts,
-    ) -> impl std::future::Future<Output = Result<crate::plan::PointResult, TilerError>>
-    + cogzilla_io::MaybeSend {
-        let ctx = Arc::clone(&self.ctx);
-        let cogs = self.cogs.clone();
-        let opts = opts.clone();
-        async move {
-            if cogs.is_empty() {
-                return Err(TilerError::BadRequest(
-                    "MultiCogReader requires at least one COG".into(),
-                ));
-            }
-            let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
-                return Err(TilerError::OutOfBounds(format!(
-                    "point ({lon}, {lat}) is outside dataset bounds"
-                )));
-            };
-            let futs = cogs.iter().map(|cog| {
-                let ctx = Arc::clone(&ctx);
-                let cog = Arc::clone(cog);
-                let opts = opts.clone();
-                async move {
-                    let cog = ctx.with_nodata(&cog, opts.nodata_override);
-                    let mut sampled = crate::point_batch::sample_cog_points_at_ifd_with_ortho(
-                        &ctx,
-                        &cog,
-                        &[(norm_lon, lat)],
-                        &crate::point_batch::CogPointSampleOptions {
-                            ifd_idx: 0,
-                            selected_bands_1based: Some(&[1]),
-                            resample: cogzilla_kernel::ResampleMode::Nearest,
-                            unscale: opts.unscale,
-                            nodata_override: None,
-                            max_blocks: 0,
-                            ortho: &opts.ortho,
-                        },
-                    )
-                    .await?;
-                    let value = sampled.exact_values.pop().flatten();
-                    Ok::<_, TilerError>((sampled, value))
-                }
-            });
-            let results = futures_util::future::try_join_all(futs).await?;
-            if results.iter().all(|(s, _)| s.blocks_fetched == 0) {
-                return Err(TilerError::OutOfBounds(format!(
-                    "point ({lon}, {lat}) is outside dataset bounds"
-                )));
-            }
-            let mut exact_values = Vec::with_capacity(results.len());
-            let mut values = Vec::with_capacity(results.len());
-            let mut band_names = Vec::with_capacity(results.len());
-            for (i, (sampled, exact)) in results.into_iter().enumerate() {
-                exact_values.push(exact);
-                values.push(sampled.rows[0][0].is_finite().then_some(sampled.rows[0][0]));
-                let name = sampled
-                    .band_names
-                    .into_iter()
-                    .next()
-                    .filter(|s| !s.is_empty() && s != "b1")
-                    .unwrap_or_else(|| format!("b{}", i + 1));
-                band_names.push(name);
-            }
-            Ok(crate::plan::PointResult {
-                coordinates: [lon, lat],
-                exact_values,
-                values,
-                band_names,
-            })
+    ) -> Result<crate::plan::PointResult, TilerError> {
+        if self.cogs.is_empty() {
+            return Err(TilerError::BadRequest(
+                "MultiCogReader requires at least one COG".into(),
+            ));
         }
+        let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
+            return Err(TilerError::OutOfBounds(format!(
+                "point ({lon}, {lat}) is outside dataset bounds"
+            )));
+        };
+        let futs = self.cogs.iter().map(|cog| {
+            let ctx = Arc::clone(&self.ctx);
+            let cog = Arc::clone(cog);
+            let opts = opts.clone();
+            async move {
+                let cog = ctx.with_nodata(&cog, opts.nodata_override);
+                let mut sampled = crate::point_batch::sample_cog_points_at_ifd_with_ortho(
+                    &ctx,
+                    &cog,
+                    &[(norm_lon, lat)],
+                    &crate::point_batch::CogPointSampleOptions {
+                        ifd_idx: 0,
+                        selected_bands_1based: Some(&[1]),
+                        resample: cogzilla_kernel::ResampleMode::Nearest,
+                        unscale: opts.unscale,
+                        nodata_override: None,
+                        max_blocks: 0,
+                        ortho: &opts.ortho,
+                    },
+                )
+                .await?;
+                let value = sampled.exact_values.pop().flatten();
+                Ok::<_, TilerError>((sampled, value))
+            }
+        });
+        let results = futures_util::future::try_join_all(futs).await?;
+        if results.iter().all(|(s, _)| s.blocks_fetched == 0) {
+            return Err(TilerError::OutOfBounds(format!(
+                "point ({lon}, {lat}) is outside dataset bounds"
+            )));
+        }
+        let mut exact_values = Vec::with_capacity(results.len());
+        let mut values = Vec::with_capacity(results.len());
+        let mut band_names = Vec::with_capacity(results.len());
+        for (i, (sampled, exact)) in results.into_iter().enumerate() {
+            exact_values.push(exact);
+            values.push(sampled.rows[0][0].is_finite().then_some(sampled.rows[0][0]));
+            let name = sampled
+                .band_names
+                .into_iter()
+                .next()
+                .filter(|s| !s.is_empty() && s != "b1")
+                .unwrap_or_else(|| format!("b{}", i + 1));
+            band_names.push(name);
+        }
+        Ok(crate::plan::PointResult {
+            coordinates: [lon, lat],
+            exact_values,
+            values,
+            band_names,
+        })
     }
 
     #[cfg(feature = "zonal")]
-    fn statistics(
+    async fn statistics(
         &self,
         opts: &crate::plan::DatasetStatsOpts,
-    ) -> impl std::future::Future<Output = Result<crate::plan::DatasetStatistics, TilerError>>
-    + cogzilla_io::MaybeSend {
-        let ctx = Arc::clone(&self.ctx);
-        let cogs = self.cogs.clone();
-        let opts = opts.clone();
-        async move {
-            if cogs.is_empty() {
-                return Err(TilerError::BadRequest(
-                    "MultiCogReader requires at least one COG".into(),
-                ));
-            }
-            let cogs: Vec<Arc<OpenedCog>> = cogs
-                .iter()
-                .map(|c| ctx.with_nodata(c, opts.nodata_override))
-                .collect();
-            // `ctx.with_nodata` already normalized `opts.nodata_override` onto each COG view, so
-            // pass `None` here to match HTTP's `effective_nodata_override` and avoid double-masking
-            // (e.g. rounded f64 comparisons in `statistics/expr.rs`).
-            let json = crate::statistics::compute_cog_stack_statistics(
-                &ctx,
-                &cogs,
-                opts.max_size,
-                None,
-                opts.unscale,
-                None,
-                &opts.stats,
-                &opts.ortho,
-            )
-            .await?;
-            Ok(crate::reader::json_to_dataset_stats(&json))
+    ) -> Result<crate::plan::DatasetStatistics, TilerError> {
+        if self.cogs.is_empty() {
+            return Err(TilerError::BadRequest(
+                "MultiCogReader requires at least one COG".into(),
+            ));
         }
+        let cogs: Vec<Arc<OpenedCog>> = self
+            .cogs
+            .iter()
+            .map(|c| self.ctx.with_nodata(c, opts.nodata_override))
+            .collect();
+        // `ctx.with_nodata` already normalized `opts.nodata_override` onto each COG view, so
+        // pass `None` here to match HTTP's `effective_nodata_override` and avoid double-masking
+        // (e.g. rounded f64 comparisons in `statistics/expr.rs`).
+        let json = crate::statistics::compute_cog_stack_statistics(
+            &self.ctx,
+            &cogs,
+            opts.max_size,
+            None,
+            opts.unscale,
+            None,
+            &opts.stats,
+            &opts.ortho,
+        )
+        .await?;
+        Ok(crate::reader::json_to_dataset_stats(&json))
     }
 }
 
