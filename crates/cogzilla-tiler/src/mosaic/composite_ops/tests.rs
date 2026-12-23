@@ -582,6 +582,24 @@ async fn bbox_composite_multi_scene_f64_first_and_npy_f64() {
     assert!(header.contains("<f8"), "expected <f8 in header: {header}");
 }
 
+/// Scene counts of the 4x4 fold tests under a mask of the bottom half `[0, 0, 2, 1]`.
+fn assert_counts_inside_bottom_half(counts: &[f64]) {
+    assert_eq!(counts.len(), 16);
+    // Rows 0..2 (y in [1.0, 2.0]) are strictly outside [0, 0, 2, 1] -> NaN.
+    for y in 0..2 {
+        for x in 0..4 {
+            assert!(counts[y * 4 + x].is_nan(), "row {y} col {x} should be NaN");
+        }
+    }
+    // Rows 2..4 (y in [0.0, 1.0]) are inside -> left=1.0, right=2.0.
+    for y in 2..4 {
+        for x in 0..4 {
+            let expected = if x < 2 { 1.0 } else { 2.0 };
+            assert_eq!(counts[y * 4 + x], expected, "row {y} col {x}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
     let store = MemoryByteStore::new();
@@ -600,21 +618,13 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
     store.insert(u2, make_f64_cog(&[s2_plane], 2, 4, right_bbox, None));
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
+    let run = |mask, opts, fmt| run_composite(&tiler, &scenes, full_bbox, 4, 4, mask, opts, fmt);
 
     // Mean in RawF64: left half = s1(y, x), right half = (s1(y, x) + s2(y, x - 2)) / 2
     let mean_opts = default_bbox_opts(Selection::Mean);
-    let (raw_mean, _, _) = run_composite(
-        &tiler,
-        &scenes,
-        full_bbox,
-        4,
-        4,
-        None,
-        &mean_opts,
-        OutputFormat::RawF64,
-    )
-    .await
-    .expect("RawF64 mean should succeed");
+    let (raw_mean, _, _) = run(None, &mean_opts, OutputFormat::RawF64)
+        .await
+        .expect("RawF64 mean should succeed");
     let vals = decode_f64_le(&raw_mean);
     assert_eq!(vals.len(), 16);
     for y in 0..4 {
@@ -637,47 +647,15 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
     // Count in RawF64 with poly_mask covering only the bottom half [0, 0, 2, 1].
     let bottom_mask = rect_polygon_mask([0.0, 0.0, 2.0, 1.0]);
     let count_opts = default_bbox_opts(Selection::Count);
-    let (raw_count, _, _) = run_composite(
-        &tiler,
-        &scenes,
-        full_bbox,
-        4,
-        4,
-        Some(&bottom_mask),
-        &count_opts,
-        OutputFormat::RawF64,
-    )
-    .await
-    .expect("RawF64 count with poly_mask should succeed");
-    let counts = decode_f64_le(&raw_count);
-    assert_eq!(counts.len(), 16);
-    // Rows 0..2 (y in [1.0, 2.0]) are strictly outside [0, 0, 2, 1] -> NaN.
-    for y in 0..2 {
-        for x in 0..4 {
-            assert!(counts[y * 4 + x].is_nan(), "row {y} col {x} should be NaN");
-        }
-    }
-    // Rows 2..4 (y in [0.0, 1.0]) are inside -> left=1.0, right=2.0.
-    for y in 2..4 {
-        for x in 0..4 {
-            let expected = if x < 2 { 1.0 } else { 2.0 };
-            assert_eq!(counts[y * 4 + x], expected, "row {y} col {x}");
-        }
-    }
+    let (raw_count, _, _) = run(Some(&bottom_mask), &count_opts, OutputFormat::RawF64)
+        .await
+        .expect("RawF64 count with poly_mask should succeed");
+    assert_counts_inside_bottom_half(&decode_f64_le(&raw_count));
 
     // Count in NpyF64 uses Uint8 dtype when scenes.len() <= 255.
-    let (npy_count, _, _) = run_composite(
-        &tiler,
-        &scenes,
-        full_bbox,
-        4,
-        4,
-        Some(&bottom_mask),
-        &count_opts,
-        OutputFormat::NpyF64,
-    )
-    .await
-    .expect("NpyF64 count should succeed");
+    let (npy_count, _, _) = run(Some(&bottom_mask), &count_opts, OutputFormat::NpyF64)
+        .await
+        .expect("NpyF64 count should succeed");
     assert!(npy_count.starts_with(b"\x93NUMPY"));
     let header = String::from_utf8_lossy(&npy_count[..npy_count.len().min(128)]);
     assert!(header.contains("|u1"), "expected |u1 in header: {header}");
@@ -701,21 +679,13 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
     store.insert(u2, make_f32_cog(&[s2_plane], 2, 4, right_bbox, None));
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
+    let run = |mask, opts, fmt| run_composite(&tiler, &scenes, full_bbox, 4, 4, mask, opts, fmt);
 
     // Mean in RawF32
     let mean_opts = default_bbox_opts(Selection::Mean);
-    let (raw_mean, _, _) = run_composite(
-        &tiler,
-        &scenes,
-        full_bbox,
-        4,
-        4,
-        None,
-        &mean_opts,
-        OutputFormat::RawF32,
-    )
-    .await
-    .expect("RawF32 mean should succeed");
+    let (raw_mean, _, _) = run(None, &mean_opts, OutputFormat::RawF32)
+        .await
+        .expect("RawF32 mean should succeed");
     let vals = decode_f32_le(&raw_mean);
     for y in 0..4 {
         for x in 0..4 {
@@ -735,61 +705,27 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
     }
 
     // Mean in Npy
-    let (npy_mean, _, _) = run_composite(
-        &tiler,
-        &scenes,
-        full_bbox,
-        4,
-        4,
-        None,
-        &mean_opts,
-        OutputFormat::Npy,
-    )
-    .await
-    .expect("Npy mean should succeed");
+    let (npy_mean, _, _) = run(None, &mean_opts, OutputFormat::Npy)
+        .await
+        .expect("Npy mean should succeed");
     assert!(npy_mean.starts_with(b"\x93NUMPY"));
 
     // Count in RawF32 with poly_mask
     let bottom_mask = rect_polygon_mask([0.0, 0.0, 2.0, 1.0]);
     let count_opts = default_bbox_opts(Selection::Count);
-    let (raw_count, _, _) = run_composite(
-        &tiler,
-        &scenes,
-        full_bbox,
-        4,
-        4,
-        Some(&bottom_mask),
-        &count_opts,
-        OutputFormat::RawF32,
-    )
-    .await
-    .expect("RawF32 count with poly_mask should succeed");
-    let counts = decode_f32_le(&raw_count);
-    for y in 0..2 {
-        for x in 0..4 {
-            assert!(counts[y * 4 + x].is_nan(), "row {y} col {x} should be NaN");
-        }
-    }
-    for y in 2..4 {
-        for x in 0..4 {
-            let expected = if x < 2 { 1.0 } else { 2.0 };
-            assert_eq!(counts[y * 4 + x], expected, "row {y} col {x}");
-        }
-    }
+    let (raw_count, _, _) = run(Some(&bottom_mask), &count_opts, OutputFormat::RawF32)
+        .await
+        .expect("RawF32 count with poly_mask should succeed");
+    let counts: Vec<f64> = decode_f32_le(&raw_count)
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    assert_counts_inside_bottom_half(&counts);
 
     // Mean in visual RawRgba goes through paint_fn + encode_mosaic_rgba_output
-    let (rgba, _, _) = run_composite(
-        &tiler,
-        &scenes,
-        full_bbox,
-        4,
-        4,
-        None,
-        &mean_opts,
-        OutputFormat::RawRgba,
-    )
-    .await
-    .expect("RawRgba mean should succeed");
+    let (rgba, _, _) = run(None, &mean_opts, OutputFormat::RawRgba)
+        .await
+        .expect("RawRgba mean should succeed");
     assert_eq!(rgba.len(), 16 * 4);
     for y in 0..4 {
         for x in 0..4 {
