@@ -7,6 +7,8 @@ pub mod bitemporal_ops;
 #[cfg(feature = "native-io")]
 pub mod crs_mosaic;
 pub mod encoding;
+#[cfg(all(test, feature = "native-io"))]
+mod first_open;
 #[cfg(feature = "native-io")]
 pub mod planes;
 pub mod point_ops;

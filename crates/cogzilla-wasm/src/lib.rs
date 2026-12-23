@@ -589,6 +589,26 @@ mod browser_bindings {
     }
 
     #[cfg(feature = "zarr")]
+    fn start_zarr_tile(
+        request_id: Option<u32>,
+        url: String,
+        (z, x, y): (f64, u32, u32),
+        options: ZarrOptions,
+        rgba: bool,
+        as_view: bool,
+    ) -> js_sys::Promise {
+        let op = ZarrOp::Tile {
+            z,
+            x,
+            y,
+            options,
+            rgba,
+            as_view,
+        };
+        start_maybe_cancelable(request_id, feature_ops::zarr_op(engine(), url, op))
+    }
+
+    #[cfg(feature = "zarr")]
     #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn render_zarr_tile(
         url: String,
@@ -597,20 +617,13 @@ mod browser_bindings {
         y: u32,
         options_json: String,
     ) -> js_sys::Promise {
-        start_maybe_cancelable(
+        start_zarr_tile(
             None,
-            feature_ops::zarr_op(
-                engine(),
-                url,
-                ZarrOp::Tile {
-                    z,
-                    x,
-                    y,
-                    options: ZarrOptions::Json(options_json),
-                    rgba: false,
-                    as_view: false,
-                },
-            ),
+            url,
+            (z, x, y),
+            ZarrOptions::Json(options_json),
+            false,
+            false,
         )
     }
 
@@ -824,20 +837,13 @@ mod browser_bindings {
         y: u32,
         handle: u32,
     ) -> js_sys::Promise {
-        start_maybe_cancelable(
+        start_zarr_tile(
             None,
-            feature_ops::zarr_op(
-                engine(),
-                url,
-                ZarrOp::Tile {
-                    z,
-                    x,
-                    y,
-                    options: ZarrOptions::Handle(handle),
-                    rgba: false,
-                    as_view: false,
-                },
-            ),
+            url,
+            (z, x, y),
+            ZarrOptions::Handle(handle),
+            false,
+            false,
         )
     }
 
@@ -852,20 +858,13 @@ mod browser_bindings {
         y: u32,
         handle: u32,
     ) -> js_sys::Promise {
-        start_cancelable_js(
-            request_id,
-            Box::pin(feature_ops::zarr_op(
-                engine(),
-                url,
-                ZarrOp::Tile {
-                    z,
-                    x,
-                    y,
-                    options: ZarrOptions::Handle(handle),
-                    rgba: false,
-                    as_view: false,
-                },
-            )),
+        start_zarr_tile(
+            Some(request_id),
+            url,
+            (z, x, y),
+            ZarrOptions::Handle(handle),
+            false,
+            false,
         )
     }
 
@@ -879,20 +878,13 @@ mod browser_bindings {
         y: u32,
         options_json: String,
     ) -> js_sys::Promise {
-        start_maybe_cancelable(
+        start_zarr_tile(
             None,
-            feature_ops::zarr_op(
-                engine(),
-                url,
-                ZarrOp::Tile {
-                    z,
-                    x,
-                    y,
-                    options: ZarrOptions::Json(options_json),
-                    rgba: true,
-                    as_view: false,
-                },
-            ),
+            url,
+            (z, x, y),
+            ZarrOptions::Json(options_json),
+            true,
+            false,
         )
     }
 
@@ -907,20 +899,13 @@ mod browser_bindings {
         y: u32,
         handle: u32,
     ) -> js_sys::Promise {
-        start_maybe_cancelable(
+        start_zarr_tile(
             None,
-            feature_ops::zarr_op(
-                engine(),
-                url,
-                ZarrOp::Tile {
-                    z,
-                    x,
-                    y,
-                    options: ZarrOptions::Handle(handle),
-                    rgba: true,
-                    as_view: false,
-                },
-            ),
+            url,
+            (z, x, y),
+            ZarrOptions::Handle(handle),
+            true,
+            false,
         )
     }
 
@@ -935,20 +920,13 @@ mod browser_bindings {
         y: u32,
         handle: u32,
     ) -> js_sys::Promise {
-        start_cancelable_js(
-            request_id,
-            Box::pin(feature_ops::zarr_op(
-                engine(),
-                url,
-                ZarrOp::Tile {
-                    z,
-                    x,
-                    y,
-                    options: ZarrOptions::Handle(handle),
-                    rgba: true,
-                    as_view: false,
-                },
-            )),
+        start_zarr_tile(
+            Some(request_id),
+            url,
+            (z, x, y),
+            ZarrOptions::Handle(handle),
+            true,
+            false,
         )
     }
 
@@ -977,20 +955,13 @@ mod browser_bindings {
             }
             Err(e) => return js_sys::Promise::reject(&to_js_error(e)),
         };
-        start_maybe_cancelable(
+        start_zarr_tile(
             request_id,
-            feature_ops::zarr_op(
-                engine(),
-                url,
-                ZarrOp::Tile {
-                    z,
-                    x,
-                    y,
-                    options: ZarrOptions::Handle(handle),
-                    rgba,
-                    as_view: true,
-                },
-            ),
+            url,
+            (z, x, y),
+            ZarrOptions::Handle(handle),
+            rgba,
+            true,
         )
     }
 

@@ -24,8 +24,8 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 
 use crate::bbox::core::{
-    BboxRenderRequest, check_general_affine_render, render_same_grid_bbox_to_slab_preleased,
-    render_same_grid_bbox_to_slab_with_ortho_and_affine, reserve_multi_asset_planes_working_mem,
+    BboxRenderRequest, check_general_affine_render, render_same_grid_slab,
+    reserve_multi_asset_planes_working_mem,
 };
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
@@ -390,40 +390,30 @@ pub(crate) async fn sample_cog_slot_plane_inner<S: CogBlockStore>(
     };
     check_slot_dims(p.w, p.h, "mixed-grid slot sample")?;
     let req = BboxRenderRequest {
-        bbox: p.eff_bbox,
         dst_crs: p.eff_crs,
         native_preview: p.native_preview,
-        width: p.w as u32,
-        height: p.h as u32,
         poly_mask: p.poly_mask,
-        style: &single_band,
         resample: p.resample,
-        format: OutputFormat::RawF32,
         nodata_override: p.nodata_override,
-        custom_lut: None,
-        color_formula: None,
         return_mask: p.return_mask,
         unscale: p.sub_unscale,
         ortho: p.ortho,
+        ..BboxRenderRequest::new(
+            p.eff_bbox,
+            p.w as u32,
+            p.h as u32,
+            &single_band,
+            OutputFormat::RawF32,
+        )
     };
-    let slab = if reserve_working_mem {
-        Box::pin(render_same_grid_bbox_to_slab_with_ortho_and_affine(
-            ctx,
-            &single_cog,
-            &req,
-            dst_affine,
-        ))
-        .await?
-        .0
-    } else {
-        Box::pin(render_same_grid_bbox_to_slab_preleased(
-            ctx,
-            &single_cog,
-            &req,
-            dst_affine,
-        ))
-        .await?
-    };
+    let (slab, _) = Box::pin(render_same_grid_slab(
+        ctx,
+        &single_cog,
+        &req,
+        dst_affine,
+        reserve_working_mem,
+    ))
+    .await?;
     let expected = p.w * p.h;
     let src = slab.as_slice();
     if src.len() >= expected {
@@ -461,27 +451,24 @@ impl AssetSlotSource for Arc<OpenedCog> {
     ) -> Result<Vec<bool>, TilerError> {
         check_slot_dims(p.w, p.h, "mixed-grid slot footprint")?;
         let single_cog = [Arc::clone(self)];
-        let slab = Box::pin(render_same_grid_bbox_to_slab_preleased(
+        let (slab, _) = Box::pin(render_same_grid_slab(
             ctx,
             &single_cog,
             &BboxRenderRequest {
-                bbox: p.eff_bbox,
                 dst_crs: p.eff_crs,
-                native_preview: false,
-                width: p.w as u32,
-                height: p.h as u32,
                 poly_mask: p.poly_mask,
-                style: p.mask_band,
                 resample: ResampleMode::Nearest,
-                format: OutputFormat::RawF32,
-                nodata_override: None,
-                custom_lut: None,
-                color_formula: None,
-                return_mask: false,
-                unscale: false,
                 ortho: p.ortho,
+                ..BboxRenderRequest::new(
+                    p.eff_bbox,
+                    p.w as u32,
+                    p.h as u32,
+                    p.mask_band,
+                    OutputFormat::RawF32,
+                )
             },
             p.dst_affine,
+            false,
         ))
         .await?;
         Ok(slab
@@ -1132,13 +1119,8 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         };
         let cogs = std::slice::from_ref(cog);
         return if want_slab {
-            let (slab, receipt) = render_same_grid_bbox_to_slab_with_ortho_and_affine(
-                ctx,
-                cogs,
-                &single,
-                slot_affine,
-            )
-            .await?;
+            let (slab, receipt) =
+                render_same_grid_slab(ctx, cogs, &single, slot_affine, true).await?;
             Ok((MixedGridOutput::F32Slab(slab), receipt))
         } else {
             let (bytes, receipt) = super::core::render_same_grid_bbox_with_ortho_and_affine(

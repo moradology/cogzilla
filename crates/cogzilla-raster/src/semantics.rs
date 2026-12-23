@@ -59,6 +59,21 @@ impl RescaleSpec {
         } else {
             return 0;
         }
+        self.interpolate_u8(value)
+    }
+
+    /// [`Self::apply_u8`], or `None` for a missing sample (`NaN`, `±Inf`).
+    #[inline(always)]
+    pub fn apply_finite_u8(self, value: f32) -> Option<u8> {
+        // A value strictly inside the ramp is finite, so most samples need no separate test.
+        if (value > self.min && value < self.max) || (value < self.min && value > self.max) {
+            return Some(self.interpolate_u8(value));
+        }
+        value.is_finite().then(|| self.apply_u8(value))
+    }
+
+    #[inline(always)]
+    fn interpolate_u8(self, value: f32) -> u8 {
         // Widen before subtraction and divide last so a rounded reciprocal
         // cannot move an exact integer ratio below its byte boundary.
         let min = f64::from(self.min);

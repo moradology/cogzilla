@@ -378,23 +378,20 @@ pub struct ZarrMetadata {
 ///
 /// Returns an error on unrecognized resampling mode names instead of silently falling back.
 pub fn parse_resample(s: Option<&str>) -> Result<ResampleMode, String> {
-    match s.map(str::trim).filter(|raw| !raw.is_empty()) {
-        None => Ok(DEFAULT_RESAMPLE_MODE),
-        Some(raw) => raw.parse::<ResampleMode>().map_err(|e| e.to_string()),
-    }
+    Ok(parse_opt(s)?.unwrap_or(DEFAULT_RESAMPLE_MODE))
+}
+
+fn parse_opt<T: std::str::FromStr<Err: ToString>>(s: Option<&str>) -> Result<Option<T>, String> {
+    non_empty_trimmed(s)
+        .map(|raw| raw.parse().map_err(|e: T::Err| e.to_string()))
+        .transpose()
 }
 
 /// Parse an optional colormap name via the canonical [`ColormapName`] `FromStr` implementation.
 ///
 /// Returns `Ok(None)` when omitted or blank, and an error on unrecognized colormap names.
 pub(crate) fn parse_opt_colormap(s: Option<&str>) -> Result<Option<ColormapName>, String> {
-    match s.map(str::trim).filter(|raw| !raw.is_empty()) {
-        None => Ok(None),
-        Some(raw) => raw
-            .parse::<ColormapName>()
-            .map(Some)
-            .map_err(|e| e.to_string()),
-    }
+    parse_opt(s)
 }
 
 /// Parse a colormap name via the canonical [`ColormapName`] `FromStr` implementation,
@@ -411,13 +408,7 @@ pub fn parse_colormap(s: Option<&str>, fallback: ColormapName) -> Result<Colorma
 /// Returns `Ok(None)` when omitted or blank, and an error on unrecognized values instead of
 /// silently ignoring them.
 pub fn parse_pixel_selection(s: Option<&str>) -> Result<Option<Selection>, String> {
-    match s.map(str::trim).filter(|raw| !raw.is_empty()) {
-        None => Ok(None),
-        Some(raw) => raw
-            .parse::<Selection>()
-            .map(Some)
-            .map_err(|e| e.to_string()),
-    }
+    parse_opt(s)
 }
 
 /// Build canonical [`DemParams`] by overlaying only explicitly supplied [`RenderOptions`] fields
@@ -428,30 +419,16 @@ pub fn build_dem_params(opts: &RenderOptions) -> DemParams {
         p.azimuth = v;
         p.azimuth_param = Some(v);
     }
-    if let Some(v) = opts.altitude {
-        p.altitude = Some(v);
-    }
-    if let Some(v) = opts.z_factor {
-        p.z_factor = v;
-    }
+    p.altitude = opts.altitude.or(p.altitude);
+    p.z_factor = opts.z_factor.unwrap_or(p.z_factor);
     if let Some(v) = opts.blend_intensity {
         p.blend_intensity = v.clamp(0.0, 1.0);
     }
-    if let Some(v) = opts.multidirectional {
-        p.multidirectional = v;
-    }
-    if let Some(v) = opts.cast_shadows {
-        p.cast_shadows = v;
-    }
-    if let Some(v) = opts.ambient_svf {
-        p.ambient_svf = v;
-    }
-    if let Some(v) = opts.shadow_radius {
-        p.shadow_radius = v;
-    }
-    if let Some(v) = opts.penumbra_deg {
-        p.penumbra_deg = v;
-    }
+    p.multidirectional = opts.multidirectional.unwrap_or(p.multidirectional);
+    p.cast_shadows = opts.cast_shadows.unwrap_or(p.cast_shadows);
+    p.ambient_svf = opts.ambient_svf.unwrap_or(p.ambient_svf);
+    p.shadow_radius = opts.shadow_radius.unwrap_or(p.shadow_radius);
+    p.penumbra_deg = opts.penumbra_deg.unwrap_or(p.penumbra_deg);
     if let Some(kind) = opts
         .curvature_kind
         .as_deref()
@@ -460,27 +437,13 @@ pub fn build_dem_params(opts: &RenderOptions) -> DemParams {
     {
         p.curvature_kind = kind;
     }
-    if let Some(v) = opts.normalize {
-        p.dem_normalize = v;
-    }
-    if let Some(v) = opts.radius {
-        p.radius = Some(v);
-    }
-    if let Some(v) = opts.radius_m {
-        p.tpi_radius_m = Some(v);
-    }
-    if let Some(v) = opts.interval {
-        p.contour_increment = v;
-    }
-    if let Some(v) = opts.contour_thickness {
-        p.contour_thickness = v;
-    }
-    if let Some(v) = opts.contour_minz {
-        p.contour_minz = v;
-    }
-    if let Some(v) = opts.contour_maxz {
-        p.contour_maxz = v;
-    }
+    p.dem_normalize = opts.normalize.unwrap_or(p.dem_normalize);
+    p.radius = opts.radius.or(p.radius);
+    p.tpi_radius_m = opts.radius_m.or(p.tpi_radius_m);
+    p.contour_increment = opts.interval.unwrap_or(p.contour_increment);
+    p.contour_thickness = opts.contour_thickness.unwrap_or(p.contour_thickness);
+    p.contour_minz = opts.contour_minz.unwrap_or(p.contour_minz);
+    p.contour_maxz = opts.contour_maxz.unwrap_or(p.contour_maxz);
     if let Some(v) = opts.nodata_height.filter(|h| h.is_finite()) {
         p.nodata_height = Some(v);
     }
@@ -494,10 +457,7 @@ pub fn build_dem_params(opts: &RenderOptions) -> DemParams {
 /// Resolve a [`cogzilla_tiler::TmsDef`] by identifier (defaulting to `WebMercatorQuad` when
 /// omitted or blank).
 pub fn resolve_tms_def(tms_id: Option<&str>) -> Result<&'static cogzilla_tiler::TmsDef, String> {
-    let id = tms_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("WebMercatorQuad");
+    let id = non_empty_trimmed(tms_id).unwrap_or("WebMercatorQuad");
     lookup_tms(id).ok_or_else(|| format!("unknown TileMatrixSet '{id}'"))
 }
 
@@ -573,19 +533,23 @@ fn to_tiler_options_inner(
     })
 }
 
+/// Multi-COG renders read one band per COG.
+fn total_bands(band_count: u16, multi_cog_count: usize) -> u16 {
+    if multi_cog_count > 1 {
+        multi_cog_count as u16
+    } else {
+        band_count
+    }
+}
+
 /// Resolve [`RenderOptions`] into a canonical [`RenderStyle`] via [`cogzilla_tiler::RenderOptions`].
 pub fn resolve_render_style(
     opts: &RenderOptions,
     band_count: u16,
     multi_cog_count: usize,
 ) -> Result<RenderStyle, String> {
-    let total_bands = if multi_cog_count > 1 {
-        multi_cog_count as u16
-    } else {
-        band_count
-    };
     to_tiler_options_inner(opts, true, true)?
-        .resolve_style(|| total_bands)
+        .resolve_style(|| total_bands(band_count, multi_cog_count))
         .map_err(|e| e.to_string())
 }
 
@@ -595,13 +559,8 @@ pub fn build_render_plan(
     band_count: u16,
     multi_cog_count: usize,
 ) -> Result<RenderPlan, String> {
-    let total_bands = if multi_cog_count > 1 {
-        multi_cog_count as u16
-    } else {
-        band_count
-    };
     to_tiler_options_inner(opts, true, true)?
-        .into_render_plan(|| total_bands)
+        .into_render_plan(|| total_bands(band_count, multi_cog_count))
         .map_err(|e| e.to_string())
 }
 
@@ -615,13 +574,12 @@ pub(crate) fn build_render_plan_with_parsed(
     resample: ResampleMode,
     explicit_colormap: Option<ColormapName>,
 ) -> Result<RenderPlan, String> {
-    let total_bands = if multi_cog_count > 1 {
-        multi_cog_count as u16
-    } else {
-        band_count
-    };
     to_tiler_options_inner(opts, false, false)?
-        .into_render_plan_with_parsed(|| total_bands, explicit_colormap, resample)
+        .into_render_plan_with_parsed(
+            || total_bands(band_count, multi_cog_count),
+            explicit_colormap,
+            resample,
+        )
         .map_err(|e| e.to_string())
 }
 

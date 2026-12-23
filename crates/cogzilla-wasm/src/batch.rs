@@ -367,12 +367,6 @@ impl WasmTileBatch {
             .is_some_and(|w| (w.load(Ordering::Acquire) & (1_u64 << (index & 63))) != 0)
     }
 
-    /// Output format used to produce this batch.
-    #[inline]
-    pub fn batch_format(&self) -> BatchTileFormat {
-        self.format
-    }
-
     /// Planned input-order byte offsets into the contiguous payload arena.
     #[inline]
     pub fn offsets_slice(&self) -> &[u32] {

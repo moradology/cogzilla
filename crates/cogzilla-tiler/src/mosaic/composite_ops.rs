@@ -258,21 +258,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
         );
         if !is_float_out && !method.by_last_band() && method != Selection::Count {
-            match bands {
-                RenderStyle::MultiBand { .. } => {
-                    return Err(TilerError::BadRequest(
-                        "multi-band bidx (2 or 4+ bands) is only supported for .tif, .npy, or .f32 output"
-                            .into(),
-                    ));
-                }
-                RenderStyle::ExprMulti { ref progs } => {
-                    return Err(TilerError::BadRequest(format!(
-                        "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
-                        progs.len()
-                    )));
-                }
-                _ => {}
-            }
+            crate::plan::tile::reject_multiband_visual(&bands)?;
         }
         if first_bands.is_none() {
             first_bands = Some(bands.clone());
@@ -1183,35 +1169,8 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
 
     let (out_w, out_h) = out_dims.unwrap_or((1, 1));
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
-    let mut eff_opts = stats_opts.clone();
-    if eff_opts.hist_dtype.is_none()
-        && let Some(st) = first_sample_type
-    {
-        let band_dtype = cogzilla_zonal::hist_dtype_for(st, opts.unscale);
-        eff_opts.hist_dtype = Some(if method == Selection::Count {
-            HistDtype::Float64
-        } else if let Some(expr) = opts.expr_raw {
-            crate::statistics::expression_hist_dtype(expr, band_dtype)
-        } else {
-            band_dtype
-        });
-    }
-    let key_desc = |bi: usize| {
-        let key = if method == Selection::Count {
-            "b1".to_string()
-        } else {
-            format!(
-                "b{}",
-                selected_bidx.get(bi).copied().unwrap_or((bi + 1) as u16)
-            )
-        };
-        let desc = if method == Selection::Count {
-            "count".to_string()
-        } else {
-            band_descs.get(bi).cloned().unwrap_or_else(|| key.clone())
-        };
-        (key, desc)
-    };
+    let eff_opts = with_mosaic_hist_dtype(stats_opts, first_sample_type, method, opts);
+    let key_desc = |bi: usize| mosaic_band_key_desc(method, &selected_bidx, &band_descs, bi);
     let empty_nb = if method == Selection::Count {
         1
     } else if method.by_last_band() {
@@ -1388,6 +1347,47 @@ fn resolve_mosaic_stats_bands(
     Ok((selected_bidx, band_descs, None))
 }
 
+/// `stats_opts` with the histogram dtype the mosaic output implies, unless the caller set one.
+fn with_mosaic_hist_dtype(
+    stats_opts: &StatsOptions,
+    first_sample_type: Option<SampleType>,
+    method: Selection,
+    opts: &MosaicStatsOpts<'_>,
+) -> StatsOptions {
+    let mut eff_opts = stats_opts.clone();
+    if eff_opts.hist_dtype.is_none()
+        && let Some(st) = first_sample_type
+    {
+        let band_dtype = cogzilla_zonal::hist_dtype_for(st, opts.unscale);
+        eff_opts.hist_dtype = Some(if method == Selection::Count {
+            HistDtype::Float64
+        } else if let Some(expr) = opts.expr_raw {
+            crate::statistics::expression_hist_dtype(expr, band_dtype)
+        } else {
+            band_dtype
+        });
+    }
+    eff_opts
+}
+
+/// JSON key and description of output band `bi`; `count` always has the single band `b1`.
+fn mosaic_band_key_desc(
+    method: Selection,
+    selected_bidx: &[u16],
+    band_descs: &[String],
+    bi: usize,
+) -> (String, String) {
+    if method == Selection::Count {
+        return ("b1".to_string(), "count".to_string());
+    }
+    let key = format!(
+        "b{}",
+        selected_bidx.get(bi).copied().unwrap_or((bi + 1) as u16)
+    );
+    let desc = band_descs.get(bi).cloned().unwrap_or_else(|| key.clone());
+    (key, desc)
+}
+
 fn build_empty_mosaic_stats_json(
     selected_bidx: &[u16],
     band_descs: &[String],
@@ -1404,34 +1404,10 @@ fn build_empty_mosaic_stats_json(
     } else {
         selected_bidx.len().max(1)
     };
-    let mut eff_opts = stats_opts.clone();
-    if eff_opts.hist_dtype.is_none()
-        && let Some(st) = first_sample_type
-    {
-        let band_dtype = cogzilla_zonal::hist_dtype_for(st, opts.unscale);
-        eff_opts.hist_dtype = Some(if method == Selection::Count {
-            HistDtype::Float64
-        } else if let Some(expr) = opts.expr_raw {
-            crate::statistics::expression_hist_dtype(expr, band_dtype)
-        } else {
-            band_dtype
-        });
-    }
+    let eff_opts = with_mosaic_hist_dtype(stats_opts, first_sample_type, method, opts);
     let mut out = Map::with_capacity(out_nb);
     for bi in 0..out_nb {
-        let key = if method == Selection::Count {
-            "b1".to_string()
-        } else {
-            format!(
-                "b{}",
-                selected_bidx.get(bi).copied().unwrap_or((bi + 1) as u16)
-            )
-        };
-        let desc = if method == Selection::Count {
-            "count".to_string()
-        } else {
-            band_descs.get(bi).cloned().unwrap_or_else(|| key.clone())
-        };
+        let (key, desc) = mosaic_band_key_desc(method, selected_bidx, band_descs, bi);
         out.insert(
             key,
             crate::zonal_native::empty_band_stats_json(&desc, geom_kind, &eff_opts),

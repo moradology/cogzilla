@@ -19,8 +19,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::codecs::{PlaneSlicePlan, max_decoded_bytes_per_sample};
 use crate::decode_pool::{DecodeWork, decode_parallel};
 use crate::sharding::{
-    ShardIndexCache, ShardedRawChunk, ShardingConfig, decode_sharded_inner_chunk,
-    fetch_sharded_inner_chunk_raw, fetch_sharded_raw_batch_with_meta,
+    ShardFetchMeta, ShardIndexCache, ShardRevision, ShardedRawChunk, ShardingConfig,
+    decode_sharded_inner_chunk, fetch_sharded_raw_batch_with_meta,
     fetch_sharded_raw_batch_with_meta_and_prefix,
 };
 use crate::temporal::{
@@ -681,6 +681,48 @@ impl ZarrWindowBlocks {
     }
 }
 
+/// Setters shared by the chunk-read request builders.
+macro_rules! chunk_read_setters {
+    () => {
+        /// Override maximum concurrent chunk fetches.
+        pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
+            self.max_concurrency = max_concurrency;
+            self
+        }
+
+        /// Override pre-fetch chunk-count and decoded-byte safety caps.
+        pub fn with_caps(mut self, caps: ZarrCaps) -> Self {
+            self.caps = caps;
+            self
+        }
+
+        /// Override the array's declared nodata sentinel(s) at the chunk decode boundary.
+        ///
+        /// When `Some(nd)`, `nd` is masked **in addition to** the metadata nodata sentinels
+        /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for physically written
+        /// samples. It never unmasks a chunk that is absent from the store.
+        pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
+            self.nodata_override = nodata_override;
+            self.nodata_scalar = nodata_override.map(ScalarValue::F64);
+            self
+        }
+
+        /// Override the array's declared nodata sentinel(s) using an exact [`ScalarValue`] (#3321),
+        /// preserving 64-bit integer precision above `2^53`.
+        pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
+            self.nodata_scalar = nodata_scalar;
+            self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
+            self
+        }
+
+        #[inline]
+        fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
+            self.nodata_scalar
+                .or_else(|| self.nodata_override.map(ScalarValue::F64))
+        }
+    };
+}
+
 /// Request parameters for reading a spatial pixel window `[x0..x1, y0..y1]` of a Zarr array.
 ///
 /// Replaces the positional parameter ladders of `read_chunk_window*` with a self-documenting
@@ -765,42 +807,7 @@ impl<'a> ChunkWindowRequest<'a> {
         self
     }
 
-    /// Override maximum concurrent chunk fetches.
-    pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
-        self.max_concurrency = max_concurrency;
-        self
-    }
-
-    /// Override pre-fetch chunk-count and decoded-byte safety caps.
-    pub fn with_caps(mut self, caps: ZarrCaps) -> Self {
-        self.caps = caps;
-        self
-    }
-
-    /// Override the array's declared nodata sentinel(s) at the chunk decode boundary.
-    ///
-    /// When `Some(nd)`, `nd` is masked **in addition to** the metadata nodata sentinels
-    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for physically written
-    /// samples. Unwritten/absent chunks remain masked regardless of this override.
-    pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
-        self.nodata_override = nodata_override;
-        self.nodata_scalar = nodata_override.map(ScalarValue::F64);
-        self
-    }
-
-    /// Override the array's declared nodata sentinel(s) using an exact [`ScalarValue`] (#3321),
-    /// preserving 64-bit integer precision above `2^53`.
-    pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
-        self.nodata_scalar = nodata_scalar;
-        self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
-        self
-    }
-
-    #[inline]
-    fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
-        self.nodata_scalar
-            .or_else(|| self.nodata_override.map(ScalarValue::F64))
-    }
+    chunk_read_setters!();
 
     fn resolve_dims_and_window<'s>(
         &'s self,
@@ -1307,37 +1314,7 @@ impl<'a> SparseChunksRequest<'a> {
         self
     }
 
-    /// Override maximum concurrent chunk fetches.
-    pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
-        self.max_concurrency = max_concurrency;
-        self
-    }
-
-    /// Override pre-fetch chunk-count and decoded-byte safety caps.
-    pub fn with_caps(mut self, caps: ZarrCaps) -> Self {
-        self.caps = caps;
-        self
-    }
-
-    /// Override the array's declared nodata sentinel(s) at the chunk decode boundary.
-    pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
-        self.nodata_override = nodata_override;
-        self.nodata_scalar = nodata_override.map(ScalarValue::F64);
-        self
-    }
-
-    /// Override the array's declared nodata sentinel(s) using an exact [`ScalarValue`] (#3321).
-    pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
-        self.nodata_scalar = nodata_scalar;
-        self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
-        self
-    }
-
-    #[inline]
-    fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
-        self.nodata_scalar
-            .or_else(|| self.nodata_override.map(ScalarValue::F64))
-    }
+    chunk_read_setters!();
 
     /// Attach a cooperative [`CancelProbe`] to abort between chunk batches and decodes.
     pub fn with_probe(mut self, probe: CancelProbe) -> Self {
@@ -2251,6 +2228,21 @@ where
             /// against the shard's observed revision (#1703).
             band: Option<T>,
         }
+        fn keep_warm<T>(
+            warm_by_shard: &mut FxHashMap<String, Vec<WarmShardedHit<T>>>,
+            job: ShardedJob,
+            validator: Option<String>,
+            band: Option<T>,
+        ) {
+            warm_by_shard
+                .entry(job.shard_key.clone())
+                .or_default()
+                .push(WarmShardedHit {
+                    job,
+                    validator,
+                    band,
+                });
+        }
 
         let mut pending: Vec<ShardedJob> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
@@ -2305,16 +2297,16 @@ where
             };
 
         let siblings_agree =
-            |shard_key: &str, hits: &[WarmShardedHit<T>], observed: Option<&Option<String>>| {
+            |shard_key: &str, hits: &[WarmShardedHit<T>], observed: Option<&ShardRevision>| {
                 hits.first().is_none_or(|first| {
-                    observed.is_none_or(|rev| *rev == first.validator)
+                    observed.is_none_or(|rev| rev.validator == first.validator)
                         && hits[1..].iter().all(|h| h.validator == first.validator)
                         && (scfg.index_location != crate::sharding::IndexLocation::Start
                             || store.shard_prefix_matches(shard_key, first.validator.as_deref()))
                 })
             };
         let mut warm_by_shard: FxHashMap<String, Vec<WarmShardedHit<T>>> = FxHashMap::default();
-        let mut revisions: FxHashMap<String, Option<String>> = FxHashMap::default();
+        let mut revisions: FxHashMap<String, ShardRevision> = FxHashMap::default();
 
         while !pending.is_empty() {
             probe.check()?;
@@ -2341,14 +2333,7 @@ where
                             if entry.payload.len() == expected_cached_bytes =>
                         {
                             let band = extract_warm_plane(job.tx, job.ty, &entry)?;
-                            warm_by_shard
-                                .entry(job.shard_key.clone())
-                                .or_default()
-                                .push(WarmShardedHit {
-                                    job,
-                                    validator: entry.validator.clone(),
-                                    band: Some(band),
-                                });
+                            keep_warm(&mut warm_by_shard, job, entry.validator.clone(), Some(band));
                         }
                         crate::DecodedChunkClaim::Hit(_) => {
                             misses.push((job, None));
@@ -2368,14 +2353,7 @@ where
                         && entry.payload.len() == expected_cached_bytes
                     {
                         let band = extract_warm_plane(job.tx, job.ty, &entry)?;
-                        warm_by_shard
-                            .entry(job.shard_key.clone())
-                            .or_default()
-                            .push(WarmShardedHit {
-                                job,
-                                validator: entry.validator.clone(),
-                                band: Some(band),
-                            });
+                        keep_warm(&mut warm_by_shard, job, entry.validator.clone(), Some(band));
                     } else {
                         misses.push((job, None));
                     }
@@ -2420,7 +2398,8 @@ where
                 let mut conflicted: FxHashSet<&str> = FxHashSet::default();
                 for (shard_key, smeta) in &shard_meta {
                     let conflict = warm_by_shard.get(shard_key).is_some_and(|hits| {
-                        smeta.replaced || hits.iter().any(|w| w.validator != smeta.validator)
+                        smeta.replaced.is_some()
+                            || hits.iter().any(|w| w.validator != smeta.validator)
                     });
                     if conflict && let Some(hits) = warm_by_shard.remove(shard_key) {
                         conflicted.insert(shard_key.as_str());
@@ -2518,24 +2497,10 @@ where
                             if entry.payload.len() == expected_cached_bytes =>
                         {
                             let band = extract_warm_plane(job.tx, job.ty, &entry)?;
-                            warm_by_shard
-                                .entry(job.shard_key.clone())
-                                .or_default()
-                                .push(WarmShardedHit {
-                                    job,
-                                    validator: entry.validator.clone(),
-                                    band: Some(band),
-                                });
+                            keep_warm(&mut warm_by_shard, job, entry.validator.clone(), Some(band));
                         }
                         Some(crate::DecodedFlightResult::Missing { validator }) => {
-                            warm_by_shard
-                                .entry(job.shard_key.clone())
-                                .or_default()
-                                .push(WarmShardedHit {
-                                    job,
-                                    validator,
-                                    band: None,
-                                });
+                            keep_warm(&mut warm_by_shard, job, validator, None);
                         }
                         _ => retry_jobs.push(job),
                     }
@@ -2802,6 +2767,7 @@ pub(crate) async fn read_raw_chunk_planes_with_slices_and_caps(
     .await
 }
 
+/// Fetch one encoded N-D chunk, with the revision of the shard it came from (empty when unsharded).
 async fn fetch_nd_chunk_raw(
     store: &dyn ZarrStore,
     prefix: &str,
@@ -2810,10 +2776,20 @@ async fn fetch_nd_chunk_raw(
     index_cache: &ShardIndexCache,
     idx: &[u64],
     has_fill: bool,
-) -> Result<Option<(Vec<u8>, String)>, ZarrError> {
+) -> Result<(Option<(Vec<u8>, String)>, FxHashMap<String, ShardFetchMeta>), ZarrError> {
     meta.require_readable()?;
     if let Some(scfg) = sharding {
-        return fetch_sharded_inner_chunk_raw(store, prefix, meta, scfg, index_cache, idx).await;
+        let (mut chunks, observed) = fetch_sharded_raw_batch_with_meta(
+            store,
+            prefix,
+            meta,
+            scfg,
+            index_cache,
+            &[idx.to_vec()],
+            1,
+        )
+        .await?;
+        return Ok((chunks.pop().flatten(), observed));
     }
     let rel_key = meta.chunk_key(idx);
     let full_key = if prefix.is_empty() {
@@ -2823,13 +2799,13 @@ async fn fetch_nd_chunk_raw(
     };
     let Some(raw) = store.get(&full_key).await? else {
         if has_fill {
-            return Ok(None);
+            return Ok((None, FxHashMap::default()));
         }
         return Err(ZarrError::MissingChunk {
             chunk_key: full_key,
         });
     };
-    Ok(Some((raw, full_key)))
+    Ok((Some((raw, full_key)), FxHashMap::default()))
 }
 
 pub(crate) fn decode_nd_chunk_raw(
@@ -3108,6 +3084,16 @@ pub async fn read_timeseries_tz_slab_with_probe(
     req: &TimeseriesTzSlabRequest<'_>,
     probe: &CancelProbe,
 ) -> Result<TimeseriesTzSlab, ZarrError> {
+    read_tz_slab(store, req, probe, &mut FxHashMap::default()).await
+}
+
+/// Read one slab, checking its shards against the `revisions` seen by earlier slabs of the series.
+async fn read_tz_slab(
+    store: &dyn ZarrStore,
+    req: &TimeseriesTzSlabRequest<'_>,
+    probe: &CancelProbe,
+    revisions: &mut FxHashMap<String, ShardRevision>,
+) -> Result<TimeseriesTzSlab, ZarrError> {
     probe.check()?;
     let TimeseriesTzSlabRequest {
         array_prefix,
@@ -3133,7 +3119,6 @@ pub async fn read_timeseries_tz_slab_with_probe(
     let sharding = plan.sharding.as_deref();
     let mut chunks = vec![None; spatial_coords.len()];
     let batch_size = crate::virtual_store::chunk_batch_size(concurrency, plan.chunk_bytes);
-    let mut revisions = FxHashMap::default();
     for (batch, coords) in spatial_coords.chunks(batch_size).enumerate() {
         probe.check()?;
         let indices: Vec<_> = coords
@@ -3151,7 +3136,7 @@ pub async fn read_timeseries_tz_slab_with_probe(
                 concurrency,
             )
             .await?;
-            crate::sharding::check_batch_revisions(&mut revisions, &observed)?;
+            crate::sharding::check_batch_revisions(revisions, &observed)?;
             slots
         } else {
             let keys: Vec<_> = indices
@@ -3273,8 +3258,10 @@ pub fn stream_timeseries_chunks_with_probe(
     plan.check_timeseries_caps(spatial_coords.len(), caps)?;
     let index_cache = Arc::new(ShardIndexCache::new());
     let total_tz = plan.tz_groups.len();
+    let start = (0usize, FxHashMap::default());
 
-    Ok(Box::pin(stream::unfold(0usize, move |tz_pos| {
+    Ok(Box::pin(stream::unfold(start, move |state| {
+        let (tz_pos, mut revisions) = state;
         let store = Arc::clone(&store);
         let array_prefix = array_prefix.clone();
         let meta = Arc::clone(&meta);
@@ -3286,7 +3273,7 @@ pub fn stream_timeseries_chunks_with_probe(
             if tz_pos >= total_tz {
                 return None;
             }
-            let res = read_timeseries_tz_slab_with_probe(
+            let res = read_tz_slab(
                 store.as_ref(),
                 &TimeseriesTzSlabRequest {
                     array_prefix: &array_prefix,
@@ -3298,9 +3285,10 @@ pub fn stream_timeseries_chunks_with_probe(
                     max_concurrency,
                 },
                 &probe,
+                &mut revisions,
             )
             .await;
-            Some((res, tz_pos + 1))
+            Some((res, (tz_pos + 1, revisions)))
         }
     })))
 }
@@ -3530,37 +3518,7 @@ impl<'a> TemporalWindowRequest<'a> {
         self
     }
 
-    /// Override maximum concurrent chunk fetches.
-    pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
-        self.max_concurrency = max_concurrency;
-        self
-    }
-
-    /// Override pre-fetch chunk-count and decoded-byte safety caps.
-    pub fn with_caps(mut self, caps: ZarrCaps) -> Self {
-        self.caps = caps;
-        self
-    }
-
-    /// Override the array's nodata/fill value during temporal reduction.
-    pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
-        self.nodata_override = nodata_override;
-        self.nodata_scalar = nodata_override.map(ScalarValue::F64);
-        self
-    }
-
-    /// Override the array's nodata/fill value during temporal reduction using an exact [`ScalarValue`] (#3321).
-    pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
-        self.nodata_scalar = nodata_scalar;
-        self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
-        self
-    }
-
-    #[inline]
-    fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
-        self.nodata_scalar
-            .or_else(|| self.nodata_override.map(ScalarValue::F64))
-    }
+    chunk_read_setters!();
 
     /// Apply CF `scale_factor` / `add_offset` unscaling before reduction when `true`.
     pub fn with_unscale(mut self, unscale: bool) -> Self {
@@ -3695,6 +3653,7 @@ impl<'a> TemporalWindowRequest<'a> {
         let prefix = array_prefix.trim_matches('/');
         let concurrency = max_concurrency.max(1);
         let index_cache = Arc::new(ShardIndexCache::new());
+        let mut revisions = FxHashMap::default();
         let decode = decode_row_fn(&plan.validity);
         let fold = fold_row_fn(op);
         let exact_count = matches!(op, TemporalOp::CountAbove | TemporalOp::CountBelow)
@@ -3754,7 +3713,7 @@ impl<'a> TemporalWindowRequest<'a> {
                 let has_fill = plan.has_fill;
                 async move {
                     probe.check()?;
-                    let raw = fetch_nd_chunk_raw(
+                    let (raw, observed) = fetch_nd_chunk_raw(
                         store,
                         prefix,
                         meta,
@@ -3770,7 +3729,7 @@ impl<'a> TemporalWindowRequest<'a> {
                             decode_nd_chunk_raw(meta, sharding.as_deref(), &raw, &key)
                         })
                         .transpose()?;
-                    Ok::<_, ZarrError>((seq, tz_pos, slot, decoded))
+                    Ok::<_, ZarrError>((seq, tz_pos, slot, decoded, observed))
                 }
             };
 
@@ -3792,7 +3751,8 @@ impl<'a> TemporalWindowRequest<'a> {
 
             while let Some(res) = in_flight.next().await {
                 probe.check()?;
-                let (seq, tz_pos, slot, decoded) = res?;
+                let (seq, tz_pos, slot, decoded, observed) = res?;
+                crate::sharding::check_batch_revisions(&mut revisions, &observed)?;
                 ready.insert(seq, (tz_pos, slot, decoded));
 
                 while let Some((tz_pos, slot, decoded)) = ready.remove(&next_seq) {

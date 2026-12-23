@@ -1,11 +1,6 @@
 use super::*;
 use cogzilla_zarr::store::{ExternalRead, ExternalResponse, RangeWithValidator};
 
-fn prefix_validator_key(uri: &str, revision: Option<&ZarrSourceRevision>) -> String {
-    let scope = revision.map(ZarrSourceRevision::cache_scope_key);
-    scoped_cache_key(uri, scope.as_deref())
-}
-
 fn external_response(
     bytes: Bytes,
     total_size: Option<u64>,
@@ -40,7 +35,12 @@ impl<S: ByteStore> crate::zarr::kerchunk_parquet::ParquetKeyValidator for ByteSt
             } => {
                 let uri = format!("{base_uri}/{trimmed}");
                 let store = store.clone();
-                Box::pin(async move { store.head_validator(&uri).await })
+                // Footers store the validator of a ranged GET, and `HEAD` tokens are encoded
+                // differently, so probe with a ranged GET too.
+                Box::pin(async move {
+                    let rr = store.get_range_validated(&uri, 0, 1, None).await.ok()?;
+                    Some(range_validator(&rr).unwrap_or_else(|| "unvalidated".into()))
+                })
             }
             Self::Virtual(_) => Box::pin(async { None }),
         }
@@ -86,9 +86,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 if caches.decoded_chunks.clear_epoch() != token.clear_epoch {
                     return None;
                 }
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
-                let scope = revision.as_deref().map(ZarrSourceRevision::cache_scope_key);
-                let cache_key = scoped_cache_key(&uri, scope.as_deref());
+                let cache_key = revision_cache_key(&join_uri(base_uri, key), revision.as_deref());
                 caches.decoded_chunks.get(&cache_key)
             }
             Self::Virtual(vs) => vs.get_decoded_chunk_at(key, token),
@@ -110,9 +108,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 revision,
                 ..
             } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
-                let scope = revision.as_deref().map(ZarrSourceRevision::cache_scope_key);
-                let cache_key = scoped_cache_key(&uri, scope.as_deref());
+                let cache_key = revision_cache_key(&join_uri(base_uri, key), revision.as_deref());
                 caches
                     .decoded_chunks
                     .put_if_epoch(Arc::from(cache_key), entry, token.clear_epoch);
@@ -144,7 +140,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 let scoped_keys: Vec<Arc<str>> = keys
                     .iter()
                     .map(|key| {
-                        let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                        let uri = join_uri(base_uri, key);
                         Arc::from(scoped_cache_key(&uri, scope.as_deref()))
                     })
                     .collect();
@@ -177,7 +173,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 cache_policy,
                 ..
             } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let uri = join_uri(base_uri, key);
                 let root_scope = revision.as_deref().map(ZarrSourceRevision::root_scope_key);
                 let generation = revision
                     .as_deref()
@@ -264,7 +260,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
             Self::ByteStore {
                 base_uri, store, ..
             } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let uri = join_uri(base_uri, key);
                 let store = store.clone();
                 let key_owned = key.to_string();
                 Box::pin(async move {
@@ -276,10 +272,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         .await
                     {
                         Ok(rr) => {
-                            let val = encode_remote_validator(
-                                rr.etag.as_deref(),
-                                rr.last_modified.as_deref(),
-                            );
+                            let val = range_validator(&rr);
                             Ok(Some((rr.bytes.to_vec(), val)))
                         }
                         Err(err) => map_io_err(key_owned, err),
@@ -363,9 +356,8 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 cache_policy,
                 ..
             } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
-                let full_scope = revision.as_deref().map(ZarrSourceRevision::cache_scope_key);
-                let cache_key = scoped_cache_key(&uri, full_scope.as_deref());
+                let uri = join_uri(base_uri, key);
+                let cache_key = revision_cache_key(&uri, revision.as_deref());
                 let store = store.clone();
                 let caches = Arc::clone(caches);
                 let key_owned = key.to_string();
@@ -413,10 +405,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 let epoch = validators.clear_epoch();
                 let response = match store.get_range_validated(&uri, 0, index_bytes, None).await {
                     Ok(rr) => {
-                        let validator = encode_remote_validator(
-                            rr.etag.as_deref(),
-                            rr.last_modified.as_deref(),
-                        );
+                        let validator = range_validator(&rr);
                         // A fresh index must never be checked against an earlier revision's
                         // cached size, even if the origin omitted the Content-Range total.
                         let size = match rr.total_size {
@@ -449,7 +438,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         None => Bytes::from_static(b"missing"),
                     };
                     validators.put_if_epoch(
-                        Arc::from(prefix_validator_key(&uri, revision.as_deref())),
+                        Arc::from(revision_cache_key(&uri, revision.as_deref())),
                         token,
                         1,
                         epoch,
@@ -472,7 +461,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 caches
                     .decoded_chunks
                     .prefix_validators
-                    .get(&prefix_validator_key(&uri, revision.as_deref()))
+                    .get(&revision_cache_key(&uri, revision.as_deref()))
                     .is_some_and(|token| {
                         token.as_ref() == validator.unwrap_or("unvalidated").as_bytes()
                     })
@@ -513,7 +502,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 cache_policy,
                 ..
             } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let uri = join_uri(base_uri, key);
                 #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
                 let full_scope = revision.as_deref().map(ZarrSourceRevision::cache_scope_key);
                 #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
@@ -575,10 +564,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                             Some(total_size),
                                             size_epoch,
                                         );
-                                        let val = encode_remote_validator(
-                                            rr.etag.as_deref(),
-                                            rr.last_modified.as_deref(),
-                                        );
+                                        let val = range_validator(&rr);
                                         return Ok(Some((rr.bytes, total_size, val)));
                                     }
                                 }
@@ -608,10 +594,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                 .await
                             {
                                 Ok(rr) => {
-                                    let val = encode_remote_validator(
-                                        rr.etag.as_deref(),
-                                        rr.last_modified.as_deref(),
-                                    );
+                                    let val = range_validator(&rr);
                                     Ok(Some((rr.bytes, total_size, val)))
                                 }
                                 Err(err) => map_io_err(key_owned, err),
@@ -654,7 +637,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
             } => {
                 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                 let (uri, revision, store, caches) = (
-                    format!("{base_uri}/{}", key.trim_start_matches('/')),
+                    join_uri(base_uri, key),
                     revision.clone(),
                     store.clone(),
                     Arc::clone(caches),
@@ -689,19 +672,10 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
 
                     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
                     {
-                        let Some((raw, total_size, validator)) = self
+                        let suffix = self
                             .get_suffix_with_size_and_validator(&key_owned, index_bytes)
-                            .await?
-                        else {
-                            return Ok(None);
-                        };
-                        let start = total_size.saturating_sub(raw.len() as u64);
-                        Ok(Some(cogzilla_zarr::ShardIndexTail {
-                            raw,
-                            start,
-                            total_size,
-                            validator,
-                        }))
+                            .await?;
+                        Ok(suffix.map(cogzilla_zarr::ShardIndexTail::from_suffix))
                     }
                 })
             }
@@ -953,38 +927,23 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         uri: &'a str,
         ranges: &'a [(u64, u64)],
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        match self {
+        let (store, caches) = match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            Self::Local {
-                fs, store, caches, ..
-            } => {
-                let store = store.clone();
-                let caches = Arc::clone(caches);
-                Box::pin(async move {
-                    self.check_external_uri(uri)?;
-                    if is_remote_zarr_uri(uri) {
-                        store_get_ranges(&store, &caches, uri, None, ranges, false).await
-                    } else {
-                        fs.get_external_ranges(uri, ranges).await
-                    }
-                })
+            Self::Local { store, caches, .. } => (store, caches),
+            Self::ByteStore { store, caches, .. } => (store, caches),
+            Self::Virtual(vs) => return vs.get_external_ranges(uri, ranges),
+        };
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            if let Self::Local { fs, .. } = self
+                && !is_remote_zarr_uri(uri)
+            {
+                return fs.get_external_ranges(uri, ranges).await;
             }
-            Self::ByteStore {
-                store,
-                caches,
-                revision,
-                ..
-            } => {
-                let store = store.clone();
-                let caches = Arc::clone(caches);
-                let revision = revision.clone();
-                Box::pin(async move {
-                    self.check_external_uri(uri)?;
-                    store_get_ranges(&store, &caches, uri, revision.as_deref(), ranges, false).await
-                })
-            }
-            Self::Virtual(vs) => vs.get_external_ranges(uri, ranges),
-        }
+            let revision = self.external_revision();
+            store_get_ranges(store, caches, uri, revision.as_deref(), ranges, false).await
+        })
     }
 
     fn get_external_suffix_with_size<'a>(
@@ -1039,37 +998,22 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         uri: &'a str,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        match self {
+        let (store, caches) = match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            Self::Local {
-                fs, store, caches, ..
-            } => {
-                let store = store.clone();
-                let caches = Arc::clone(caches);
-                Box::pin(async move {
-                    self.check_external_uri(uri)?;
-                    if is_remote_zarr_uri(uri) {
-                        store_get_object(&store, &caches, uri, None, max_bytes).await
-                    } else {
-                        fs.get_external_object(uri, max_bytes).await
-                    }
-                })
+            Self::Local { store, caches, .. } => (store, caches),
+            Self::ByteStore { store, caches, .. } => (store, caches),
+            Self::Virtual(vs) => return vs.get_external_object(uri, max_bytes),
+        };
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            if let Self::Local { fs, .. } = self
+                && !is_remote_zarr_uri(uri)
+            {
+                return fs.get_external_object(uri, max_bytes).await;
             }
-            Self::ByteStore {
-                store,
-                caches,
-                revision,
-                ..
-            } => {
-                let store = store.clone();
-                let caches = Arc::clone(caches);
-                let revision = revision.clone();
-                Box::pin(async move {
-                    self.check_external_uri(uri)?;
-                    store_get_object(&store, &caches, uri, revision.as_deref(), max_bytes).await
-                })
-            }
-            Self::Virtual(vs) => vs.get_external_object(uri, max_bytes),
-        }
+            let revision = self.external_revision();
+            store_get_object(store, caches, uri, revision.as_deref(), max_bytes).await
+        })
     }
 }

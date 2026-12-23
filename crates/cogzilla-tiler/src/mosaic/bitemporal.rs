@@ -739,21 +739,20 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
                     ctx,
                     &single,
                     &BboxRenderRequest {
-                        bbox: spec.bbox,
                         dst_crs: spec.dst_crs,
-                        native_preview: false,
-                        width: out_w,
-                        height: out_h,
                         poly_mask: spec.poly_mask,
-                        style: &band_req,
                         resample,
-                        format: OutputFormat::RawF64,
                         nodata_override: spec.nodata,
-                        custom_lut: None,
-                        color_formula: None,
                         return_mask: true,
                         unscale: spec.unscale,
                         ortho: &default_ortho,
+                        ..BboxRenderRequest::new(
+                            spec.bbox,
+                            out_w,
+                            out_h,
+                            &band_req,
+                            OutputFormat::RawF64,
+                        )
                     },
                 )
                 .await;

@@ -44,6 +44,8 @@ impl Backend {
 
     pub(super) fn invalidate_uri(&self, _uri: &str) {}
 
+    pub(super) fn invalidate_all(&self) {}
+
     pub(super) fn remove_local_blob(&self, _uri: &str) {}
 
     pub(super) fn clear_local_blobs(&self) {}
@@ -106,6 +108,14 @@ impl WasmByteStore {
 }
 
 impl ByteStore for WasmByteStore {
+    fn invalidate_source(&self, uri: &str) {
+        self.invalidate_uri(uri);
+    }
+
+    fn invalidate_all_sources(&self) {
+        self.backend.invalidate_all();
+    }
+
     fn get_range(
         &self,
         uri: &str,
@@ -130,10 +140,7 @@ impl ByteStore for WasmByteStore {
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(slice_local_range(&local, offset, len));
             }
-            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
-            #[cfg(not(feature = "zarr"))]
-            let reval_key = "";
             let fut = store.backend.inner.get_range_validated(
                 &uri_owned,
                 offset,
@@ -159,10 +166,7 @@ impl ByteStore for WasmByteStore {
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(Some(slice_local_suffix(&local, suffix_len)));
             }
-            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0s:{suffix_len}");
-            #[cfg(not(feature = "zarr"))]
-            let reval_key = "";
             let fut = store.backend.inner.get_suffix(&uri_owned, suffix_len);
             store
                 .run_host_fetch(&uri_owned, &reval_key, fut, |res| {
@@ -185,10 +189,7 @@ impl ByteStore for WasmByteStore {
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(Some(local.len() as u64));
             }
-            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0size");
-            #[cfg(not(feature = "zarr"))]
-            let reval_key = "";
             let fut = store.backend.inner.get_size(&uri_owned);
             store
                 .run_host_fetch(&uri_owned, &reval_key, fut, |_| (0, true))

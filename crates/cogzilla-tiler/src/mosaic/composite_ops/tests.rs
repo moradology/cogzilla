@@ -1,11 +1,12 @@
 use super::*;
 use crate::ExprProgram;
-use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
+use cogzilla_catalog::InMemoryCatalog;
 use cogzilla_io::MemoryByteStore;
 
 use crate::mosaic::catalog_ops::{CatalogFilterParams, ResolvedMosaic};
 use crate::test_support::{
-    bytes_to_f32s as decode_f32_le, bytes_to_f64s as decode_f64_le, rect_polygon,
+    band_style, bytes_to_f32s as decode_f32_le, bytes_to_f64s as decode_f64_le, rect_polygon,
+    scene_entry,
 };
 
 #[test]
@@ -213,11 +214,7 @@ async fn run_stats(
 }
 
 fn single_band_style() -> RenderStyle {
-    RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    }
+    band_style(1, (0.0, 255.0), ColormapName::Grayscale)
 }
 
 #[tokio::test]
@@ -1348,11 +1345,8 @@ async fn compute_mosaic_empty_polygon_stats_probed_and_fallbacks() {
     let stats_opts = StatsOptions::default();
 
     // Probed path: catalog has a readable 2-band COG
-    let probed_cat = InMemoryCatalog::new(vec![SceneEntry {
-        uri: u1.to_string(),
-        bbox_3857: [0.0, 0.0, 100_000.0, 100_000.0],
-        priority: 1,
-    }]);
+    let probed_cat =
+        InMemoryCatalog::new(vec![scene_entry(u1, [0.0, 0.0, 100_000.0, 100_000.0], 1)]);
     let mosaic_probed = ResolvedMosaic::Catalog {
         catalog: Arc::new(probed_cat),
     };
@@ -1504,11 +1498,7 @@ async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
     };
-    let b2_style = RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let b2_style = band_style(2, (0.0, 255.0), ColormapName::Grayscale);
 
     for (label, has_expr, style, qexpr, want) in [
         ("narrowing", true, single_band_style(), "b2", 20.0f32),
@@ -1870,11 +1860,7 @@ async fn mosaic_expression_preserves_native_fractional_coverage() {
             &opts,
             &stats,
             |_, _| match expr.unwrap() {
-                "b1" => Ok(RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0., 10.),
-                    colormap: ColormapName::Grayscale,
-                }),
+                "b1" => Ok(band_style(1, (0., 10.), ColormapName::Grayscale)),
                 raw => Ok(RenderStyle::ExprVm {
                     prog: ExprProgram::compile(raw).unwrap(),
                     rescale: (0., 10.),

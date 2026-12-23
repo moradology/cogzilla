@@ -44,80 +44,12 @@ use cogzilla_kernel::{
     ColormapName, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm,
 };
 use cogzilla_rt::WorkingMemoryBudget;
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
-use crate::test_support::make_const_cog_bytes;
-
-fn make_split_cog_bytes(w: u32, h: u32, bbox: [f64; 4], left_val: f32, right_val: f32) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((w * h) as usize * 4);
-    for _y in 0..h {
-        for x in 0..w {
-            let v = if x < w / 2 { left_val } else { right_val };
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
-}
-
 #[cfg(feature = "zarr")]
-fn insert_const_zarr_v2(store: &MemoryByteStore, base: &str, bounds: [f64; 4], value: f32) {
-    let zmeta = serde_json::json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "x/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-            "y/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-            "temp/.zarray": {
-                "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-        }
-    });
-    store.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-    let dx = (bounds[2] - bounds[0]) / 4.0;
-    let dy = (bounds[3] - bounds[1]) / 4.0;
-    let xs: Vec<u8> = (0..4)
-        .flat_map(|i| (bounds[0] + (i as f64 + 0.5) * dx).to_le_bytes())
-        .collect();
-    let ys: Vec<u8> = (0..4)
-        .flat_map(|i| (bounds[3] - (i as f64 + 0.5) * dy).to_le_bytes())
-        .collect();
-    let data: Vec<u8> = std::iter::repeat_n(value, 16)
-        .flat_map(f32::to_le_bytes)
-        .collect();
-    store.insert(format!("{base}/x/0"), xs);
-    store.insert(format!("{base}/y/0"), ys);
-    store.insert(format!("{base}/temp/0.0"), data);
-}
+use crate::test_support::insert_const_zarr_v2;
+use crate::test_support::{make_const_cog_bytes, make_split_cog_bytes};
 
 fn buffer_band_f32(buf: &RasterBuffer, band: usize) -> Vec<f32> {
     let (w, h) = (buf.geobox.width as usize, buf.geobox.height as usize);

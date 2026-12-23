@@ -1,7 +1,6 @@
 //! Expression VM / spectral index translation to GPU instructions and bbox eval.
 
 use crate::ExprProgram;
-use bytes::Bytes;
 use cogzilla_gpu::{CoalescedJob, CoalescedOutput, GpuInstr, GpuOp, GpuPixelOutput, pack_rgb_lut};
 use cogzilla_kernel::expr_vm::{GPU_MAX_BANDS, GPU_MAX_OPS, Op};
 use cogzilla_kernel::{BandSource, ResampleMode, SpectralExpr};
@@ -99,33 +98,17 @@ impl GpuBackend {
             &coords,
         ))?;
         self.resolve_eligible(GpuEligibility::bands(srcs.len()))?;
-        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0 || dst_h == 0 {
-            return None;
-        }
         let out_kind =
             styled_pixel_output_for_lut(out.style.format, out.return_mask, false, out.rgb_lut)?;
-        let readback_bytes = match out_kind {
-            GpuPixelOutput::IndexedU8 => dst_w * dst_h,
-            GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
-        };
-        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+        let (slab, plan, dst_w, dst_h) = self.resolve_multiband_plan(
             cache_key,
-            srcs,
-            PolicyGate {
-                op: GpuOp::Expr(gpu_mode),
-                dst_pixels: dst_w * dst_h,
-                coord_upload_bytes,
-                readback_bytes,
-                active,
-            },
-        )?;
-        let lut_u32 = pack_rgb_lut(out.rgb_lut);
-        let plan = to_owned_plan(
             coords,
-            super::local_base(base_col, srcs[0].origin().col),
-            super::local_base(base_row, srcs[0].origin().row),
-        );
+            srcs,
+            GpuOp::Expr(gpu_mode),
+            1,
+            bytes_per_pixel(out_kind),
+            active,
+        )?;
         Some((
             CoalescedJob::Expr {
                 slab,
@@ -134,80 +117,13 @@ impl GpuBackend {
                 instrs: instrs.to_vec(),
                 rescale_min: out.style.rescale_min,
                 rescale_max: out.style.rescale_max,
-                lut_u32,
+                lut_u32: pack_rgb_lut(out.rgb_lut),
                 output: out_kind.into(),
             },
             out_kind,
             dst_w,
             dst_h,
         ))
-    }
-
-    /// Built-in `SpectralExpr` GPU render with an explicit 256-entry RGB LUT.
-    pub(super) fn try_render_bbox_spectral_with_lut(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        expr: SpectralExpr,
-        out: StyledOutput<'_>,
-    ) -> Option<Bytes> {
-        let instrs = Self::compile_spectral_to_gpu(expr)?;
-        self.try_render_bbox_instrs(cache_key, coords, srcs, &instrs, out)
-    }
-
-    /// Attempt GPU-accelerated built-in `SpectralExpr` raw `f32` rendering for `.npy`, `.tif`,
-    /// `.f32`, and multi-scene mosaic routes.
-    pub(super) fn try_render_bbox_spectral_f32(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        expr: SpectralExpr,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        let instrs = Self::compile_spectral_to_gpu(expr)?;
-        self.try_render_bbox_instrs_f32(cache_key, coords, srcs, &instrs, resample)
-    }
-
-    /// Multi-band `ExprProgram` GPU render with an explicit 256-entry RGB LUT.
-    pub(super) fn try_render_bbox_expr_with_lut(
-        &self,
-        coords: BboxCoordSource<'_>,
-        expr: ExprBands<'_>,
-        out: StyledOutput<'_>,
-    ) -> Option<Bytes> {
-        let instrs = self.resolve_eligible(GpuEligibility::expr(expr.prog))?;
-        self.try_render_bbox_instrs(expr.cache_key, coords, expr.srcs, &instrs, out)
-    }
-
-    pub(super) fn try_render_bbox_instrs(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        instrs: &[GpuInstr],
-        out: StyledOutput<'_>,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let (job, out_kind, dst_w, dst_h) =
-            self.prepare_bbox_instrs(cache_key, coords, srcs, instrs, out, active)?;
-        self.submit_styled(job, out_kind, (dst_w, dst_h), out)
-    }
-
-    /// Attempt GPU-accelerated raw `f32` multi-band `ExprProgram` evaluation for `.npy`, `.tif`,
-    /// `.f32`, and mosaic routes (reusing `multi_slab_cache`).
-    pub(super) fn try_render_bbox_expr_f32(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        prog: &ExprProgram,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        let instrs = self.resolve_eligible(GpuEligibility::expr(prog))?;
-        self.try_render_bbox_instrs_f32(cache_key, coords, srcs, &instrs, resample)
     }
 
     pub(super) fn prepare_bbox_instrs_f32(
@@ -223,26 +139,9 @@ impl GpuBackend {
         let gpu_mode =
             self.resolve_eligible(GpuEligibility::resample_widened(resample, &coords))?;
         self.resolve_eligible(GpuEligibility::bands(srcs.len()))?;
-        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0 || dst_h == 0 {
-            return None;
-        }
-        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
-            cache_key,
-            srcs,
-            PolicyGate {
-                op: GpuOp::Expr(gpu_mode),
-                dst_pixels: dst_w * dst_h,
-                coord_upload_bytes,
-                readback_bytes: dst_w * dst_h * 4,
-                active,
-            },
-        )?;
-        let plan = to_owned_plan(
-            coords,
-            super::local_base(base_col, srcs[0].origin().col),
-            super::local_base(base_row, srcs[0].origin().row),
-        );
+        let op = GpuOp::Expr(gpu_mode);
+        let (slab, plan, _, _) =
+            self.resolve_multiband_plan(cache_key, coords, srcs, op, 1, 4, active)?;
         Some(CoalescedJob::Expr {
             slab,
             plan,
@@ -253,22 +152,6 @@ impl GpuBackend {
             lut_u32: [0u32; 256],
             output: CoalescedOutput::RawF32,
         })
-    }
-
-    pub(super) fn try_render_bbox_instrs_f32(
-        &self,
-        cache_key: Option<MultiBandCacheKey>,
-        coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        instrs: &[GpuInstr],
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let job =
-            self.prepare_bbox_instrs_f32(cache_key, coords, srcs, instrs, resample, active)?;
-        let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
-        Some(Bytes::from(raw))
     }
 
     /// Compile 3 `ExprProgram`s (`[R, G, B]`) into a single packed GPU instruction buffer

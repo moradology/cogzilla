@@ -81,10 +81,6 @@ impl WasmError {
         Self::new(Self::UNSUPPORTED, message)
     }
 
-    pub fn io_error(message: impl Into<String>) -> Self {
-        Self::new(Self::IO_ERROR, message)
-    }
-
     pub fn output_limit(message: impl Into<String>) -> Self {
         Self::new(Self::OUTPUT_LIMIT_EXCEEDED, message)
     }
@@ -1143,6 +1139,23 @@ impl Default for WasmEngine {
     }
 }
 
+/// A public tile renderer that only fixes the output format of a shared inner renderer.
+macro_rules! tile_entry_point {
+    ($(#[$meta:meta])* $name:ident, $arg:ident: $ty:ty, $inner:ident($call:expr, $format:ident)) => {
+        $(#[$meta])*
+        pub async fn $name(
+            &self,
+            url: &str,
+            z: u8,
+            x: u32,
+            y: u32,
+            $arg: $ty,
+        ) -> Result<Bytes, WasmError> {
+            self.$inner(url, z, x, y, $call, OutputFormat::$format).await
+        }
+    };
+}
+
 impl WasmEngine {
     pub fn new(store: WasmByteStore) -> Self {
         Self::with_block_cache_bytes(store, DEFAULT_WASM_BLOCK_CACHE_BYTES)
@@ -1400,64 +1413,27 @@ impl WasmEngine {
         })
     }
 
-    async fn render_tile_inline_fmt(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        opts: &RenderOptions,
-        format: OutputFormat,
-    ) -> Result<Bytes, WasmError> {
-        self.render_tile_with_format(url, z, x, y, Call::Raw(opts), format)
-            .await
-    }
+    tile_entry_point!(
+        /// Render a 256×256 PNG tile for a single COG, multi-COG expression (`ndvi`, `sar_rgb`,
+        /// cross-resolution Sentinel-2 math), or multi-scene mosaic (`pixel_selection`).
+        render_tile, opts: &RenderOptions, render_tile_with_format(Call::Raw(opts), Png)
+    );
 
-    /// Render a 256×256 PNG tile for a single COG, multi-COG expression (`ndvi`, `sar_rgb`,
-    /// cross-resolution Sentinel-2 math), or multi-scene mosaic (`pixel_selection`).
-    pub async fn render_tile(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        opts: &RenderOptions,
-    ) -> Result<Bytes, WasmError> {
-        self.render_tile_inline_fmt(url, z, x, y, opts, OutputFormat::Png)
-            .await
-    }
+    tile_entry_point!(
+        /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL
+        /// upload.
+        render_tile_rgba, opts: &RenderOptions, render_tile_with_format(Call::Raw(opts), RawRgba)
+    );
 
-    /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL
-    /// upload.
-    pub async fn render_tile_rgba(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        opts: &RenderOptions,
-    ) -> Result<Bytes, WasmError> {
-        self.render_tile_inline_fmt(url, z, x, y, opts, OutputFormat::RawRgba)
-            .await
-    }
+    tile_entry_point!(
+        /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band, CHW order)
+        /// for WebGL2 `R32F` shader upload or instant client-side re-styling via
+        /// [`Self::colorize_f32_plane_rgba`] / [`Self::colorize_f32_plane_png`].
+        render_tile_f32, opts: &RenderOptions, render_tile_with_format(Call::Raw(opts), RawF32)
+    );
 
-    /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band, CHW order)
-    /// for WebGL2 `R32F` shader upload or instant client-side re-styling via
-    /// [`Self::colorize_f32_plane_rgba`] / [`Self::colorize_f32_plane_png`].
-    pub async fn render_tile_f32(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        opts: &RenderOptions,
-    ) -> Result<Bytes, WasmError> {
-        self.render_tile_inline_fmt(url, z, x, y, opts, OutputFormat::RawF32)
-            .await
-    }
-
-    /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into uncompressed RGBA8
-    /// (`plane.len() * 4` bytes) without re-decoding or re-resampling the COG.
+    /// Colorize a cached single-band `f32` tile plane (non-finite `NaN`/`±Inf` = transparent) into
+    /// uncompressed RGBA8 (`plane.len() * 4` bytes) without re-decoding or re-resampling the COG.
     pub fn colorize_f32_plane_rgba(
         plane: &[f32],
         rescale_min: f32,
@@ -1470,8 +1446,9 @@ impl WasmEngine {
             .map_err(WasmError::bad_request)
     }
 
-    /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into a compact 8-bit
-    /// indexed/grayscale PNG for instant MapLibre `addProtocol` re-styling without re-resampling.
+    /// Colorize a cached single-band `f32` tile plane (non-finite `NaN`/`±Inf` = transparent) into
+    /// a compact 8-bit indexed/grayscale PNG for instant MapLibre `addProtocol` re-styling without
+    /// re-resampling.
     pub fn colorize_f32_plane_png(
         plane: &[f32],
         width: u32,
@@ -2156,46 +2133,16 @@ impl WasmEngine {
     }
 
     #[cfg(feature = "zarr")]
-    async fn render_zarr_inline_fmt(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        opts: &ZarrRenderOptions,
-        format: OutputFormat,
-    ) -> Result<Bytes, WasmError> {
-        self.render_zarr_tile_with_format(url, z, x, y, Call::Raw(opts), format)
-            .await
-    }
+    tile_entry_point!(
+        /// Render a 256×256 PNG tile from a Zarr v2/v3 variable via [`ZarrReader::render`].
+        render_zarr_tile, opts: &ZarrRenderOptions, render_zarr_tile_with_format(Call::Raw(opts), Png)
+    );
 
-    /// Render a 256×256 PNG tile from a Zarr v2/v3 variable via [`ZarrReader::render`].
     #[cfg(feature = "zarr")]
-    pub async fn render_zarr_tile(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        opts: &ZarrRenderOptions,
-    ) -> Result<Bytes, WasmError> {
-        self.render_zarr_inline_fmt(url, z, x, y, opts, OutputFormat::Png)
-            .await
-    }
-
-    /// Render a 256×256 uncompressed RGBA8 tile from a Zarr v2/v3 variable.
-    #[cfg(feature = "zarr")]
-    pub async fn render_zarr_tile_rgba(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        opts: &ZarrRenderOptions,
-    ) -> Result<Bytes, WasmError> {
-        self.render_zarr_inline_fmt(url, z, x, y, opts, OutputFormat::RawRgba)
-            .await
-    }
+    tile_entry_point!(
+        /// Render a 256×256 uncompressed RGBA8 tile from a Zarr v2/v3 variable.
+        render_zarr_tile_rgba, opts: &ZarrRenderOptions, render_zarr_tile_with_format(Call::Raw(opts), RawRgba)
+    );
 
     #[cfg(feature = "zarr")]
     async fn render_zarr_tile_with_format(
@@ -2309,29 +2256,9 @@ impl WasmEngine {
             .await
     }
 
-    pub async fn render_tile_with_handle(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> Result<Bytes, WasmError> {
-        self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::Png)
-            .await
-    }
+    tile_entry_point!(render_tile_with_handle, handle: u32, render_tile_handle_fmt(handle, Png));
 
-    pub async fn render_tile_rgba_with_handle(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> Result<Bytes, WasmError> {
-        self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::RawRgba)
-            .await
-    }
+    tile_entry_point!(render_tile_rgba_with_handle, handle: u32, render_tile_handle_fmt(handle, RawRgba));
 
     /// Render a horizontal `K×1` row strip (`min_x..=max_x` at row `y`, `K <= 8`) into one
     /// uncompressed RGBA8 buffer (`(K * 256) * 256 * 4` bytes) in a single coalesced I/O +
@@ -2363,17 +2290,7 @@ impl WasmEngine {
         .await
     }
 
-    pub async fn render_tile_f32_with_handle(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> Result<Bytes, WasmError> {
-        self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::RawF32)
-            .await
-    }
+    tile_entry_point!(render_tile_f32_with_handle, handle: u32, render_tile_handle_fmt(handle, RawF32));
 
     /// Render a batch of `[z, x, y]` viewport tiles for a COG, multi-COG expression, or mosaic
     /// using inline [`RenderOptions`], sharing reader setup, `RenderPlan` construction, block
@@ -2511,6 +2428,15 @@ impl WasmEngine {
     }
 
     #[cfg(feature = "zarr")]
+    fn lookup_zarr_handle(
+        &self,
+        handle: u32,
+    ) -> Result<Arc<Compiled<ZarrRenderOptions>>, WasmError> {
+        self.with_tables(|t| t.compiled_zarr_opts.get(&handle).cloned())
+            .ok_or_else(|| WasmError::bad_request(format!("unknown zarr options handle {handle}")))
+    }
+
+    #[cfg(feature = "zarr")]
     async fn render_zarr_handle_fmt(
         &self,
         url: &str,
@@ -2520,40 +2446,16 @@ impl WasmEngine {
         handle: u32,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
-        let compiled = self
-            .with_tables(|t| t.compiled_zarr_opts.get(&handle).cloned())
-            .ok_or_else(|| {
-                WasmError::bad_request(format!("unknown zarr options handle {handle}"))
-            })?;
+        let compiled = self.lookup_zarr_handle(handle)?;
         self.render_zarr_tile_with_format(url, z, x, y, Call::Compiled(&compiled), format)
             .await
     }
 
     #[cfg(feature = "zarr")]
-    pub async fn render_zarr_tile_with_handle(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> Result<Bytes, WasmError> {
-        self.render_zarr_handle_fmt(url, z, x, y, handle, OutputFormat::Png)
-            .await
-    }
+    tile_entry_point!(render_zarr_tile_with_handle, handle: u32, render_zarr_handle_fmt(handle, Png));
 
     #[cfg(feature = "zarr")]
-    pub async fn render_zarr_tile_rgba_with_handle(
-        &self,
-        url: &str,
-        z: u8,
-        x: u32,
-        y: u32,
-        handle: u32,
-    ) -> Result<Bytes, WasmError> {
-        self.render_zarr_handle_fmt(url, z, x, y, handle, OutputFormat::RawRgba)
-            .await
-    }
+    tile_entry_point!(render_zarr_tile_rgba_with_handle, handle: u32, render_zarr_handle_fmt(handle, RawRgba));
 
     /// Render a batch of `[z, x, y]` Zarr viewport tiles using a pre-compiled handle from
     /// [`Self::compile_zarr_options`] (`#1323`).
@@ -2565,11 +2467,7 @@ impl WasmEngine {
         handle: u32,
         format: BatchTileFormat,
     ) -> Result<WasmTileBatch, WasmError> {
-        let compiled = self
-            .with_tables(|t| t.compiled_zarr_opts.get(&handle).cloned())
-            .ok_or_else(|| {
-                WasmError::bad_request(format!("unknown zarr options handle {handle}"))
-            })?;
+        let compiled = self.lookup_zarr_handle(handle)?;
         self.render_zarr_tiles_batch_inner(url, coords, Call::Compiled(&compiled), format)
             .await
     }

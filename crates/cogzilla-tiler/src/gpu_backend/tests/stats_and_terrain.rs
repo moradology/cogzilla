@@ -1,6 +1,7 @@
+use super::super::test_support::*;
 use super::super::*;
 use crate::ExprProgram;
-use cogzilla_codec::{BandData, BlockStats, DecodedBand};
+use cogzilla_codec::DecodedBand;
 use cogzilla_kernel::{ColormapName, LuptonParams};
 use cogzilla_proj::CoordPlan;
 
@@ -13,23 +14,9 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
     let w = 256u32;
     let h = 256u32;
     let mk_band = |base: u16, sx: u16, sy: u16| {
-        let vals: Vec<u16> = (0..(w * h))
-            .map(|i| base + ((i % w) as u16 * sx) + ((i / w) as u16 * sy))
-            .collect();
-        DecodedBand {
-            width: w,
-            height: h,
-            data: BandData::U16 {
-                data: vals.into_boxed_slice(),
-                nodata: None,
-            },
-            stats: BlockStats {
-                all_nodata: false,
-                no_nodata: true,
-                min: 10.0,
-                max: 2500.0,
-            },
-        }
+        u16_band(w, h, 10.0, 2500.0, |x, y| {
+            base + (x as u16 * sx) + (y as u16 * sy)
+        })
     };
     let b0 = mk_band(400, 3, 2);
     let b1 = mk_band(200, 2, 3);
@@ -49,14 +36,13 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
         .collect();
 
     // 1. 4-band planar RawF32 cube
-    if let Some(raw) = gpu.try_render_bbox_multiband_f32(
-        None,
-        BboxCoordSource::Separable {
-            u: &u_coords,
-            v: &v_coords,
+    if let Some(raw) = gpu.render_bbox(
+        separable(&u_coords, &v_coords),
+        &GpuBboxBands::MultiBand {
+            cache_key: None,
+            srcs: &srcs,
         },
-        &srcs,
-        ResampleMode::Lanczos,
+        &f32_out(ResampleMode::Lanczos),
     ) {
         assert_eq!(raw.len(), 4 * n * n * 4);
         let mut max_err = 0.0f32;
@@ -64,13 +50,11 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
             for py in (8..n - 8).step_by(37) {
                 for px in (8..n - 8).step_by(37) {
                     let off = (band * n * n + py * n + px) * 4;
-                    let gv =
-                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-                    let cv = cogzilla_kernel::sample_general_scaled(
+                    let gv = f32_at(&raw, off);
+                    let cv = cpu_sample(
                         &srcs[band],
                         u_coords[px],
                         v_coords[py],
-                        1.0,
                         1.0,
                         ResampleMode::Lanczos,
                     );
@@ -90,52 +74,45 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
         ExprProgram::compile("b2*0.001").unwrap(),
         ExprProgram::compile("sqrt(b3)").unwrap(),
     ];
-    if let Some(raw) = gpu.try_render_bbox_expr_rgb_f32(
-        BboxCoordSource::Separable {
-            u: &u_coords,
-            v: &v_coords,
-        },
-        ExprRgbBands {
+    if let Some(raw) = gpu.render_bbox(
+        separable(&u_coords, &v_coords),
+        &GpuBboxBands::ExprRgb {
             cache_key: None,
             unique_bands: &[1, 2, 3],
             srcs: &srcs[..3],
             progs: &progs,
         },
-        ResampleMode::Lanczos,
+        &f32_out(ResampleMode::Lanczos),
     ) {
         assert_eq!(raw.len(), 3 * n * n * 4);
         let mut max_err = 0.0f32;
         for py in (8..n - 8).step_by(37) {
             for px in (8..n - 8).step_by(37) {
-                let s0 = cogzilla_kernel::sample_general_scaled(
+                let s0 = cpu_sample(
                     &srcs[0],
                     u_coords[px],
                     v_coords[py],
                     1.0,
-                    1.0,
                     ResampleMode::Lanczos,
                 );
-                let s1 = cogzilla_kernel::sample_general_scaled(
+                let s1 = cpu_sample(
                     &srcs[1],
                     u_coords[px],
                     v_coords[py],
                     1.0,
-                    1.0,
                     ResampleMode::Lanczos,
                 );
-                let s2 = cogzilla_kernel::sample_general_scaled(
+                let s2 = cpu_sample(
                     &srcs[2],
                     u_coords[px],
                     v_coords[py],
-                    1.0,
                     1.0,
                     ResampleMode::Lanczos,
                 );
                 let expected = [(s0 - s1) / (s0 + s1), s1 * 0.001, s2.sqrt()];
                 for (c, &exp) in expected.iter().enumerate() {
                     let off = (c * n * n + py * n + px) * 4;
-                    let gv =
-                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                    let gv = f32_at(&raw, off);
                     max_err = max_err.max((gv - exp).abs());
                 }
             }
@@ -149,7 +126,6 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
 
 #[test]
 fn nearest_resample_and_fused_bbox_stats_match_cpu() {
-    use cogzilla_codec::{BandData, BlockStats, DecodedBand};
     let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping nearest + fused stats test (no GPU adapter)");
         return;
@@ -157,26 +133,10 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
     let sw = 512usize;
     let sh = 512usize;
     let mk_band = |bias: u16, mx: usize, my: usize, modulo: usize| {
-        let mut vals = Vec::with_capacity(sw * sh);
-        for y in 0..sh {
-            for x in 0..sw {
-                vals.push(bias + ((x * mx + y * my) % modulo) as u16);
-            }
-        }
-        DecodedBand {
-            width: sw as u32,
-            height: sh as u32,
-            data: BandData::U16 {
-                data: vals.into_boxed_slice(),
-                nodata: None,
-            },
-            stats: BlockStats {
-                all_nodata: false,
-                no_nodata: true,
-                min: bias as f32,
-                max: (bias as usize + modulo) as f32,
-            },
-        }
+        let max = (bias as usize + modulo) as f32;
+        u16_band(sw as u32, sh as u32, bias as f32, max, |x, y| {
+            bias + ((x as usize * mx + y as usize * my) % modulo) as u16
+        })
     };
     let b0 = mk_band(500, 7, 13, 1000);
     let b1 = mk_band(1800, 11, 5, 1200);
@@ -193,29 +153,22 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
         .map(|i| (i as f32 / n as f32) * (sh as f32 - 1.0))
         .collect();
 
-    // 1. Verify bit-exact ResampleMode::Nearest via try_render_bbox_single_band_f32
-    if let Some(raw) = gpu.try_render_bbox_single_band_f32(
-        GpuBackend::cog_slab_key(778, 0, DecodeMask::Apply, 0, &s0),
-        BboxCoordSource::Separable {
-            u: &u_coords,
-            v: &v_coords,
-        },
-        &s0,
-        ResampleMode::Nearest,
+    // 1. Verify bit-exact ResampleMode::Nearest single-band f32
+    if let Some(raw) = gpu.render_bbox(
+        separable(&u_coords, &v_coords),
+        &single_band(
+            GpuBackend::cog_slab_key(778, 0, DecodeMask::Apply, 0, &s0),
+            &s0,
+        ),
+        &f32_out(ResampleMode::Nearest),
     ) {
         assert_eq!(raw.len(), n * n * 4);
         for py in (0..n).step_by(31) {
             for px in (0..n).step_by(31) {
-                let expected = cogzilla_kernel::sample_general_scaled(
-                    &s0,
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    1.0,
-                    ResampleMode::Nearest,
-                );
+                let expected =
+                    cpu_sample(&s0, u_coords[px], v_coords[py], 1.0, ResampleMode::Nearest);
                 let off = (py * n + px) * 4;
-                let gv = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                let gv = f32_at(&raw, off);
                 assert_eq!(
                     gv.to_bits(),
                     expected.to_bits(),
@@ -225,45 +178,35 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
         }
     }
 
-    // 2. Verify 1-pass fused try_render_bbox_single_band_stats (Nearest)
-    if let Some(st) = gpu.try_render_bbox_single_band_stats(
-        GpuBackend::cog_slab_key(778, 0, DecodeMask::Apply, 0, &s0),
-        BboxCoordSource::Separable {
-            u: &u_coords,
-            v: &v_coords,
-        },
-        &s0,
-        BboxStatsSpec {
-            resample: ResampleMode::Nearest,
-            num_bins: 10,
-            hist_range: None,
-            percentiles: &[2.0, 50.0, 98.0],
-        },
+    // 2. Verify 1-pass fused single-band stats (Nearest)
+    if let Some(st) = gpu.render_bbox_stats(
+        separable(&u_coords, &v_coords),
+        &single_band(
+            GpuBackend::cog_slab_key(778, 0, DecodeMask::Apply, 0, &s0),
+            &s0,
+        ),
+        ResampleMode::Nearest,
+        10,
+        &[2.0, 50.0, 98.0],
     ) {
         assert_eq!(st.valid_pixels, n * n);
         assert!((st.min.unwrap() - 500.0).abs() < 1.0);
         assert!((st.max.unwrap() - 1499.0).abs() < 1.0);
     }
 
-    // 3. Verify 1-pass fused try_render_bbox_expr_stats (NDVI, Nearest)
+    // 3. Verify 1-pass fused expression stats (NDVI, Nearest)
     let prog = ExprProgram::compile("(b1-b2)/(b1+b2)").expect("compile ndvi");
     let st = gpu
-        .try_render_bbox_expr_stats(
-            BboxCoordSource::Separable {
-                u: &u_coords,
-                v: &v_coords,
-            },
-            ExprBands {
+        .render_bbox_stats(
+            separable(&u_coords, &v_coords),
+            &GpuBboxBands::Expr {
                 cache_key: None,
                 srcs: &[s1, s0],
                 prog: &prog,
             },
-            BboxStatsSpec {
-                resample: ResampleMode::Nearest,
-                num_bins: 10,
-                hist_range: None,
-                percentiles: &[2.0, 50.0, 98.0],
-            },
+            ResampleMode::Nearest,
+            10,
+            &[2.0, 50.0, 98.0],
         )
         .expect("fused expr stats");
     assert_eq!(st.valid_pixels, n * n);
@@ -298,27 +241,28 @@ fn resolve_styled_rgb_lut_applies_formula_before_builtin_colormap() {
 fn slab_key_folds_overrides_and_supports_large_grids() {
     let blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None];
     let base = BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks);
-    let k_base = source_slab_key(42, 0, DecodeMask::Apply, 0, &base).expect("base key");
+    let k_base = GpuBackend::cog_slab_key(42, 0, DecodeMask::Apply, 0, &base).expect("base key");
 
     let with_nd =
         BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks).with_nodata_override(Some(0.0));
-    let k_nd = source_slab_key(42, 0, DecodeMask::Apply, 0, &with_nd).expect("nodata key");
+    let k_nd = GpuBackend::cog_slab_key(42, 0, DecodeMask::Apply, 0, &with_nd).expect("nodata key");
     assert_ne!(k_base, k_nd);
 
     let with_unscale =
         BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks).with_scale_offset(0.001, 10.0);
     let k_unscale =
-        source_slab_key(42, 0, DecodeMask::Apply, 0, &with_unscale).expect("unscale key");
+        GpuBackend::cog_slab_key(42, 0, DecodeMask::Apply, 0, &with_unscale).expect("unscale key");
     assert_ne!(k_base, k_unscale);
     assert_ne!(k_nd, k_unscale);
 
-    let k_bypass = source_slab_key(42, 0, DecodeMask::Bypass, 0, &base).expect("bypass key");
+    let k_bypass =
+        GpuBackend::cog_slab_key(42, 0, DecodeMask::Bypass, 0, &base).expect("bypass key");
     assert_ne!(k_base, k_bypass);
 
     let huge_blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None; 256];
     let huge_grid = BandSource::new(256, 2048, 256, 8, 0, 0, 1, 256, &huge_blocks);
-    let k_huge =
-        source_slab_key(42, 0, DecodeMask::Apply, 0, &huge_grid).expect("grid >= 256 supported");
+    let k_huge = GpuBackend::cog_slab_key(42, 0, DecodeMask::Apply, 0, &huge_grid)
+        .expect("grid >= 256 supported");
     assert_eq!(k_huge.raw.grid_h, 256);
 
     let z0 = ZarrGpuSourceKey {
@@ -394,23 +338,9 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
         return;
     };
     const N: usize = 256;
-    let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
-    for y in 0..N {
-        for x in 0..N {
-            slab.as_mut_slice()[y * N + x] = 100.0 + (x as f32) * 3.5 + (y as f32) * 1.25;
-        }
-    }
-    let band = cogzilla_codec::DecodedBand {
-        width: N as u32,
-        height: N as u32,
-        data: cogzilla_codec::BandData::F32(slab),
-        stats: cogzilla_codec::BlockStats {
-            all_nodata: false,
-            no_nodata: true,
-            min: 100.0,
-            max: 1400.0,
-        },
-    };
+    let band = f32_band(N as u32, N as u32, true, 100.0, 1400.0, |x, y| {
+        100.0 + (x as f32) * 3.5 + (y as f32) * 1.25
+    });
     let blocks = [Some(&band)];
     let src = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &blocks);
     let mut u = Box::new([0.0f32; N]);
@@ -596,25 +526,11 @@ async fn shaded_relief_cpu_gpu_parity() {
         return;
     };
     const N: usize = 256;
-    let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
-    for y in 0..N {
-        for x in 0..N {
-            let cx = x as f32 - 128.0;
-            let cy = y as f32 - 128.0;
-            slab.as_mut_slice()[y * N + x] = 400.0 + 3600.0 * (-(cx * cx + cy * cy) / 3200.0).exp();
-        }
-    }
-    let band = cogzilla_codec::DecodedBand {
-        width: N as u32,
-        height: N as u32,
-        data: cogzilla_codec::BandData::F32(slab),
-        stats: cogzilla_codec::BlockStats {
-            all_nodata: false,
-            no_nodata: true,
-            min: 400.0,
-            max: 4000.0,
-        },
-    };
+    let band = f32_band(N as u32, N as u32, true, 400.0, 4000.0, |x, y| {
+        let cx = x as f32 - 128.0;
+        let cy = y as f32 - 128.0;
+        400.0 + 3600.0 * (-(cx * cx + cy * cy) / 3200.0).exp()
+    });
     let blocks = [Some(&band)];
     let src = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &blocks);
     let mut u = Box::new([0.0f32; N]);
@@ -668,26 +584,7 @@ async fn shaded_relief_cpu_gpu_parity() {
             .expect("GPU must execute ShadedRelief with Lanczos3");
         let cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src, alg, 30.0, &style);
         assert_eq!(gpu_rgba.len(), cpu_rgba.len());
-        let mut max_diff = 0u8;
-        let mut mse = 0.0f64;
-        let mut mask_mismatches = 0usize;
-        for i in (0..gpu_rgba.len()).step_by(4) {
-            if (gpu_rgba[i + 3] > 0) != (cpu_rgba[i + 3] > 0) {
-                mask_mismatches += 1;
-            }
-            for c in 0..4 {
-                let d = gpu_rgba[i + c].abs_diff(cpu_rgba[i + c]);
-                max_diff = max_diff.max(d);
-                let df = f64::from(gpu_rgba[i + c]) - f64::from(cpu_rgba[i + c]);
-                mse += df * df;
-            }
-        }
-        mse /= gpu_rgba.len() as f64;
-        let psnr = if mse == 0.0 {
-            99.0
-        } else {
-            10.0 * (255.0f64 * 255.0 / mse).log10()
-        };
+        let (max_diff, psnr, mask_mismatches) = rgba_diff(&gpu_rgba, &cpu_rgba);
         eprintln!(
             "ShadedRelief (multidirectional={multi}) GPU vs CPU: max_diff={max_diff}, PSNR={psnr:.2} dB"
         );
@@ -706,30 +603,12 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         return;
     };
     const N: usize = 256;
-    let mut s0_slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
-    let mut s1_slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
-    for y in 0..N {
-        for x in 0..N {
-            let idx = y * N + x;
-            let xf = x as f32;
-            let yf = y as f32;
-            s0_slab.as_mut_slice()[idx] = 200.0 + 900.0 * (xf * 0.03).sin().abs() + yf * 2.5;
-            s1_slab.as_mut_slice()[idx] = 100.0 + 400.0 * (yf * 0.04).cos().abs() + xf * 1.2;
-        }
-    }
-    let mk_decoded = |slab: cogzilla_codec::AlignedF32Slab| DecodedBand {
-        width: N as u32,
-        height: N as u32,
-        data: BandData::F32(slab),
-        stats: BlockStats {
-            all_nodata: false,
-            no_nodata: true,
-            min: 100.0,
-            max: 2000.0,
-        },
-    };
-    let b0 = mk_decoded(s0_slab);
-    let b1 = mk_decoded(s1_slab);
+    let b0 = f32_band(N as u32, N as u32, true, 100.0, 2000.0, |x, y| {
+        200.0 + 900.0 * (x as f32 * 0.03).sin().abs() + y as f32 * 2.5
+    });
+    let b1 = f32_band(N as u32, N as u32, true, 100.0, 2000.0, |x, y| {
+        100.0 + 400.0 * (y as f32 * 0.04).cos().abs() + x as f32 * 1.2
+    });
     let g0 = [Some(&b0)];
     let g1 = [Some(&b1)];
     let src0 = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g0);
@@ -743,10 +622,7 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     }
     let u_vec = u.to_vec();
     let v_vec = v.to_vec();
-    let coords = BboxCoordSource::Separable {
-        u: &u_vec,
-        v: &v_vec,
-    };
+    let coords = separable(&u_vec, &v_vec);
     let plan = CoordPlan::<N>::Separable1D {
         origin: Default::default(),
         u,
@@ -805,7 +681,15 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     );
 
     let gpu_contours_f32 = gpu
-        .try_render_bbox_terrain_f32(None, coords, &src0, contours, ResampleMode::Nearest)
+        .render_bbox(
+            coords,
+            &GpuBboxBands::Terrain {
+                cache_key: None,
+                src: &src0,
+                algorithm: contours,
+            },
+            &f32_out(ResampleMode::Nearest),
+        )
         .expect("GPU must execute Contours RawF32");
     assert_eq!(gpu_contours_f32.len(), 3 * N * N * 4);
 
@@ -831,13 +715,13 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         format: OutputFormat::RawRgba,
     };
     let sr_f32 = gpu
-        .try_render_bbox_dem_shaded_relief_f32(
-            None,
+        .render_bbox(
             coords,
-            &src0,
-            DemTileParams::isotropic(sr, 30.0),
-            &sr_style,
-            &terrain_lut,
+            &dem_bands(None, &src0, DemTileParams::isotropic(sr, 30.0)),
+            &GpuBboxOutput::ShadedReliefF32 {
+                style: &sr_style,
+                rgb_lut: &terrain_lut,
+            },
         )
         .expect("GPU must execute ShadedRelief RawF32");
     assert_eq!(sr_f32.len(), 3 * N * N * 4);
@@ -845,17 +729,13 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         .parse::<ColorFormula>()
         .unwrap();
     let sr_cf_rgba = gpu
-        .try_render_bbox_dem_shaded_relief(
-            None,
+        .render_bbox(
             coords,
-            &src0,
-            DemTileParams::isotropic(sr, 30.0),
-            StyledDemOutput {
-                styled: StyledOutput {
-                    style: &sr_style,
-                    rgb_lut: &terrain_lut,
-                    return_mask: true,
-                },
+            &dem_bands(None, &src0, DemTileParams::isotropic(sr, 30.0)),
+            &GpuBboxOutput::StyledShadedRelief {
+                style: &sr_style,
+                rgb_lut: &terrain_lut,
+                return_mask: true,
                 color_formula: Some(&cf),
             },
         )
@@ -918,8 +798,8 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     assert_eq!(sr_f32.len(), sr_cpu_f32.len());
     let mut max_sr_f32_diff = 0.0f32;
     for (gc, cc) in sr_f32.chunks_exact(4).zip(sr_cpu_f32.chunks_exact(4)) {
-        let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]);
-        let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
+        let gv = f32_at(gc, 0);
+        let cv = f32_at(cc, 0);
         max_sr_f32_diff = max_sr_f32_diff.max((gv - cv).abs());
     }
     assert!(
@@ -927,7 +807,7 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         "ShadedRelief RawF32 max diff {max_sr_f32_diff} > 2.0"
     );
 
-    // 3. LuptonRgb RawF32 + try_eval_lupton_rgb_planes
+    // 3. LuptonRgb RawF32
     let lup_params = LuptonParams {
         q: 8.0,
         stretch: 600.0,
@@ -937,7 +817,17 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     let mk_src1 = || BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g1);
     let rgb_srcs = [mk_src0(), mk_src1(), mk_src0()];
     let gpu_lup_f32 = gpu
-        .try_render_bbox_lupton_rgb_f32(None, coords, &rgb_srcs, &lup_params, ResampleMode::Nearest)
+        .render_bbox(
+            coords,
+            &GpuBboxBands::Rgb {
+                cache_key: None,
+                srcs: &rgb_srcs,
+            },
+            &GpuBboxOutput::LuptonF32 {
+                params: &lup_params,
+                resample: ResampleMode::Nearest,
+            },
+        )
         .expect("GPU must execute LuptonRgb RawF32");
     let cpu_lup_f32 = cogzilla_kernel::render_lupton_rgb::<N>(
         &plan,
@@ -949,8 +839,8 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     assert_eq!(gpu_lup_f32.len(), cpu_lup_f32.len());
     let mut max_lup_err = 0.0f32;
     for (gc, cc) in gpu_lup_f32.chunks_exact(4).zip(cpu_lup_f32.chunks_exact(4)) {
-        let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]);
-        let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
+        let gv = f32_at(gc, 0);
+        let cv = f32_at(cc, 0);
         max_lup_err = max_lup_err.max((gv - cv).abs());
     }
     assert!(

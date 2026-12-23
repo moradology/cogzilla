@@ -7,7 +7,6 @@ use crate::parquet_fixture::writer::{
     write_geoparquet,
 };
 use cogzilla_io::MemoryByteStore;
-use parqour::CompressionCodec;
 
 fn single_row_geoparquet(col_name: &str, col_kind: TestColKind, val: ZoneValue) -> MemoryByteStore {
     let mut props = BTreeMap::new();
@@ -17,14 +16,7 @@ fn single_row_geoparquet(col_name: &str, col_kind: TestColKind, val: ZoneValue) 
         bbox: None,
         props,
     };
-    let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
-        geo_json: None,
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
-    };
+    let cfg = GeoParquetBuildConfig::default();
     let (bytes, _) = build_geoparquet(&[vec![row]], &[(col_name, col_kind)], &cfg);
     let store = MemoryByteStore::new();
     store.insert("mem://attr.parquet", bytes);
@@ -255,14 +247,7 @@ async fn prepare_query_projection_keeps_id_out_of_properties_when_unrequested() 
         bbox: None,
         props,
     };
-    let cfg = GeoParquetBuildConfig {
-        geom_col: "geometry",
-        geo_json: None,
-        include_bbox_cols: false,
-        codec: CompressionCodec::Uncompressed,
-        use_dict_v2_for_geom: false,
-        pad_between_row_groups: 0,
-    };
+    let cfg = GeoParquetBuildConfig::default();
     let (bytes, _) = build_geoparquet(
         &[vec![row]],
         &[

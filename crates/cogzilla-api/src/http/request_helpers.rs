@@ -1,4 +1,4 @@
-use crate::engine::TileEngine;
+use crate::engine::{TileEngine, local_file_stamp};
 use crate::http::query::ParsedQuery;
 use crate::http::{Resp, RespBody};
 use crate::stats::PolygonMask;
@@ -163,10 +163,6 @@ pub(super) fn plain_resp(
 
 /// TTL for remote MosaicJSON documents before re-fetching to pick up upstream updates.
 const REMOTE_MOSAICJSON_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-
-fn local_file_stamp(uri: &str) -> Option<crate::engine::LocalFileStamp> {
-    crate::engine::local_file_stamp(uri)
-}
 
 pub(super) async fn load_mosaicjson(
     engine: &TileEngine,

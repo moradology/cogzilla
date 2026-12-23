@@ -3,6 +3,7 @@
 use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 use super::thrift::{CompactType, CompactWriter};
+use super::writer::encode_data_page_v1;
 
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
@@ -134,6 +135,53 @@ pub struct FixtureChunk {
     pub null_count: Option<i64>,
 }
 
+impl FixtureChunk {
+    /// Drop the min/max statistics, so readers cannot prune on this column.
+    pub fn without_min_max(&mut self) -> &mut Self {
+        (self.min_value, self.max_value) = (None, None);
+        self
+    }
+}
+
+/// Encodes the presence flags of an `OPTIONAL` column, without a length prefix.
+pub type LevelEncoder = fn(&[bool]) -> Vec<u8>;
+
+/// Rows of a flat column for [`ParquetFixtureBuilder::push_column`]; `None` is a null.
+#[derive(Debug, Clone)]
+pub enum FixtureValues<'a> {
+    F64(Vec<Option<f64>>),
+    I64(Vec<Option<i64>>),
+    Bytes(Vec<Option<&'a [u8]>>),
+}
+
+impl<'a> FixtureValues<'a> {
+    pub fn f64s(rows: impl IntoIterator<Item = f64>) -> Self {
+        Self::F64(rows.into_iter().map(Some).collect())
+    }
+
+    pub fn strs(rows: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::opt_strs(rows.into_iter().map(Some))
+    }
+
+    pub fn opt_strs(rows: impl IntoIterator<Item = Option<&'a str>>) -> Self {
+        Self::Bytes(rows.into_iter().map(|s| s.map(str::as_bytes)).collect())
+    }
+}
+
+/// Smallest `[xmin, ymin, xmax, ymax]` holding every box.
+#[must_use]
+pub fn union_bbox(boxes: impl IntoIterator<Item = [f64; 4]>) -> [f64; 4] {
+    let (lo, hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    boxes.into_iter().fold([lo, lo, hi, hi], |a, b| {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]
+    })
+}
+
 /// Optional `column_orders` footer section (Thrift field 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixtureColumnOrders {
@@ -223,6 +271,91 @@ impl ParquetFixtureBuilder {
         let off = self.buf.len() as i64;
         self.buf.extend_from_slice(page_bytes);
         off
+    }
+
+    /// Append `values` to `cols` as one `PLAIN` v1 page with exact min/max/null statistics.
+    /// `def_levels` encodes the presence flags of an `OPTIONAL` column; pass `None` for a
+    /// `REQUIRED` one.
+    pub fn push_column<'c>(
+        &mut self,
+        cols: &'c mut Vec<FixtureChunk>,
+        codec: CompressionCodec,
+        path: &[&str],
+        values: &FixtureValues<'_>,
+        def_levels: Option<LevelEncoder>,
+    ) -> &'c mut FixtureChunk {
+        type Encoded = (Vec<Option<Vec<u8>>>, Option<Vec<u8>>, Option<Vec<u8>>);
+        fn encode<T: Copy>(
+            rows: &[Option<T>],
+            bytes: fn(T) -> Vec<u8>,
+            min: fn(T, T) -> T,
+            max: fn(T, T) -> T,
+        ) -> Encoded {
+            let present = || rows.iter().copied().flatten();
+            (
+                rows.iter().map(|v| v.map(bytes)).collect(),
+                present().reduce(min).map(bytes),
+                present().reduce(max).map(bytes),
+            )
+        }
+        let (pt, (rows, min_value, max_value)) = match values {
+            FixtureValues::F64(v) => (
+                PhysicalType::Double,
+                encode(v, |x| x.to_le_bytes().to_vec(), f64::min, f64::max),
+            ),
+            FixtureValues::I64(v) => (
+                PhysicalType::Int64,
+                encode(v, |x| x.to_le_bytes().to_vec(), i64::min, i64::max),
+            ),
+            FixtureValues::Bytes(v) => (
+                PhysicalType::ByteArray,
+                encode(v, <[u8]>::to_vec, Ord::min, Ord::max),
+            ),
+        };
+        let present: Vec<bool> = rows.iter().map(Option::is_some).collect();
+        let mut raw = Vec::new();
+        if let Some(encode_levels) = def_levels {
+            let defs = encode_levels(&present);
+            raw.extend_from_slice(&(defs.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&defs);
+        } else {
+            assert!(!present.contains(&false), "null in REQUIRED {path:?}");
+        }
+        for v in rows.iter().flatten() {
+            if pt == PhysicalType::ByteArray {
+                raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            }
+            raw.extend_from_slice(v);
+        }
+        let (page, uncomp, comp) =
+            encode_data_page_v1(&raw, rows.len(), Encoding::Plain, codec).unwrap();
+        cols.push(FixtureChunk {
+            pt,
+            path: path.iter().map(|s| (*s).to_string()).collect(),
+            codec,
+            encoding: Encoding::Plain,
+            offset: self.write_page_bytes(&page),
+            uncomp,
+            comp,
+            num_values: rows.len(),
+            min_value,
+            max_value,
+            null_count: Some(present.iter().filter(|p| !**p).count() as i64),
+        });
+        cols.last_mut().unwrap()
+    }
+
+    /// Append `bbox.{xmin,ymin,xmax,ymax}` columns for one box per row.
+    pub fn push_bbox_columns(
+        &mut self,
+        cols: &mut Vec<FixtureChunk>,
+        codec: CompressionCodec,
+        boxes: &[[f64; 4]],
+    ) {
+        for (i, name) in ["xmin", "ymin", "xmax", "ymax"].into_iter().enumerate() {
+            let values = FixtureValues::f64s(boxes.iter().map(|b| b[i]));
+            self.push_column(cols, codec, &["bbox", name], &values, None);
+        }
     }
 
     /// Record a row group spanning `[start_offset, self.buf.len())`.

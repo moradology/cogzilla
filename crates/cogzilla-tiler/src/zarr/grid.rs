@@ -61,10 +61,14 @@ pub(super) fn straddles_src_branch_cut(
     wrap(lon_w_deg.to_radians() - lon0) > 0.0 && wrap(lon_e_deg.to_radians() - lon0) < 0.0
 }
 
+#[inline]
+fn is_identity_crs_pair(geo: &ZarrGeo, dst_crs: &CrsModel) -> bool {
+    (*dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR)
+        || (dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees())
+}
+
 pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) -> Option<f64> {
-    let same_3857 = *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
-    let sx = if same_3857 || same_geo {
+    let sx = if is_identity_crs_pair(geo, dst_crs) {
         dx
     } else {
         let (lon, _) = dst_crs.to_lonlat_deg_raw(dx, 0.0);
@@ -93,9 +97,7 @@ pub(super) fn map_separable_y_val(
     mid_x: f64,
     dy: f64,
 ) -> Option<f64> {
-    let same_3857 = *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
-    let sy = if same_3857 || same_geo {
+    let sy = if is_identity_crs_pair(geo, dst_crs) {
         dy
     } else {
         let (_, lat) = dst_crs.to_lonlat_deg_raw(mid_x, dy);
@@ -191,6 +193,16 @@ pub fn plan_zarr_rect_uv(
     let [min_x, min_y, max_x, max_y] = dst_bounds;
     let step_x = (max_x - min_x) / (out_w.max(1) as f64);
     let step_y = (max_y - min_y) / (out_h.max(1) as f64);
+    let padded_window = |[min_u, min_v, max_u, max_v]: [f32; 4]| {
+        let lo = |v: f32| (v.floor().max(0.0) as u32).saturating_sub(pad);
+        let hi = |v: f32, ifd: u32| {
+            (v.ceil().max(0.0) as u32)
+                .saturating_add(1)
+                .saturating_add(pad)
+                .min(ifd)
+        };
+        (lo(min_u), lo(min_v), hi(max_u, ifd_w), hi(max_v, ifd_h))
+    };
 
     // Zero-2D-allocation Separable fast path for Regular & Rectilinear1D when dst_crs -> src_crs
     // is axis-separable and unmasked.
@@ -244,19 +256,9 @@ pub fn plan_zarr_rect_uv(
         if !any_x || !any_y || !min_u.is_finite() || !min_v.is_finite() {
             return None;
         }
-        let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-        let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-        let wx1 = (max_u.ceil().max(0.0) as u32)
-            .saturating_add(1)
-            .saturating_add(pad)
-            .min(ifd_w);
-        let wy1 = (max_v.ceil().max(0.0) as u32)
-            .saturating_add(1)
-            .saturating_add(pad)
-            .min(ifd_h);
         return Some((
             ZarrRectCoords::Separable { u_cols, v_rows },
-            (wx0, wy0, wx1, wy1),
+            padded_window([min_u, min_v, max_u, max_v]),
         ));
     }
 
@@ -267,22 +269,12 @@ pub fn plan_zarr_rect_uv(
         if !any_in {
             return None;
         }
-        let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-        let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-        let wx1 = (max_u.ceil().max(0.0) as u32)
-            .saturating_add(1)
-            .saturating_add(pad)
-            .min(ifd_w);
-        let wy1 = (max_v.ceil().max(0.0) as u32)
-            .saturating_add(1)
-            .saturating_add(pad)
-            .min(ifd_h);
         return Some((
             ZarrRectCoords::Exact2D {
                 u_map: u_coords,
                 v_map: v_coords,
             },
-            (wx0, wy0, wx1, wy1),
+            padded_window([min_u, min_v, max_u, max_v]),
         ));
     }
 
@@ -349,23 +341,13 @@ pub fn plan_zarr_rect_uv(
     if !any_in {
         return None;
     }
-    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-    let wx1 = (max_u.ceil().max(0.0) as u32)
-        .saturating_add(1)
-        .saturating_add(pad)
-        .min(ifd_w);
-    let wy1 = (max_v.ceil().max(0.0) as u32)
-        .saturating_add(1)
-        .saturating_add(pad)
-        .min(ifd_h);
 
     Some((
         ZarrRectCoords::Exact2D {
             u_map: u_coords,
             v_map: v_coords,
         },
-        (wx0, wy0, wx1, wy1),
+        padded_window([min_u, min_v, max_u, max_v]),
     ))
 }
 
@@ -378,13 +360,10 @@ pub(super) struct ZarrDstProjector<'a> {
 impl<'a> ZarrDstProjector<'a> {
     #[inline(always)]
     pub(super) fn new(geo: &'a ZarrGeo, dst_crs: &'a CrsModel) -> Self {
-        let same_3857 =
-            *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
-        let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
         Self {
             geo,
             dst_crs,
-            identity: same_3857 || same_geo,
+            identity: is_identity_crs_pair(geo, dst_crs),
         }
     }
 
@@ -514,4 +493,4 @@ pub(super) fn fill_adaptive_uv_grid(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

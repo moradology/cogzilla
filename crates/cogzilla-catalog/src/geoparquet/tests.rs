@@ -3,7 +3,7 @@ use super::*;
 use crate::datetime::{DatetimeRange, parse_rfc3339_to_utc_ns};
 use crate::parquet_fixture::PARQUET_MAGIC;
 use cogzilla_io::is_local_or_non_remote_uri;
-use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
+use parqour::{CompressionCodec, PhysicalType, Repetition};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn build_three_rg_stac_geoparquet(href_rg1: &str, href_rg2: &str) -> (Vec<u8>, usize, usize) {
@@ -106,13 +106,13 @@ async fn partitioned_manifest_prunes_partitions_and_rowgroups_with_cql2_and_isol
     let ts_pre1970 = parse_rfc3339_to_utc_ns("1965-03-01T00:00:00Z").unwrap().0 / 1_000_000;
 
     let (part_may, _) = build_rich_stac_geoparquet(
-        &[vec![RichStacRow {
+        &[vec![StacFixtureRow {
             id: "item_may",
             collection: "sentinel-2-l2a",
             bbox: [-10.0, -10.0, 10.0, 10.0],
-            datetime_ms: ts_may as i64,
-            cloud_cover: 5.0,
-            platform: "sentinel-2b",
+            datetime_ms: Some(ts_may as i64),
+            cloud_cover: Some(5.0),
+            platform: Some("sentinel-2b"),
             red_href: "https://cdn.example/may_red.tif",
             nir_href: "https://cdn.example/may_nir.tif",
         }]],
@@ -122,47 +122,47 @@ async fn partitioned_manifest_prunes_partitions_and_rowgroups_with_cql2_and_isol
     let (part_june, jun_spans) = build_rich_stac_geoparquet(
         &[
             // RG0: high cloud cover (50%) -> pruned by CQL2 eo:cloud_cover <= 15
-            vec![RichStacRow {
+            vec![StacFixtureRow {
                 id: "item_jun_cloudy",
                 collection: "sentinel-2-l2a",
                 bbox: [-10.0, -10.0, 10.0, 10.0],
-                datetime_ms: ts_jun1 as i64,
-                cloud_cover: 50.0,
-                platform: "sentinel-2b",
+                datetime_ms: Some(ts_jun1 as i64),
+                cloud_cover: Some(50.0),
+                platform: Some("sentinel-2b"),
                 red_href: "https://cdn.example/cloudy_red.tif",
                 nir_href: "https://cdn.example/cloudy_nir.tif",
             }],
             // RG1: clear sentinel-2b (8% cloud) AND sentinel-2a (5% cloud) in same RG -> row eval keeps only sentinel-2b!
             vec![
-                RichStacRow {
+                StacFixtureRow {
                     id: "item_jun_s2a",
                     collection: "sentinel-2-l2a",
                     bbox: [-10.0, -10.0, 10.0, 10.0],
-                    datetime_ms: ts_jun1 as i64,
-                    cloud_cover: 5.0,
-                    platform: "sentinel-2a",
+                    datetime_ms: Some(ts_jun1 as i64),
+                    cloud_cover: Some(5.0),
+                    platform: Some("sentinel-2a"),
                     red_href: "https://cdn.example/s2a_red.tif",
                     nir_href: "https://cdn.example/s2a_nir.tif",
                 },
-                RichStacRow {
+                StacFixtureRow {
                     id: "item_jun_s2b",
                     collection: "sentinel-2-l2a",
                     bbox: [-10.0, -10.0, 10.0, 10.0],
-                    datetime_ms: ts_jun2 as i64,
-                    cloud_cover: 8.0,
-                    platform: "sentinel-2b",
+                    datetime_ms: Some(ts_jun2 as i64),
+                    cloud_cover: Some(8.0),
+                    platform: Some("sentinel-2b"),
                     red_href: "https://cdn.example/s2b_red.tif",
                     nir_href: "https://cdn.example/s2b_nir.tif",
                 },
             ],
             // RG2: pre-1970 negative timestamp row -> pruned by datetime=2024-06-01/2024-08-31
-            vec![RichStacRow {
+            vec![StacFixtureRow {
                 id: "item_1965",
                 collection: "landsat-legacy",
                 bbox: [-10.0, -10.0, 10.0, 10.0],
-                datetime_ms: ts_pre1970 as i64,
-                cloud_cover: 2.0,
-                platform: "sentinel-2b",
+                datetime_ms: Some(ts_pre1970 as i64),
+                cloud_cover: Some(2.0),
+                platform: Some("sentinel-2b"),
                 red_href: "https://cdn.example/1965_red.tif",
                 nir_href: "https://cdn.example/1965_nir.tif",
             }],
@@ -347,26 +347,26 @@ async fn hive_and_iceberg_metadata_partitions_prune_and_resolve() {
     let ts_jun = parse_rfc3339_to_utc_ns("2024-06-10T00:00:00Z").unwrap().0 / 1_000_000;
 
     let (p_may, _) = build_rich_stac_geoparquet(
-        &[vec![RichStacRow {
+        &[vec![StacFixtureRow {
             id: "hive_may",
             collection: "s2",
             bbox: [-10.0, -10.0, 10.0, 10.0],
-            datetime_ms: ts_may as i64,
-            cloud_cover: 5.0,
-            platform: "sentinel-2b",
+            datetime_ms: Some(ts_may as i64),
+            cloud_cover: Some(5.0),
+            platform: Some("sentinel-2b"),
             red_href: "/tmp/may_red.tif",
             nir_href: "/tmp/may_nir.tif",
         }]],
         false,
     );
     let (p_jun, _) = build_rich_stac_geoparquet(
-        &[vec![RichStacRow {
+        &[vec![StacFixtureRow {
             id: "hive_jun",
             collection: "s2",
             bbox: [-10.0, -10.0, 10.0, 10.0],
-            datetime_ms: ts_jun as i64,
-            cloud_cover: 8.0,
-            platform: "sentinel-2b",
+            datetime_ms: Some(ts_jun as i64),
+            cloud_cover: Some(8.0),
+            platform: Some("sentinel-2b"),
             red_href: "/tmp/jun_red.tif",
             nir_href: "/tmp/jun_nir.tif",
         }]],
@@ -495,44 +495,18 @@ fn build_minimal_geoparquet(
     let mut b = ParquetFixtureBuilder::new();
     let rg_start = b.len();
     let mut chunks = Vec::new();
-    for (val, name) in [
-        (-122.5f64, "xmin"),
-        (37.0, "ymin"),
-        (-122.0, "xmax"),
-        (38.0, "ymax"),
-    ] {
-        let (pg, uncomp, comp) = req_f64_page(&[val]);
-        let offset = b.write_page_bytes(&pg);
-        let bytes = val.to_le_bytes().to_vec();
-        chunks.push(FixtureChunk {
-            pt: PhysicalType::Double,
-            path: vec!["bbox".into(), name.into()],
-            codec: CompressionCodec::Zstd,
-            encoding: Encoding::Plain,
-            offset,
-            uncomp,
-            comp,
-            num_values: 1,
-            min_value: Some(bytes.clone()),
-            max_value: Some(bytes),
-            null_count: Some(i64::from(all_null_rg)),
-        });
+    b.push_bbox_columns(
+        &mut chunks,
+        CompressionCodec::Zstd,
+        &[[-122.5, 37.0, -122.0, 38.0]],
+    );
+    for c in &mut chunks {
+        c.null_count = Some(i64::from(all_null_rg));
     }
-    let (hpg, uncomp, comp) = req_str_page(&["https://cdn.example/scene.tif"]);
-    let offset = b.write_page_bytes(&hpg);
-    chunks.push(FixtureChunk {
-        pt: PhysicalType::ByteArray,
-        path: vec!["href".into()],
-        codec: CompressionCodec::Zstd,
-        encoding: Encoding::Plain,
-        offset,
-        uncomp,
-        comp,
-        num_values: 1,
-        min_value: None,
-        max_value: None,
-        null_count: None,
-    });
+    let href = FixtureValues::strs(["https://cdn.example/scene.tif"]);
+    b.push_column(&mut chunks, CompressionCodec::Zstd, &["href"], &href, None)
+        .without_min_max()
+        .null_count = None;
     b.set_schema(vec![
         FixtureSchema::group("schema", Repetition::Required, 2),
         FixtureSchema::group("bbox", Repetition::Optional, 4),
@@ -810,13 +784,13 @@ async fn query_bbox_3857_in_datetime_preserves_subsecond_precision() {
     let (item_ns, _) = parse_rfc3339_to_utc_ns("2024-06-30T23:59:59.500Z").unwrap();
     let item_ms = (item_ns / 1_000_000) as i64;
     let (bytes, _) = build_rich_stac_geoparquet(
-        &[vec![RichStacRow {
+        &[vec![StacFixtureRow {
             id: "item_last_half_sec",
             collection: "s2",
             bbox: [-1.0, -1.0, 1.0, 1.0],
-            datetime_ms: item_ms,
-            cloud_cover: 5.0,
-            platform: "sentinel-2a",
+            datetime_ms: Some(item_ms),
+            cloud_cover: Some(5.0),
+            platform: Some("sentinel-2a"),
             red_href: "https://cdn.example/last_half_sec.tif",
             nir_href: "https://cdn.example/last_half_sec_nir.tif",
         }]],
@@ -866,31 +840,6 @@ async fn query_bbox_3857_in_datetime_preserves_subsecond_precision() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-fn nullable_str_page(vals: &[Option<&str>]) -> (Vec<u8>, usize, usize) {
-    let num_groups = vals.len().div_ceil(8).max(1);
-    let mut def_rle = Vec::with_capacity(1 + num_groups);
-    def_rle.push(((num_groups as u8) << 1) | 1);
-    for g in 0..num_groups {
-        let mut byte = 0u8;
-        for b in 0..8 {
-            let idx = g * 8 + b;
-            if idx < vals.len() && vals[idx].is_some() {
-                byte |= 1 << b;
-            }
-        }
-        def_rle.push(byte);
-    }
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
-    raw.extend_from_slice(&def_rle);
-    for s in vals.iter().flatten() {
-        raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        raw.extend_from_slice(s.as_bytes());
-    }
-    let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-    wrap_v1(vals.len(), &raw, &comp)
-}
-
 struct ParityRow<'a> {
     id: &'a str,
     bbox: [f64; 4],
@@ -901,144 +850,48 @@ struct ParityRow<'a> {
 }
 
 use crate::parquet_fixture::{
-    FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
+    FixtureColumnOrders, FixtureSchema, FixtureValues, LevelEncoder, ParquetFixtureBuilder,
+    encode_bit_packed_bits, stac_geo_json, union_bbox,
 };
-
-#[allow(clippy::too_many_arguments)]
-fn push_fixture_chunk(
-    fb: &mut ParquetFixtureBuilder,
-    cols: &mut Vec<FixtureChunk>,
-    pt: PhysicalType,
-    codec: CompressionCodec,
-    path: &[&str],
-    page: (Vec<u8>, usize, usize),
-    num_values: usize,
-    min_value: Option<Vec<u8>>,
-    max_value: Option<Vec<u8>>,
-    null_count: Option<i64>,
-) {
-    let offset = fb.write_page_bytes(&page.0);
-    cols.push(FixtureChunk {
-        pt,
-        path: path.iter().map(|s| (*s).to_string()).collect(),
-        codec,
-        encoding: Encoding::Plain,
-        offset,
-        uncomp: page.1,
-        comp: page.2,
-        num_values,
-        min_value,
-        max_value,
-        null_count,
-    });
-}
 
 fn build_parity_stac_geoparquet(row_groups: &[Vec<ParityRow<'_>>]) -> Vec<u8> {
     let mut fb = ParquetFixtureBuilder::new();
-    let mut overall_bbox = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-
-    for rg_rows in row_groups {
+    for rows in row_groups {
         let rg_start = fb.len();
-        let n = rg_rows.len();
         let mut cols = Vec::new();
-        let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) = (
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-        );
-        let (mut ids, mut dts, mut starts, mut ends, mut assets) = (
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-        );
-        for r in rg_rows {
-            overall_bbox[0] = overall_bbox[0].min(r.bbox[0]);
-            overall_bbox[1] = overall_bbox[1].min(r.bbox[1]);
-            overall_bbox[2] = overall_bbox[2].max(r.bbox[2]);
-            overall_bbox[3] = overall_bbox[3].max(r.bbox[3]);
-            xmins.push(r.bbox[0]);
-            ymins.push(r.bbox[1]);
-            xmaxs.push(r.bbox[2]);
-            ymaxs.push(r.bbox[3]);
-            ids.push(r.id);
-            dts.push(r.datetime);
-            starts.push(r.start_datetime);
-            ends.push(r.end_datetime);
-            assets.push(r.assets_json);
-        }
-        for (name, vals) in [
-            ("xmin", &xmins),
-            ("ymin", &ymins),
-            ("xmax", &xmaxs),
-            ("ymax", &ymaxs),
+        let boxes: Vec<_> = rows.iter().map(|r| r.bbox).collect();
+        fb.push_bbox_columns(&mut cols, CompressionCodec::Zstd, &boxes);
+        let optional = Some(encode_bit_packed_bits as LevelEncoder);
+        for (name, values, levels) in [
+            ("id", FixtureValues::strs(rows.iter().map(|r| r.id)), None),
+            (
+                "assets",
+                FixtureValues::strs(rows.iter().map(|r| r.assets_json)),
+                None,
+            ),
+            (
+                "datetime",
+                FixtureValues::opt_strs(rows.iter().map(|r| r.datetime)),
+                optional,
+            ),
+            (
+                "start_datetime",
+                FixtureValues::opt_strs(rows.iter().map(|r| r.start_datetime)),
+                optional,
+            ),
+            (
+                "end_datetime",
+                FixtureValues::opt_strs(rows.iter().map(|r| r.end_datetime)),
+                optional,
+            ),
         ] {
-            let lo = vals
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min)
-                .to_le_bytes()
-                .to_vec();
-            let hi = vals
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max)
-                .to_le_bytes()
-                .to_vec();
-            push_fixture_chunk(
-                &mut fb,
-                &mut cols,
-                PhysicalType::Double,
-                CompressionCodec::Zstd,
-                &["bbox", name],
-                req_f64_page(vals),
-                n,
-                Some(lo),
-                Some(hi),
-                None,
-            );
+            fb.push_column(&mut cols, CompressionCodec::Zstd, &[name], &values, levels)
+                .without_min_max();
         }
-        for (name, vals) in [("id", &ids), ("assets", &assets)] {
-            push_fixture_chunk(
-                &mut fb,
-                &mut cols,
-                PhysicalType::ByteArray,
-                CompressionCodec::Zstd,
-                &[name],
-                req_str_page(vals),
-                n,
-                None,
-                None,
-                None,
-            );
-        }
-        for (name, vals) in [
-            ("datetime", &dts),
-            ("start_datetime", &starts),
-            ("end_datetime", &ends),
-        ] {
-            push_fixture_chunk(
-                &mut fb,
-                &mut cols,
-                PhysicalType::ByteArray,
-                CompressionCodec::Zstd,
-                &[name],
-                nullable_str_page(vals),
-                n,
-                None,
-                None,
-                None,
-            );
-        }
-        fb.push_row_group(rg_start, n as i64, 1024, cols);
+        cols.iter_mut().for_each(|c| c.null_count = None);
+        fb.push_row_group(rg_start, rows.len() as i64, 1024, cols);
     }
+    let overall_bbox = union_bbox(row_groups.iter().flatten().map(|r| r.bbox));
 
     fb.set_schema(vec![
         FixtureSchema::group("schema", Repetition::Required, 6),
@@ -1557,93 +1410,38 @@ fn build_int64_precision_geoparquet(
     write_filter_stats: bool,
 ) -> Vec<u8> {
     let mut fb = ParquetFixtureBuilder::new();
-    let mut overall_bbox = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-
     for &(id, bbox, scene_no, neg_scene_no, cloud_cover, href) in rows {
         let rg_start = fb.len();
-        overall_bbox[0] = overall_bbox[0].min(bbox[0]);
-        overall_bbox[1] = overall_bbox[1].min(bbox[1]);
-        overall_bbox[2] = overall_bbox[2].max(bbox[2]);
-        overall_bbox[3] = overall_bbox[3].max(bbox[3]);
         let mut cols = Vec::new();
-        for (name, val) in [
-            ("xmin", bbox[0]),
-            ("ymin", bbox[1]),
-            ("xmax", bbox[2]),
-            ("ymax", bbox[3]),
+        fb.push_bbox_columns(&mut cols, CompressionCodec::Zstd, &[bbox]);
+        for (path, values, stats) in [
+            (&["id"][..], FixtureValues::strs([id]), true),
+            (
+                &["scene_no"],
+                FixtureValues::I64(vec![Some(scene_no)]),
+                write_filter_stats,
+            ),
+            (
+                &["neg_scene_no"],
+                FixtureValues::I64(vec![Some(neg_scene_no)]),
+                write_filter_stats,
+            ),
+            (
+                &["cloud_cover"],
+                FixtureValues::f64s([cloud_cover]),
+                write_filter_stats,
+            ),
+            (
+                &["assets", "visual", "href"],
+                FixtureValues::strs([href]),
+                false,
+            ),
         ] {
-            let b = val.to_le_bytes().to_vec();
-            push_fixture_chunk(
-                &mut fb,
-                &mut cols,
-                PhysicalType::Double,
-                CompressionCodec::Zstd,
-                &["bbox", name],
-                req_f64_page(&[val]),
-                1,
-                Some(b.clone()),
-                Some(b),
-                Some(0),
-            );
+            let chunk = fb.push_column(&mut cols, CompressionCodec::Zstd, path, &values, None);
+            if !stats {
+                chunk.without_min_max();
+            }
         }
-        let idb = id.as_bytes().to_vec();
-        push_fixture_chunk(
-            &mut fb,
-            &mut cols,
-            PhysicalType::ByteArray,
-            CompressionCodec::Zstd,
-            &["id"],
-            req_str_page(&[id]),
-            1,
-            Some(idb.clone()),
-            Some(idb),
-            Some(0),
-        );
-        for (col_name, val) in [("scene_no", scene_no), ("neg_scene_no", neg_scene_no)] {
-            let mm = write_filter_stats.then(|| val.to_le_bytes().to_vec());
-            push_fixture_chunk(
-                &mut fb,
-                &mut cols,
-                PhysicalType::Int64,
-                CompressionCodec::Zstd,
-                &[col_name],
-                req_i64_page(&[val]),
-                1,
-                mm.clone(),
-                mm,
-                Some(0),
-            );
-        }
-        let cc_mm = write_filter_stats.then(|| cloud_cover.to_le_bytes().to_vec());
-        push_fixture_chunk(
-            &mut fb,
-            &mut cols,
-            PhysicalType::Double,
-            CompressionCodec::Zstd,
-            &["cloud_cover"],
-            req_f64_page(&[cloud_cover]),
-            1,
-            cc_mm.clone(),
-            cc_mm,
-            Some(0),
-        );
-        push_fixture_chunk(
-            &mut fb,
-            &mut cols,
-            PhysicalType::ByteArray,
-            CompressionCodec::Zstd,
-            &["assets", "visual", "href"],
-            req_str_page(&[href]),
-            1,
-            None,
-            None,
-            Some(0),
-        );
         fb.push_row_group(rg_start, 1, 128, cols);
     }
 
@@ -1662,22 +1460,7 @@ fn build_int64_precision_geoparquet(
         FixtureSchema::group("visual", Repetition::Required, 1),
         FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
     ]);
-    fb.add_kv(
-        "geo",
-        serde_json::json!({
-            "version": "1.1.0",
-            "primary_column": "geometry",
-            "columns": {
-                "geometry": {
-                    "encoding": "WKB",
-                    "geometry_types": ["Polygon"],
-                    "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
-                    "bbox": overall_bbox
-                }
-            }
-        })
-        .to_string(),
-    );
+    fb.add_kv("geo", stac_geo_json(union_bbox(rows.iter().map(|r| r.1))));
     fb.set_column_orders(FixtureColumnOrders::TypeDefined(9));
     fb.finish().0
 }
@@ -2106,55 +1889,21 @@ fn build_two_rg_partial_stats_stac_geoparquet(
     for ((bb, id, href), emit_bbox_stats) in [(rg0, true), (rg1, false)] {
         let rg_start = fb.len();
         let mut chunks = Vec::new();
-        for (name, val) in [
-            ("xmin", bb[0]),
-            ("ymin", bb[1]),
-            ("xmax", bb[2]),
-            ("ymax", bb[3]),
-        ] {
-            let raw = val.to_le_bytes();
-            let pg = crate::parquet_fixture::writer::wrap_data_page_v1(
-                raw.len(),
-                &raw,
-                1,
-                Encoding::Plain,
-            );
-            let mm = emit_bbox_stats.then(|| raw.to_vec());
-            push_fixture_chunk(
-                &mut fb,
-                &mut chunks,
-                PhysicalType::Double,
-                CompressionCodec::Uncompressed,
-                &["bbox", name],
-                pg,
-                1,
-                mm.clone(),
-                mm,
-                Some(0),
-            );
+        fb.push_bbox_columns(&mut chunks, CompressionCodec::Uncompressed, &[bb]);
+        if !emit_bbox_stats {
+            for c in &mut chunks {
+                c.without_min_max();
+            }
         }
-        for (col_name, s) in [("id", id), ("href", href)] {
-            let mut raw = Vec::with_capacity(4 + s.len());
-            raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            raw.extend_from_slice(s.as_bytes());
-            let pg = crate::parquet_fixture::writer::wrap_data_page_v1(
-                raw.len(),
-                &raw,
-                1,
-                Encoding::Plain,
-            );
-            push_fixture_chunk(
-                &mut fb,
+        for (name, s) in [("id", id), ("href", href)] {
+            fb.push_column(
                 &mut chunks,
-                PhysicalType::ByteArray,
                 CompressionCodec::Uncompressed,
-                &[col_name],
-                pg,
-                1,
+                &[name],
+                &FixtureValues::strs([s]),
                 None,
-                None,
-                Some(0),
-            );
+            )
+            .without_min_max();
         }
         fb.push_row_group(rg_start, 1, 128, chunks);
     }
@@ -2708,61 +2457,30 @@ async fn parquet_nan_bbox_row_beside_distant_finite_bbox_is_not_pruned() {
         let mut b = ParquetFixtureBuilder::new();
         let rg_start = b.len();
         let mut chunks = Vec::new();
-        for (name, vals, bound) in [
-            ("xmin", [100.0, f64::NAN], 100.0f64),
-            ("ymin", [10.0, f64::NAN], 10.0),
-            ("xmax", [110.0, f64::NAN], 110.0),
-            ("ymax", [20.0, f64::NAN], 20.0),
+        let boxes = [[100.0, 10.0, 110.0, 20.0], [f64::NAN; 4]];
+        b.push_bbox_columns(&mut chunks, CompressionCodec::Zstd, &boxes);
+        let geoms =
+            [[100.0, 10.0, 110.0, 20.0], [0.0, 0.0, 5.0, 5.0]].map(encode_wkb_rect_polygon_le);
+        for (name, values) in [
+            (
+                "geometry",
+                FixtureValues::Bytes(geoms.iter().map(|g| Some(g.as_slice())).collect()),
+            ),
+            (
+                "id",
+                FixtureValues::strs(["distant-finite", "matching-nan-bbox"]),
+            ),
+            (
+                "href",
+                FixtureValues::strs([
+                    "https://cdn.example/distant.tif",
+                    "https://cdn.example/matching_nan.tif",
+                ]),
+            ),
         ] {
-            let (pg, uncomp, comp) = req_f64_page(&vals);
-            let offset = b.write_page_bytes(&pg);
-            let bytes = bound.to_le_bytes().to_vec();
-            chunks.push(FixtureChunk {
-                pt: PhysicalType::Double,
-                path: vec!["bbox".into(), name.into()],
-                codec: CompressionCodec::Zstd,
-                encoding: Encoding::Plain,
-                offset,
-                uncomp,
-                comp,
-                num_values: 2,
-                min_value: Some(bytes.clone()),
-                max_value: Some(bytes),
-                null_count: Some(0),
-            });
-        }
-        let mut geom_raw = Vec::new();
-        for bb in [[100.0, 10.0, 110.0, 20.0], [0.0, 0.0, 5.0, 5.0]] {
-            let w = encode_wkb_rect_polygon_le(bb);
-            geom_raw.extend_from_slice(&(w.len() as u32).to_le_bytes());
-            geom_raw.extend_from_slice(&w);
-        }
-        let geom_comp = cogzilla_codec::compress_zstd(&geom_raw, 1).unwrap();
-        let (gpg, gu, gc) = wrap_v1(2, &geom_raw, &geom_comp);
-        let (ipg, iu, ic) = req_str_page(&["distant-finite", "matching-nan-bbox"]);
-        let (hpg, hu, hc) = req_str_page(&[
-            "https://cdn.example/distant.tif",
-            "https://cdn.example/matching_nan.tif",
-        ]);
-        for (name, pg, uncomp, comp) in [
-            ("geometry", gpg, gu, gc),
-            ("id", ipg, iu, ic),
-            ("href", hpg, hu, hc),
-        ] {
-            let offset = b.write_page_bytes(&pg);
-            chunks.push(FixtureChunk {
-                pt: PhysicalType::ByteArray,
-                path: vec![name.into()],
-                codec: CompressionCodec::Zstd,
-                encoding: Encoding::Plain,
-                offset,
-                uncomp,
-                comp,
-                num_values: 2,
-                min_value: None,
-                max_value: None,
-                null_count: None,
-            });
+            b.push_column(&mut chunks, CompressionCodec::Zstd, &[name], &values, None)
+                .without_min_max()
+                .null_count = None;
         }
         b.set_schema(vec![
             FixtureSchema::group("schema", Repetition::Required, 4),
@@ -3095,94 +2813,34 @@ fn build_large_multi_row_assets_geoparquet_outside_tail(
     pad_byte: u8,
 ) -> Vec<u8> {
     let mut fb = ParquetFixtureBuilder::new();
-    let mut overall_bbox = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
     let pad = vec![pad_byte; 96 * 1024];
 
     for (idx, &(id, bbox, href)) in rows.iter().enumerate() {
         let rg_start = fb.len();
-        overall_bbox[0] = overall_bbox[0].min(bbox[0]);
-        overall_bbox[1] = overall_bbox[1].min(bbox[1]);
-        overall_bbox[2] = overall_bbox[2].max(bbox[2]);
-        overall_bbox[3] = overall_bbox[3].max(bbox[3]);
         let mut cols = Vec::new();
-        for (name, val) in [
-            ("xmin", bbox[0]),
-            ("ymin", bbox[1]),
-            ("xmax", bbox[2]),
-            ("ymax", bbox[3]),
-        ] {
-            let b = val.to_le_bytes().to_vec();
-            push_fixture_chunk(
-                &mut fb,
-                &mut cols,
-                PhysicalType::Double,
-                CompressionCodec::Zstd,
-                &["bbox", name],
-                req_f64_page(&[val]),
-                1,
-                Some(b.clone()),
-                Some(b),
-                None,
-            );
-        }
-        push_fixture_chunk(
-            &mut fb,
-            &mut cols,
-            PhysicalType::ByteArray,
-            CompressionCodec::Zstd,
-            &["id"],
-            req_str_page(&[id]),
-            1,
-            None,
-            None,
-            None,
-        );
+        fb.push_bbox_columns(&mut cols, CompressionCodec::Zstd, &[bbox]);
+        let mut push_unindexed = |path: &[&str], codec, value: &[u8]| {
+            let values = FixtureValues::Bytes(vec![Some(value)]);
+            fb.push_column(&mut cols, codec, path, &values, None)
+                .without_min_max();
+        };
+        push_unindexed(&["id"], CompressionCodec::Zstd, id.as_bytes());
         for &aname in asset_names {
-            push_fixture_chunk(
-                &mut fb,
-                &mut cols,
-                PhysicalType::ByteArray,
-                CompressionCodec::Zstd,
+            push_unindexed(
                 &["assets", aname, "href"],
-                req_str_page(&[href]),
-                1,
-                None,
-                None,
-                None,
+                CompressionCodec::Zstd,
+                href.as_bytes(),
             );
         }
         // Write 96 KiB pad on the last row group so all earlier columns sit outside the 64 KiB tail.
-        let pad_slice: &[u8] = if idx + 1 == rows.len() {
-            &pad
-        } else {
-            &[pad_byte]
-        };
-        let mut raw = Vec::with_capacity(4 + pad_slice.len());
-        raw.extend_from_slice(&(pad_slice.len() as u32).to_le_bytes());
-        raw.extend_from_slice(pad_slice);
-        let pg =
-            crate::parquet_fixture::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
-        push_fixture_chunk(
-            &mut fb,
-            &mut cols,
-            PhysicalType::ByteArray,
-            CompressionCodec::Uncompressed,
-            &["pad"],
-            pg,
-            1,
-            None,
-            None,
-            None,
-        );
+        let pad_len = if idx + 1 == rows.len() { pad.len() } else { 1 };
+        push_unindexed(&["pad"], CompressionCodec::Uncompressed, &pad[..pad_len]);
+        cols.iter_mut().for_each(|c| c.null_count = None);
         let total_bytes: i64 = cols.iter().map(|c| c.comp as i64).sum();
         fb.push_row_group(rg_start, 1, total_bytes, cols);
     }
 
+    let overall_bbox = union_bbox(rows.iter().map(|r| r.1));
     let mut schema = vec![
         FixtureSchema::group("schema", Repetition::Required, 4),
         FixtureSchema::group("bbox", Repetition::Required, 4),
@@ -3774,7 +3432,7 @@ async fn sorted_scan_limit_counts_contributions_and_extents_use_timestamp_units(
     let rows = ["first", "second", "third", "fourth", "fifth"]
         .into_iter()
         .enumerate()
-        .map(|(i, id)| RichStacRow {
+        .map(|(i, id)| StacFixtureRow {
             id,
             collection: "test",
             bbox: if i == 4 {
@@ -3782,9 +3440,9 @@ async fn sorted_scan_limit_counts_contributions_and_extents_use_timestamp_units(
             } else {
                 [0., 0., 0.5, 0.5]
             },
-            datetime_ms: 1004 - i as i64,
-            cloud_cover: 0.,
-            platform: "test",
+            datetime_ms: Some(1004 - i as i64),
+            cloud_cover: Some(0.),
+            platform: Some("test"),
             red_href: "https://example.org/red.tif",
             nir_href: "https://example.org/nir.tif",
         })
@@ -4218,23 +3876,13 @@ async fn bboxless_native_point_geometry_is_rejected_3250() {
     let mut fb = ParquetFixtureBuilder::new();
     let start = fb.len();
     let mut chunks = Vec::new();
-    for (ty, path, page) in [
-        (Double, &["geometry", "x"][..], req_f64_page(&[1.])),
-        (Double, &["geometry", "y"][..], req_f64_page(&[2.])),
-        (ByteArray, &["href"][..], req_str_page(&["a.tif"])),
+    for (path, values) in [
+        (&["geometry", "x"][..], FixtureValues::f64s([1.])),
+        (&["geometry", "y"], FixtureValues::f64s([2.])),
+        (&["href"], FixtureValues::strs(["a.tif"])),
     ] {
-        push_fixture_chunk(
-            &mut fb,
-            &mut chunks,
-            ty,
-            CompressionCodec::Zstd,
-            path,
-            page,
-            1,
-            None,
-            None,
-            Some(0),
-        );
+        fb.push_column(&mut chunks, CompressionCodec::Zstd, path, &values, None)
+            .without_min_max();
     }
     fb.push_row_group(start, 1, 128, chunks);
     fb.set_schema(vec![

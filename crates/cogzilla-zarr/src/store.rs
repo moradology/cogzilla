@@ -281,6 +281,18 @@ pub struct ShardIndexTail {
     pub validator: Option<String>,
 }
 
+impl ShardIndexTail {
+    /// Tail holding exactly the bytes of a suffix read.
+    pub fn from_suffix((raw, total_size, validator): SuffixWithSizeAndValidator) -> Self {
+        Self {
+            start: total_size.saturating_sub(raw.len() as u64),
+            raw,
+            total_size,
+            validator,
+        }
+    }
+}
+
 /// Minimal async key-value store abstraction for Zarr metadata and chunk reads.
 ///
 /// `cogzilla-zarr` does not own HTTP/S3/GCS/Azure transport; callers can pass an implementation
@@ -475,19 +487,10 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         _uncompressed_shard_bytes: u64,
     ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, ZarrError>> {
         Box::pin(async move {
-            let Some((raw, total_size, validator)) = self
+            let suffix = self
                 .get_suffix_with_size_and_validator(key, index_bytes)
-                .await?
-            else {
-                return Ok(None);
-            };
-            let start = total_size.saturating_sub(raw.len() as u64);
-            Ok(Some(ShardIndexTail {
-                raw,
-                start,
-                total_size,
-                validator,
-            }))
+                .await?;
+            Ok(suffix.map(ShardIndexTail::from_suffix))
         })
     }
 

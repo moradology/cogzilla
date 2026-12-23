@@ -410,10 +410,7 @@ impl ParsedQuery {
     }
 }
 
-pub(in crate::http) fn parse_bool(v: &str) -> Option<bool> {
-    crate::api::parsing::parse_bool_token(v)
-}
-
+pub(in crate::http) use crate::api::parsing::parse_bool_token as parse_bool;
 pub(in crate::http) use crate::api::representation::decode_format_alias;
 
 pub(in crate::http) fn parse_bool_encoded(v: &str) -> Option<bool> {
@@ -531,9 +528,7 @@ pub(in crate::http) fn validate_stac_datetime_range(raw: &str) -> bool {
 
 pub(crate) use cogzilla_tiler::cql2::looks_like_rfc3339_datetime;
 
-pub(in crate::http) fn parse_resample_mode(raw: &str) -> Option<ResampleMode> {
-    super::spec::parse_standard(raw)
-}
+pub(in crate::http) use super::spec::parse_standard as parse_resample_mode;
 
 #[cfg(test)]
 mod tests;

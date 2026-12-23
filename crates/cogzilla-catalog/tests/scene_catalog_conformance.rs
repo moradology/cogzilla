@@ -869,234 +869,29 @@ mod geoparquet_conformance {
     use std::sync::Arc;
 
     use cogzilla_catalog::parquet_fixture::{
-        FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
+        StacFixtureLayout, StacFixtureRow, build_stac_fixture,
     };
     use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, parse_iso_datetime_bounds_ns};
     use cogzilla_io::MemoryByteStore;
-    use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
-
-    struct StacRow<'a> {
-        id: &'a str,
-        collection: &'a str,
-        bbox: [f64; 4],
-        datetime_ms: i64,
-        cloud_cover: f64,
-        platform: &'a str,
-        red_href: &'a str,
-        nir_href: &'a str,
-    }
-
-    fn uncompressed_page(num_values: usize, raw: &[u8]) -> (Vec<u8>, usize, usize) {
-        cogzilla_catalog::parquet_fixture::writer::wrap_data_page_v1(
-            raw.len(),
-            raw,
-            num_values,
-            Encoding::Plain,
-        )
-    }
-
-    fn f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {
-        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        uncompressed_page(vals.len(), &raw)
-    }
-
-    fn i64_page(vals: &[i64]) -> (Vec<u8>, usize, usize) {
-        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        uncompressed_page(vals.len(), &raw)
-    }
-
-    fn str_page(vals: &[&str]) -> (Vec<u8>, usize, usize) {
-        let mut raw = Vec::new();
-        for s in vals {
-            raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            raw.extend_from_slice(s.as_bytes());
-        }
-        uncompressed_page(vals.len(), &raw)
-    }
+    use parqour::CompressionCodec;
 
     /// Build a minimal self-contained STAC-GeoParquet file in memory with bbox, datetime
     /// (`TIMESTAMP(MILLIS)`), `eo:cloud_cover`, `platform`, `collection`, `id`, and
     /// `STRUCT<red, nir>` assets.
-    fn build_stac_geoparquet_bytes(rg_rows: &[Vec<StacRow<'_>>]) -> Vec<u8> {
-        let mut fb = ParquetFixtureBuilder::new();
-        let mut overall_bbox = [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ];
-
-        let push = |fb: &mut ParquetFixtureBuilder,
-                    cols: &mut Vec<FixtureChunk>,
-                    pt: PhysicalType,
-                    path: &[&str],
-                    page: (Vec<u8>, usize, usize),
-                    num_values: usize,
-                    mn: Vec<u8>,
-                    mx: Vec<u8>| {
-            let offset = fb.write_page_bytes(&page.0);
-            cols.push(FixtureChunk {
-                pt,
-                path: path.iter().map(|s| (*s).to_string()).collect(),
-                codec: CompressionCodec::Uncompressed,
-                encoding: Encoding::Plain,
-                offset,
-                uncomp: page.1,
-                comp: page.2,
-                num_values,
-                min_value: Some(mn),
-                max_value: Some(mx),
-                null_count: Some(0),
-            });
+    fn build_stac_geoparquet_bytes(rg_rows: &[Vec<StacFixtureRow<'_>>]) -> Vec<u8> {
+        let layout = StacFixtureLayout {
+            codec: CompressionCodec::Uncompressed,
+            nullable: false,
+            utf8: false,
+            pad: false,
+            datetime_null_counts: &[],
         };
-
-        for rows in rg_rows {
-            let rg_start = fb.len();
-            let n = rows.len();
-            let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) = (
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-            );
-            let (mut ids, mut colls, mut dts, mut clouds, mut plats, mut reds, mut nirs) = (
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-            );
-            for r in rows {
-                overall_bbox[0] = overall_bbox[0].min(r.bbox[0]);
-                overall_bbox[1] = overall_bbox[1].min(r.bbox[1]);
-                overall_bbox[2] = overall_bbox[2].max(r.bbox[2]);
-                overall_bbox[3] = overall_bbox[3].max(r.bbox[3]);
-                xmins.push(r.bbox[0]);
-                ymins.push(r.bbox[1]);
-                xmaxs.push(r.bbox[2]);
-                ymaxs.push(r.bbox[3]);
-                ids.push(r.id);
-                colls.push(r.collection);
-                dts.push(r.datetime_ms);
-                clouds.push(r.cloud_cover);
-                plats.push(r.platform);
-                reds.push(r.red_href);
-                nirs.push(r.nir_href);
-            }
-            let mut cols = Vec::new();
-            let push_f64 = |fb: &mut ParquetFixtureBuilder,
-                            cols: &mut Vec<FixtureChunk>,
-                            path: &[&str],
-                            vals: &[f64]| {
-                let mn = vals
-                    .iter()
-                    .copied()
-                    .fold(f64::INFINITY, f64::min)
-                    .to_le_bytes()
-                    .to_vec();
-                let mx = vals
-                    .iter()
-                    .copied()
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    .to_le_bytes()
-                    .to_vec();
-                push(
-                    fb,
-                    cols,
-                    PhysicalType::Double,
-                    path,
-                    f64_page(vals),
-                    vals.len(),
-                    mn,
-                    mx,
-                );
-            };
-            let push_str = |fb: &mut ParquetFixtureBuilder,
-                            cols: &mut Vec<FixtureChunk>,
-                            path: &[&str],
-                            vals: &[&str]| {
-                let mn = (*vals.iter().min().unwrap()).as_bytes().to_vec();
-                let mx = (*vals.iter().max().unwrap()).as_bytes().to_vec();
-                push(
-                    fb,
-                    cols,
-                    PhysicalType::ByteArray,
-                    path,
-                    str_page(vals),
-                    vals.len(),
-                    mn,
-                    mx,
-                );
-            };
-            push_f64(&mut fb, &mut cols, &["bbox", "xmin"], &xmins);
-            push_f64(&mut fb, &mut cols, &["bbox", "ymin"], &ymins);
-            push_f64(&mut fb, &mut cols, &["bbox", "xmax"], &xmaxs);
-            push_f64(&mut fb, &mut cols, &["bbox", "ymax"], &ymaxs);
-            push_str(&mut fb, &mut cols, &["id"], &ids);
-            push_str(&mut fb, &mut cols, &["collection"], &colls);
-            push(
-                &mut fb,
-                &mut cols,
-                PhysicalType::Int64,
-                &["datetime"],
-                i64_page(&dts),
-                dts.len(),
-                (*dts.iter().min().unwrap()).to_le_bytes().to_vec(),
-                (*dts.iter().max().unwrap()).to_le_bytes().to_vec(),
-            );
-            push_f64(&mut fb, &mut cols, &["eo:cloud_cover"], &clouds);
-            push_str(&mut fb, &mut cols, &["platform"], &plats);
-            push_str(&mut fb, &mut cols, &["assets", "red", "href"], &reds);
-            push_str(&mut fb, &mut cols, &["assets", "nir", "href"], &nirs);
-            fb.push_row_group(rg_start, n as i64, 256, cols);
-        }
-
-        fb.set_schema(vec![
-            FixtureSchema::group("schema", Repetition::Required, 7),
-            FixtureSchema::group("bbox", Repetition::Required, 4),
-            FixtureSchema::leaf("xmin", PhysicalType::Double, Repetition::Required),
-            FixtureSchema::leaf("ymin", PhysicalType::Double, Repetition::Required),
-            FixtureSchema::leaf("xmax", PhysicalType::Double, Repetition::Required),
-            FixtureSchema::leaf("ymax", PhysicalType::Double, Repetition::Required),
-            FixtureSchema::leaf("id", PhysicalType::ByteArray, Repetition::Required),
-            FixtureSchema::leaf("collection", PhysicalType::ByteArray, Repetition::Required),
-            FixtureSchema::timestamp_millis("datetime"),
-            FixtureSchema::leaf("eo:cloud_cover", PhysicalType::Double, Repetition::Required),
-            FixtureSchema::leaf("platform", PhysicalType::ByteArray, Repetition::Required),
-            FixtureSchema::group("assets", Repetition::Required, 2),
-            FixtureSchema::group("red", Repetition::Required, 1),
-            FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
-            FixtureSchema::group("nir", Repetition::Required, 1),
-            FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
-        ]);
-        fb.add_kv(
-            "geo",
-            serde_json::json!({
-                "version": "1.1.0",
-                "primary_column": "geometry",
-                "columns": {
-                    "geometry": {
-                        "encoding": "WKB",
-                        "geometry_types": ["Polygon"],
-                        "crs": {
-                            "id": { "authority": "OGC", "code": "CRS84" },
-                            "name": "WGS 84 (CRS84)"
-                        },
-                        "bbox": overall_bbox
-                    }
-                }
-            })
-            .to_string(),
-        );
-        fb.set_column_orders(FixtureColumnOrders::TypeDefined(11));
-        fb.finish().0
+        build_stac_fixture(rg_rows, layout).0
     }
 
     async fn open_geoparquet_from_rows(
         uri: &str,
-        rg_rows: &[Vec<StacRow<'_>>],
+        rg_rows: &[Vec<StacFixtureRow<'_>>],
     ) -> Arc<GeoparquetCatalog<MemoryByteStore>> {
         let store = Arc::new(MemoryByteStore::new());
         store.insert(uri, build_stac_geoparquet_bytes(rg_rows));
@@ -1126,23 +921,23 @@ mod geoparquet_conformance {
         let catalog = open_geoparquet_from_rows(
             "https://cdn.example/conformance_items.parquet",
             &[
-                vec![StacRow {
+                vec![StacFixtureRow {
                     id: "item_june_clear",
                     collection: "sentinel-2-l2a",
                     bbox: [-122.6, 37.6, -122.35, 37.9],
-                    datetime_ms: ts_june_ms,
-                    cloud_cover: 8.0,
-                    platform: "sentinel-2b",
+                    datetime_ms: Some(ts_june_ms),
+                    cloud_cover: Some(8.0),
+                    platform: Some("sentinel-2b"),
                     red_href: "https://cdn.example/june_red.tif",
                     nir_href: "https://cdn.example/june_nir.tif",
                 }],
-                vec![StacRow {
+                vec![StacFixtureRow {
                     id: "item_sept_cloudy",
                     collection: "sentinel-2-l2a",
                     bbox: [-122.45, 37.6, -122.2, 37.9],
-                    datetime_ms: ts_sept_ms,
-                    cloud_cover: 45.0,
-                    platform: "sentinel-2a",
+                    datetime_ms: Some(ts_sept_ms),
+                    cloud_cover: Some(45.0),
+                    platform: Some("sentinel-2a"),
                     red_href: "https://cdn.example/sept_red.tif",
                     nir_href: "https://cdn.example/sept_nir.tif",
                 }],
@@ -1183,16 +978,17 @@ mod geoparquet_conformance {
         let scenes = shared_scenes();
         let inmem = build_shared_in_memory_catalog(&scenes);
         let mosaic = build_shared_mosaic_json_catalog(&scenes);
-        let rows: Vec<StacRow<'_>> = scenes
+        let rows: Vec<StacFixtureRow<'_>> = scenes
             .iter()
-            .map(|s| StacRow {
+            .map(|s| StacFixtureRow {
                 id: s.id,
                 collection: s.collection,
                 bbox: s.bbox_wgs84,
-                datetime_ms: (parse_iso_datetime_bounds_ns(s.datetime_iso).unwrap().0 / 1_000_000)
-                    as i64,
-                cloud_cover: s.cloud_cover,
-                platform: s.platform,
+                datetime_ms: Some(
+                    (parse_iso_datetime_bounds_ns(s.datetime_iso).unwrap().0 / 1_000_000) as i64,
+                ),
+                cloud_cover: Some(s.cloud_cover),
+                platform: Some(s.platform),
                 red_href: s.red_href,
                 nir_href: s.nir_href,
             })

@@ -245,14 +245,29 @@ pub fn resolve_resample<S: CogBlockStore>(
     source_cog: Option<&cogzilla_io::OpenedCog>,
     target_epsg: u16,
 ) -> ResampleMode {
+    resolve_resample_for_crs(tiler, resample, reproject, source_cog, None, target_epsg)
+}
+
+/// [`resolve_resample`] for a caller holding the target CRS model, which a user-defined CRS needs:
+/// it has no EPSG code to name it by. Without a model, `target_epsg` defines the target.
+pub fn resolve_resample_for_crs<S: CogBlockStore>(
+    tiler: Option<&TilerContext<S>>,
+    resample: ResampleMode,
+    reproject: ResampleMode,
+    source_cog: Option<&cogzilla_io::OpenedCog>,
+    target_crs: Option<&cogzilla_proj::CrsModel>,
+    target_epsg: u16,
+) -> ResampleMode {
     let Some(cog) = source_cog else {
         return resample;
     };
     let gk = &cog.index.geo_keys;
     let is_projected =
         gk.model_type == Some(1) || gk.projected_cs_type.is_some() || gk.proj_coord_trans.is_some();
-    if (target_epsg != 32767 && gk.projected_cs_type == Some(target_epsg))
-        || (!is_projected && gk.geographic_type == Some(target_epsg))
+    if target_epsg > 0
+        && target_epsg != 32767
+        && (gk.projected_cs_type == Some(target_epsg)
+            || (!is_projected && gk.geographic_type == Some(target_epsg)))
     {
         return resample;
     }
@@ -261,6 +276,22 @@ pub fn resolve_resample<S: CogBlockStore>(
     } else {
         cogzilla_proj::CrsModel::from_geokeys(gk).ok()
     };
+    let declared_code = if is_projected {
+        gk.projected_cs_type
+    } else {
+        gk.geographic_type
+    };
+    // A source with its own code is matched by code; only a user-defined one by its model.
+    if matches!(declared_code, None | Some(0 | 32767))
+        && let Some(source) = crs_res.as_ref()
+        && match target_crs {
+            Some(target) => source == target,
+            None => cogzilla_proj::CrsModel::from_epsg(u32::from(target_epsg))
+                .is_ok_and(|target| *source == target),
+        }
+    {
+        return resample;
+    }
     let same_crs = match crs_res {
         Some(cogzilla_proj::CrsModel::WEB_MERCATOR) => target_epsg == 3857,
         Some(ref c) if c.is_wgs84_degrees() => {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::open_mem_cog;
 
 #[test]
 fn cubic_falls_back_only_for_missing_contributing_taps() {
@@ -249,13 +250,11 @@ async fn exact_nodata_view_3142() {
         .flat_map(u64::to_le_bytes)
         .collect::<Vec<_>>();
     for format in [1, 2] {
-        let store = cogzilla_io::MemoryByteStore::new();
-        store.insert(
+        let (ctx, base) = open_mem_cog(
             "mem://wide",
             GeoTiffBuilder::new(2, 1).build_raw_ifd(1, 64, format, &bytes),
-        );
-        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-        let base = ctx.open_cog("mem://wide").await.unwrap();
+        )
+        .await;
         let view = base
             .nodata_view(odd as f64, Some(odd as i64), Some(odd))
             .unwrap();
@@ -300,13 +299,11 @@ async fn raw_point_integers_3179() {
         ),
         (1, u64::MAX, serde_json::json!(u64::MAX)),
     ] {
-        let store = cogzilla_io::MemoryByteStore::new();
-        store.insert(
+        let (ctx, cog) = open_mem_cog(
             "mem://wide",
             GeoTiffBuilder::new(2, 1).build_raw_ifd(1, 64, format, &bits.to_le_bytes().repeat(2)),
-        );
-        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-        let cog = ctx.open_cog("mem://wide").await.unwrap();
+        )
+        .await;
         let point =
             sample_single_cog_point(&ctx, &cog, (0.5, 0.5), false, None, &Default::default())
                 .await

@@ -129,7 +129,7 @@ pub use self::render::{
     encode_zarr_plane_typed, encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif,
     f32_plane_to_le_bytes, find_coord_meta, make_zarr_multiband_key, make_zarr_slab_key,
     resolve_non_spatial_slices_parts, resolve_temporal_axis_and_slices, resolve_zarr_selection,
-    resolve_zarr_tif_dtype, try_render_zarr_gpu, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
+    resolve_zarr_tif_dtype, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
 };
 #[doc(hidden)]
 pub use self::render_encode::encode_zarr_plane_raw_f32;

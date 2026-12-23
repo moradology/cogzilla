@@ -3,9 +3,11 @@
 
 #![cfg(all(feature = "native-io", feature = "mosaic"))]
 
+mod common;
+
 use std::sync::Arc;
 
-use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
+use cogzilla_catalog::InMemoryCatalog;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
@@ -15,10 +17,11 @@ use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options, write_geotiff_with_options,
 };
 use cogzilla_tiler::{
-    CogReader, DatasetReader, MosaicQuery, MosaicReader, RenderPlan, RenderStyle, TilerContext,
+    CogReader, DatasetReader, MosaicQuery, MosaicReader, RenderPlan, TilerContext,
     TilerOutputFormat,
 };
 use cogzilla_tms::GeoBox;
+use common::{band_style, scene_entry};
 
 #[tokio::test]
 async fn one_scene_mosaic_f64_output_matches_cog_reader() {
@@ -82,11 +85,11 @@ async fn one_scene_mosaic_f64_output_matches_cog_reader() {
         store.insert(&uri, cog_bytes.to_vec());
         let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
         let cog = CogReader::open(Arc::clone(&ctx), &uri).await.unwrap();
-        let catalog = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-            uri: uri.clone(),
-            bbox_3857: bbox,
-            priority: 1,
-        }]));
+        let catalog = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+            uri.clone(),
+            bbox,
+            1,
+        )]));
         let mosaic = MosaicReader::new(ctx, catalog, MosaicQuery::default());
 
         for format in [OutputFormat::NpyF64, OutputFormat::RawF64] {
@@ -95,11 +98,7 @@ async fn one_scene_mosaic_f64_output_matches_cog_reader() {
                     continue; // `!return_mask` takes the f64 bbox fold, which loses > 2^53 (#2097)
                 }
                 let plan = RenderPlan {
-                    style: RenderStyle::SingleBand {
-                        band_1based: 1,
-                        rescale: (0.0, 255.0),
-                        colormap: ColormapName::Grayscale,
-                    },
+                    style: band_style(1, (0.0, 255.0), ColormapName::Grayscale),
                     // Nearest: resampled integer NPY rounding differs on mosaic paths (#2059).
                     resample: ResampleMode::Nearest,
                     format: TilerOutputFormat::Raster(format),

@@ -1,3 +1,4 @@
+use super::super::test_support::*;
 use super::super::*;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
 use cogzilla_kernel::{ColormapName, RgbStyle, SpeckleAlgorithm, SpectralExpr, sample_cubic};
@@ -57,10 +58,7 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
     }
     let u_vec = u.to_vec();
     let v_vec = v.to_vec();
-    let coords = BboxCoordSource::Separable {
-        u: &u_vec,
-        v: &v_vec,
-    };
+    let coords = separable(&u_vec, &v_vec);
     let plan = CoordPlan::<N>::Separable1D {
         origin: Default::default(),
         u,
@@ -92,12 +90,10 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
             format: OutputFormat::RawF32,
         };
         let gpu_tpi = gpu
-            .try_render_bbox_dem_f32(
-                None,
+            .render_bbox(
                 coords,
-                &src_dem,
-                DemTileParams::isotropic(alg, 30.0),
-                ResampleMode::Bilinear,
+                &dem_bands(None, &src_dem, DemTileParams::isotropic(alg, 30.0)),
+                &f32_out(ResampleMode::Bilinear),
             )
             .expect("TPI r=2..32 must execute on GPU");
         let cpu_tpi =
@@ -105,8 +101,8 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
         assert_eq!(gpu_tpi.len(), cpu_tpi.len());
         let mut max_err = 0.0f32;
         for (gc, cc) in gpu_tpi.chunks_exact(4).zip(cpu_tpi.chunks_exact(4)) {
-            let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]);
-            let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
+            let gv = f32_at(gc, 0);
+            let cv = f32_at(cc, 0);
             assert_eq!(gv.is_finite(), cv.is_finite());
             if gv.is_finite() {
                 max_err = max_err.max((gv - cv).abs());
@@ -213,8 +209,8 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
         assert_eq!(gpu_sp.len(), cpu_sp.len());
         let mut max_rel_err = 0.0f64;
         for (gc, cc) in gpu_sp.chunks_exact(4).zip(cpu_sp.chunks_exact(4)) {
-            let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]) as f64;
-            let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]) as f64;
+            let gv = f32_at(gc, 0) as f64;
+            let cv = f32_at(cc, 0) as f64;
             assert_eq!(gv.is_finite(), cv.is_finite());
             if gv.is_finite() {
                 let rel = (gv - cv).abs() / cv.abs().max(1.0);
@@ -245,20 +241,19 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
         format: OutputFormat::RawRgba,
     };
     let gpu_sar_rgba = gpu
-        .try_render_bbox_speckle_rgb(
-            None,
+        .render_bbox(
             coords,
-            &sar_srcs,
-            SpeckleFilterSpec {
+            &GpuBboxBands::Speckle {
+                cache_key: None,
+                srcs: &sar_srcs,
                 algorithm: lee,
                 post: Some(SpectralExpr::SarRgb),
             },
-            RgbRenderOpts {
+            &GpuBboxOutput::StyledRgb {
                 style: &sar_style,
-                lupton: None,
                 color_formula: None,
+                return_mask: true,
             },
-            true,
         )
         .expect("GPU must run Speckle + SarRgb RGBA8");
     let cpu_sar_rgba = cogzilla_kernel::render_speckle_tile::<N>(
@@ -288,15 +283,15 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
     );
 
     let gpu_nd_f32 = gpu
-        .try_render_bbox_speckle_f32(
-            None,
+        .render_bbox(
             coords,
-            &sar_srcs,
-            SpeckleFilterSpec {
+            &GpuBboxBands::Speckle {
+                cache_key: None,
+                srcs: &sar_srcs,
                 algorithm: lee,
                 post: Some(SpectralExpr::NormalizedDiff),
             },
-            ResampleMode::Nearest,
+            &f32_out(ResampleMode::Nearest),
         )
         .expect("GPU must run Speckle + NormalizedDiff RawF32");
     let cpu_nd_f32 = cogzilla_kernel::render_speckle_tile::<N>(
@@ -316,8 +311,8 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
     .unwrap();
     let mut max_nd_err = 0.0f32;
     for (gc, cc) in gpu_nd_f32.chunks_exact(4).zip(cpu_nd_f32.chunks_exact(4)) {
-        let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]);
-        let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
+        let gv = f32_at(gc, 0);
+        let cv = f32_at(cc, 0);
         if gv.is_finite() && cv.is_finite() {
             max_nd_err = max_nd_err.max((gv - cv).abs());
         }
@@ -336,23 +331,9 @@ fn commit3_pansharpen_dual_coord_parity() {
     const MS_N: usize = 64;
     const PAN_N: usize = 128;
     let mk_plane = |n: usize, fill: &dyn Fn(usize, usize) -> f32| -> DecodedBand {
-        let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(n * n);
-        for y in 0..n {
-            for x in 0..n {
-                slab.as_mut_slice()[y * n + x] = fill(x, y);
-            }
-        }
-        DecodedBand {
-            width: n as u32,
-            height: n as u32,
-            data: BandData::F32(slab),
-            stats: BlockStats {
-                all_nodata: false,
-                no_nodata: false,
-                min: 0.0,
-                max: 25000.0,
-            },
-        }
+        f32_band(n as u32, n as u32, false, 0.0, 25000.0, |x, y| {
+            fill(x as usize, y as usize)
+        })
     };
     let b_r = mk_plane(MS_N, &|x, y| {
         3500.0 + 120.0 * (x as f32) + 80.0 * (y as f32)
@@ -449,11 +430,8 @@ fn commit3_pansharpen_dual_coord_parity() {
         .map(|i| 1.0 + (i as f32) * ((PAN_N as f32 - 3.0) / (dst_w as f32 - 1.0)))
         .collect();
     let pan_v: Vec<f32> = pan_u.clone();
-    let ms_coords = BboxCoordSource::Separable { u: &ms_u, v: &ms_v };
-    let pan_coords = BboxCoordSource::Separable {
-        u: &pan_u,
-        v: &pan_v,
-    };
+    let ms_coords = separable(&ms_u, &ms_v);
+    let pan_coords = separable(&pan_u, &pan_v);
 
     let bilinear_sample = |src: &BandSource<'_>, u: f32, v: f32| -> f32 {
         let x0 = u.floor() as i32;
@@ -534,7 +512,7 @@ fn commit3_pansharpen_dual_coord_parity() {
             &ms_srcs4[..3]
         };
         let gpu_f32 = gpu
-            .try_render_pansharpen_dual(&PansharpenDualRequest {
+            .render_pansharpen(&PansharpenDualRequest {
                 ms_cache_key: None,
                 ms_coords,
                 ms_srcs: ms_slice,
@@ -604,7 +582,7 @@ fn commit3_pansharpen_dual_coord_parity() {
         let rmin = [1000.0f32; 3];
         let rmax = [20000.0f32; 3];
         let gpu_rgba = gpu
-            .try_render_pansharpen_dual(&PansharpenDualRequest {
+            .render_pansharpen(&PansharpenDualRequest {
                 ms_cache_key: None,
                 ms_coords,
                 ms_srcs: ms_slice,
@@ -875,34 +853,20 @@ async fn run_horizon_dem_cpu_gpu_parity<const N: usize>(gpu: &GpuBackend, radius
     let hole_lo = (24 * N) / 256;
     let hole_hi = (36 * N) / 256;
     let dirty_quad = (hole_hi + usize::from(radius) + 4).min(N / 2);
-    let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
-    for y in 0..N {
-        for x in 0..N {
-            if (hole_lo..hole_hi).contains(&x) && (hole_lo..hole_hi).contains(&y) {
-                slab.as_mut_slice()[y * N + x] = f32::NAN;
-                continue;
-            }
-            let cx = x as f32 * scale_n - 128.0;
-            let cy = y as f32 * scale_n - 128.0;
-            let ridge = 1800.0 * (-(cx * cx + cy * cy) / 2400.0).exp();
-            let secondary = 900.0
-                * (-((x as f32 * scale_n - 180.0).powi(2) + (y as f32 * scale_n - 84.0).powi(2))
-                    / 960.0)
-                    .exp();
-            slab.as_mut_slice()[y * N + x] = 400.0 + ridge + secondary;
+    let band = f32_band(N as u32, N as u32, false, 400.0, 2400.0, |x, y| {
+        let (x, y) = (x as usize, y as usize);
+        if (hole_lo..hole_hi).contains(&x) && (hole_lo..hole_hi).contains(&y) {
+            return f32::NAN;
         }
-    }
-    let band = cogzilla_codec::DecodedBand {
-        width: N as u32,
-        height: N as u32,
-        data: cogzilla_codec::BandData::F32(slab),
-        stats: cogzilla_codec::BlockStats {
-            all_nodata: false,
-            no_nodata: false,
-            min: 400.0,
-            max: 2400.0,
-        },
-    };
+        let cx = x as f32 * scale_n - 128.0;
+        let cy = y as f32 * scale_n - 128.0;
+        let ridge = 1800.0 * (-(cx * cx + cy * cy) / 2400.0).exp();
+        let secondary = 900.0
+            * (-((x as f32 * scale_n - 180.0).powi(2) + (y as f32 * scale_n - 84.0).powi(2))
+                / 960.0)
+                .exp();
+        400.0 + ridge + secondary
+    });
     let blocks = [Some(&band)];
     let src = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &blocks);
     let mut u = Box::new([0.0f32; N]);
@@ -959,10 +923,7 @@ async fn run_horizon_dem_cpu_gpu_parity<const N: usize>(gpu: &GpuBackend, radius
     // 1. RawF32 bbox path vs CPU `eval_horizon_plane` (anisotropic dx != dy + nodata parity)
     let u_vec: Vec<f32> = (0..N).map(|i| i as f32).collect();
     let v_vec: Vec<f32> = (0..N).map(|i| i as f32).collect();
-    let coords = BboxCoordSource::Separable {
-        u: &u_vec,
-        v: &v_vec,
-    };
+    let coords = separable(&u_vec, &v_vec);
     let dx_m = 20.0f32;
     let dy_m = 35.0f32;
     let halo = usize::from(radius);
@@ -970,28 +931,24 @@ async fn run_horizon_dem_cpu_gpu_parity<const N: usize>(gpu: &GpuBackend, radius
     let mut padded_elev = vec![f32::NAN; pad_w * pad_w];
     for py in 0..N {
         for px in 0..N {
-            padded_elev[(py + halo) * pad_w + (px + halo)] = cogzilla_kernel::sample_general_scaled(
-                &src,
-                u_vec[px],
-                v_vec[py],
-                1.0,
-                1.0,
-                ResampleMode::Bilinear,
-            );
+            padded_elev[(py + halo) * pad_w + (px + halo)] =
+                cpu_sample(&src, u_vec[px], v_vec[py], 1.0, ResampleMode::Bilinear);
         }
     }
     for &alg in &horizon_algs {
         let raw = gpu
-            .try_render_bbox_dem_f32(
-                None,
+            .render_bbox(
                 coords,
-                &src,
-                DemTileParams {
-                    algorithm: alg,
-                    pixel_size_x_m: dx_m,
-                    pixel_size_y_m: dy_m,
-                },
-                ResampleMode::Bilinear,
+                &dem_bands(
+                    None,
+                    &src,
+                    DemTileParams {
+                        algorithm: alg,
+                        pixel_size_x_m: dx_m,
+                        pixel_size_y_m: dy_m,
+                    },
+                ),
+                &f32_out(ResampleMode::Bilinear),
             )
             .expect("GPU must execute horizon RawF32");
         assert_eq!(raw.len(), N * N * 4);
@@ -1005,12 +962,7 @@ async fn run_horizon_dem_cpu_gpu_parity<const N: usize>(gpu: &GpuBackend, radius
         for py in 0..N {
             for px in 0..N {
                 let idx = py * N + px;
-                let gv = f32::from_le_bytes([
-                    raw[idx * 4],
-                    raw[idx * 4 + 1],
-                    raw[idx * 4 + 2],
-                    raw[idx * 4 + 3],
-                ]);
+                let gv = f32_at(&raw, idx * 4);
                 let cv = cpu_out[idx];
                 if gv.is_nan() != cv.is_nan() {
                     mask_mismatches += 1;
@@ -1114,26 +1066,7 @@ async fn run_horizon_dem_cpu_gpu_parity<const N: usize>(gpu: &GpuBackend, radius
             .expect("GPU must execute horizon RGBA");
         let cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src, alg, 30.0, style);
         assert_eq!(gpu_rgba.len(), cpu_rgba.len());
-        let mut max_diff = 0u8;
-        let mut mse = 0.0f64;
-        let mut mask_mismatches = 0usize;
-        for i in (0..gpu_rgba.len()).step_by(4) {
-            if (gpu_rgba[i + 3] > 0) != (cpu_rgba[i + 3] > 0) {
-                mask_mismatches += 1;
-            }
-            for c in 0..4 {
-                let d = gpu_rgba[i + c].abs_diff(cpu_rgba[i + c]);
-                max_diff = max_diff.max(d);
-                let df = f64::from(gpu_rgba[i + c]) - f64::from(cpu_rgba[i + c]);
-                mse += df * df;
-            }
-        }
-        mse /= gpu_rgba.len() as f64;
-        let psnr = if mse == 0.0 {
-            99.0
-        } else {
-            10.0 * (255.0f64 * 255.0 / mse).log10()
-        };
+        let (max_diff, psnr, mask_mismatches) = rgba_diff(&gpu_rgba, &cpu_rgba);
         eprintln!("Horizon {alg:?} GPU vs CPU: max_diff={max_diff}, PSNR={psnr:.2} dB");
         assert_eq!(
             mask_mismatches, 0,

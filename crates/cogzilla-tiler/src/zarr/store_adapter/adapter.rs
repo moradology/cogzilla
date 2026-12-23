@@ -21,6 +21,9 @@ pub enum ByteStoreZarrAdapter<S: ByteStore> {
         store: S,
         caches: Arc<ZarrCaches>,
         single_file: Option<PathBuf>,
+        /// Scopes cached reads of remote targets named by a local manifest.
+        revision: Option<Arc<ZarrSourceRevision>>,
+        refs_generation: Option<Arc<AtomicU64>>,
     },
     ByteStore {
         base_uri: String,
@@ -29,6 +32,8 @@ pub enum ByteStoreZarrAdapter<S: ByteStore> {
         is_remote: bool,
         revision: Option<Arc<ZarrSourceRevision>>,
         cache_policy: AdapterCachePolicy,
+        /// Live generation of the Kerchunk Parquet partitions that name external targets.
+        refs_generation: Option<Arc<AtomicU64>>,
     },
     Virtual(Arc<dyn ZarrStore>),
 }
@@ -69,11 +74,15 @@ impl<S: ByteStore> Clone for ByteStoreZarrAdapter<S> {
                 store,
                 caches,
                 single_file,
+                revision,
+                refs_generation,
             } => Self::Local {
                 fs: FsStore::new(fs.root()),
                 store: store.clone(),
                 caches: Arc::clone(caches),
                 single_file: single_file.clone(),
+                revision: revision.clone(),
+                refs_generation: refs_generation.clone(),
             },
             Self::ByteStore {
                 base_uri,
@@ -82,6 +91,7 @@ impl<S: ByteStore> Clone for ByteStoreZarrAdapter<S> {
                 is_remote,
                 revision,
                 cache_policy,
+                refs_generation,
             } => Self::ByteStore {
                 base_uri: base_uri.clone(),
                 store: store.clone(),
@@ -89,6 +99,7 @@ impl<S: ByteStore> Clone for ByteStoreZarrAdapter<S> {
                 is_remote: *is_remote,
                 revision: revision.clone(),
                 cache_policy: *cache_policy,
+                refs_generation: refs_generation.clone(),
             },
             Self::Virtual(vs) => Self::Virtual(Arc::clone(vs)),
         }
@@ -135,6 +146,7 @@ impl<S: ByteStore> ByteStoreZarrAdapter<S> {
                 is_remote: true,
                 revision: None,
                 cache_policy: AdapterCachePolicy::Full,
+                refs_generation: None,
             });
         }
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -175,6 +187,8 @@ impl<S: ByteStore> ByteStoreZarrAdapter<S> {
                     store,
                     caches,
                     single_file: Some(p),
+                    revision: None,
+                    refs_generation: None,
                 });
             }
             return Ok(Self::Local {
@@ -182,6 +196,8 @@ impl<S: ByteStore> ByteStoreZarrAdapter<S> {
                 store,
                 caches,
                 single_file: None,
+                revision: None,
+                refs_generation: None,
             });
         }
         // Generic ByteStore (e.g. MemoryByteStore `mem://...`, FetchByteStore, etc.)
@@ -192,6 +208,7 @@ impl<S: ByteStore> ByteStoreZarrAdapter<S> {
             is_remote: false,
             revision: None,
             cache_policy: AdapterCachePolicy::Full,
+            refs_generation: None,
         })
     }
 }
@@ -229,16 +246,61 @@ impl<S: ByteStore> ByteStoreZarrAdapter<S> {
     }
 
     /// Return a clone of this adapter whose `remote_chunks`, `shard_indexes`, and `decoded_chunks`
-    /// cache keys are scoped to `rev`.
+    /// cache keys are scoped to `rev`. A local adapter caches only external targets.
     ///
     /// Carrying the typed [`ZarrSourceRevision`] keeps root metadata identity, mutable data
     /// generations, and immutable snapshots distinct without string-encoding or parsing suffixes.
     pub(crate) fn with_revision(&self, rev: &ZarrSourceRevision) -> Self {
         let mut cloned = self.clone();
-        if let Self::ByteStore { revision, .. } = &mut cloned {
-            *revision = Some(Arc::new(rev.clone()));
+        match &mut cloned {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { revision, .. } => *revision = Some(Arc::new(rev.clone())),
+            Self::ByteStore { revision, .. } => *revision = Some(Arc::new(rev.clone())),
+            Self::Virtual(_) => {}
         }
         cloned
+    }
+
+    /// Scope external reads to `generation` as well as the root revision, because rewriting a
+    /// `refs.<N>.parq` partition leaves the root unchanged.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn track_refs_generation(&mut self, generation: Arc<AtomicU64>) {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local {
+                refs_generation, ..
+            } => *refs_generation = Some(generation),
+            Self::ByteStore {
+                refs_generation, ..
+            } => *refs_generation = Some(generation),
+            Self::Virtual(_) => {}
+        }
+    }
+
+    /// Revision of the manifest that names external targets, which scopes their cached bytes.
+    pub(super) fn external_revision(&self) -> Option<Arc<ZarrSourceRevision>> {
+        let (revision, refs_generation) = match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local {
+                revision,
+                refs_generation,
+                ..
+            } => (revision, refs_generation),
+            Self::ByteStore {
+                revision,
+                refs_generation,
+                ..
+            } => (revision, refs_generation),
+            Self::Virtual(_) => return None,
+        };
+        let revision = revision.as_ref()?;
+        match (refs_generation, revision.root()) {
+            (Some(generation), Some(root)) => Some(Arc::new(ZarrSourceRevision::ParquetRefs {
+                root: root.clone(),
+                refs_generation: cogzilla_zarr::RefsGeneration(generation.load(Ordering::Acquire)),
+            })),
+            _ => Some(Arc::clone(revision)),
+        }
     }
 }
 

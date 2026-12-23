@@ -36,14 +36,14 @@ pub(super) fn render_eval_fn<const N: usize, F: Fn(f32, f32) -> f32>(
     })
 }
 
-/// Encode a precomputed single-band `N x N` plane (`NaN` = no data, see [`widened_plane`]). A
+/// Encode a precomputed single-band `N x N` plane (non-finite = no data, see [`widened_plane`]). A
 /// fully valid PNG is written opaque (grey or indexed without transparency), as the clean
 /// specialised samplers do; everything else goes through the non-clean row encoder.
 pub(super) fn render_plane_single<const N: usize>(plane: &[f32], style: &SingleBandStyle) -> Bytes {
     let copy_row = |py: usize, row_f32: &mut [f32; N]| {
         row_f32.copy_from_slice(&plane[py * N..(py + 1) * N]);
     };
-    if matches!(style.format, OutputFormat::Png) && !plane.iter().any(|v| v.is_nan()) {
+    if matches!(style.format, OutputFormat::Png) && plane.iter().all(|v| v.is_finite()) {
         render_single_from_rows::<N, true>(style, copy_row)
     } else {
         render_single_from_rows::<N, false>(style, copy_row)

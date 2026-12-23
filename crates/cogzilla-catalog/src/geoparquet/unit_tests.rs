@@ -1,4 +1,6 @@
-use super::test_fixtures::{RichStacRow, build_custom_stac_geoparquet, build_rich_stac_geoparquet};
+use super::test_fixtures::{
+    StacFixtureRow, build_custom_stac_geoparquet, build_rich_stac_geoparquet,
+};
 use super::*;
 use crate::catalog::{CatalogQuery, DatetimeRange, wgs84_bbox_to_3857};
 use crate::datetime::parse_rfc3339_to_utc_ns;
@@ -49,23 +51,23 @@ async fn open_clamps_scan_limit_and_reports_single_file_metadata_and_debug() {
     let ts = parse_rfc3339_to_utc_ns("2025-02-01T00:00:00Z").unwrap().0 / 1_000_000;
     let (pfile, _) = build_rich_stac_geoparquet(
         &[
-            vec![RichStacRow {
+            vec![StacFixtureRow {
                 id: "a",
                 collection: "s2",
                 bbox: [-10.0, -5.0, 10.0, 5.0],
-                datetime_ms: ts as i64,
-                cloud_cover: 1.0,
-                platform: "s2a",
+                datetime_ms: Some(ts as i64),
+                cloud_cover: Some(1.0),
+                platform: Some("s2a"),
                 red_href: "https://cdn.example/a_red.tif",
                 nir_href: "https://cdn.example/a_nir.tif",
             }],
-            vec![RichStacRow {
+            vec![StacFixtureRow {
                 id: "b",
                 collection: "s2",
                 bbox: [20.0, 10.0, 30.0, 20.0],
-                datetime_ms: ts as i64,
-                cloud_cover: 2.0,
-                platform: "s2b",
+                datetime_ms: Some(ts as i64),
+                cloud_cover: Some(2.0),
+                platform: Some("s2b"),
                 red_href: "https://cdn.example/b_red.tif",
                 nir_href: "https://cdn.example/b_nir.tif",
             }],
@@ -261,23 +263,23 @@ async fn scene_catalog_3857_async_methods_convert_bbox_and_handle_open_datetime_
 
     let (pfile, _) = build_rich_stac_geoparquet(
         &[vec![
-            RichStacRow {
+            StacFixtureRow {
                 id: "jan_scene",
                 collection: "s2",
                 bbox: [0.0, 0.0, 5.0, 5.0],
-                datetime_ms: ts_jan as i64,
-                cloud_cover: 5.0,
-                platform: "s2a",
+                datetime_ms: Some(ts_jan as i64),
+                cloud_cover: Some(5.0),
+                platform: Some("s2a"),
                 red_href: "https://cdn.example/jan_red.tif",
                 nir_href: "https://cdn.example/jan_nir.tif",
             },
-            RichStacRow {
+            StacFixtureRow {
                 id: "jul_scene",
                 collection: "s2",
                 bbox: [0.0, 0.0, 5.0, 5.0],
-                datetime_ms: ts_jul as i64,
-                cloud_cover: 5.0,
-                platform: "s2b",
+                datetime_ms: Some(ts_jul as i64),
+                cloud_cover: Some(5.0),
+                platform: Some("s2b"),
                 red_href: "https://cdn.example/jul_red.tif",
                 nir_href: "https://cdn.example/jul_nir.tif",
             },
@@ -459,13 +461,13 @@ async fn query_scenes_3857_async_honors_wgs84_bbox_for_polar_scenes_1884() {
 
 #[tokio::test]
 async fn pacific_queries_match_closed_rectangle_union() {
-    let row = |id, bbox, day: i64, cloud_cover| RichStacRow {
+    let row = |id, bbox, day: i64, cloud_cover| StacFixtureRow {
         id,
         bbox,
         collection: "s2",
-        platform: "s2a",
-        datetime_ms: (day - 1) * 86_400_000,
-        cloud_cover,
+        platform: Some("s2a"),
+        datetime_ms: Some((day - 1) * 86_400_000),
+        cloud_cover: Some(cloud_cover),
         red_href: "https://example.com/red.tif",
         nir_href: "https://example.com/nir.tif",
     };

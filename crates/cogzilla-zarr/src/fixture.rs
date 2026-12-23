@@ -357,6 +357,48 @@ impl IcechunkArraySpec {
     }
 }
 
+/// Metadata of a `[1, cols]` float32 array in `[1, 4]` shards of two `[1, 2]` inner chunks, whose
+/// index has no checksum.
+#[cfg(test)]
+pub(crate) fn sharded_row_meta(cols: u64, index_location: &str) -> crate::ArrayMeta {
+    let bytes_codec = json!([{ "name": "bytes", "configuration": { "endian": "little" } }]);
+    crate::ArrayMeta::from_v3_value(&json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [1, cols],
+        "data_type": "float32",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
+        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+        "fill_value": "NaN",
+        "codecs": [{
+            "name": "sharding_indexed",
+            "configuration": {
+                "chunk_shape": [1, 2],
+                "codecs": bytes_codec,
+                "index_codecs": bytes_codec,
+                "index_location": index_location
+            }
+        }],
+        "dimension_names": ["y", "x"]
+    }))
+    .unwrap()
+}
+
+/// Concatenate inner chunks and append a little-endian `(offset, nbytes)` index without a
+/// checksum, marking `None` entries as unwritten.
+#[must_use]
+pub fn shard_bytes(inner_chunks: &[Option<&[u8]>]) -> Vec<u8> {
+    let mut shard = Vec::new();
+    let mut index = Vec::new();
+    for chunk in inner_chunks {
+        let entry = chunk.map_or([u64::MAX; 2], |raw| [shard.len() as u64, raw.len() as u64]);
+        index.extend(entry.into_iter().flat_map(u64::to_le_bytes));
+        shard.extend_from_slice(chunk.unwrap_or_default());
+    }
+    shard.extend_from_slice(&index);
+    shard
+}
+
 const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes();
 const IMPL_NAME_LEN: usize = 24;
 const HEADER_LEN: usize = ICECHUNK_MAGIC.len() + IMPL_NAME_LEN + 3;

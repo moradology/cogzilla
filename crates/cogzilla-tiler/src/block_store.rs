@@ -673,6 +673,14 @@ impl<S: ByteStore> ByteStore for ByteStoreBlockAdapter<S> {
         self.0.handles_custom_uri(uri)
     }
 
+    fn invalidate_source(&self, uri: &str) {
+        self.0.invalidate_source(uri);
+    }
+
+    fn invalidate_all_sources(&self) {
+        self.0.invalidate_all_sources();
+    }
+
     fn store_id(&self) -> u64 {
         self.0.store_id()
     }

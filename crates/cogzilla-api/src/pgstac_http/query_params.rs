@@ -421,6 +421,7 @@ pub fn parse_point_coords(decoded: &str) -> Result<(f64, f64), ParamError> {
 }
 
 /// Parse a GeoJSON Feature or FeatureCollection body into `(features, is_single)`.
+#[deprecated(note = "use `parse_feature_or_fc_capped` with `max_features = 0`")]
 pub fn parse_feature_or_fc(body: Option<&[u8]>) -> Result<(Vec<Value>, bool), ParamError> {
     parse_feature_or_fc_capped(body, 0)
 }

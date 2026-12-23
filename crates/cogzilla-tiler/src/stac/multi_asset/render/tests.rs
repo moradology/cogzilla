@@ -14,7 +14,7 @@ use cogzilla_raster::ComplexMode;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
-use crate::test_support::{make_const_cog_bytes, wgs84_ref};
+use crate::test_support::{band_style, make_const_cog_bytes, rgb_style, wgs84_ref};
 
 fn make_fn_cog_bytes(
     w: u32,
@@ -156,12 +156,7 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
     let ortho = OrthoOptions::default();
 
     // RGB selecting band 2 of c1 (50), band 2 of c2 (80), band 1 of c3 (30)
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [100.0; 3],
-    };
+    let rgb = rgb_style([1, 2, 3], [0.0; 3], [100.0; 3]);
     let req = base_req(bounds, wgs84_ref(), 4, 4, &rgb, &ortho);
     let raw = render_multi_asset_bbox_with_ortho(&ctx, &cogs, &[2, 2, 1], &req)
         .await
@@ -198,11 +193,7 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
     );
 
     // Out-of-range band errors with BadRequest
-    let bad_style = RenderStyle::SingleBand {
-        band_1based: 5,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let bad_style = band_style(5, (0.0, 100.0), ColormapName::Grayscale);
     let err =
         render_multi_asset_bbox_with_ortho(&ctx, &cogs, &[1, 1, 1], &req.with_style(&bad_style))
             .await
@@ -224,11 +215,7 @@ async fn render_mixed_raster_dimension_clamping_poly_budget_and_validation_error
         ctx.open_cog("mem://a1.tif").await.unwrap(),
     )];
     let ortho = OrthoOptions::default();
-    let style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 100.0), ColormapName::Grayscale);
 
     // 0x0 clamps to 1x1
     let req_zero = base_req(bounds, wgs84_ref(), 0, 0, &style, &ortho);
@@ -278,11 +265,7 @@ async fn render_mixed_raster_dimension_clamping_poly_budget_and_validation_error
 
     // Band 0 and band > len -> BadRequest
     for bad_b in [0u16, 2u16] {
-        let bad_style = RenderStyle::SingleBand {
-            band_1based: bad_b,
-            rescale: (0.0, 100.0),
-            colormap: ColormapName::Grayscale,
-        };
+        let bad_style = band_style(bad_b, (0.0, 100.0), ColormapName::Grayscale);
         let err = render_mixed_raster_bbox_with_ortho(
             &ctx,
             &assets,
@@ -363,11 +346,7 @@ async fn render_mixed_raster_all_cog_dem_and_exact_f64_fast_paths() {
     assert_eq!(png_ihdr_info(&hs_png).0, 6);
 
     // 2. Exact f64 multi-COG fast path (RawF64 + NpyF64)
-    let sb_style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 1.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let sb_style = band_style(1, (0.0, 1.0), ColormapName::Grayscale);
     let req_f64 =
         base_req(bounds, wgs84_ref(), 4, 4, &sb_style, &ortho).with_format(OutputFormat::RawF64);
     let raw_f64 = render_mixed_raster_bbox_with_ortho(&ctx, &f64_assets, &req_f64, None)
@@ -453,11 +432,7 @@ async fn render_mixed_raster_native_preview_target_grid_and_single_asset() {
 
     // Non-pansharpen native_preview=true resolves eff_bbox from asset[0] ([0..4]),
     // ignoring the out-of-bounds req.bbox ([50..60]).
-    let sb2 = RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let sb2 = band_style(2, (0.0, 100.0), ColormapName::Grayscale);
     let req = base_req([50.0, 50.0, 60.0, 60.0], wgs84_ref(), 4, 4, &sb2, &ortho).native_preview();
     let raw = render_mixed_raster_bbox_with_ortho(&ctx, &[a1.clone(), a2.clone()], &req, None)
         .await
@@ -489,11 +464,7 @@ async fn render_mixed_raster_native_preview_target_grid_and_single_asset() {
     );
 
     // Single-asset native_preview=true exercises `native_preview && assets.len() == 1`
-    let sb1 = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let sb1 = band_style(1, (0.0, 100.0), ColormapName::Grayscale);
     let raw_single = render_mixed_raster_bbox_with_ortho(&ctx, &[a1], &req.with_style(&sb1), None)
         .await
         .unwrap();
@@ -527,16 +498,8 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     let ortho = OrthoOptions::default();
 
     // 1. Colormap differentiation (Grayscale vs Viridis) + nodata_override + return_mask
-    let sb_gray = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
-    let sb_vir = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Viridis,
-    };
+    let sb_gray = band_style(1, (0.0, 100.0), ColormapName::Grayscale);
+    let sb_vir = band_style(1, (0.0, 100.0), ColormapName::Viridis);
     let req_gray = base_req(bounds, wgs84_ref(), 4, 4, &sb_gray, &ortho)
         .with_format(OutputFormat::Png)
         .nodata(Some(99.0));
@@ -576,12 +539,7 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     assert!(nd_vals[3].is_nan());
 
     // 2. RGB with color_formula changes rendered output
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [100.0; 3],
-    };
+    let rgb = rgb_style([1, 2, 3], [0.0; 3], [100.0; 3]);
     let req_rgb = base_req(bounds, wgs84_ref(), 4, 4, &rgb, &ortho).with_format(OutputFormat::Png);
     let png_plain = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req_rgb, None)
         .await
@@ -695,11 +653,7 @@ async fn render_mixed_raster_unscale_and_direct_lookup_custom_lut() {
         ctx.open_cog("mem://scaled.tif").await.unwrap(),
     )];
     let ortho = OrthoOptions::default();
-    let sb = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let sb = band_style(1, (0.0, 100.0), ColormapName::Grayscale);
     let req = base_req(bounds, wgs84_ref(), 4, 4, &sb, &ortho);
 
     // unscale=false -> raw value 5.0
@@ -1247,11 +1201,7 @@ async fn render_mixed_raster_zarr_dem_halo_native_preview_and_pansharpen_error()
     );
 
     // 2. Zarr native_preview=true uses Zarr's native bounds/CRS
-    let sb = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 1000.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let sb = band_style(1, (0.0, 1000.0), ColormapName::Grayscale);
     let z_native = render_mixed_raster_bbox_with_ortho(
         &ctx,
         std::slice::from_ref(&zarr_asset),

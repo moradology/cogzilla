@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{band_style, rgb_style};
 
 #[cfg(feature = "expr-vm")]
 use crate::ExprProgram;
@@ -125,11 +126,7 @@ fn aspect_preserving_dims_covers_landscape_portrait_square_degenerate_and_clampi
 #[test]
 fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
     // Empty cogs slice is a no-op
-    let mut style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (10.0, 20.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let mut style = band_style(1, (10.0, 20.0), ColormapName::Grayscale);
     let empty: Vec<MockAsset> = Vec::new();
     apply_unscale_cogs(&mut style, &empty, None);
     assert!(matches!(
@@ -142,11 +139,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
     let single = vec![MockAsset {
         scales_offsets: vec![(0.5, 0.0), (2.0, 10.0), (4.0, -4.0)],
     }];
-    let mut single_band = RenderStyle::SingleBand {
-        band_1based: 2,
-        rescale: (20.0, 50.0),
-        colormap: ColormapName::Viridis,
-    };
+    let mut single_band = band_style(2, (20.0, 50.0), ColormapName::Viridis);
     apply_unscale_cogs(&mut single_band, &single, None);
     assert!(matches!(
         single_band,
@@ -187,12 +180,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
     }
 
     // Multi-COG with explicit slot_bands: slot 0 -> band 2 of cog 0 (10.0, 0.0), slot 1 -> band 2 of cog 1 (5.0, 5.0)
-    let mut rgb_slots = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 1],
-        rescale_min: [10.0, 10.0, 20.0],
-        rescale_max: [100.0, 55.0, 40.0],
-    };
+    let mut rgb_slots = rgb_style([1, 2, 1], [10.0, 10.0, 20.0], [100.0, 55.0, 40.0]);
     apply_unscale_cogs(&mut rgb_slots, &multi, Some(&[2, 2]));
     match rgb_slots {
         RenderStyle::Rgb {
@@ -211,11 +199,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
     }
 
     // Single-COG with explicit slot_bands (STAC `assets=data|bidx=2`, #1673)
-    let mut single_slot2 = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (10.0, 100.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let mut single_slot2 = band_style(1, (10.0, 100.0), ColormapName::Grayscale);
     apply_unscale_cogs(&mut single_slot2, &single, Some(&[2]));
     match single_slot2 {
         RenderStyle::SingleBand { rescale, .. } => {
@@ -227,11 +211,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
     }
 
     // Small nonzero scale (1e-13) with offset=100 must not be skipped (#1673)
-    let mut small_sc = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let mut small_sc = band_style(1, (0.0, 255.0), ColormapName::Grayscale);
     assert!(small_sc.fold_unscale(|_| (1e-13, 100.0)));
     match small_sc {
         RenderStyle::SingleBand { rescale, .. } => {
@@ -242,12 +222,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
 
     // Zero scale with nonzero offset (#3109) is NOT algebraically foldable into rescale bounds;
     // fold_unscale must return false and leave ALL 3 RGB channels untouched so per-sample unscale runs.
-    let mut rgb_zero_scale = RenderStyle::Rgb {
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0, 0.0, 0.0],
-        rescale_max: [255.0, 255.0, 255.0],
-        require_all_valid: false,
-    };
+    let mut rgb_zero_scale = rgb_style([1, 2, 3], [0.0, 0.0, 0.0], [255.0, 255.0, 255.0]);
     let scale_off = |b1: u16| match b1 {
         1 => (2.0, 1.0),
         2 => (0.0, 70.0),
@@ -458,6 +433,18 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
     );
 }
 
+fn user_tm(central_meridian: f64) -> GeoKeys {
+    let mut gk = GeoKeys::default();
+    gk.model_type = Some(1);
+    gk.geographic_type = Some(4326);
+    gk.projected_cs_type = Some(32767);
+    gk.proj_coord_trans = Some(1);
+    gk.nat_origin_long = Some(central_meridian);
+    gk.scale_at_nat_origin = Some(0.9996);
+    gk.false_easting = Some(500_000.0);
+    gk
+}
+
 #[test]
 fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
     let store = MemoryByteStore::new();
@@ -585,6 +572,67 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
         ),
         ResampleMode::Bilinear
     );
+
+    // A user-defined CRS that spells out UTM 10N is the same CRS as EPSG:32610.
+    let cog_user_utm = make_synthetic_cog(256, 256, aff, user_tm(-123.0));
+    for (target_epsg, expected) in [
+        (32610, ResampleMode::Nearest),
+        (32611, ResampleMode::Bilinear),
+    ] {
+        assert_eq!(
+            resolve_resample(
+                Some(&tiler),
+                ResampleMode::Nearest,
+                ResampleMode::Bilinear,
+                Some(&cog_user_utm),
+                target_epsg,
+            ),
+            expected,
+            "EPSG:{target_epsg}"
+        );
+    }
+
+    // Without codes on either side (32767 or omitted), the models decide.
+    let cog_user = make_synthetic_cog(256, 256, aff, user_tm(-121.5));
+    let mut gk_omitted = user_tm(-121.5);
+    gk_omitted.projected_cs_type = None;
+    let cog_user_omitted = make_synthetic_cog(256, 256, aff, gk_omitted);
+    for cog in [&cog_user, &cog_user_omitted] {
+        for (central_meridian, expected) in [
+            (-121.5, ResampleMode::Nearest),
+            (-120.0, ResampleMode::Bilinear),
+        ] {
+            let target = cogzilla_proj::CrsModel::from_geokeys(&user_tm(central_meridian)).unwrap();
+            assert_eq!(
+                resolve_resample_for_crs(
+                    Some(&tiler),
+                    ResampleMode::Nearest,
+                    ResampleMode::Bilinear,
+                    Some(cog),
+                    Some(&target),
+                    0,
+                ),
+                expected,
+                "central meridian {central_meridian}"
+            );
+        }
+    }
+
+    // Sentinel target_epsg == 0 must not falsely match a GeoKey carrying code 0.
+    let mut gk_zero = user_tm(-121.5);
+    gk_zero.projected_cs_type = Some(0);
+    let cog_zero = make_synthetic_cog(256, 256, aff, gk_zero);
+    assert_eq!(
+        resolve_resample_for_crs(
+            Some(&tiler),
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            Some(&cog_zero),
+            None,
+            0,
+        ),
+        ResampleMode::Bilinear
+    );
 }
 
 #[test]
@@ -640,17 +688,8 @@ fn resolve_input_bbox_validates_normalizes_and_handles_antimeridian_and_projecte
 
 #[test]
 fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
-    let single = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
-    let rgb = RenderStyle::Rgb {
-        require_all_valid: false,
-        bands_1based: [1, 2, 3],
-        rescale_min: [0.0; 3],
-        rescale_max: [255.0; 3],
-    };
+    let single = band_style(1, (0.0, 255.0), ColormapName::Grayscale);
+    let rgb = rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
     let multi = RenderStyle::MultiBand {
         bands_1based: vec![1, 2],
     };

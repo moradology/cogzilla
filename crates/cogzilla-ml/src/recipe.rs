@@ -576,19 +576,8 @@ impl<'a> TomlValueParser<'a> {
                 return Ok(serde_json::Value::Array(items));
             }
             items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(',') => {
-                    self.next_char();
-                }
-                Some(']') => {
-                    self.next_char();
-                    return Ok(serde_json::Value::Array(items));
-                }
-                Some(ch) => {
-                    return Err(self.err(format!("expected ',' or ']' in array, found {ch:?}")));
-                }
-                None => return Err(self.err("unterminated array")),
+            if self.at_list_end(']', "array")? {
+                return Ok(serde_json::Value::Array(items));
             }
         }
     }
@@ -628,22 +617,22 @@ impl<'a> TomlValueParser<'a> {
             if map.insert(key.clone(), val).is_some() {
                 return Err(self.err(format!("duplicate key {key:?} in inline table")));
             }
-            self.skip_ws();
-            match self.peek() {
-                Some(',') => {
-                    self.next_char();
-                }
-                Some('}') => {
-                    self.next_char();
-                    return Ok(serde_json::Value::Object(map));
-                }
-                Some(ch) => {
-                    return Err(self.err(format!(
-                        "expected ',' or '}}' in inline table, found {ch:?}"
-                    )));
-                }
-                None => return Err(self.err("unterminated inline table")),
+            if self.at_list_end('}', "inline table")? {
+                return Ok(serde_json::Value::Object(map));
             }
+        }
+    }
+
+    /// Consume the `,` or `close` after an item; `true` at `close`.
+    fn at_list_end(&mut self, close: char, what: &str) -> Result<bool, MlError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(ch) if ch == ',' || ch == close => {
+                self.next_char();
+                Ok(ch == close)
+            }
+            Some(ch) => Err(self.err(format!("expected ',' or '{close}' in {what}, found {ch:?}"))),
+            None => Err(self.err(format!("unterminated {what}"))),
         }
     }
 

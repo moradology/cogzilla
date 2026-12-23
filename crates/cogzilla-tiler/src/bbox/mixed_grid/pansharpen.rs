@@ -456,18 +456,10 @@ pub(crate) async fn render_pansharpen_strips_with_receipt<S: CogBlockStore>(
                 ctx,
                 &single_cog,
                 &BboxRenderRequest {
-                    bbox: slot_bbox,
                     dst_crs: eff_crs,
-                    native_preview: false,
-                    width: slot_w as u32,
-                    height: slot_h as u32,
                     poly_mask: slot_poly,
-                    style: &single_band,
                     resample: slot_resample,
-                    format: OutputFormat::RawF32,
                     nodata_override,
-                    custom_lut: None,
-                    color_formula: None,
                     return_mask,
                     unscale,
                     ortho: if single_cog[0].index.rpc.is_some() {
@@ -475,6 +467,13 @@ pub(crate) async fn render_pansharpen_strips_with_receipt<S: CogBlockStore>(
                     } else {
                         &affine
                     },
+                    ..BboxRenderRequest::new(
+                        slot_bbox,
+                        slot_w as u32,
+                        slot_h as u32,
+                        &single_band,
+                        OutputFormat::RawF32,
+                    )
                 },
                 None,
             ))

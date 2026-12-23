@@ -1,38 +1,16 @@
 use std::sync::Arc;
 
-use cogzilla_io::{MemoryByteStore, OpenedCog};
-use cogzilla_raster::{Affine2D, SampleType};
+use cogzilla_io::OpenedCog;
+use cogzilla_raster::Affine2D;
 use cogzilla_tiff::GeoKeys;
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
 
-use crate::cog::TilerContext;
+use crate::test_support::make_f32_cog_fn;
 
 use super::{affines_match, cogs_share_base_grid, geo_keys_match, validate_multi_cog_grid};
 
 async fn open_mem_cog(uri: &str, w: u32, h: u32, bbox: [f64; 4], epsg: u16) -> Arc<OpenedCog> {
-    let raw = vec![0u8; (w * h * 4) as usize];
-    let bytes = write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec();
-    let store = MemoryByteStore::new();
-    store.insert(uri, bytes);
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    ctx.open_cog(uri).await.unwrap()
+    let bytes = make_f32_cog_fn(1, w, h, bbox, epsg, |_, _, _| 0.0);
+    crate::test_support::open_mem_cog(uri, bytes).await.1
 }
 
 #[test]

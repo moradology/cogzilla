@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use crate::allowlist::UrlAllowlist;
 use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq};
-use crate::byte_store::{ByteStore, MaybeSend};
+use crate::byte_store::{ByteStore, MaybeSend, forward_byte_store};
 
 /// [`ByteStore`] middleware that enforces a [`UrlAllowlist`] before delegating any operation to
 /// the inner store.
@@ -54,9 +54,7 @@ impl<S> AllowlistStore<S> {
 }
 
 impl<S: ByteStore> ByteStore for AllowlistStore<S> {
-    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
-        self.inner.decode_working_memory()
-    }
+    forward_byte_store!(inner; properties, invalidation);
 
     fn get_range(
         &self,
@@ -210,10 +208,6 @@ impl<S: ByteStore> ByteStore for AllowlistStore<S> {
         }
     }
 
-    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
-        self.inner.provider_mount_id(uri)
-    }
-
     fn get_object_conditional(
         &self,
         uri: &str,
@@ -247,22 +241,6 @@ impl<S: ByteStore> ByteStore for AllowlistStore<S> {
             }
             inner.is_unchanged(&uri_owned, &val_owned).await
         }
-    }
-
-    fn remote_cache_ttl(&self) -> std::time::Duration {
-        self.inner.remote_cache_ttl()
-    }
-
-    fn max_open_uris(&self) -> usize {
-        self.inner.max_open_uris()
-    }
-
-    fn is_local_fs(&self) -> bool {
-        self.inner.is_local_fs()
-    }
-
-    fn handles_custom_uri(&self, uri: &str) -> bool {
-        self.inner.handles_custom_uri(uri)
     }
 
     fn store_id(&self) -> u64 {

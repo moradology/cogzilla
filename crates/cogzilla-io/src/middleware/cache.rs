@@ -7,7 +7,9 @@ use bytes::Bytes;
 use crate::ConditionalBytes;
 use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq};
 use crate::budget::{SingleflightLruCache, SourceEpochGate, SourceFetchHandle};
-use crate::byte_store::{ByteStore, MaybeSend, check_bytes_capped};
+use crate::byte_store::{
+    ByteStore, MaybeSend, check_bytes_capped, forward_byte_store, get_range_pinned, index_tile_reqs,
+};
 
 #[derive(Clone)]
 enum CachedValue {
@@ -155,28 +157,6 @@ impl<S> CachedStore<S> {
         self.cache.max_bytes()
     }
 
-    /// Clear all cached ranges, suffixes, and objects.
-    pub fn clear(&self) {
-        let mut generations = self
-            .generations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        generations.clear();
-        self.cache.clear();
-    }
-
-    /// Evict cached entries and retire outstanding reads associated with `uri`.
-    pub fn invalidate_uri(&self, uri: &str) {
-        let prefix = format!("{uri}\0");
-        let mut generations = self
-            .generations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        generations.invalidate(&Arc::from(uri));
-        self.cache.detach_flights(&prefix);
-        self.cache.retain_keys(|k| !k.starts_with(&prefix));
-    }
-
     fn begin_read(&self, uri: &str) -> SourceFetchHandle<Arc<str>> {
         self.generations
             .lock()
@@ -274,19 +254,41 @@ fn object_key(uri: &str) -> String {
     format!("{uri}\0o")
 }
 
-impl<S: ByteStore> ByteStore for CachedStore<S> {
-    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
-        self.inner.decode_working_memory()
+impl<S: ByteStore> CachedStore<S> {
+    /// Clear all cached ranges, suffixes, and objects, and invalidate every URI in the inner store.
+    pub fn clear(&self) {
+        // Inner first; see `ByteStore::invalidate_source`.
+        self.inner.invalidate_all_sources();
+        let mut generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        generations.clear();
+        self.cache.clear();
     }
 
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        self.get_range_validated(uri, offset, len, None)
+    /// Evict cached entries and retire outstanding reads associated with `uri`, here and in the
+    /// inner store.
+    pub fn invalidate_uri(&self, uri: &str) {
+        // Inner first; see `ByteStore::invalidate_source`.
+        self.inner.invalidate_source(uri);
+        let prefix = format!("{uri}\0");
+        let mut generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        generations.invalidate(&Arc::from(uri));
+        self.cache.detach_flights(&prefix);
+        self.cache.retain_keys(|k| !k.starts_with(&prefix));
     }
+}
+
+impl<S: ByteStore> ByteStore for CachedStore<S> {
+    forward_byte_store!(
+        inner;
+        unpinned, get_size, list_prefix, head_validator, head_validator_probe, is_unchanged,
+        properties,
+    );
 
     fn get_range_validated(
         &self,
@@ -301,15 +303,8 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
         async move {
             if store.cache.max_bytes() == 0 {
                 store.misses.fetch_add(1, Ordering::Relaxed);
-                return match val_owned.as_ref() {
-                    Some(v) => {
-                        store
-                            .inner
-                            .get_range_validated(&uri_owned, offset, len, Some(v))
-                            .await
-                    }
-                    None => store.inner.get_range(&uri_owned, offset, len).await,
-                };
+                return get_range_pinned(&store.inner, &uri_owned, offset, len, val_owned.as_ref())
+                    .await;
             }
 
             let key = range_key(&uri_owned, offset, len);
@@ -328,15 +323,8 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
 
             let res = store
                 .read_cached(&uri_owned, key, is_fresh, || async {
-                    let resp = match val_owned.as_ref() {
-                        Some(val) => {
-                            store
-                                .inner
-                                .get_range_validated(&uri_owned, offset, len, Some(val))
-                                .await?
-                        }
-                        None => store.inner.get_range(&uri_owned, offset, len).await?,
-                    };
+                    let val = val_owned.as_ref();
+                    let resp = get_range_pinned(&store.inner, &uri_owned, offset, len, val).await?;
                     Ok(Some(CachedValue::Range {
                         resp,
                         from_full_resp: true,
@@ -384,22 +372,6 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 _ => None,
             })
         }
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        self.inner.get_size(uri)
-    }
-
-    fn get_ranges(
-        &self,
-        uri: &str,
-        reqs: &[TileByteReq],
-        max_concurrency: usize,
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        self.get_ranges_validated(uri, reqs, max_concurrency, None)
     }
 
     fn get_ranges_validated(
@@ -479,15 +451,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                     .is_none()
             {
                 missing_slots = (0..reqs_owned.len()).collect();
-                missing_reqs = reqs_owned
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| TileByteReq {
-                        slot: i,
-                        offset: r.offset,
-                        len: r.len,
-                    })
-                    .collect();
+                missing_reqs = index_tile_reqs(&reqs_owned);
                 hit_count = 0;
             }
 
@@ -516,15 +480,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                             // stale, so refetch the complete batch from the current revision.
                             pin = None;
                             missing_slots = (0..reqs_owned.len()).collect();
-                            missing_reqs = reqs_owned
-                                .iter()
-                                .enumerate()
-                                .map(|(i, r)| TileByteReq {
-                                    slot: i,
-                                    offset: r.offset,
-                                    len: r.len,
-                                })
-                                .collect();
+                            missing_reqs = index_tile_reqs(&reqs_owned);
                             store
                                 .misses
                                 .fetch_add(missing_reqs.len() as u64, Ordering::Relaxed);
@@ -603,29 +559,6 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 )),
             }
         }
-    }
-
-    fn list_prefix(
-        &self,
-        uri_prefix: &str,
-        max_keys: usize,
-    ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
-        self.inner.list_prefix(uri_prefix, max_keys)
-    }
-
-    fn head_validator(&self, uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
-        self.inner.head_validator(uri)
-    }
-
-    fn head_validator_probe(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<crate::HeadProbe, IoError>> + MaybeSend {
-        self.inner.head_validator_probe(uri)
-    }
-
-    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
-        self.inner.provider_mount_id(uri)
     }
 
     fn get_object_conditional(
@@ -717,28 +650,12 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
         }
     }
 
-    fn is_unchanged(
-        &self,
-        uri: &str,
-        validator: &RemoteValidator,
-    ) -> impl Future<Output = bool> + MaybeSend {
-        self.inner.is_unchanged(uri, validator)
+    fn invalidate_source(&self, uri: &str) {
+        self.invalidate_uri(uri);
     }
 
-    fn remote_cache_ttl(&self) -> std::time::Duration {
-        self.inner.remote_cache_ttl()
-    }
-
-    fn max_open_uris(&self) -> usize {
-        self.inner.max_open_uris()
-    }
-
-    fn is_local_fs(&self) -> bool {
-        self.inner.is_local_fs()
-    }
-
-    fn handles_custom_uri(&self, uri: &str) -> bool {
-        self.inner.handles_custom_uri(uri)
+    fn invalidate_all_sources(&self) {
+        self.clear();
     }
 
     fn store_id(&self) -> u64 {

@@ -11,11 +11,11 @@
 
 #![cfg(all(feature = "stac", feature = "mosaic"))]
 
+mod common;
+
 use std::sync::Arc;
 
-use cogzilla_catalog::{
-    InMemoryCatalog, SceneEntry, parse_iso_datetime_bounds_ns, wgs84_bbox_to_3857,
-};
+use cogzilla_catalog::{InMemoryCatalog, parse_iso_datetime_bounds_ns, wgs84_bbox_to_3857};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, OutputFormat};
@@ -27,12 +27,14 @@ use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiler::DatasetStatsOpts;
 use cogzilla_tiler::{
     AssetSpec, DatasetReader, EpochFootprintMode, MosaicDiffReader, MosaicQuery, MosaicWindowSpec,
-    PointOpts, ReadOpts, RenderPlan, RenderStyle, StacMultiEpochOpenOpts, StacMultiEpochReader,
-    TilerContext, TilerOutputFormat, stac_item_from_json,
+    PointOpts, ReadOpts, RenderPlan, StacMultiEpochOpenOpts, StacMultiEpochReader, TilerContext,
+    TilerOutputFormat, stac_item_from_json,
 };
 use cogzilla_tms::GeoBox;
+use common::{band_style, scene_entry};
+
 #[cfg(feature = "zonal")]
-use cogzilla_zonal::{StatCount, StatScalar};
+use common::stat_count_to_f64;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const BOUNDS: [f64; 4] = [-10.0, 40.0, -9.0, 41.0];
@@ -43,19 +45,6 @@ const CENTER_LAT: f64 = 40.5;
 const OOB_LON: f64 = 50.0;
 const OOB_LAT: f64 = -20.0;
 const NODATA_VAL: f32 = -9999.0;
-
-#[cfg(feature = "zonal")]
-fn stat_scalar_to_f64(s: StatScalar) -> f64 {
-    s.as_f64()
-}
-
-#[cfg(feature = "zonal")]
-fn stat_count_to_f64(c: StatCount) -> f64 {
-    match c {
-        StatCount::Int(n) => n as f64,
-        StatCount::Float(v) => v,
-    }
-}
 
 fn make_cog_f32_planes(
     w: u32,
@@ -161,19 +150,11 @@ async fn mosaic_diff_change_detection_diff_and_ndvi_diff() {
     let dt_t2 = parse_iso_datetime_bounds_ns("2024-09-15T12:00:00Z").unwrap();
     let catalog = Arc::new(InMemoryCatalog::new_with_datetimes(vec![
         (
-            SceneEntry {
-                uri: "mem://1021/md/t1.tif".into(),
-                bbox_3857,
-                priority: 10,
-            },
+            scene_entry("mem://1021/md/t1.tif", bbox_3857, 10),
             Some(dt_t1),
         ),
         (
-            SceneEntry {
-                uri: "mem://1021/md/t2.tif".into(),
-                bbox_3857,
-                priority: 20,
-            },
+            scene_entry("mem://1021/md/t2.tif", bbox_3857, 20),
             Some(dt_t2),
         ),
     ]));
@@ -216,11 +197,7 @@ async fn mosaic_diff_change_detection_diff_and_ndvi_diff() {
         .render(
             &geobox,
             &RenderPlan::new(
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (-50.0, 50.0),
-                    colormap: ColormapName::Viridis,
-                },
+                band_style(1, (-50.0, 50.0), ColormapName::Viridis),
                 TilerOutputFormat::Raster(OutputFormat::Png),
             ),
         )
@@ -332,19 +309,11 @@ async fn mosaic_diff_nodata_propagation_and_union_where() {
     let dt_t2 = parse_iso_datetime_bounds_ns("2024-09-15T12:00:00Z").unwrap();
     let catalog = Arc::new(InMemoryCatalog::new_with_datetimes(vec![
         (
-            SceneEntry {
-                uri: "mem://1021/md_nd/t1.tif".into(),
-                bbox_3857,
-                priority: 10,
-            },
+            scene_entry("mem://1021/md_nd/t1.tif", bbox_3857, 10),
             Some(dt_t1),
         ),
         (
-            SceneEntry {
-                uri: "mem://1021/md_nd/t2.tif".into(),
-                bbox_3857,
-                priority: 20,
-            },
+            scene_entry("mem://1021/md_nd/t2.tif", bbox_3857, 20),
             Some(dt_t2),
         ),
     ]));
@@ -409,8 +378,8 @@ async fn mosaic_diff_nodata_propagation_and_union_where() {
     let masked_px = stat_count_to_f64(bstat.masked_pixels);
     assert!(valid_px > 0.0 && masked_px > 0.0);
     assert!((bstat.mean.unwrap() - 20.0).abs() < 1e-4);
-    assert!((stat_scalar_to_f64(bstat.min.unwrap()) - 20.0).abs() < 1e-4);
-    assert!((stat_scalar_to_f64(bstat.max.unwrap()) - 20.0).abs() < 1e-4);
+    assert!((bstat.min.unwrap().as_f64() - 20.0).abs() < 1e-4);
+    assert!((bstat.max.unwrap().as_f64() - 20.0).abs() < 1e-4);
 
     // 2. `where(...)` switches to Union mode and falls back to t2 when t1 is NaN.
     let union_diff = MosaicDiffReader::new(
@@ -606,11 +575,7 @@ async fn stac_multi_epoch_diff_ndvi_and_multi_output_expr() {
         .render(
             &geobox,
             &RenderPlan::new(
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (-50.0, 50.0),
-                    colormap: ColormapName::Viridis,
-                },
+                band_style(1, (-50.0, 50.0), ColormapName::Viridis),
                 TilerOutputFormat::Raster(OutputFormat::Png),
             ),
         )

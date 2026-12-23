@@ -28,15 +28,16 @@ use bytes::BufMut;
 use cogzilla_codec::BandData;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
+use cogzilla_rt::text::percent_encode_component as encode_url_param;
 use cogzilla_tiff::fixture::GeoTiffBuilder as FixtureGeoTiffBuilder;
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions,
     write_geotiff_typed_f64_with_nodata_and_options,
 };
-use cogzilla_tiff::{MaskIfdMeta, PlanarConfig, parse_cog};
+use cogzilla_tiff::{PlanarConfig, parse_cog};
 use common::{
-    GeoTiffBuilder, TempDir, decode_png_rgba, get, post_json, quadkey, run_with_stack, test_engine,
-    write_stac_item_json,
+    GeoTiffBuilder, TempDir, decode_mask_ifd, decode_png_rgba, get, post_json, quadkey,
+    run_with_stack, test_engine, write_stac_item_json,
 };
 use hyper::StatusCode;
 use serde_json::json;
@@ -241,41 +242,6 @@ fn decode_typed_npy(
     DecodedNpy { descr, data, mask }
 }
 
-fn decode_mask_ifd(file: &[u8], mask: &MaskIfdMeta) -> Vec<bool> {
-    let w = mask.width as usize;
-    let h = mask.height as usize;
-    let mut out = vec![false; w * h];
-    for ty in 0..mask.tiles_down {
-        for tx in 0..mask.tiles_across {
-            let idx = (ty as usize) * (mask.tiles_across as usize) + (tx as usize);
-            let off = mask.tile_offsets[idx] as usize;
-            let cnt = mask.tile_byte_counts[idx] as usize;
-            let y0 = (ty as usize) * (mask.tile_height as usize);
-            let x0 = (tx as usize) * (mask.tile_width as usize);
-            let vh = h.saturating_sub(y0).min(mask.tile_height as usize);
-            let vw = w.saturating_sub(x0).min(mask.tile_width as usize);
-            let actual_rows = if mask.is_stripped {
-                vh as u32
-            } else {
-                mask.tile_height
-            };
-            let decoded = cogzilla_codec::decode_mask_tile_rows(
-                &file[off..off + cnt],
-                &mask.layout,
-                actual_rows,
-            )
-            .expect("decode mask IFD tile");
-            for ry in 0..vh {
-                for rx in 0..vw {
-                    out[(y0 + ry) * w + (x0 + rx)] =
-                        decoded[ry * (mask.tile_width as usize) + rx] > 0;
-                }
-            }
-        }
-    }
-    out
-}
-
 struct DecodedGeoTiff {
     data: TypedArray,
     valid: Vec<bool>,
@@ -403,7 +369,7 @@ fn decode_typed_geotiff(bytes: &[u8], ctx: &str) -> DecodedGeoTiff {
     let has_mask_ifd = ifd.mask_ifd.is_some();
     let has_alpha_band = alpha_bands > 0;
     let valid = if let Some(ref m) = ifd.mask_ifd {
-        decode_mask_ifd(bytes, m)
+        decode_mask_ifd(bytes, m).iter().map(|&v| v > 0).collect()
     } else if has_alpha_band {
         let a_off = data_bands * npix;
         (0..npix)
@@ -588,19 +554,6 @@ fn png_ihdr(bytes: &[u8]) -> (u32, u32, u8, u8) {
         bytes[24],
         bytes[25],
     )
-}
-
-fn encode_url_param(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 async fn get_ok(engine: &Arc<cogzilla_server::engine::TileEngine>, uri: &str) -> bytes::Bytes {

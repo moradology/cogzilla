@@ -11,7 +11,6 @@ use cogzilla_raster::SampleType;
 use cogzilla_tms::{GeoBox, TmsDef};
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, IcechunkRef, SelectedVariable, ZarrCaps, ZarrGeo, ZarrGrid,
-    select_variable,
 };
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::{StatsOptions, compute_f64_band_stats};
@@ -36,13 +35,13 @@ use super::ctx::ZarrVarCtx;
 use super::grid_coords::ZarrRectCoordsParams;
 #[cfg(feature = "zonal")]
 use super::grid_coords::build_zarr_rect_coords;
-use super::grid_plan::{
-    sample_zarr_footprint_grid, wgs84_bounds_for_geo, zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
-};
+use super::grid_plan::{sample_zarr_footprint_grid, zarr_geo_covers_bbox, zoom_range_for_zarr_geo};
+use super::reader::{ZarrAssetParams, resolve_opened_asset};
 #[cfg(feature = "zonal")]
 use super::render::ZarrBandSelection;
-use super::render::{ZarrNonSpatialSliceParams, effective_zarr_nodata};
-use super::selection::{ZarrCoordCacheCtx, resolve_non_spatial_slices_with_pins_cached};
+use super::render::effective_zarr_nodata;
+#[cfg(feature = "zonal")]
+use super::render_encode::sample_window;
 use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_url;
 #[cfg(feature = "zonal")]
@@ -317,85 +316,27 @@ pub async fn open_zarr_asset<S: ByteStore>(
     let (adapter, hierarchy, revision) = open_store_and_hierarchy_url(store, caches, href)
         .await
         .map_err(zarr_err_to_tiler_err)?;
-    let hierarchy = caches
-        .ensure_variable_probed_cached(
-            (!href.is_empty()).then_some(href),
-            &revision,
-            &adapter,
-            hierarchy,
-            group_hint,
-            variable_hint,
-        )
-        .await
-        .map_err(zarr_err_to_tiler_err)?;
-    let group = hierarchy.group(group_hint).map_err(zarr_err_to_tiler_err)?;
-
-    let effective_var = effective_variable(&group, variable_hint, cube_vars_hint);
-    let sel_var = select_variable(&hierarchy, group_hint, effective_var.as_deref())
-        .map_err(zarr_err_to_tiler_err)?;
-    let geo_params = super::cache::ZarrGeoResolveParams {
-        url: Some(href),
-        revision: &revision,
-        store: &adapter,
-        group: &group,
-        group_path: group_hint,
-        variable: &sel_var.name,
-        meta: sel_var.meta,
-    };
-    let geo_fut = caches.resolve_geo_cached(&geo_params);
-    let cache_ctx = ZarrCoordCacheCtx {
-        caches,
-        url: (!href.is_empty()).then_some(href),
-        revision: &revision,
-    };
-    let pinned_fut = async {
-        if require_pinned {
-            resolve_non_spatial_slices_with_pins_cached(
-                &ZarrNonSpatialSliceParams {
-                    store: &adapter,
-                    hierarchy: &hierarchy,
-                    group: &group,
-                    var_name: &sel_var.name,
-                    rank: sel_var.meta.rank(),
-                    dims: &sel_var.dims,
-                    sel_params: sel,
-                    bidx_0based,
-                    decode_times,
-                },
-                &[],
-                Some(cache_ctx),
-            )
-            .await
-        } else {
-            Ok(Vec::new())
-        }
-    };
-    let (geo, pinned) = futures_util::future::try_join(Box::pin(geo_fut), Box::pin(pinned_fut))
-        .await
-        .map_err(zarr_err_to_tiler_err)?;
-
-    let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let wgs84_bounds = wgs84_bounds_for_geo(&geo, width, height);
-
-    Ok(Arc::new(OpenedZarrAsset {
-        store: adapter,
-        caches: Arc::clone(caches),
-        store_url: href.to_string(),
+    // Without `require_pinned`, `sel` and `bidx_0based` are ignored and nothing is pinned.
+    let (asset, _, _) = resolve_opened_asset(ZarrAssetParams {
+        adapter,
+        hierarchy,
         revision,
-        store_prefix: sel_var.store_prefix,
-        group_path: group_hint.map(str::to_string),
-        variable: sel_var.name,
-        meta: sel_var.meta.clone(),
-        dims: sel_var.dims,
-        pinned,
-        valid_min: sel_var.valid_min,
-        valid_max: sel_var.valid_max,
-        dtype: sel_var.meta.dtype,
-        geo,
-        wgs84_bounds,
-        caps: ZarrCaps::from_env(),
-    }))
+        caches,
+        uri: href,
+        variable: variable_hint,
+        group: group_hint,
+        sel: if require_pinned { sel } else { &[] },
+        cube_vars_hint,
+        opts: &ZarrOpenOpts {
+            bidx_0based: bidx_0based.filter(|_| require_pinned),
+            decode_times,
+            require_pinned,
+            ..ZarrOpenOpts::default()
+        },
+    })
+    .await
+    .map_err(zarr_err_to_tiler_err)?;
+    Ok(asset)
 }
 
 /// Build summary metadata JSON for an [`OpenedZarrAsset`].
@@ -702,13 +643,9 @@ pub(crate) async fn compute_zarr_grid_stats<S: ByteStore>(
             let wb = read_asset_window(z, 0, 0, ifd_w, ifd_h, 16, nodata_override).await?;
             let refs = wb.block_refs();
             let src = asset_band_source(&wb, &refs, unscale);
-            crate::zarr::render_encode::sample_window_f64(
-                &src,
-                0,
-                0,
-                ifd_w as usize,
-                ifd_h as usize,
-            )
+            sample_window((0, 0), (ifd_w as usize, ifd_h as usize), |c, r| {
+                src.sample_f64_checked(c, r)
+            })
         };
         let st = compute_f64_band_stats(&pixels, &z.variable, opts);
         return Ok(json!({ "b1": st }));
@@ -731,7 +668,9 @@ pub(crate) async fn compute_zarr_grid_stats<S: ByteStore>(
         let wb = read_asset_window(z, 0, 0, ifd_w, ifd_h, 16, nodata_override).await?;
         let refs = wb.block_refs();
         let src = asset_band_source(&wb, &refs, unscale);
-        crate::zarr::render_encode::sample_window_f32(&src, 0, 0, ifd_w as usize, ifd_h as usize)
+        sample_window((0, 0), (ifd_w as usize, ifd_h as usize), |c, r| {
+            src.sample_checked(c, r)
+        })
     };
     let st = compute_f32_band_stats_with_gpu(gpu, &plane, &z.variable, opts);
     Ok(json!({ "b1": st }))

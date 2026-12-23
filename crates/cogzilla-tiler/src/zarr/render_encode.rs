@@ -254,37 +254,18 @@ pub(crate) fn zarr_meta_needs_f64(meta: &cogzilla_zarr::ArrayMeta, unscale: bool
         || (unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some())
 }
 
-/// Sample a `[c0..c0+w, r0..r0+h]` pixel window from `src` in row-major `f32` order.
+/// Collect `sample(col, row)` over a `[c0..c0+w, r0..r0+h]` pixel window in row-major order.
 #[cfg(feature = "zonal")]
-pub(crate) fn sample_window_f32(
-    src: &BandSource<'_>,
-    c0: usize,
-    r0: usize,
-    w: usize,
-    h: usize,
-) -> Vec<f32> {
+#[inline]
+pub(crate) fn sample_window<T>(
+    (c0, r0): (usize, usize),
+    (w, h): (usize, usize),
+    sample: impl Fn(i32, i32) -> T,
+) -> Vec<T> {
     let mut pixels = Vec::with_capacity(w * h);
     for r in r0..r0 + h {
         for c in c0..c0 + w {
-            pixels.push(src.sample_checked(c as i32, r as i32));
-        }
-    }
-    pixels
-}
-
-/// Sample a `[c0..c0+w, r0..r0+h]` pixel window from `src` in row-major `f64` order.
-#[cfg(feature = "zonal")]
-pub(crate) fn sample_window_f64(
-    src: &BandSource<'_>,
-    c0: usize,
-    r0: usize,
-    w: usize,
-    h: usize,
-) -> Vec<f64> {
-    let mut pixels = Vec::with_capacity(w * h);
-    for r in r0..r0 + h {
-        for c in c0..c0 + w {
-            pixels.push(src.sample_f64_checked(c as i32, r as i32));
+            pixels.push(sample(c as i32, r as i32));
         }
     }
     pixels

@@ -21,6 +21,7 @@ use bytes::Bytes;
 use cogzilla_api::{Api, ApiBody, TileEngine};
 use cogzilla_catalog::CatalogError;
 use cogzilla_io::{CogStore, ErrorKind as IoErrorKind, IoError, UrlAllowlist};
+use cogzilla_rt::text::percent_encode_component as percent_encode_query_val;
 use cogzilla_tiff::TiffError;
 use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 use cogzilla_tiler::CodecError;
@@ -266,19 +267,6 @@ async fn send_json_error(
         other => panic!("expected string or validation-array 'detail' for {uri}, got {other}"),
     }
     (status, headers, json)
-}
-
-fn percent_encode_query_val(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 // ============================================================================

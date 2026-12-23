@@ -209,22 +209,15 @@ fn finalize_epsg_crs(
         || matches!(crs.model.projection(), Projection::RotatedPole(_))
     {
         None
-    } else if let Projection::Geostationary(geos) = crs.model.projection() {
-        let gm_units = gm_attrs
-            .and_then(|a| a.get("units"))
-            .and_then(Value::as_str);
-        resolve_geostationary_linear_unit(
-            &crs.description,
-            geos.height_m(),
-            x_units,
-            y_units,
-            gm_units,
-        )?
     } else {
+        let height_m = match crs.model.projection() {
+            Projection::Geostationary(geos) => Some(geos.height_m()),
+            _ => None,
+        };
         let gm_units = gm_attrs
             .and_then(|a| a.get("units"))
             .and_then(Value::as_str);
-        resolve_projected_linear_unit(&crs.description, x_units, y_units, gm_units)?
+        resolve_linear_unit(&crs.description, height_m, x_units, y_units, gm_units)?
     };
 
     if let Some((gm_proj, gm)) = cf_gm {
@@ -309,8 +302,7 @@ fn crs_from_cf_grid_mapping(
         1.0
     } else {
         let gm_units = attrs.get("units").and_then(Value::as_str);
-        resolve_projected_linear_unit(&format!("CF:{name}"), x_units, y_units, gm_units)?
-            .unwrap_or(1.0)
+        resolve_linear_unit(&format!("CF:{name}"), None, x_units, y_units, gm_units)?.unwrap_or(1.0)
     };
 
     let method = match name {
@@ -459,7 +451,7 @@ fn crs_from_cf_grid_mapping(
 
             let gm_units = attrs.get("units").and_then(Value::as_str);
             metres_per_unit =
-                resolve_geostationary_linear_unit(name, height_m, x_units, y_units, gm_units)?
+                resolve_linear_unit(name, Some(height_m), x_units, y_units, gm_units)?
                     .unwrap_or(1.0);
 
             ProjectionMethod::Geostationary {
@@ -744,73 +736,52 @@ fn resolve_crs_in_scope<'a>(
     })
 }
 
-fn resolve_projected_linear_unit(
+/// Resolve the metres per coordinate unit from the x, y or grid-mapping `units`. Geostationary
+/// CRSs pass their perspective height, which scales scan angles in radians.
+fn resolve_linear_unit(
     crs_label: &str,
+    geostationary_height_m: Option<f64>,
     x_units: Option<&str>,
     y_units: Option<&str>,
     gm_units: Option<&str>,
 ) -> Result<Option<f64>, ZarrError> {
+    let unsupported = |detail: String| ZarrError::UnsupportedCrs {
+        crs: crs_label.to_string(),
+        detail,
+    };
     let parse = |u: Option<&str>| -> Result<Option<f64>, ZarrError> {
         let Some(raw) = u.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
+        if let Some(height_m) = geostationary_height_m
+            && matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "rad" | "radian" | "radians"
+            )
+        {
+            return Ok(Some(height_m));
+        }
+        let kind = match geostationary_height_m {
+            Some(_) => "geostationary coordinate",
+            None => "projected coordinate linear",
+        };
         LinearUnit::from_name(raw)
             .map(|u| Some(u.metres()))
-            .ok_or_else(|| ZarrError::UnsupportedCrs {
-                crs: crs_label.to_string(),
-                detail: format!("unsupported projected coordinate linear units {raw:?}"),
-            })
+            .ok_or_else(|| unsupported(format!("unsupported {kind} units {raw:?}")))
     };
     let ux = parse(x_units)?;
     let uy = parse(y_units)?;
     if let (Some(a), Some(b)) = (ux, uy)
         && (a - b).abs() / a.max(b) > 1e-6
     {
-        return Err(ZarrError::UnsupportedCrs {
-            crs: crs_label.to_string(),
-            detail: format!(
+        return Err(unsupported(match geostationary_height_m {
+            Some(_) => "geostationary x and y coordinate arrays have mismatched units".into(),
+            None => format!(
                 "projected x and y coordinate arrays have mismatched units ({:?} vs {:?})",
                 x_units.unwrap_or(""),
                 y_units.unwrap_or("")
             ),
-        });
-    }
-    if let Some(u) = ux.or(uy) {
-        return Ok(Some(u));
-    }
-    parse(gm_units)
-}
-
-fn resolve_geostationary_linear_unit(
-    crs_label: &str,
-    height_m: f64,
-    x_units: Option<&str>,
-    y_units: Option<&str>,
-    gm_units: Option<&str>,
-) -> Result<Option<f64>, ZarrError> {
-    let parse = |u: Option<&str>| -> Result<Option<f64>, ZarrError> {
-        let Some(raw) = u.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        match raw.to_ascii_lowercase().as_str() {
-            "rad" | "radian" | "radians" => Ok(Some(height_m)),
-            _ => LinearUnit::from_name(raw)
-                .map(|u| Some(u.metres()))
-                .ok_or_else(|| ZarrError::UnsupportedCrs {
-                    crs: crs_label.to_string(),
-                    detail: format!("unsupported geostationary coordinate units {raw:?}"),
-                }),
-        }
-    };
-    let ux = parse(x_units)?;
-    let uy = parse(y_units)?;
-    if let (Some(a), Some(b)) = (ux, uy)
-        && (a - b).abs() / a.max(b) > 1e-6
-    {
-        return Err(ZarrError::UnsupportedCrs {
-            crs: crs_label.to_string(),
-            detail: "geostationary x and y coordinate arrays have mismatched units".into(),
-        });
+        }));
     }
     if let Some(u) = ux.or(uy) {
         return Ok(Some(u));

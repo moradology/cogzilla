@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::ByteStore;
 use cogzilla_tiler::ZarrError;
 use cogzilla_tiler::zarr::ZarrCaches;
 use http_body_util::Full;
@@ -47,13 +46,7 @@ pub(crate) fn zarr_stats_json(caches: &ZarrCaches) -> Value {
     cogzilla_tiler::zarr::format_zarr_stats_json(&caches.stats())
 }
 
-pub(crate) async fn zarr_validators_hash<S: ByteStore>(
-    io: &S,
-    caches: &Arc<ZarrCaches>,
-    urls: &[String],
-) -> Option<(String, bool)> {
-    cogzilla_tiler::zarr::zarr_validators_hash(io, caches, urls).await
-}
+pub(crate) use cogzilla_tiler::zarr::zarr_validators_hash;
 
 /// Unified failure -> HTTP status table for every `/zarr/*` route (#388).
 pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {

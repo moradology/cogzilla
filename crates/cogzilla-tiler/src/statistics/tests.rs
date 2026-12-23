@@ -26,11 +26,7 @@ async fn open_f32_cog(
                 buf.extend_from_slice(&v.to_le_bytes());
             }
         });
-    let store = MemoryByteStore::new();
-    store.insert(uri, bytes);
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog(uri).await.unwrap();
-    (ctx, cog)
+    crate::test_support::open_mem_cog(uri, bytes).await
 }
 
 async fn open_u8_cog(
@@ -45,11 +41,7 @@ async fn open_u8_cog(
         .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
             buf.extend_from_slice(vals);
         });
-    let store = MemoryByteStore::new();
-    store.insert(uri, bytes);
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog(uri).await.unwrap();
-    (ctx, cog)
+    crate::test_support::open_mem_cog(uri, bytes).await
 }
 
 #[tokio::test]
@@ -402,6 +394,36 @@ async fn explicit_dims_polygon_grid_reserves_actual_peak_and_scopes_lease_1904()
             .unwrap();
     assert!((ok["b1"]["mean"].as_f64().unwrap() - 42.0).abs() < 1e-4);
     assert_eq!(shared.snapshot().live_bytes, 0);
+}
+
+/// #3486: the source window is rounded once, so `max_size` sees 5000x5 and not 4096x4.
+#[tokio::test]
+async fn polygon_grid_applies_max_size_to_the_native_window_3486() {
+    use cogzilla_zonal::{PolygonMask, zone_types::ZoneGeometry};
+
+    let tif = GeoTiffBuilder::new(5000, 5)
+        .bounds([0.0, 0.0, 50.0, 0.05])
+        .build_f32_const(&[1.0]);
+    let (ctx, cog) = crate::test_support::open_mem_cog("mem://stats_5000x5.tif", tif).await;
+    let poly = ZoneGeometry::Polygon(vec![vec![
+        [0.0, 0.0],
+        [50.0, 0.0],
+        [50.0, 0.05],
+        [0.0, 0.05],
+        [0.0, 0.0],
+    ]]);
+    let (pm, _) = PolygonMask::from_zone_geometry_in_crs(&poly, None).unwrap();
+    // `dst_crs` takes the render grid rather than the native exact window.
+    let opts = StatsOptions {
+        dst_crs: Some(cogzilla_proj::CrsModel::WGS84),
+        max_size_explicit: true,
+        ..StatsOptions::default()
+    };
+    let json = compute_statistics_with_options(&ctx, &cog, 1024, Some(&pm), false, None, &opts)
+        .await
+        .unwrap();
+    // max_size_dims(5000, 5, 1024) == (1024, 2).
+    assert_eq!(json["b1"]["count"].as_f64(), Some(2048.0));
 }
 
 /// #3005: the `max_size` grid is rio-tiler's `_get_width_height`, whose short side is rounded up.

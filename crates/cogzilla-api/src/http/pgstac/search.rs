@@ -10,15 +10,11 @@ use crate::pgstac_http::query_params::query_value;
 use crate::pgstac_http::query_params::{build_list_searches_response, parse_list_searches_query};
 use crate::pgstac_http::search_meta::register_links;
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
-use cogzilla_tiler::TileCoord;
-use cogzilla_tiler::pgstac_ops::{tile_polygon_wgs84, tms_tile_polygon_wgs84};
+pub(super) use cogzilla_tiler::pgstac_ops::tile_polygon_wgs84 as tile_polygon;
+use cogzilla_tiler::pgstac_ops::tms_tile_polygon_wgs84;
 use hyper::{Request, StatusCode};
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-pub(super) fn tile_polygon(tile: TileCoord) -> Value {
-    tile_polygon_wgs84(tile)
-}
 
 pub(super) fn split_register_body(body: Value) -> Result<(Value, Value), Resp> {
     crate::pgstac_http::search_meta::split_register_body(body)

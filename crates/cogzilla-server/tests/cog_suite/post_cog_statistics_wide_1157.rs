@@ -78,6 +78,20 @@ async fn get_and_post_b1(
     )
 }
 
+/// GET and POST must each report exactly `expected`, and so agree with each other.
+fn assert_exact_stats(name: &str, get_b1: &Value, post_b1: &Value, expected: &[(&str, f64)]) {
+    for &(key, want) in expected {
+        for (label, b1) in [("GET", get_b1), ("POST", post_b1)] {
+            assert_eq!(b1[key].as_f64(), Some(want), "{name} {label} {key}: {b1}");
+        }
+        assert_eq!(
+            post_b1[key].as_f64(),
+            get_b1[key].as_f64(),
+            "{name}: POST and GET disagree on {key}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn post_cog_statistics_uint32_exact_nodata_and_sum_1157() {
     let dir = TempDir::new("post_cog_stats_u32_1157");
@@ -101,36 +115,14 @@ async fn post_cog_statistics_uint32_exact_nodata_and_sum_1157() {
         );
 
         let (get_b1, post_b1) = get_and_post_b1(&engine, &path, 3, 2).await;
-        for (label, b1) in [("GET", &get_b1), ("POST", &post_b1)] {
-            assert_eq!(
-                b1["count"].as_f64(),
-                Some(5.0),
-                "{name} {label} count: {b1}"
-            );
-            assert_eq!(
-                b1["masked_pixels"].as_f64(),
-                Some(1.0),
-                "{name} {label} masked_pixels: {b1}"
-            );
-            assert_eq!(b1["min"].as_f64(), Some(0.0), "{name} {label} min: {b1}");
-            assert_eq!(
-                b1["max"].as_f64(),
-                Some(2_147_483_651.0),
-                "{name} {label} max: {b1}"
-            );
-            assert_eq!(
-                b1["sum"].as_f64(),
-                Some(2_181_038_104.0),
-                "{name} {label} sum: {b1}"
-            );
-        }
-        for key in ["count", "masked_pixels", "min", "max", "sum"] {
-            assert_eq!(
-                post_b1[key].as_f64(),
-                get_b1[key].as_f64(),
-                "{name}: POST and GET disagree on {key}"
-            );
-        }
+        let expected = [
+            ("count", 5.0),
+            ("masked_pixels", 1.0),
+            ("min", 0.0),
+            ("max", 2_147_483_651.0),
+            ("sum", 2_181_038_104.0),
+        ];
+        assert_exact_stats(name, &get_b1, &post_b1, &expected);
     }
 }
 
@@ -149,36 +141,14 @@ async fn post_cog_statistics_int32_exact_max_and_sum_1157() {
         write_epsg4326_geotiff(&path, 2, 2, GeoTiffSample::I32, layout, None, &raw);
 
         let (get_b1, post_b1) = get_and_post_b1(&engine, &path, 2, 2).await;
-        for (label, b1) in [("GET", &get_b1), ("POST", &post_b1)] {
-            assert_eq!(
-                b1["count"].as_f64(),
-                Some(4.0),
-                "{name} {label} count: {b1}"
-            );
-            assert_eq!(
-                b1["masked_pixels"].as_f64(),
-                Some(0.0),
-                "{name} {label} masked_pixels: {b1}"
-            );
-            assert_eq!(b1["min"].as_f64(), Some(-100.0), "{name} {label} min: {b1}");
-            assert_eq!(
-                b1["max"].as_f64(),
-                Some(2_147_483_627.0),
-                "{name} {label} max must not round to 2147483648: {b1}"
-            );
-            assert_eq!(
-                b1["sum"].as_f64(),
-                Some(2_164_260_744.0),
-                "{name} {label} sum: {b1}"
-            );
-        }
-        for key in ["count", "masked_pixels", "min", "max", "sum"] {
-            assert_eq!(
-                post_b1[key].as_f64(),
-                get_b1[key].as_f64(),
-                "{name}: POST and GET disagree on {key}"
-            );
-        }
+        let expected = [
+            ("count", 4.0),
+            ("masked_pixels", 0.0),
+            ("min", -100.0),
+            ("max", 2_147_483_627.0), // must not round to 2147483648
+            ("sum", 2_164_260_744.0),
+        ];
+        assert_exact_stats(name, &get_b1, &post_b1, &expected);
     }
 }
 
@@ -203,38 +173,18 @@ async fn post_cog_statistics_float64_sub_f32_precision_1157() {
         write_epsg4326_geotiff(&path, 2, 2, GeoTiffSample::F64, layout, None, &raw);
 
         let (get_b1, post_b1) = get_and_post_b1(&engine, &path, 2, 2).await;
+        let expected = [
+            ("count", 4.0),
+            ("masked_pixels", 0.0),
+            ("min", 1_000_000.000_1),
+            ("max", 1_000_000.000_4),
+        ];
+        assert_exact_stats(name, &get_b1, &post_b1, &expected);
         for (label, b1) in [("GET", &get_b1), ("POST", &post_b1)] {
-            assert_eq!(
-                b1["count"].as_f64(),
-                Some(4.0),
-                "{name} {label} count: {b1}"
-            );
-            assert_eq!(
-                b1["masked_pixels"].as_f64(),
-                Some(0.0),
-                "{name} {label} masked_pixels: {b1}"
-            );
-            assert_eq!(
-                b1["min"].as_f64(),
-                Some(1_000_000.000_1),
-                "{name} {label} min: {b1}"
-            );
-            assert_eq!(
-                b1["max"].as_f64(),
-                Some(1_000_000.000_4),
-                "{name} {label} max: {b1}"
-            );
             let sum = b1["sum"].as_f64().expect("sum f64");
             assert!(
                 (sum - expected_sum).abs() < 1e-9,
                 "{name} {label} sum {sum} != {expected_sum}"
-            );
-        }
-        for key in ["count", "masked_pixels", "min", "max"] {
-            assert_eq!(
-                post_b1[key].as_f64(),
-                get_b1[key].as_f64(),
-                "{name}: POST and GET disagree on {key}"
             );
         }
         assert!(

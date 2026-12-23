@@ -294,34 +294,18 @@ fn select_for_downsample_handles_tolerance_and_non_finite_inputs() {
     assert_eq!(empty.max_downsample_factor(), 1.0);
 }
 
-#[tokio::test]
-async fn discovers_ome_ngff_04_v2_direct_arrays_and_transforms() {
-    // Exact reproducer from #1881: OME-NGFF 0.4 / Zarr v2 with direct 0 (4x4) and 1 (2x2) arrays.
-    let store = ZarrFixtureBuilder::v2()
-        .group_attrs(serde_json::json!({
-            "multiscales": [{
-                "version": "0.4",
-                "axes": [{"name": "y", "type": "space"}, {"name": "x", "type": "space"}],
-                "datasets": [
-                    {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]},
-                    {"path": "1", "coordinateTransformations": [
-                        {"type": "scale", "scale": [2, 2]},
-                        {"type": "translation", "translation": [0.5, 0.5]}
-                    ]}
-                ]
-            }]
-        }))
-        .array_meta("0", &[4, 4], &[4, 4], "<u2", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
-        .array_meta("1", &[2, 2], &[2, 2], "<u2", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
-        .build_memory();
-
-    let h = ZarrHierarchy::open(&store).await.unwrap();
+/// Check the two-level pyramid discovered from direct arrays `0` (4x4) and `1` (2x2).
+async fn assert_direct_ome_pyramid(
+    store: &crate::MemoryStore,
+    level1_translation: Option<Vec<f64>>,
+) {
+    let h = ZarrHierarchy::open(store).await.unwrap();
     let g = h.group(None).unwrap();
     assert_eq!(g.data_variables(), vec!["0", "1"]);
 
     let pyr = MultiscalePyramid::discover(&h, &g, None)
         .unwrap()
-        .expect("OME-NGFF 0.4 direct arrays must be discovered");
+        .expect("OME-NGFF direct arrays must be discovered");
     assert_eq!(pyr.levels.len(), 2);
 
     assert_eq!(pyr.levels[0].group_path, "");
@@ -346,14 +330,40 @@ async fn discovers_ome_ngff_04_v2_direct_arrays_and_transforms() {
         pyr.levels[1].transform,
         Some(MultiscaleTransform {
             scale: Some(vec![2.0, 2.0]),
-            translation: Some(vec![0.5, 0.5]),
+            translation: level1_translation,
         })
     );
 
     assert_eq!(pyr.select_for_downsample(1.0).store_prefix, "0");
     assert_eq!(pyr.select_for_downsample(2.0).store_prefix, "1");
     assert_eq!(pyr.max_downsample_factor(), 2.0);
+}
 
+#[tokio::test]
+async fn discovers_ome_ngff_04_v2_direct_arrays_and_transforms() {
+    // Exact reproducer from #1881: OME-NGFF 0.4 / Zarr v2 with direct 0 (4x4) and 1 (2x2) arrays.
+    let store = ZarrFixtureBuilder::v2()
+        .group_attrs(serde_json::json!({
+            "multiscales": [{
+                "version": "0.4",
+                "axes": [{"name": "y", "type": "space"}, {"name": "x", "type": "space"}],
+                "datasets": [
+                    {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1, 1]}]},
+                    {"path": "1", "coordinateTransformations": [
+                        {"type": "scale", "scale": [2, 2]},
+                        {"type": "translation", "translation": [0.5, 0.5]}
+                    ]}
+                ]
+            }]
+        }))
+        .array_meta("0", &[4, 4], &[4, 4], "<u2", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+        .array_meta("1", &[2, 2], &[2, 2], "<u2", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
+        .build_memory();
+
+    assert_direct_ome_pyramid(&store, Some(vec![0.5, 0.5])).await;
+
+    let h = ZarrHierarchy::open(&store).await.unwrap();
+    let g = h.group(None).unwrap();
     // Requesting one of the pyramid's arrays succeeds; requesting an unrelated variable returns None.
     assert!(
         MultiscalePyramid::discover(&h, &g, Some("0"))
@@ -388,44 +398,7 @@ async fn discovers_ome_ngff_05_v3_direct_arrays_and_transforms() {
         .array_meta("1", &[2, 2], &[2, 2], "uint16", &["y", "x"], serde_json::json!(0), serde_json::json!({}))
         .build_memory();
 
-    let h = ZarrHierarchy::open(&store).await.unwrap();
-    let g = h.group(None).unwrap();
-    assert_eq!(g.data_variables(), vec!["0", "1"]);
-
-    let pyr = MultiscalePyramid::discover(&h, &g, None)
-        .unwrap()
-        .expect("OME-NGFF 0.5 direct arrays must be discovered");
-    assert_eq!(pyr.levels.len(), 2);
-
-    assert_eq!(pyr.levels[0].group_path, "");
-    assert_eq!(pyr.levels[0].variable, "0");
-    assert_eq!(pyr.levels[0].store_prefix, "0");
-    assert_eq!((pyr.levels[0].width, pyr.levels[0].height), (4, 4));
-    assert_eq!(pyr.levels[0].downsample_factor, 1.0);
-    assert_eq!(
-        pyr.levels[0].transform,
-        Some(MultiscaleTransform {
-            scale: Some(vec![1.0, 1.0]),
-            translation: None,
-        })
-    );
-
-    assert_eq!(pyr.levels[1].group_path, "");
-    assert_eq!(pyr.levels[1].variable, "1");
-    assert_eq!(pyr.levels[1].store_prefix, "1");
-    assert_eq!((pyr.levels[1].width, pyr.levels[1].height), (2, 2));
-    assert_eq!(pyr.levels[1].downsample_factor, 2.0);
-    assert_eq!(
-        pyr.levels[1].transform,
-        Some(MultiscaleTransform {
-            scale: Some(vec![2.0, 2.0]),
-            translation: None,
-        })
-    );
-
-    assert_eq!(pyr.select_for_downsample(1.0).store_prefix, "0");
-    assert_eq!(pyr.select_for_downsample(2.0).store_prefix, "1");
-    assert_eq!(pyr.max_downsample_factor(), 2.0);
+    assert_direct_ome_pyramid(&store, None).await;
 }
 
 #[tokio::test]

@@ -1,16 +1,13 @@
 use super::*;
 use crate::error::TilerError;
+use crate::test_support::band_style;
 use cogzilla_kernel::ResampleMode;
 #[cfg(feature = "writer")]
 use cogzilla_tiff::geotiff::{encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options};
 
 #[test]
 fn wide_dtypes_select_exact_f64_for_mode_and_average() {
-    let style = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 1.0),
-        colormap: cogzilla_kernel::ColormapName::Grayscale,
-    };
+    let style = band_style(1, (0.0, 1.0), cogzilla_kernel::ColormapName::Grayscale);
     for st in [
         SampleType::Uint32,
         SampleType::Int32,
@@ -218,10 +215,7 @@ async fn data_band_count_excludes_alpha_and_floors_at_one() {
         true,
         GeoTiffWriteOptions::default(),
     );
-    let store = cogzilla_io::MemoryByteStore::new();
-    store.insert("mem://rgba.tif", tif_rgba.to_vec());
-    let ctx = crate::cog::TilerContext::new(store, 1024 * 1024);
-    let cog = ctx.open_cog("mem://rgba.tif").await.unwrap();
+    let (_ctx, cog) = crate::test_support::open_mem_cog("mem://rgba.tif", tif_rgba.to_vec()).await;
     let mut ifd = cog.index.full_res().clone();
     assert_eq!(data_band_count(&ifd), 3);
 
@@ -235,11 +229,7 @@ async fn data_band_count_excludes_alpha_and_floors_at_one() {
 
 #[test]
 fn wants_f32_geotiff_respects_visual_overrides_and_styles() {
-    let single = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: cogzilla_kernel::ColormapName::Grayscale,
-    };
+    let single = band_style(1, (0.0, 255.0), cogzilla_kernel::ColormapName::Grayscale);
     let q = default_inputs();
     let q_unscale = OutputInputs { unscale: true, ..q };
     let q_rescale = OutputInputs {
@@ -336,11 +326,7 @@ fn wants_f32_geotiff_respects_visual_overrides_and_styles() {
 
 #[test]
 fn wants_u16_png_and_render_output_format_select_raw_f32_for_u16() {
-    let single = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 65535.0),
-        colormap: cogzilla_kernel::ColormapName::Grayscale,
-    };
+    let single = band_style(1, (0.0, 65535.0), cogzilla_kernel::ColormapName::Grayscale);
     let q = default_inputs();
     assert!(wants_u16_png(
         OutputFormat::Png,
@@ -808,11 +794,7 @@ fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_m
         return_mask: true,
         has_embedded_palette: false,
     };
-    let single = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let single = band_style(1, (0.0, 255.0), ColormapName::Grayscale);
     let jxl_fmt = OutputFormat::jxl(None, true);
     let rgb = RenderStyle::Rgb {
         bands_1based: [3, 2, 1],

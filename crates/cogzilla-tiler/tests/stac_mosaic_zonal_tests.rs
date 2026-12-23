@@ -6,14 +6,12 @@
 //! - `zonal_ext` (`burn_zones_to_geobox`, `compute_native_exact_multi_cog_expr_stats`,
 //!   `compute_native_exact_mosaic_fold_stats`, `compute_dataset_polygon_stats`, `ZoneStatsRecord`)
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::pin::Pin;
 use std::sync::Arc;
 
-use cogzilla_catalog::{
-    CatalogError, CatalogQuery, CatalogScene, InMemoryCatalog, SceneCatalog, SceneEntry,
-    wgs84_bbox_to_3857,
-};
+use cogzilla_catalog::{InMemoryCatalog, SceneCatalog, wgs84_bbox_to_3857};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
@@ -30,6 +28,10 @@ use cogzilla_tiler::{
 };
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BurnMode, PolygonMask, StatsOptions};
+
+use common::catalog::TimedTestCatalog;
+use common::zarr_v2::insert_const_zarr_v2;
+use common::{band_style, scene_entry};
 
 /// Synthesize a constant-value N-band `w x h` Float32 GeoTIFF in WGS84.
 fn make_const_cog_bytes(w: u32, h: u32, bounds: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
@@ -49,47 +51,6 @@ fn make_split_cog_bytes(
     GeoTiffBuilder::new(w, h)
         .bounds(bounds)
         .build_f32_fn(1, |_, x, _| if x < w / 2 { left_val } else { right_val })
-}
-
-/// Insert a real consolidated 2D Zarr v2 store filled with `value` over `bounds` in WGS84.
-fn insert_const_zarr_v2(store: &MemoryByteStore, base: &str, bounds: [f64; 4], value: f32) {
-    let zmeta = serde_json::json!({
-        "zarr_consolidated_format": 1,
-        "metadata": {
-            ".zgroup": { "zarr_format": 2 },
-            ".zattrs": {},
-            "x/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-            "y/.zarray": {
-                "zarr_format": 2, "shape": [4], "chunks": [4],
-                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-            },
-            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-            "temp/.zarray": {
-                "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-            },
-            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-        }
-    });
-    store.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-    let dx = (bounds[2] - bounds[0]) / 4.0;
-    let dy = (bounds[3] - bounds[1]) / 4.0;
-    let xs: Vec<u8> = (0..4)
-        .flat_map(|i| (bounds[0] + (i as f64 + 0.5) * dx).to_le_bytes())
-        .collect();
-    let ys: Vec<u8> = (0..4)
-        .flat_map(|i| (bounds[3] - (i as f64 + 0.5) * dy).to_le_bytes())
-        .collect();
-    let data: Vec<u8> = std::iter::repeat_n(value, 16)
-        .flat_map(f32::to_le_bytes)
-        .collect();
-    store.insert(format!("{base}/x/0"), xs);
-    store.insert(format!("{base}/y/0"), ys);
-    store.insert(format!("{base}/temp/0.0"), data);
 }
 
 #[tokio::test]
@@ -192,11 +153,7 @@ async fn stac_reader_mixed_resolution_scl_mask_and_real_zarr_asset() {
         .render(
             &geobox,
             &RenderPlan::new(
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 50.0),
-                    colormap: ColormapName::Viridis,
-                },
+                band_style(1, (0.0, 50.0), ColormapName::Viridis),
                 TilerOutputFormat::Raster(OutputFormat::Png),
             ),
         )
@@ -227,11 +184,7 @@ async fn stac_reader_mixed_resolution_scl_mask_and_real_zarr_asset() {
         .render(
             &geobox,
             &RenderPlan::new(
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 500.0),
-                    colormap: ColormapName::Viridis,
-                },
+                band_style(1, (0.0, 500.0), ColormapName::Viridis),
                 TilerOutputFormat::Raster(OutputFormat::Png),
             ),
         )
@@ -374,21 +327,9 @@ async fn mosaic_reader_first_short_circuit_median_and_quality_expr() {
     );
 
     let catalog = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://m/s1.tif".into(),
-            bbox_3857,
-            priority: 30,
-        },
-        SceneEntry {
-            uri: "mem://m/s2.tif".into(),
-            bbox_3857,
-            priority: 20,
-        },
-        SceneEntry {
-            uri: "mem://m/s3.tif".into(),
-            bbox_3857,
-            priority: 10,
-        },
+        scene_entry("mem://m/s1.tif", bbox_3857, 30),
+        scene_entry("mem://m/s2.tif", bbox_3857, 20),
+        scene_entry("mem://m/s3.tif", bbox_3857, 10),
     ]));
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
@@ -444,46 +385,6 @@ async fn mosaic_reader_first_short_circuit_median_and_quality_expr() {
         .unwrap();
     assert!((qbuf.band_to_f32(0).unwrap()[0] - 50.0).abs() < 1e-3);
     assert!((qbuf.band_to_f32(1).unwrap()[0] - 150.0).abs() < 1e-3);
-}
-
-/// Simple temporal catalog for testing `MosaicDiffReader`.
-struct TimedTestCatalog {
-    entries: Vec<(String, String)>, // (datetime_tag, uri)
-}
-
-impl SceneCatalog for TimedTestCatalog {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn query_bbox_3857(&self, _min_x: f64, _min_y: f64, _max_x: f64, _max_y: f64) -> Vec<String> {
-        self.entries.iter().map(|(_, u)| u.clone()).collect()
-    }
-
-    fn query_scenes_3857_async<'a>(
-        &'a self,
-        q: &'a CatalogQuery,
-    ) -> Pin<
-        Box<dyn std::future::Future<Output = Result<Vec<CatalogScene>, CatalogError>> + Send + 'a>,
-    > {
-        let dt = q.datetime.clone();
-        let matched: Vec<CatalogScene> = self
-            .entries
-            .iter()
-            .filter(|(tag, _)| dt.as_deref().is_none_or(|d| d == tag))
-            .map(|(_, uri)| {
-                let mut assets = BTreeMap::new();
-                assets.insert("data".into(), uri.clone());
-                CatalogScene {
-                    id: None,
-                    collection: None,
-                    bbox_wgs84: None,
-                    assets,
-                }
-            })
-            .collect();
-        Box::pin(async move { Ok(matched) })
-    }
 }
 
 #[tokio::test]
@@ -874,11 +775,11 @@ async fn issue_3015_partial_overlap() {
 async fn issue_3015_mosaic_and_polygon_native_grid() {
     let ctx = issue_3015_context();
     let bounds = [15., 45., 15.1, 45.1];
-    let catalog: Arc<dyn SceneCatalog> = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
-        uri: "mem://scene/red.tif".into(),
-        bbox_3857: wgs84_bbox_to_3857(bounds),
-        priority: 1,
-    }]));
+    let catalog: Arc<dyn SceneCatalog> = Arc::new(InMemoryCatalog::new(vec![scene_entry(
+        "mem://scene/red.tif",
+        wgs84_bbox_to_3857(bounds),
+        1,
+    )]));
     let mosaic =
         MosaicReader::new(ctx.clone(), catalog, MosaicQuery::default()).with_bounds_wgs84(bounds);
     let opts = DatasetStatsOpts {

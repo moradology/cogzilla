@@ -157,6 +157,33 @@ unsafe fn build_readonly_numpy_view<T: Send + 'static>(
     Ok(arr_obj.unbind())
 }
 
+/// Move `values` into the base of a read-only NumPy array of shape `dims`.
+fn vec_to_readonly_numpy<T: Send + 'static>(
+    py: Python<'_>,
+    values: Vec<T>,
+    capsule_name: &'static std::ffi::CStr,
+    npy_type: NPY_TYPES,
+    dims: &[usize],
+) -> PyResult<Py<PyAny>> {
+    let ptr = values.as_ptr().cast::<u8>();
+    let backing = std::mem::size_of_val(values.as_slice());
+    let itemsize = std::mem::size_of::<T>();
+    // SAFETY: `values` is moved into the `PyCapsule` base, so its heap buffer stays valid and
+    // immutable for the lifetime of the array.
+    unsafe {
+        build_readonly_numpy_view(
+            py,
+            values,
+            capsule_name,
+            ptr,
+            backing,
+            npy_type,
+            itemsize,
+            dims,
+        )
+    }
+}
+
 /// Export a `(C, H, W)` read-only NumPy array backed by `Arc<RasterBuffer>` via `PyCapsule` `base`.
 ///
 /// For `RasterStorage::ContiguousChw`, zero bytes are copied for all 14 dtypes (`bool`, `u8`,
@@ -207,22 +234,13 @@ pub fn raster_buffer_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResul
                     .ok_or_else(|| PyValueError::new_err(format!("missing band {b}")))?;
                 flat.extend_from_slice(&plane);
             }
-            let ptr = flat.as_ptr().cast::<u8>();
-            let backing = std::mem::size_of_val(flat.as_slice());
-            // SAFETY: `flat` is moved into the `PyCapsule` base and stays valid & immutable
-            // for the lifetime of the read-only NumPy array.
-            unsafe {
-                build_readonly_numpy_view(
-                    py,
-                    flat,
-                    c"cogzilla.RasterBufferF32",
-                    ptr,
-                    backing,
-                    NPY_TYPES::NPY_FLOAT,
-                    std::mem::size_of::<f32>(),
-                    &[c, h, w],
-                )
-            }
+            vec_to_readonly_numpy(
+                py,
+                flat,
+                c"cogzilla.RasterBufferF32",
+                NPY_TYPES::NPY_FLOAT,
+                &[c, h, w],
+            )
         }
     }
 }
@@ -305,42 +323,26 @@ pub fn raster_band_to_numpy(
                 for (&r, &i) in re.as_slice().iter().zip(im.as_slice().iter()) {
                     interleaved.push([r, i]);
                 }
-                let ptr = interleaved.as_ptr().cast::<u8>();
-                let backing = std::mem::size_of_val(interleaved.as_slice());
-                // SAFETY: `interleaved` is moved into the `PyCapsule` base.
-                unsafe {
-                    build_readonly_numpy_view(
-                        py,
-                        interleaved,
-                        c"cogzilla.ComplexBandF32",
-                        ptr,
-                        backing,
-                        NPY_TYPES::NPY_CFLOAT,
-                        std::mem::size_of::<[f32; 2]>(),
-                        &[h, w],
-                    )
-                }
+                vec_to_readonly_numpy(
+                    py,
+                    interleaved,
+                    c"cogzilla.ComplexBandF32",
+                    NPY_TYPES::NPY_CFLOAT,
+                    &[h, w],
+                )
             }
             BandBuffer::ComplexF64 { re, im } => {
                 let mut interleaved: Vec<[f64; 2]> = Vec::with_capacity(pixels);
                 for (&r, &i) in re.iter().zip(im.iter()) {
                     interleaved.push([r, i]);
                 }
-                let ptr = interleaved.as_ptr().cast::<u8>();
-                let backing = std::mem::size_of_val(interleaved.as_slice());
-                // SAFETY: `interleaved` is moved into the `PyCapsule` base.
-                unsafe {
-                    build_readonly_numpy_view(
-                        py,
-                        interleaved,
-                        c"cogzilla.ComplexBandF64",
-                        ptr,
-                        backing,
-                        NPY_TYPES::NPY_CDOUBLE,
-                        std::mem::size_of::<[f64; 2]>(),
-                        &[h, w],
-                    )
-                }
+                vec_to_readonly_numpy(
+                    py,
+                    interleaved,
+                    c"cogzilla.ComplexBandF64",
+                    NPY_TYPES::NPY_CDOUBLE,
+                    &[h, w],
+                )
             }
         },
     }
@@ -376,21 +378,13 @@ pub fn raster_mask_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResult<
         }
         RasterMask::AllValid => {
             let valid = vec![255u8; pixels];
-            let ptr = valid.as_ptr();
-            let backing = valid.len();
-            // SAFETY: `valid` is moved into the `PyCapsule` base of the read-only NumPy array.
-            unsafe {
-                build_readonly_numpy_view(
-                    py,
-                    valid,
-                    c"cogzilla.RasterMaskAllValid",
-                    ptr,
-                    backing,
-                    NPY_TYPES::NPY_UBYTE,
-                    std::mem::size_of::<u8>(),
-                    &[h, w],
-                )
-            }
+            vec_to_readonly_numpy(
+                py,
+                valid,
+                c"cogzilla.RasterMaskAllValid",
+                NPY_TYPES::NPY_UBYTE,
+                &[h, w],
+            )
         }
     }
 }
@@ -398,75 +392,47 @@ pub fn raster_mask_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResult<
 /// Zero-copy NumPy export for [`BurnedLabels`] (`(H, W)` `int32`/`uint32` or `(K, H, W)` `float32`).
 pub fn burned_labels_to_numpy(py: Python<'_>, labels: BurnedLabels) -> PyResult<Py<PyAny>> {
     let labels = Arc::new(labels);
-    match labels.as_ref() {
+    let (name, ptr, backing, npy_type, itemsize, dims) = match labels.as_ref() {
         BurnedLabels::I32 {
             data,
             width,
             height,
-        } => {
-            let ptr = data.as_ptr().cast::<u8>();
-            let backing = std::mem::size_of_val(&data[..]);
-            let dims = [*height as usize, *width as usize];
-            // SAFETY: `labels` (`Arc<BurnedLabels>`) owns `data` and is moved into the `PyCapsule` base.
-            unsafe {
-                build_readonly_numpy_view(
-                    py,
-                    labels,
-                    c"cogzilla.BurnedLabelsI32",
-                    ptr,
-                    backing,
-                    NPY_TYPES::NPY_INT,
-                    std::mem::size_of::<i32>(),
-                    &dims,
-                )
-            }
-        }
+        } => (
+            c"cogzilla.BurnedLabelsI32",
+            data.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(&data[..]),
+            NPY_TYPES::NPY_INT,
+            std::mem::size_of::<i32>(),
+            vec![*height as usize, *width as usize],
+        ),
         BurnedLabels::U32 {
             data,
             width,
             height,
-        } => {
-            let ptr = data.as_ptr().cast::<u8>();
-            let backing = std::mem::size_of_val(&data[..]);
-            let dims = [*height as usize, *width as usize];
-            // SAFETY: `labels` (`Arc<BurnedLabels>`) owns `data` and is moved into the `PyCapsule` base.
-            unsafe {
-                build_readonly_numpy_view(
-                    py,
-                    labels,
-                    c"cogzilla.BurnedLabelsU32",
-                    ptr,
-                    backing,
-                    NPY_TYPES::NPY_UINT,
-                    std::mem::size_of::<u32>(),
-                    &dims,
-                )
-            }
-        }
+        } => (
+            c"cogzilla.BurnedLabelsU32",
+            data.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(&data[..]),
+            NPY_TYPES::NPY_UINT,
+            std::mem::size_of::<u32>(),
+            vec![*height as usize, *width as usize],
+        ),
         BurnedLabels::FractionalF32 {
             data,
             classes,
             width,
             height,
-        } => {
-            let ptr = data.as_ptr().cast::<u8>();
-            let backing = std::mem::size_of_val(&data[..]);
-            let dims = [*classes, *height as usize, *width as usize];
-            // SAFETY: `labels` (`Arc<BurnedLabels>`) owns `data` and is moved into the `PyCapsule` base.
-            unsafe {
-                build_readonly_numpy_view(
-                    py,
-                    labels,
-                    c"cogzilla.BurnedLabelsF32",
-                    ptr,
-                    backing,
-                    NPY_TYPES::NPY_FLOAT,
-                    std::mem::size_of::<f32>(),
-                    &dims,
-                )
-            }
-        }
-    }
+        } => (
+            c"cogzilla.BurnedLabelsF32",
+            data.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(&data[..]),
+            NPY_TYPES::NPY_FLOAT,
+            std::mem::size_of::<f32>(),
+            vec![*classes, *height as usize, *width as usize],
+        ),
+    };
+    // SAFETY: `labels` (`Arc<BurnedLabels>`) owns `data` and is moved into the `PyCapsule` base.
+    unsafe { build_readonly_numpy_view(py, labels, name, ptr, backing, npy_type, itemsize, &dims) }
 }
 
 /// Zero-copy owner wrapping an immutable Python `bytes` object (`Py<PyBytes>`) so

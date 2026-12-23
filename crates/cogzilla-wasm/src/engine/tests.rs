@@ -274,129 +274,72 @@ fn resolve_latest_ord_index_preserves_64bit_integer_precision_above_2_pow_53() {
 
 #[test]
 fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
-    let plane = [f32::NAN, f32::NEG_INFINITY, 0.0, 50.0, 100.0, f32::INFINITY];
+    let plane = [
+        f32::NAN,
+        f32::NEG_INFINITY,
+        -10.0,
+        0.0,
+        50.0,
+        100.0,
+        150.0,
+        f32::INFINITY,
+    ];
     let lut = ColormapName::Viridis.lut();
+    let px = |idx: usize| {
+        [
+            lut.rgb_table()[idx][0],
+            lut.rgb_table()[idx][1],
+            lut.rgb_table()[idx][2],
+            255,
+        ]
+    };
 
-    // Standard rescale [0, 100]: NaN -> transparent, -inf -> 0, +inf -> 255.
+    // Standard rescale [0, 100]: non-finite (NaN, ±Inf) -> transparent; finite out-of-range clamps.
     let rgba = WasmEngine::colorize_f32_plane_rgba(&plane, 0.0, 100.0, Some("viridis"))
         .expect("viridis rgba");
     assert_eq!(rgba.len(), plane.len() * 4);
     assert_eq!(&rgba[0..4], &[0, 0, 0, 0], "NaN must be transparent");
-    assert_eq!(
-        &rgba[4..8],
-        &[
-            lut.rgb_table()[0][0],
-            lut.rgb_table()[0][1],
-            lut.rgb_table()[0][2],
-            255
-        ],
-        "-inf must clamp to LUT index 0"
-    );
+    assert_eq!(&rgba[4..8], &[0, 0, 0, 0], "-inf must be transparent");
     assert_eq!(
         &rgba[8..12],
-        &[
-            lut.rgb_table()[0][0],
-            lut.rgb_table()[0][1],
-            lut.rgb_table()[0][2],
-            255
-        ]
+        &px(0),
+        "finite < min must clamp to LUT index 0"
     );
+    assert_eq!(&rgba[12..16], &px(0));
+    assert_eq!(&rgba[20..24], &px(255));
     assert_eq!(
-        &rgba[16..20],
-        &[
-            lut.rgb_table()[255][0],
-            lut.rgb_table()[255][1],
-            lut.rgb_table()[255][2],
-            255
-        ]
+        &rgba[24..28],
+        &px(255),
+        "finite > max must clamp to LUT index 255"
     );
-    assert_eq!(
-        &rgba[20..24],
-        &[
-            lut.rgb_table()[255][0],
-            lut.rgb_table()[255][1],
-            lut.rgb_table()[255][2],
-            255
-        ],
-        "+inf must clamp to LUT index 255"
-    );
+    assert_eq!(&rgba[28..32], &[0, 0, 0, 0], "+inf must be transparent");
 
     // Zero-width rescale [50, 50]: matches scalar_color / rio-tiler all-zero contract
-    // (all finite values map to LUT index 0, NaN stays transparent).
+    // (all finite values map to LUT index 0, non-finite stays transparent).
     let zero_w = WasmEngine::colorize_f32_plane_rgba(&plane, 50.0, 50.0, Some("viridis"))
         .expect("zero-width rescale");
     assert_eq!(&zero_w[0..4], &[0, 0, 0, 0]);
-    assert_eq!(
-        &zero_w[8..12],
-        &[
-            lut.rgb_table()[0][0],
-            lut.rgb_table()[0][1],
-            lut.rgb_table()[0][2],
-            255
-        ]
-    );
-    assert_eq!(
-        &zero_w[12..16],
-        &[
-            lut.rgb_table()[0][0],
-            lut.rgb_table()[0][1],
-            lut.rgb_table()[0][2],
-            255
-        ]
-    );
-    assert_eq!(
-        &zero_w[16..20],
-        &[
-            lut.rgb_table()[0][0],
-            lut.rgb_table()[0][1],
-            lut.rgb_table()[0][2],
-            255
-        ]
-    );
+    assert_eq!(&zero_w[4..8], &[0, 0, 0, 0]);
+    assert_eq!(&zero_w[8..12], &px(0));
+    assert_eq!(&zero_w[12..16], &px(0));
+    assert_eq!(&zero_w[16..20], &px(0));
+    assert_eq!(&zero_w[20..24], &px(0));
+    assert_eq!(&zero_w[24..28], &px(0));
+    assert_eq!(&zero_w[28..32], &[0, 0, 0, 0]);
 
-    // Inverted rescale [100, 0]: 0.0 -> 255, 100.0 -> 0, -inf -> 255, +inf -> 0.
+    // Inverted rescale [100, 0]: finite <= 0 -> 255, finite >= 100 -> 0, non-finite -> transparent.
     let inv = WasmEngine::colorize_f32_plane_rgba(&plane, 100.0, 0.0, Some("viridis"))
         .expect("inverted rescale");
     assert_eq!(&inv[0..4], &[0, 0, 0, 0]);
-    assert_eq!(
-        &inv[4..8],
-        &[
-            lut.rgb_table()[255][0],
-            lut.rgb_table()[255][1],
-            lut.rgb_table()[255][2],
-            255
-        ]
-    );
-    assert_eq!(
-        &inv[8..12],
-        &[
-            lut.rgb_table()[255][0],
-            lut.rgb_table()[255][1],
-            lut.rgb_table()[255][2],
-            255
-        ]
-    );
-    assert_eq!(
-        &inv[16..20],
-        &[
-            lut.rgb_table()[0][0],
-            lut.rgb_table()[0][1],
-            lut.rgb_table()[0][2],
-            255
-        ]
-    );
-    assert_eq!(
-        &inv[20..24],
-        &[
-            lut.rgb_table()[0][0],
-            lut.rgb_table()[0][1],
-            lut.rgb_table()[0][2],
-            255
-        ]
-    );
+    assert_eq!(&inv[4..8], &[0, 0, 0, 0]);
+    assert_eq!(&inv[8..12], &px(255));
+    assert_eq!(&inv[12..16], &px(255));
+    assert_eq!(&inv[20..24], &px(0));
+    assert_eq!(&inv[24..28], &px(0));
+    assert_eq!(&inv[28..32], &[0, 0, 0, 0]);
 
     // PNG encoding succeeds with valid PNG signature and rejects dimension mismatch / bad cmap.
-    let png = WasmEngine::colorize_f32_plane_png(&plane, 3, 2, 0.0, 100.0, Some("viridis"))
+    let png = WasmEngine::colorize_f32_plane_png(&plane, 4, 2, 0.0, 100.0, Some("viridis"))
         .expect("viridis png");
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(WasmEngine::colorize_f32_plane_png(&plane, 2, 2, 0.0, 100.0, None).is_err());

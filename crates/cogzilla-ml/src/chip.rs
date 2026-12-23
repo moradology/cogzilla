@@ -1123,24 +1123,19 @@ fn prepare_resume_state(
             return Ok(None);
         }
         let mut diffs = Vec::new();
-        if existing.version != current.version {
-            diffs.push(format!(
-                "version changed ({} -> {})",
-                existing.version, current.version
-            ));
+        macro_rules! diff {
+            ($field:ident, $fmt:literal) => {
+                if existing.$field != current.$field {
+                    diffs.push(format!(
+                        concat!(stringify!($field), " changed (", $fmt, " -> ", $fmt, ")"),
+                        existing.$field, current.$field
+                    ));
+                }
+            };
         }
-        if existing.format != current.format {
-            diffs.push(format!(
-                "format changed ({} -> {})",
-                existing.format, current.format
-            ));
-        }
-        if existing.shard_size != current.shard_size {
-            diffs.push(format!(
-                "shard_size changed ({} -> {})",
-                existing.shard_size, current.shard_size
-            ));
-        }
+        diff!(version, "{}");
+        diff!(format, "{}");
+        diff!(shard_size, "{}");
         if existing.recipe_hash != current.recipe_hash {
             diffs.push("recipe changed".to_string());
         }
@@ -1151,24 +1146,9 @@ fn prepare_resume_state(
                 f64::from_bits(current.min_valid_bits)
             ));
         }
-        if existing.seed != current.seed {
-            diffs.push(format!(
-                "seed changed ({} -> {})",
-                existing.seed, current.seed
-            ));
-        }
-        if existing.shuffle != current.shuffle {
-            diffs.push(format!(
-                "shuffle changed ({} -> {})",
-                existing.shuffle, current.shuffle
-            ));
-        }
-        if existing.shard != current.shard {
-            diffs.push(format!(
-                "shard changed ({:?} -> {:?})",
-                existing.shard, current.shard
-            ));
-        }
+        diff!(seed, "{}");
+        diff!(shuffle, "{}");
+        diff!(shard, "{:?}");
         if existing.manifest_patch_count != current.manifest_patch_count
             || existing.manifest_hash != current.manifest_hash
         {

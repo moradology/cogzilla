@@ -856,44 +856,37 @@ impl RasterStorage {
         }
     }
 
-    pub fn band_f32_slice(&self, band: usize, pixels: usize) -> Option<&[f32]> {
+    /// Apply a [`RasterPlanes`] typed-band accessor to the planes holding `band`.
+    #[inline]
+    fn scalar_band<T>(
+        &self,
+        band: usize,
+        pixels: usize,
+        slice: impl Fn(&RasterPlanes, usize, usize) -> Option<&[T]>,
+    ) -> Option<&[T]> {
         match self {
-            Self::ContiguousChw { data, .. } => data.band_f32_slice(band, pixels),
+            Self::ContiguousChw { data, .. } => slice(data, band, pixels),
             Self::Heterogeneous(v) => match v.get(band)? {
-                BandBuffer::Scalar(p) => p.band_f32_slice(0, pixels),
+                BandBuffer::Scalar(p) => slice(p, 0, pixels),
                 _ => None,
             },
         }
+    }
+
+    pub fn band_f32_slice(&self, band: usize, pixels: usize) -> Option<&[f32]> {
+        self.scalar_band(band, pixels, RasterPlanes::band_f32_slice)
     }
 
     pub fn band_f64_slice(&self, band: usize, pixels: usize) -> Option<&[f64]> {
-        match self {
-            Self::ContiguousChw { data, .. } => data.band_f64_slice(band, pixels),
-            Self::Heterogeneous(v) => match v.get(band)? {
-                BandBuffer::Scalar(p) => p.band_f64_slice(0, pixels),
-                _ => None,
-            },
-        }
+        self.scalar_band(band, pixels, RasterPlanes::band_f64_slice)
     }
 
     pub fn band_u8_slice(&self, band: usize, pixels: usize) -> Option<&[u8]> {
-        match self {
-            Self::ContiguousChw { data, .. } => data.band_u8_slice(band, pixels),
-            Self::Heterogeneous(v) => match v.get(band)? {
-                BandBuffer::Scalar(p) => p.band_u8_slice(0, pixels),
-                _ => None,
-            },
-        }
+        self.scalar_band(band, pixels, RasterPlanes::band_u8_slice)
     }
 
     pub fn band_u16_slice(&self, band: usize, pixels: usize) -> Option<&[u16]> {
-        match self {
-            Self::ContiguousChw { data, .. } => data.band_u16_slice(band, pixels),
-            Self::Heterogeneous(v) => match v.get(band)? {
-                BandBuffer::Scalar(p) => p.band_u16_slice(0, pixels),
-                _ => None,
-            },
-        }
+        self.scalar_band(band, pixels, RasterPlanes::band_u16_slice)
     }
 
     pub fn band_as_f32(&self, band: usize, pixels: usize) -> Option<Cow<'_, [f32]>> {

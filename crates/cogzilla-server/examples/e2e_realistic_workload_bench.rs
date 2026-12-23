@@ -28,74 +28,8 @@ use cogzilla_tiler::bbox::{
 use cogzilla_tiler::ortho::OrthoOptions;
 use cogzilla_tiler::zonal_ext::compute_native_exact_polygon_stats;
 
-/// Build a valid 2048×2048 3-band F32 tiled GeoTIFF (EPSG:4326, `[-10.0, 35.0, -8.0, 37.0]`,
-/// 512×512 tiles, planar configuration = 2).
-fn build_3band_2048_cog_bytes() -> Vec<u8> {
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-        write_geotiff_tiled_with_options,
-    };
-    let (w, h, tw) = (2048u32, 2048u32, 512u32);
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: 3,
-        sample: GeoTiffSample::F32,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::Rgb,
-        extra_samples: &[],
-        nodata: None,
-        bbox: [-10.0, 35.0, -8.0, 37.0],
-        epsg: 4326,
-    };
-    let opts = GeoTiffWriteOptions {
-        tile_size: Some(tw),
-        ..GeoTiffWriteOptions::default()
-    };
-    write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, tile_buf| {
-        for py in 0..tw {
-            let gy = ty * tw + py;
-            for px in 0..tw {
-                let gx = tx * tw + px;
-                let fx = gx as f32 / w as f32;
-                let fy = gy as f32 / h as f32;
-                let v = match band {
-                    0 => 1200.0 + 900.0 * (fx * 14.0).sin() + 400.0 * (fy * 11.0).cos(),
-                    1 => 650.0 + 450.0 * (fx * 9.0 + 1.0).cos() + 250.0 * (fy * 13.0).sin(),
-                    _ => 400.0 + 300.0 * ((fx + fy) * 8.0).sin(),
-                };
-                let off = ((py * tw + px) * 4) as usize;
-                tile_buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-    })
-    .to_vec()
-}
-
-fn tile_xy_for_lonlat(z: u8, lon: f64, lat: f64) -> TileCoord {
-    let n = (1u64 << z) as f64;
-    let x = ((lon + 180.0) / 360.0 * n).floor().clamp(0.0, n - 1.0) as u32;
-    let lat_rad = lat.to_radians();
-    let y = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0 * n)
-        .floor()
-        .clamp(0.0, n - 1.0) as u32;
-    TileCoord::new(z, x, y)
-}
-
-fn build_tile_pool() -> Vec<TileCoord> {
-    let mut pool = Vec::new();
-    for z in 9u8..=12u8 {
-        let t0 = tile_xy_for_lonlat(z, -9.85, 36.85);
-        let t1 = tile_xy_for_lonlat(z, -8.15, 35.15);
-        for y in t0.y..=t1.y {
-            for x in t0.x..=t1.x {
-                pool.push(TileCoord::new(z, x, y));
-            }
-        }
-    }
-    pool
-}
+mod common;
+use common::{pct, tile_pool, workload_cog_bytes};
 
 #[derive(Clone)]
 struct LatencyStats {
@@ -108,19 +42,12 @@ struct LatencyStats {
 fn summarize(mut lats_ms: Vec<f64>, elapsed: Duration) -> LatencyStats {
     lats_ms.sort_by(|a, b| a.total_cmp(b));
     let n = lats_ms.len();
-    let pct = |p: f64| -> f64 {
-        if n == 0 {
-            return 0.0;
-        }
-        let idx = ((p / 100.0) * (n - 1) as f64).round() as usize;
-        lats_ms[idx.min(n - 1)]
-    };
     let elapsed_s = elapsed.as_secs_f64();
     LatencyStats {
         rps: n as f64 / elapsed_s.max(1e-9),
-        p50: pct(50.0),
-        p95: pct(95.0),
-        p99: pct(99.0),
+        p50: pct(&lats_ms, 50.0),
+        p95: pct(&lats_ms, 95.0),
+        p99: pct(&lats_ms, 99.0),
     }
 }
 
@@ -463,7 +390,7 @@ fn print_row(label: &str, cpu: &LatencyStats, gpu: &LatencyStats) {
 #[tokio::main]
 async fn main() {
     let tmp = std::env::temp_dir().join("cogzilla_e2e_realistic_workload_bench.tif");
-    std::fs::write(&tmp, build_3band_2048_cog_bytes()).expect("write 2048^2 3-band COG");
+    std::fs::write(&tmp, workload_cog_bytes()).expect("write 2048^2 3-band COG");
 
     let cpu_store = Arc::new(CogStore::new(512 * 1024 * 1024));
     let cpu_cog = cpu_store.register_local("s2", &tmp).expect("open cpu cog");
@@ -479,7 +406,7 @@ async fn main() {
         return;
     };
 
-    let pool = Arc::new(build_tile_pool());
+    let pool = Arc::new(tile_pool(9..=12));
     let ndvi_prog = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();
 
     println!(
@@ -491,6 +418,15 @@ async fn main() {
         pool.len()
     );
 
+    let soak_both = async |cfg: TileSoakConfig| {
+        let run = |engine: &Arc<TileEngine>, cog: &Arc<_>| {
+            let (engine, cog) = (Arc::clone(engine), Arc::clone(cog));
+            run_tile_soak(engine, cog, Arc::clone(&pool), ndvi_prog.clone(), cfg)
+        };
+        let cpu = run(&cpu_engine, &cpu_cog).await;
+        (cpu, run(&gpu_engine, &gpu_cog).await)
+    };
+
     // Warm up block cache + GPU slabs on both engines
     let warmup_cfg = TileSoakConfig {
         concurrency: 8,
@@ -498,22 +434,7 @@ async fn main() {
         max_jitter_ms: 0,
         rgb_only: false,
     };
-    let _ = run_tile_soak(
-        Arc::clone(&cpu_engine),
-        Arc::clone(&cpu_cog),
-        Arc::clone(&pool),
-        ndvi_prog.clone(),
-        warmup_cfg,
-    )
-    .await;
-    let _ = run_tile_soak(
-        Arc::clone(&gpu_engine),
-        Arc::clone(&gpu_cog),
-        Arc::clone(&pool),
-        ndvi_prog.clone(),
-        warmup_cfg,
-    )
-    .await;
+    soak_both(warmup_cfg).await;
 
     let c0 = gpu.coalescer.stats();
     let d0 = gpu_engine.stats.gpu_dispatches.load(Ordering::Relaxed);
@@ -529,22 +450,7 @@ async fn main() {
         max_jitter_ms: 6,
         rgb_only: false,
     };
-    let cpu_s1 = run_tile_soak(
-        Arc::clone(&cpu_engine),
-        Arc::clone(&cpu_cog),
-        Arc::clone(&pool),
-        ndvi_prog.clone(),
-        s1_cfg,
-    )
-    .await;
-    let gpu_s1 = run_tile_soak(
-        Arc::clone(&gpu_engine),
-        Arc::clone(&gpu_cog),
-        Arc::clone(&pool),
-        ndvi_prog.clone(),
-        s1_cfg,
-    )
-    .await;
+    let (cpu_s1, gpu_s1) = soak_both(s1_cfg).await;
     print_row(
         "Pan & Zoom (16 clients, 0–6ms jitter, mixed)",
         &cpu_s1,
@@ -558,22 +464,7 @@ async fn main() {
         max_jitter_ms: 0,
         rgb_only: false,
     };
-    let cpu_s2 = run_tile_soak(
-        Arc::clone(&cpu_engine),
-        Arc::clone(&cpu_cog),
-        Arc::clone(&pool),
-        ndvi_prog.clone(),
-        s2_cfg,
-    )
-    .await;
-    let gpu_s2 = run_tile_soak(
-        Arc::clone(&gpu_engine),
-        Arc::clone(&gpu_cog),
-        Arc::clone(&pool),
-        ndvi_prog.clone(),
-        s2_cfg,
-    )
-    .await;
+    let (cpu_s2, gpu_s2) = soak_both(s2_cfg).await;
     print_row("Mixed Tile Flood (32 clients, 0ms think)", &cpu_s2, &gpu_s2);
 
     // Scenario 3: Live tiles + Heavy 2048² analytics contention, 8s
@@ -616,22 +507,7 @@ async fn main() {
             max_jitter_ms: 0,
             rgb_only: true,
         };
-        let cpu_c = run_tile_soak(
-            Arc::clone(&cpu_engine),
-            Arc::clone(&cpu_cog),
-            Arc::clone(&pool),
-            ndvi_prog.clone(),
-            sweep_cfg,
-        )
-        .await;
-        let gpu_c = run_tile_soak(
-            Arc::clone(&gpu_engine),
-            Arc::clone(&gpu_cog),
-            Arc::clone(&pool),
-            ndvi_prog.clone(),
-            sweep_cfg,
-        )
-        .await;
+        let (cpu_c, gpu_c) = soak_both(sweep_cfg).await;
         print_row(&format!("{conc} client(s)"), &cpu_c, &gpu_c);
     }
 

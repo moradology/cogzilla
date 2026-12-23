@@ -37,6 +37,25 @@ pub fn explicit_format(query: &str) -> Option<String> {
         .map(|(_, v)| super::parsing::percent_decode(v))
 }
 
+/// Weight of a media range from its `;`-separated parameters: 1 when absent, 0 when malformed.
+fn accept_q<'a>(params: impl Iterator<Item = &'a str>) -> f32 {
+    let mut q = 1.0f32;
+    for param in params {
+        if let Some((k, v)) = param.split_once('=')
+            && k.trim().eq_ignore_ascii_case("q")
+        {
+            if let Ok(parsed) = v.trim().parse::<f32>()
+                && parsed.is_finite()
+            {
+                q = parsed.clamp(0.0, 1.0);
+            } else {
+                q = 0.0;
+            }
+        }
+    }
+    q
+}
+
 /// Whether an `Accept` header prefers `text/html` over `application/json` (RFC 9110 §12.5.1).
 /// Wildcards (`*/*`, `text/*`) do not trigger HTML on their own, so API clients (`curl`, etc.)
 /// keep JSON, while explicit higher-q `application/*` or `*/*` beat a lower-q `text/html`.
@@ -57,20 +76,7 @@ pub fn accepts_html(accept: &str) -> bool {
         if !is_html && !is_json && !is_app_wild && !is_any_wild {
             continue;
         }
-        let mut q = 1.0f32;
-        for param in parts {
-            if let Some((k, v)) = param.split_once('=')
-                && k.trim().eq_ignore_ascii_case("q")
-            {
-                if let Ok(parsed) = v.trim().parse::<f32>()
-                    && parsed.is_finite()
-                {
-                    q = parsed.clamp(0.0, 1.0);
-                } else {
-                    q = 0.0;
-                }
-            }
-        }
+        let q = accept_q(parts);
         let slot = if is_html {
             &mut best_html
         } else if is_json {
@@ -132,20 +138,7 @@ pub fn negotiate_colormap_accept(accept: &str) -> Option<&'static str> {
         let Some(media_type) = parts.next().map(str::trim) else {
             continue;
         };
-        let mut q = 1.0f32;
-        for param in parts {
-            if let Some((k, v)) = param.split_once('=')
-                && k.trim().eq_ignore_ascii_case("q")
-            {
-                if let Ok(parsed) = v.trim().parse::<f32>()
-                    && parsed.is_finite()
-                {
-                    q = parsed.clamp(0.0, 1.0);
-                } else {
-                    q = 0.0;
-                }
-            }
-        }
+        let q = accept_q(parts);
         let slot = if media_type.eq_ignore_ascii_case("application/json") {
             &mut best_json
         } else if media_type.eq_ignore_ascii_case("text/html") {

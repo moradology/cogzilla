@@ -6,7 +6,7 @@ fn sample_mode(u: f32, v: f32, scale_x: f32, scale_y: f32) -> f32 {
 }
 
 fn value_to_rgba8(val: f32) -> u32 {
-    if (is_nan_f32(val)) {
+    if (!is_finite_f32(val)) {
         return 0u;
     }
     let scaled = rescale_u8(val, params.rescale_min, params.rescale_max, params.inv_range_255);
@@ -14,7 +14,7 @@ fn value_to_rgba8(val: f32) -> u32 {
 }
 
 fn value_to_indexed_u8(val: f32) -> u32 {
-    if (is_nan_f32(val)) {
+    if (!is_finite_f32(val)) {
         return 0u;
     }
     return quantize_nodata_indexed_u8(

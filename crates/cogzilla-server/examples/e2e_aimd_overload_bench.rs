@@ -22,84 +22,8 @@ use cogzilla_server::aimd::AimdLimiter;
 use cogzilla_server::engine::TileEngine;
 use tokio::net::TcpListener;
 
-/// Build a valid 2048×2048 3-band F32 tiled GeoTIFF (EPSG:4326, `[-10.0, 35.0, -8.0, 37.0]`,
-/// 512×512 tiles, planar configuration = 2).
-fn build_3band_2048_cog_bytes() -> Vec<u8> {
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-        write_geotiff_tiled_with_options,
-    };
-    let (w, h, tw) = (2048u32, 2048u32, 512u32);
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: 3,
-        sample: GeoTiffSample::F32,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::Rgb,
-        extra_samples: &[],
-        nodata: None,
-        bbox: [-10.0, 35.0, -8.0, 37.0],
-        epsg: 4326,
-    };
-    let opts = GeoTiffWriteOptions {
-        tile_size: Some(tw),
-        ..GeoTiffWriteOptions::default()
-    };
-    write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, tile_buf| {
-        for py in 0..tw {
-            let gy = ty * tw + py;
-            for px in 0..tw {
-                let gx = tx * tw + px;
-                let fx = gx as f32 / w as f32;
-                let fy = gy as f32 / h as f32;
-                let v = match band {
-                    0 => 1200.0 + 900.0 * (fx * 14.0).sin() + 400.0 * (fy * 11.0).cos(),
-                    1 => 650.0 + 450.0 * (fx * 9.0 + 1.0).cos() + 250.0 * (fy * 13.0).sin(),
-                    _ => 400.0 + 300.0 * ((fx + fy) * 8.0).sin(),
-                };
-                let off = ((py * tw + px) * 4) as usize;
-                tile_buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-    })
-    .to_vec()
-}
-
-fn tile_xy_for_lonlat(z: u8, lon: f64, lat: f64) -> TileCoord {
-    let n = (1u64 << z) as f64;
-    let x = ((lon + 180.0) / 360.0 * n).floor().clamp(0.0, n - 1.0) as u32;
-    let lat_rad = lat.to_radians();
-    let y = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0 * n)
-        .floor()
-        .clamp(0.0, n - 1.0) as u32;
-    TileCoord::new(z, x, y)
-}
-
-/// Build >2,000 distinct overlapping tiles across z=11..=14 so singleflight coalescing does not
-/// collapse concurrent HTTP clients onto the same tile key.
-fn build_tile_pool() -> Vec<TileCoord> {
-    let mut pool = Vec::new();
-    for z in 11u8..=14u8 {
-        let t0 = tile_xy_for_lonlat(z, -9.85, 36.85);
-        let t1 = tile_xy_for_lonlat(z, -8.15, 35.15);
-        for y in t0.y..=t1.y {
-            for x in t0.x..=t1.x {
-                pool.push(TileCoord::new(z, x, y));
-            }
-        }
-    }
-    pool
-}
-
-fn pct(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((p / 100.0) * (sorted.len() - 1) as f64).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
+mod common;
+use common::{pct, tile_pool, workload_cog_bytes};
 
 async fn run_http_storm(
     label: &str,
@@ -296,8 +220,10 @@ fn make_engine(cog_path: &std::path::Path, use_gpu: bool, aimd: AimdLimiter) -> 
 #[tokio::main]
 async fn main() {
     let tmp = std::env::temp_dir().join(format!("cogzilla_aimd_bench_{}.tif", std::process::id()));
-    std::fs::write(&tmp, build_3band_2048_cog_bytes()).unwrap();
-    let tiles = build_tile_pool();
+    std::fs::write(&tmp, workload_cog_bytes()).unwrap();
+    // >2,000 distinct overlapping tiles, so singleflight coalescing does not collapse concurrent
+    // HTTP clients onto the same tile key.
+    let tiles = tile_pool(11..=14);
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);

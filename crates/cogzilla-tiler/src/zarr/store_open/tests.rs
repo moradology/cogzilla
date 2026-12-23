@@ -157,10 +157,10 @@ fn read_local_file_capped_rejects_procfs_pseudo_files_without_oom() {
     );
 }
 
-struct TempDirGuard(std::path::PathBuf);
+pub(in crate::zarr) struct TempDirGuard(pub(in crate::zarr) std::path::PathBuf);
 
 impl TempDirGuard {
-    fn new(name: &str) -> Self {
+    pub(in crate::zarr) fn new(name: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -442,10 +442,8 @@ async fn http_shard_replacement_with_fixed_root_metadata_detects_etag_mismatch_a
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[tokio::test]
-async fn mutable_zarr_rotates_data_gen_and_geo_cache_on_cold_open_and_ttl_renewal_1703() {
-    use std::sync::Mutex;
-
+/// Consolidated v2 store of a 2x2 `temp` over 1-D `lat` / `lon`.
+fn temp_lat_lon_zmetadata() -> Vec<u8> {
     let zmeta = serde_json::json!({
         "zarr_consolidated_format": 1,
         "metadata": {
@@ -467,7 +465,37 @@ async fn mutable_zarr_rotates_data_gen_and_geo_cache_on_cold_open_and_ttl_renewa
             "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["lat", "lon"] }
         }
     });
-    let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+    serde_json::to_vec(&zmeta).unwrap()
+}
+
+async fn resolve_temp_geo<S: cogzilla_zarr::ZarrStore>(
+    caches: &ZarrCaches,
+    url: &str,
+    adapter: &S,
+    h: &ZarrHierarchy,
+    revision: &ZarrSourceRevision,
+) -> Arc<cogzilla_zarr::ZarrGeo> {
+    let group = h.group(None).unwrap();
+    let meta = h.array("temp").unwrap();
+    caches
+        .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
+            url: Some(url),
+            revision,
+            store: adapter,
+            group: &group,
+            group_path: None,
+            variable: "temp",
+            meta,
+        })
+        .await
+        .expect("resolve_geo_cached")
+}
+
+#[tokio::test]
+async fn mutable_zarr_rotates_data_gen_and_geo_cache_on_cold_open_and_ttl_renewal_1703() {
+    use std::sync::Mutex;
+
+    let zmeta_bytes = temp_lat_lon_zmetadata();
     let lon_bytes: Vec<u8> = [0.0f64, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
     let lat_v1: Vec<u8> = [10.0f64, 20.0]
         .iter()
@@ -502,29 +530,6 @@ async fn mutable_zarr_rotates_data_gen_and_geo_cache_on_cold_open_and_ttl_renewa
     cog_store.remote_cache_ttl = Duration::ZERO;
     let caches = Arc::new(ZarrCaches::default());
     let url = format!("http://{addr}/store");
-
-    async fn resolve_temp_geo<S: cogzilla_zarr::ZarrStore>(
-        caches: &ZarrCaches,
-        url: &str,
-        adapter: &S,
-        h: &ZarrHierarchy,
-        revision: &ZarrSourceRevision,
-    ) -> Arc<cogzilla_zarr::ZarrGeo> {
-        let group = h.group(None).unwrap();
-        let meta = h.array("temp").unwrap();
-        caches
-            .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
-                url: Some(url),
-                revision,
-                store: adapter,
-                group: &group,
-                group_path: None,
-                variable: "temp",
-                meta,
-            })
-            .await
-            .expect("resolve_geo_cached")
-    }
 
     // 1. Cold open gets a fresh mutable data generation and resolves lat=[10, 20].
     let (adapter1, h1, rev1) = open_store_and_hierarchy_url(&cog_store, &caches, &url)
@@ -563,4 +568,79 @@ async fn mutable_zarr_rotates_data_gen_and_geo_cache_on_cold_open_and_ttl_renewa
     );
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn local_coordinate_chunk_rewrite_updates_geo_without_metadata_change_3472() {
+    let f64s = |v: [f64; 2]| v.map(f64::to_le_bytes).concat();
+    let dir = TempDirGuard::new("coord_rewrite");
+    for sub in ["lat", "lon"] {
+        std::fs::create_dir_all(dir.0.join(sub)).unwrap();
+    }
+    std::fs::write(dir.0.join(".zmetadata"), temp_lat_lon_zmetadata()).unwrap();
+    std::fs::write(dir.0.join("lon/0"), f64s([0.0, 1.0])).unwrap();
+
+    let store = cogzilla_io::CogStore::new(1024 * 1024);
+    let caches = Arc::new(ZarrCaches::default());
+    let url = dir.0.to_str().unwrap();
+    let mut revisions = Vec::new();
+    for (lat, south, north) in [([10.0, 20.0], 5.0, 25.0), ([50.0, 60.0], 45.0, 65.0)] {
+        std::fs::write(dir.0.join("lat/0"), f64s(lat)).unwrap();
+        let (adapter, h, rev) = open_store_and_hierarchy_url(&store, &caches, url)
+            .await
+            .unwrap();
+        let geo = resolve_temp_geo(&caches, url, &adapter, &h, &rev).await;
+        assert_eq!((geo.bounds[1], geo.bounds[3]), (south, north));
+        revisions.push(rev);
+    }
+    assert_eq!(revisions[0], revisions[1], "metadata must not have changed");
+}
+
+#[tokio::test]
+async fn local_kerchunk_rewrite_rereads_external_targets_at_the_same_offsets_3472() {
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+    use cogzilla_zarr::reader::read_chunk_window;
+    use std::sync::Mutex;
+
+    let object = |v: f32| [v; 4].map(f32::to_le_bytes).concat();
+    let target = Arc::new(Mutex::new(object(1.0)));
+    let served = Arc::clone(&target);
+    let srv = MockHttpServer::spawn(move |req| {
+        MockResponse::range_bytes(&req, &served.lock().unwrap().clone())
+    })
+    .await;
+    let uri = format!("{}/target.bin", srv.url());
+    let manifest = serde_json::json!({
+        "version": 1,
+        "refs": {
+            ".zgroup": r#"{"zarr_format":2}"#,
+            "v/.zarray": r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,2],"dtype":"<f4","compressor":null,"fill_value":0,"order":"C","filters":null}"#,
+            "v/0.0": [uri, 0, 8],
+            "v/1.0": [uri, 8, 8],
+        }
+    })
+    .to_string();
+    let file = TempFileGuard::new("kerchunk_rewrite", manifest.as_bytes());
+
+    let store = cogzilla_io::CogStore::new(1024 * 1024);
+    let caches = Arc::new(ZarrCaches::default());
+    let read = || async {
+        let url = file.0.to_str().unwrap();
+        let (adapter, h, _) = open_store_and_hierarchy_url(&store, &caches, url)
+            .await
+            .unwrap();
+        let window = read_chunk_window(&adapter, "v", h.array("v").unwrap(), 0, 0, 2, 2)
+            .await
+            .unwrap();
+        [0, 1].map(|i| window.blocks[i].as_ref().unwrap().data.get_f32(0))
+    };
+
+    assert_eq!(read().await, [1.0; 2]);
+    let hits = srv.hits();
+    assert_eq!(read().await, [1.0; 2]);
+    assert_eq!(srv.hits(), hits, "unchanged manifest must hit the cache");
+
+    *target.lock().unwrap() = object(2.0);
+    std::fs::write(&file.0, format!("{manifest}\n")).unwrap();
+    assert_eq!(read().await, [2.0; 2]);
 }

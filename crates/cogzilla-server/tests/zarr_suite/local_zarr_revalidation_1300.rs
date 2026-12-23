@@ -273,14 +273,18 @@ fn build_3d_unconsolidated_v2(root: &Path) {
     build_3d_unconsolidated(root, false);
 }
 
+fn write_pretty_json(path: &Path, doc: &serde_json::Value) {
+    fs::write(path, serde_json::to_vec_pretty(doc).unwrap()).unwrap();
+}
+
 /// Resize the unconsolidated v2 store from `time=2` to `time=3` WITHOUT touching root `.zgroup`.
 fn resize_3d_unconsolidated_v2(root: &Path) {
     // Sleep briefly so even filesystems with coarse mtime tick forward; also write pretty JSON
     // to ensure len changes in addition to mtime.
     std::thread::sleep(std::time::Duration::from_millis(10));
-    fs::write(
-        root.join("time/.zarray"),
-        serde_json::to_vec_pretty(&json!({
+    write_pretty_json(
+        &root.join("time/.zarray"),
+        &json!({
             "zarr_format": 2,
             "shape": [3],
             "chunks": [10],
@@ -290,19 +294,17 @@ fn resize_3d_unconsolidated_v2(root: &Path) {
             "dimension_separator": ".",
             "filters": null,
             "compressor": null
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        }),
+    );
     fs::write(
         root.join("time/0"),
         f64_le(&[0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
     )
     .unwrap();
 
-    fs::write(
-        root.join("v/.zarray"),
-        serde_json::to_vec_pretty(&json!({
+    write_pretty_json(
+        &root.join("v/.zarray"),
+        &json!({
             "zarr_format": 2,
             "shape": [3, 4, 4],
             "chunks": [1, 4, 4],
@@ -312,10 +314,8 @@ fn resize_3d_unconsolidated_v2(root: &Path) {
             "dimension_separator": ".",
             "filters": null,
             "compressor": null
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        }),
+    );
     fs::write(root.join("v/2.0.0"), f32_le(&[200.0; 16])).unwrap();
 }
 
@@ -327,9 +327,9 @@ fn build_3d_unconsolidated_v3(root: &Path) {
 /// Resize the unconsolidated v3 store from `time=2` to `time=3` WITHOUT touching root `zarr.json`.
 fn resize_3d_unconsolidated_v3(root: &Path) {
     std::thread::sleep(std::time::Duration::from_millis(10));
-    fs::write(
-        root.join("time/zarr.json"),
-        serde_json::to_vec_pretty(&json!({
+    write_pretty_json(
+        &root.join("time/zarr.json"),
+        &json!({
             "zarr_format": 3,
             "node_type": "array",
             "shape": [3],
@@ -340,19 +340,17 @@ fn resize_3d_unconsolidated_v3(root: &Path) {
             "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
             "dimension_names": ["time"],
             "attributes": { "units": "days since 2020-01-01", "calendar": "proleptic_gregorian" }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        }),
+    );
     fs::write(
         root.join("time/c/0"),
         f64_le(&[0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
     )
     .unwrap();
 
-    fs::write(
-        root.join("v/zarr.json"),
-        serde_json::to_vec_pretty(&json!({
+    write_pretty_json(
+        &root.join("v/zarr.json"),
+        &json!({
             "zarr_format": 3,
             "node_type": "array",
             "shape": [3, 4, 4],
@@ -363,10 +361,8 @@ fn resize_3d_unconsolidated_v3(root: &Path) {
             "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
             "dimension_names": ["time", "lat", "lon"],
             "attributes": {}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        }),
+    );
     fs::create_dir_all(root.join("v/c/2/0")).unwrap();
     fs::write(root.join("v/c/2/0/0"), f32_le(&[200.0; 16])).unwrap();
 }

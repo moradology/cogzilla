@@ -33,70 +33,31 @@ struct MetricEntry {
     ns_as_seconds: bool,
 }
 
+macro_rules! metric_ctor {
+    ($name:ident, $kind:ident, ns_as_seconds: $ns_as_seconds:literal) => {
+        const fn $name(
+            json_key: &'static str,
+            prom_name: &'static str,
+            help: &'static str,
+            value: u64,
+        ) -> Self {
+            Self {
+                json_key,
+                prom_name,
+                kind: MetricKind::$kind,
+                help,
+                value,
+                ns_as_seconds: $ns_as_seconds,
+            }
+        }
+    };
+}
+
 impl MetricEntry {
-    const fn counter(
-        json_key: &'static str,
-        prom_name: &'static str,
-        help: &'static str,
-        value: u64,
-    ) -> Self {
-        Self {
-            json_key,
-            prom_name,
-            kind: MetricKind::Counter,
-            help,
-            value,
-            ns_as_seconds: false,
-        }
-    }
-
-    const fn gauge(
-        json_key: &'static str,
-        prom_name: &'static str,
-        help: &'static str,
-        value: u64,
-    ) -> Self {
-        Self {
-            json_key,
-            prom_name,
-            kind: MetricKind::Gauge,
-            help,
-            value,
-            ns_as_seconds: false,
-        }
-    }
-
-    const fn counter_seconds(
-        json_key: &'static str,
-        prom_name: &'static str,
-        help: &'static str,
-        ns: u64,
-    ) -> Self {
-        Self {
-            json_key,
-            prom_name,
-            kind: MetricKind::Counter,
-            help,
-            value: ns,
-            ns_as_seconds: true,
-        }
-    }
-
-    const fn gauge_seconds(
-        json_key: &'static str,
-        prom_name: &'static str,
-        help: &'static str,
-        ns: u64,
-    ) -> Self {
-        Self {
-            json_key,
-            prom_name,
-            kind: MetricKind::Gauge,
-            help,
-            value: ns,
-            ns_as_seconds: true,
-        }
-    }
+    metric_ctor!(counter, Counter, ns_as_seconds: false);
+    metric_ctor!(gauge, Gauge, ns_as_seconds: false);
+    metric_ctor!(counter_seconds, Counter, ns_as_seconds: true);
+    metric_ctor!(gauge_seconds, Gauge, ns_as_seconds: true);
 
     fn json_value(&self) -> serde_json::Value {
         if self.ns_as_seconds {

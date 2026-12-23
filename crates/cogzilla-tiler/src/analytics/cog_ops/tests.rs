@@ -1,7 +1,6 @@
 use super::*;
-use cogzilla_io::MemoryByteStore;
+use crate::test_support::open_mem_cog;
 use cogzilla_kernel::DemAlgorithm;
-use std::sync::Arc;
 
 fn make_synthetic_cog(bands: usize, w: u32, h: u32) -> Vec<u8> {
     cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
@@ -14,10 +13,8 @@ fn make_synthetic_cog(bands: usize, w: u32, h: u32) -> Vec<u8> {
 #[tokio::test]
 #[cfg(feature = "zonal")]
 async fn build_cog_stac_item_assembles_proj_raster_eo_and_media_types() {
-    let store = MemoryByteStore::new();
-    store.insert("mem://scene_dem.tif", make_synthetic_cog(2, 16, 16));
-    let tiler = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
-    let cog = tiler.open_cog("mem://scene_dem.tif").await.unwrap();
+    let (tiler, cog) = open_mem_cog("mem://scene_dem.tif", make_synthetic_cog(2, 16, 16)).await;
+    let tiler = std::sync::Arc::new(tiler);
 
     let item = build_cog_stac_item(
         &tiler,
@@ -77,10 +74,8 @@ async fn build_cog_stac_item_assembles_proj_raster_eo_and_media_types() {
 #[tokio::test]
 #[cfg(feature = "zonal")]
 async fn compute_cog_whole_dem_stats_covers_single_dem_and_multiband_paths() {
-    let store = MemoryByteStore::new();
-    store.insert("mem://dem.tif", make_synthetic_cog(3, 16, 16));
-    let tiler = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
-    let cog = tiler.open_cog("mem://dem.tif").await.unwrap();
+    let (tiler, cog) = open_mem_cog("mem://dem.tif", make_synthetic_cog(3, 16, 16)).await;
+    let tiler = std::sync::Arc::new(tiler);
     let bbox = [-10.0, 40.0, -9.0, 41.0];
 
     // Single-band DEM slope path
@@ -137,10 +132,8 @@ async fn compute_cog_whole_dem_stats_covers_single_dem_and_multiband_paths() {
 
 #[tokio::test]
 async fn resolve_cog_map_crs_and_bboxes_handles_native_explicit_and_raw_bbox() {
-    let store = MemoryByteStore::new();
-    store.insert("mem://map.tif", make_synthetic_cog(1, 16, 16));
-    let tiler = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
-    let cog = tiler.open_cog("mem://map.tif").await.unwrap();
+    let (tiler, cog) = open_mem_cog("mem://map.tif", make_synthetic_cog(1, 16, 16)).await;
+    let tiler = std::sync::Arc::new(tiler);
     let native_bounds = [-10.0, 40.0, -9.0, 41.0];
 
     // Native CRS, no bbox override

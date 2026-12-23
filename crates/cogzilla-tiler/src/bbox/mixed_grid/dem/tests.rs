@@ -5,39 +5,18 @@ use crate::bbox::mixed_grid::{
     MixedPlanesEncodeParams, evaluate_and_encode_mixed_planes, le_bytes_to_f32_vec,
 };
 use crate::ortho::OrthoOptions;
+use crate::test_support::{band_style, make_f32_cog_fn, make_f32_cog_planes, rgb_style};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_raster::{CurvatureKind, OpennessKind, SampleType};
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
+use cogzilla_raster::{CurvatureKind, OpennessKind};
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
-fn make_f32_cog_bytes(w: u32, h: u32, bbox: [f64; 4], epsg: u16, planes: &[Vec<f32>]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(planes.len() * (w * h * 4) as usize);
-    for plane in planes {
-        assert_eq!(plane.len(), (w * h) as usize);
-        for &v in plane {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+/// WGS84 COG with pixel-interleaved bands; [`make_f32_cog_planes`] writes them band by band.
+fn make_chunky_cog_8x8(bbox: [f64; 4], planes: &[Vec<f32>]) -> Vec<u8> {
+    make_f32_cog_fn(planes.len(), 8, 8, bbox, 4326, |b, x, y| {
+        planes[b][(y * 8 + x) as usize]
+    })
 }
 
 fn make_ramp_plane(w: usize, h: usize, x_slope: f32, y_slope: f32, offset: f32) -> Vec<f32> {
@@ -60,21 +39,10 @@ fn make_req<'a>(
     ortho: &'a OrthoOptions,
 ) -> BboxRenderRequest<'a> {
     BboxRenderRequest {
-        bbox,
         dst_crs,
-        native_preview: false,
-        width,
-        height,
-        poly_mask: None,
-        style,
         resample: ResampleMode::Nearest,
-        format,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
         ortho,
+        ..BboxRenderRequest::new(bbox, width, height, style, format)
     }
 }
 
@@ -84,7 +52,7 @@ async fn try_render_all_cog_dem_returns_none_for_non_dem_styles() {
     let bbox = [0.0, 0.0, 8.0, 8.0];
     store.insert(
         "mem://dem_flat.tif",
-        make_f32_cog_bytes(8, 8, bbox, 4326, &[vec![100.0; 64]]),
+        make_f32_cog_planes(&[vec![100.0; 64]], 8, 8, bbox, 4326, None),
     );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = ctx.open_cog("mem://dem_flat.tif").await.unwrap();
@@ -92,11 +60,7 @@ async fn try_render_all_cog_dem_returns_none_for_non_dem_styles() {
     let ortho = OrthoOptions::default();
 
     let styles = [
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Grayscale,
-        },
+        band_style(1, (0.0, 255.0), ColormapName::Grayscale),
         RenderStyle::Terrain {
             band_1based: 1,
             algorithm: DemAlgorithm::TerrainRgb {
@@ -104,12 +68,7 @@ async fn try_render_all_cog_dem_returns_none_for_non_dem_styles() {
             },
             math: None,
         },
-        RenderStyle::Rgb {
-            require_all_valid: false,
-            bands_1based: [1, 1, 1],
-            rescale_min: [0.0; 3],
-            rescale_max: [255.0; 3],
-        },
+        rgb_style([1, 1, 1], [0.0; 3], [255.0; 3]),
     ];
 
     for style in &styles {
@@ -128,11 +87,11 @@ async fn try_render_all_cog_dem_validates_band_bounds_and_empty_cogs() {
     let bbox = [0.0, 0.0, 8.0, 8.0];
     store.insert(
         "mem://dem_b1.tif",
-        make_f32_cog_bytes(8, 8, bbox, 4326, &[vec![10.0; 64]]),
+        make_f32_cog_planes(&[vec![10.0; 64]], 8, 8, bbox, 4326, None),
     );
     store.insert(
         "mem://dem_b2.tif",
-        make_f32_cog_bytes(8, 8, bbox, 4326, &[vec![20.0; 64]]),
+        make_f32_cog_planes(&[vec![20.0; 64]], 8, 8, bbox, 4326, None),
     );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let c1 = ctx.open_cog("mem://dem_b1.tif").await.unwrap();
@@ -211,16 +170,16 @@ async fn try_render_all_cog_dem_single_band_remapping_formats_nodata_and_poly_ma
 
     store.insert(
         "mem://dem_flat8.tif",
-        make_f32_cog_bytes(8, 8, bbox, 4326, std::slice::from_ref(&flat)),
+        make_f32_cog_planes(std::slice::from_ref(&flat), 8, 8, bbox, 4326, None),
     );
     store.insert(
         "mem://dem_ramp4.tif",
-        make_f32_cog_bytes(4, 4, bbox, 4326, &[ramp4]),
+        make_f32_cog_planes(&[ramp4], 4, 4, bbox, 4326, None),
     );
     // 2-band COG: band 1 = flat, band 2 = east-sloping ramp
     store.insert(
         "mem://dem_2band.tif",
-        make_f32_cog_bytes(8, 8, bbox, 4326, &[flat, ramp8]),
+        make_chunky_cog_8x8(bbox, &[flat, ramp8]),
     );
 
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
@@ -379,19 +338,19 @@ async fn try_render_all_cog_dem_band_math_single_asset_shared_grid_and_error_cas
 
     store.insert(
         "mem://math_multi.tif",
-        make_f32_cog_bytes(8, 8, bbox, 4326, &[flat, ramp_a.clone()]),
+        make_chunky_cog_8x8(bbox, &[flat, ramp_a.clone()]),
     );
     store.insert(
         "mem://math_c1.tif",
-        make_f32_cog_bytes(8, 8, bbox, 4326, &[ramp_a]),
+        make_f32_cog_planes(&[ramp_a], 8, 8, bbox, 4326, None),
     );
     store.insert(
         "mem://math_c2.tif",
-        make_f32_cog_bytes(8, 8, bbox, 4326, &[ramp_b]),
+        make_f32_cog_planes(&[ramp_b], 8, 8, bbox, 4326, None),
     );
     store.insert(
         "mem://math_coarse.tif",
-        make_f32_cog_bytes(4, 4, bbox, 4326, &[coarse]),
+        make_f32_cog_planes(&[coarse], 4, 4, bbox, 4326, None),
     );
 
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
@@ -527,11 +486,7 @@ fn eval_dem_planes_non_dem_stencil_algorithms_band_math_nan_and_poly_mask() {
         h,
         custom_lut: None,
     };
-    let non_dem = RenderStyle::SingleBand {
-        band_1based: 1,
-        rescale: (0.0, 1.0),
-        colormap: ColormapName::Grayscale,
-    };
+    let non_dem = band_style(1, (0.0, 1.0), ColormapName::Grayscale);
     assert_eq!(
         eval_dem_planes(&non_dem, &get_flat, &base_params),
         DemOutput::None

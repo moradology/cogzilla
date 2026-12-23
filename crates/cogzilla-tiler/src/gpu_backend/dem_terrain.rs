@@ -1,6 +1,5 @@
 //! DEM, shaded relief, and terrain GPU rendering.
 
-use bytes::Bytes;
 use cogzilla_gpu::{
     CoalescedJob, CoalescedOutput, GpuColormapMode, GpuOp, GpuPixelOutput, pack_rgb_lut,
 };
@@ -75,13 +74,8 @@ impl GpuBackend {
         } = spec;
         let job = match input {
             DemInput::Single { cache_key, src } => {
-                let (slab, base_col, base_row) =
-                    self.gate_and_resolve_single_band(cache_key, src, gate)?;
-                let plan = to_owned_plan(
-                    coords,
-                    super::local_base(base_col, src.origin().col),
-                    super::local_base(base_row, src.origin().row),
-                );
+                let (slab, plan) =
+                    self.gate_and_resolve_single_band(cache_key, coords, src, gate)?;
                 CoalescedJob::Terrain {
                     slab,
                     plan,
@@ -100,13 +94,8 @@ impl GpuBackend {
                 self.resolve_eligible(GpuEligibility::bands(expr.srcs.len()))?;
                 let instrs = self.resolve_eligible(GpuEligibility::expr(expr.prog))?;
                 self.require(GpuEligibility::expression(&instrs, expr.srcs))?;
-                let (slab, base_col, base_row) =
-                    self.gate_and_resolve_multiband(expr.cache_key, expr.srcs, gate)?;
-                let plan = to_owned_plan(
-                    coords,
-                    super::local_base(base_col, expr.srcs[0].origin().col),
-                    super::local_base(base_row, expr.srcs[0].origin().row),
-                );
+                let (slab, plan) =
+                    self.gate_and_resolve_multiband(expr.cache_key, coords, expr.srcs, gate)?;
                 CoalescedJob::TerrainFromExpr {
                     slab,
                     plan,
@@ -154,15 +143,11 @@ impl GpuBackend {
         } else {
             None
         };
-        let bpp = match out_kind {
-            GpuPixelOutput::IndexedU8 => 1,
-            GpuPixelOutput::Rgba8 => 4,
-        };
         let (job, dst_w, dst_h) = self.build_terrain_job(
             input,
             coords,
             GpuOp::dem(gpu_alg, gpu_mode),
-            bpp,
+            bytes_per_pixel(out_kind),
             active,
             TerrainJobSpec {
                 mode: gpu_mode,
@@ -177,20 +162,6 @@ impl GpuBackend {
             },
         )?;
         Some((job, out_kind, dst_w, dst_h))
-    }
-
-    pub(super) fn try_render_bbox_dem_styled(
-        &self,
-        input: DemInput<'_>,
-        coords: BboxCoordSource<'_>,
-        dem: DemTileParams,
-        out: StyledDemOutput<'_>,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let (job, out_kind, dst_w, dst_h) =
-            self.prepare_bbox_dem_input(input, coords, dem, out, active)?;
-        self.submit_styled(job, out_kind, (dst_w, dst_h), out.styled)
     }
 
     pub(super) fn prepare_bbox_dem_shaded_relief_f32_input(
@@ -229,22 +200,6 @@ impl GpuBackend {
         Some(job)
     }
 
-    pub(super) fn try_render_bbox_dem_shaded_relief_f32_input(
-        &self,
-        input: DemInput<'_>,
-        coords: BboxCoordSource<'_>,
-        dem: DemTileParams,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let job = self
-            .prepare_bbox_dem_shaded_relief_f32_input(input, coords, dem, style, rgb_lut, active)?;
-        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
-            .map(Bytes::from)
-    }
-
     pub(super) fn prepare_bbox_terrain_input(
         &self,
         input: DemInput<'_>,
@@ -275,20 +230,6 @@ impl GpuBackend {
                 output: CoalescedOutput::Rgba8,
             },
         )
-    }
-
-    pub(super) fn try_render_bbox_terrain_input(
-        &self,
-        input: DemInput<'_>,
-        coords: BboxCoordSource<'_>,
-        terrain: TerrainOutputParams,
-        return_mask: bool,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let (job, dst_w, dst_h) =
-            self.prepare_bbox_terrain_input(input, coords, terrain, active)?;
-        self.submit_rgba(job, dst_w, dst_h, terrain.format, return_mask)
     }
 
     pub(super) fn prepare_bbox_terrain_f32_input(
@@ -322,21 +263,6 @@ impl GpuBackend {
             },
         )?;
         Some(job)
-    }
-
-    pub(super) fn try_render_bbox_terrain_f32_input(
-        &self,
-        input: DemInput<'_>,
-        coords: BboxCoordSource<'_>,
-        algorithm: DemAlgorithm,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let job =
-            self.prepare_bbox_terrain_f32_input(input, coords, algorithm, resample, active)?;
-        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
-            .map(Bytes::from)
     }
 
     pub(super) fn prepare_bbox_dem_f32_input(
@@ -373,121 +299,5 @@ impl GpuBackend {
             },
         )?;
         Some(job)
-    }
-
-    pub(super) fn try_render_bbox_dem_f32_input(
-        &self,
-        input: DemInput<'_>,
-        coords: BboxCoordSource<'_>,
-        dem: DemTileParams,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        let ticket = self.admit()?;
-        let active = ticket.active();
-        let job = self.prepare_bbox_dem_f32_input(input, coords, dem, resample, active)?;
-        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
-            .map(Bytes::from)
-    }
-
-    #[cfg(test)]
-    pub(super) fn try_render_bbox_dem_with_lut(
-        &self,
-        cache_key: Option<SlabCacheKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        dem: DemTileParams,
-        out: StyledOutput<'_>,
-    ) -> Option<Bytes> {
-        self.try_render_bbox_dem_styled(
-            DemInput::Single { cache_key, src },
-            coords,
-            dem,
-            StyledDemOutput {
-                styled: out,
-                color_formula: None,
-            },
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn try_render_bbox_dem_shaded_relief(
-        &self,
-        cache_key: Option<SlabCacheKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        dem: DemTileParams,
-        out: StyledDemOutput<'_>,
-    ) -> Option<Bytes> {
-        self.try_render_bbox_dem_styled(DemInput::Single { cache_key, src }, coords, dem, out)
-    }
-
-    #[cfg(test)]
-    pub(super) fn try_render_bbox_dem_shaded_relief_f32(
-        &self,
-        cache_key: Option<SlabCacheKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        dem: DemTileParams,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-    ) -> Option<Bytes> {
-        self.try_render_bbox_dem_shaded_relief_f32_input(
-            DemInput::Single { cache_key, src },
-            coords,
-            dem,
-            style,
-            rgb_lut,
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn try_render_bbox_terrain(
-        &self,
-        cache_key: Option<SlabCacheKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        terrain: TerrainOutputParams,
-        return_mask: bool,
-    ) -> Option<Bytes> {
-        self.try_render_bbox_terrain_input(
-            DemInput::Single { cache_key, src },
-            coords,
-            terrain,
-            return_mask,
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn try_render_bbox_terrain_f32(
-        &self,
-        cache_key: Option<SlabCacheKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        algorithm: DemAlgorithm,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        self.try_render_bbox_terrain_f32_input(
-            DemInput::Single { cache_key, src },
-            coords,
-            algorithm,
-            resample,
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn try_render_bbox_dem_f32(
-        &self,
-        cache_key: Option<SlabCacheKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        dem: DemTileParams,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        self.try_render_bbox_dem_f32_input(
-            DemInput::Single { cache_key, src },
-            coords,
-            dem,
-            resample,
-        )
     }
 }
