@@ -242,8 +242,7 @@ impl StatsBuffers {
     const RESOLVED_BYTES: u64 = std::mem::size_of::<ResolvedStats>() as u64;
     const HIST_BYTES: u64 = (2 * CDF_BINS * std::mem::size_of::<u32>()) as u64;
     const MAX_VAR_BYTES: u64 = (MAX_WG as usize * std::mem::size_of::<f32>()) as u64;
-    const MAX_STAGING_BYTES: u64 =
-        Self::RESOLVED_BYTES + Self::HIST_BYTES + Self::MAX_VAR_BYTES;
+    const MAX_STAGING_BYTES: u64 = Self::RESOLVED_BYTES + Self::HIST_BYTES + Self::MAX_VAR_BYTES;
 
     fn new(device: &wgpu::Device) -> Self {
         let storage_src = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
@@ -308,13 +307,7 @@ impl StatsBuffers {
         num_wg: u32,
     ) -> u64 {
         let var_bytes = (num_wg as usize * std::mem::size_of::<f32>()) as u64;
-        encoder.copy_buffer_to_buffer(
-            &self.resolved_buf,
-            0,
-            staging_buf,
-            0,
-            Self::RESOLVED_BYTES,
-        );
+        encoder.copy_buffer_to_buffer(&self.resolved_buf, 0, staging_buf, 0, Self::RESOLVED_BYTES);
         encoder.copy_buffer_to_buffer(
             &self.hist_buf,
             0,
