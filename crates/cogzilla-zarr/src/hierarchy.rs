@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::Value;
 
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
+use crate::error::chunk_too_large;
 pub use crate::store::{BoxFuture, MaybeSend, MaybeSync, ZarrStore};
 use crate::{ArrayMeta, ZarrError, ZarrVersion, object_map};
 
@@ -1286,17 +1287,13 @@ fn fs_io_err(key: &str, e: std::io::Error) -> ZarrError {
 
 fn validate_fs_len(key: &str, len: u64, cap: usize) -> Result<usize, ZarrError> {
     if len > cap as u64 {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: key.to_string(),
-            bytes: usize::try_from(len).unwrap_or(usize::MAX),
+        return Err(chunk_too_large(
+            key,
+            usize::try_from(len).unwrap_or(usize::MAX),
             cap,
-        });
+        ));
     }
-    usize::try_from(len).map_err(|_| ZarrError::ChunkTooLarge {
-        chunk_key: key.to_string(),
-        bytes: usize::MAX,
-        cap,
-    })
+    usize::try_from(len).map_err(|_| chunk_too_large(key, usize::MAX, cap))
 }
 
 fn open_fs_optional(path: &Path, key: &str) -> Result<Option<std::fs::File>, ZarrError> {
@@ -1318,11 +1315,7 @@ fn read_fs_exact_at(
         .map_err(|e| fs_io_err(key, e))?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(len)
-        .map_err(|_| ZarrError::ChunkTooLarge {
-            chunk_key: key.to_string(),
-            bytes: len,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        })?;
+        .map_err(|_| chunk_too_large(key, len, MAX_DECODED_CHUNK_BYTES))?;
     buf.resize(len, 0);
     f.read_exact(&mut buf).map_err(|e| fs_io_err(key, e))?;
     Ok(buf)
@@ -1376,20 +1369,12 @@ fn read_fs_whole_capped(
     let init_cap = validate_fs_len(key, meta.len(), max_bytes)?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(init_cap)
-        .map_err(|_| ZarrError::ChunkTooLarge {
-            chunk_key: key.to_string(),
-            bytes: init_cap,
-            cap: max_bytes,
-        })?;
+        .map_err(|_| chunk_too_large(key, init_cap, max_bytes))?;
     f.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| fs_io_err(key, e))?;
     if buf.len() > max_bytes {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: key.to_string(),
-            bytes: buf.len(),
-            cap: max_bytes,
-        });
+        return Err(chunk_too_large(key, buf.len(), max_bytes));
     }
     Ok(buf)
 }

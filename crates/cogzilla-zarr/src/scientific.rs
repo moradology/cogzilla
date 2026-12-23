@@ -9,6 +9,7 @@ use pco::standalone::{DecompressorItem, FileDecompressor};
 use serde_json::Value;
 
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
+use crate::error::{chunk_too_large, codec_err};
 use crate::{Endianness, SampleType, ZarrError, parse_codec_dtype};
 
 /// Platform native byte order.
@@ -18,14 +19,6 @@ pub(crate) const fn native_endian() -> Endianness {
         Endianness::Big
     } else {
         Endianness::Little
-    }
-}
-
-fn codec_err(codec: &str, chunk_key: &str, detail: impl Into<String>) -> ZarrError {
-    ZarrError::Codec {
-        codec: codec.to_string(),
-        chunk_key: chunk_key.to_string(),
-        detail: detail.into(),
     }
 }
 
@@ -535,17 +528,13 @@ fn prepare_output(
     let elems = src_len / in_bps;
     let out_bytes = elems
         .checked_mul(out_dtype.bytes_per_sample())
-        .ok_or_else(|| ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.to_string(),
-            bytes: usize::MAX,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        })?;
+        .ok_or_else(|| chunk_too_large(chunk_key, usize::MAX, MAX_DECODED_CHUNK_BYTES))?;
     if out_bytes > MAX_DECODED_CHUNK_BYTES {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.to_string(),
-            bytes: out_bytes,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        });
+        return Err(chunk_too_large(
+            chunk_key,
+            out_bytes,
+            MAX_DECODED_CHUNK_BYTES,
+        ));
     }
     Ok(Some((in_bps, Vec::with_capacity(out_bytes))))
 }
@@ -777,11 +766,7 @@ where
     let checked_bytes = |elems: usize| {
         let bytes = elems.saturating_mul(elem_bytes);
         if bytes > MAX_DECODED_CHUNK_BYTES {
-            return Err(ZarrError::ChunkTooLarge {
-                chunk_key: chunk_key.to_string(),
-                bytes,
-                cap: MAX_DECODED_CHUNK_BYTES,
-            });
+            return Err(chunk_too_large(chunk_key, bytes, MAX_DECODED_CHUNK_BYTES));
         }
         Ok(bytes)
     };

@@ -116,6 +116,22 @@ pub enum ZarrError {
     Work(#[from] cogzilla_rt::WorkError),
 }
 
+pub(crate) fn codec_err(codec: &str, chunk_key: &str, detail: impl Into<String>) -> ZarrError {
+    ZarrError::Codec {
+        codec: codec.to_string(),
+        chunk_key: chunk_key.to_string(),
+        detail: detail.into(),
+    }
+}
+
+pub(crate) fn chunk_too_large(chunk_key: &str, bytes: usize, cap: usize) -> ZarrError {
+    ZarrError::ChunkTooLarge {
+        chunk_key: chunk_key.to_string(),
+        bytes,
+        cap,
+    }
+}
+
 impl ZarrError {
     /// Classify this error into a high-level [`ZarrErrorKind`] cause.
     pub fn kind(&self) -> ZarrErrorKind {

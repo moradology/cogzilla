@@ -2,6 +2,7 @@
 //! `virtual_store`.
 
 use crate::ZarrError;
+use crate::error::{chunk_too_large, codec_err};
 
 /// Upper bound on any single decoded chunk (128 MiB) to guard against zip-bomb chunks.
 pub const MAX_DECODED_CHUNK_BYTES: usize = 128 * 1024 * 1024;
@@ -23,16 +24,10 @@ pub fn decompress_lz4_block(
         .map(|_| ())
         .map_err(|error| match error {
             // The raw decoder reports only that the cap was crossed.
-            blosc_decode::lz4::Error::OutputTooSmall => ZarrError::ChunkTooLarge {
-                chunk_key: chunk_key.into(),
-                bytes: max_out.saturating_add(1),
-                cap: max_out,
-            },
-            _ => ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: error.to_string(),
-            },
+            blosc_decode::lz4::Error::OutputTooSmall => {
+                chunk_too_large(chunk_key, max_out.saturating_add(1), max_out)
+            }
+            _ => codec_err("lz4", chunk_key, error.to_string()),
         })
 }
 
@@ -46,18 +41,15 @@ pub fn unshuffle_bytes_into(
     chunk_key: &str,
 ) -> Result<(), ZarrError> {
     if elem_size == 0 {
-        return Err(ZarrError::Codec {
-            codec: "shuffle".into(),
-            chunk_key: chunk_key.into(),
-            detail: "shuffle element size must be greater than zero".into(),
-        });
+        return Err(codec_err(
+            "shuffle",
+            chunk_key,
+            "shuffle element size must be greater than zero",
+        ));
     }
     dst.resize(src.len(), 0);
-    blosc_decode::shuffle::unshuffle_into(src, dst, elem_size).map_err(|e| ZarrError::Codec {
-        codec: "shuffle".into(),
-        chunk_key: chunk_key.into(),
-        detail: e.to_string(),
-    })
+    blosc_decode::shuffle::unshuffle_into(src, dst, elem_size)
+        .map_err(|e| codec_err("shuffle", chunk_key, e.to_string()))
 }
 
 /// Bit-unshuffle a buffer into a caller-supplied destination buffer (resized to `src.len()`,
@@ -73,13 +65,8 @@ pub fn unbitshuffle_bytes_into(
     elem_size: usize,
     chunk_key: &str,
 ) -> Result<(), ZarrError> {
-    blosc_decode::shuffle::unbitshuffle_bytes_into(src, dst, elem_size, scratch).map_err(|e| {
-        ZarrError::Codec {
-            codec: "bitshuffle".into(),
-            chunk_key: chunk_key.into(),
-            detail: e.to_string(),
-        }
-    })
+    blosc_decode::shuffle::unbitshuffle_bytes_into(src, dst, elem_size, scratch)
+        .map_err(|e| codec_err("bitshuffle", chunk_key, e.to_string()))
 }
 
 /// Castagnoli CRC32C (polynomial `0x82F63B78`) used by Zarr v3 `crc32c` codecs.

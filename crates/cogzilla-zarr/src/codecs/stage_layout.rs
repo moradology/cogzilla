@@ -351,11 +351,7 @@ pub(super) fn chunk_elements(shape: &[u64]) -> usize {
 
 pub(crate) fn check_chunk_bytes(bytes: usize, key: &str) -> Result<usize, ZarrError> {
     if bytes > MAX_DECODED_CHUNK_BYTES {
-        return Err(ZarrError::ChunkTooLarge {
-            chunk_key: key.into(),
-            bytes,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        });
+        return Err(chunk_too_large(key, bytes, MAX_DECODED_CHUNK_BYTES));
     }
     Ok(bytes)
 }
