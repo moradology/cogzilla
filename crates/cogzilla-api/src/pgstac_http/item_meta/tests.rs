@@ -620,7 +620,7 @@ fn fixup_item_json_doc_handles_info_point_and_tilejson() {
 #[test]
 fn is_item_picture_by_asset_detects_delegation_cases() {
     let tile = &["tiles", "WebMercatorQuad", "0", "0", "0.png"];
-    assert!(!is_item_picture_by_asset(&["info"], &[],));
+    assert!(!is_item_picture_by_asset(&["info"], &[]));
     assert!(is_item_picture_by_asset(
         &["tiles", "WebMercatorQuad", "0", "0", "0.npy"],
         &[],

@@ -373,7 +373,7 @@ pub async fn register_temporal_window_search(
         .await
 }
 
-/// Validated raw mosaic query fields (independent of `cogzilla-kernel` / `cogzilla-catalog`).
+/// The query fields [`validate_mosaic_query_raw`] has checked.
 #[derive(Debug, Clone)]
 pub struct ValidatedMosaicRaw {
     pub assets: Vec<AssetSpec>,
