@@ -19,10 +19,11 @@ Owns byte-level decompression and compression (Deflate/Gzip, Zstd, Brotli, LZW, 
 - `src/predictor/` — `mod.rs` plus `pred1.rs`, `pred2.rs`, `pred3.rs`; f16 helpers
 - `src/lzw.rs` — adapter for `tifflzw`
 - `src/png.rs` — `decode_png_image`, `decode_png_rgba` via `pnjet`
+- `src/jpeg420.rs` — libjpeg-exact sequential YCbCr 4:2:0 decode for any scan layout and component IDs; other streams fall back to `zune-jpeg` (`jpeg420/tests.rs`)
 - `src/jxl.rs` — JPEG-XL decode (feature `jxl`)
 - `src/unshuffle.rs` — byte-unshuffle for predictor/shuffled blocks
 - `src/varint.rs` — protobuf-style `encode_varint_u64` / `decode_varint_u64` (`varint/tests.rs`)
-- `tests/checked_decode_block_1263.rs`, `tests/lerc_compat_1179.rs` — integration tests
+- `tests/checked_decode_block_1263.rs`, `tests/jpeg_2995.rs`, `tests/jpeg_3342.rs`, `tests/lerc_compat_1179.rs` — integration tests
 
 ## Key types and entrypoints
 
