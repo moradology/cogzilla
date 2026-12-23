@@ -221,12 +221,18 @@ async fn handle_point_and_tile_and_bbox_validate_inputs_before_opening_store() {
     // handle_point rejects algorithms, invalid complex_mode, invalid expressions, and bad coords.
     let q_alg = parse_zarr_q("url=file:///nonexistent.zarr&algorithm=hillshade");
     let err = handle_point(&engine, &q_alg, "1.0,2.0").await.unwrap_err();
-    assert!(matches!(err, ZarrError::InvalidSelection { .. }));
+    assert!(matches!(
+        err,
+        TilerError::Zarr(ZarrError::InvalidSelection { .. })
+    ));
     assert!(err.to_string().contains("not supported on /zarr/point"));
 
     let q_cx = parse_zarr_q("url=file:///nonexistent.zarr&complex_mode=bogus");
     let err = handle_point(&engine, &q_cx, "1.0,2.0").await.unwrap_err();
-    assert!(matches!(err, ZarrError::InvalidSelection { .. }));
+    assert!(matches!(
+        err,
+        TilerError::Zarr(ZarrError::InvalidSelection { .. })
+    ));
 
     let q_expr = parse_zarr_q("url=file:///nonexistent.zarr&expression=b1+");
     assert!(handle_point(&engine, &q_expr, "1.0,2.0").await.is_err());

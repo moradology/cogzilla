@@ -14,7 +14,7 @@ use super::query::{
 use crate::engine::TileEngine;
 use crate::http::vector_field::{check_output, finish_vector_field, vector_options};
 
-fn invalid(detail: impl Into<String>) -> ZarrError {
+pub(super) fn invalid(detail: impl Into<String>) -> ZarrError {
     ZarrError::InvalidSelection {
         detail: detail.into(),
     }

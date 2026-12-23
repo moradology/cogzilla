@@ -33,6 +33,7 @@ use super::query::{
     ZarrQuery, open_zarr_reader, open_zarr_reader_for_tile, parse_output_format,
     resolve_zarr_band_selections, zarr_contour_spec, zarr_render_spec_from_query,
 };
+use super::vector_field::invalid;
 use crate::http::parsing::parse_tile_path;
 use crate::http::responses::{cached_binary_response, json_full_ok as json_ok};
 
@@ -116,9 +117,7 @@ pub(super) fn resolve_zarr_tile_size(
         max_ts,
         tms_id,
     )
-    .map_err(|e| ZarrError::InvalidSelection {
-        detail: e.to_string(),
-    })
+    .map_err(|e| invalid(e.to_string()))
 }
 
 /// Side of a tile of `tile_size` with `buffer` pixels on each side, refused past `max_buffered`.
@@ -128,8 +127,7 @@ pub(super) fn buffered_tile_dim(
     max_buffered: u32,
     tms_id: &str,
 ) -> Result<u32, ZarrError> {
-    let margin = cogzilla_tiler::HalfPixels::from_f64(buffer.into())
-        .map_err(|msg| ZarrError::InvalidSelection { detail: msg.into() })?;
+    let margin = cogzilla_tiler::HalfPixels::from_f64(buffer.into()).map_err(invalid)?;
     let out_dim = tile_size.saturating_add(u32::from(margin.units()));
     if out_dim == 0 || out_dim > max_buffered {
         return Err(ZarrError::InvalidSelection {
@@ -232,11 +230,8 @@ pub(super) async fn render_zarr_via_reader(
         && poly_mask.is_none()
     {
         let plan = build_zarr_custom_alg_plan(opts, &spec, fmt, content_type, inv);
-        let geobox = GeoBox::from_bbox(dst_bounds, dst_crs.clone(), out_w, out_h).map_err(|e| {
-            ZarrError::InvalidSelection {
-                detail: e.to_string(),
-            }
-        })?;
+        let geobox = GeoBox::from_bbox(dst_bounds, dst_crs.clone(), out_w, out_h)
+            .map_err(|e| invalid(e.to_string()))?;
         return Ok(reader.render(&geobox, &plan).await?.bytes);
     }
     if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
@@ -249,11 +244,8 @@ pub(super) async fn render_zarr_via_reader(
     let out = if poly_mask.is_none()
         && let Some(plan) = try_zarr_plan(reader, opts, &spec, fmt, dst_epsg)
     {
-        let geobox = GeoBox::from_bbox(dst_bounds, dst_crs.clone(), out_w, out_h).map_err(|e| {
-            ZarrError::InvalidSelection {
-                detail: e.to_string(),
-            }
-        })?;
+        let geobox = GeoBox::from_bbox(dst_bounds, dst_crs.clone(), out_w, out_h)
+            .map_err(|e| invalid(e.to_string()))?;
         reader.render(&geobox, &plan).await?
     } else {
         reader
@@ -415,9 +407,7 @@ pub(super) async fn handle_tile(
         let mode = cogzilla_tiler::vector::VectorExtractMode::from_tile_algorithm(
             q.common.algorithm.as_deref(),
         )
-        .map_err(|e| ZarrError::InvalidSelection {
-            detail: e.to_string(),
-        })?;
+        .map_err(|e| invalid(e.to_string()))?;
         let out_epsg = q.dst_crs.unwrap_or(4326);
         let out_crs =
             CrsModel::from_epsg(u32::from(out_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
@@ -443,9 +433,7 @@ pub(super) async fn handle_tile(
             q.common.buffer,
             vfmt,
         )
-        .map_err(|e| ZarrError::InvalidSelection {
-            detail: e.to_string(),
-        })?;
+        .map_err(|e| invalid(e.to_string()))?;
         let cache_policy = crate::tile_cache::CachePolicy::from_cache_ready(cache_ready);
         let rendered = engine
             .tile_cache
@@ -492,9 +480,7 @@ pub(super) async fn handle_tile(
             let bytes = if let Some(inv) = q.common.custom_algorithm_invocation() {
                 let plan = build_zarr_custom_alg_plan(&opts, &render_spec, fmt, content_type, inv);
                 let geobox = GeoBox::from_bbox(tile_bounds, dst_crs.clone(), out_dim, out_dim)
-                    .map_err(|e| ZarrError::InvalidSelection {
-                        detail: e.to_string(),
-                    })?;
+                    .map_err(|e| invalid(e.to_string()))?;
                 reader.render(&geobox, &plan).await?.bytes
             } else if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
                 reader
@@ -519,9 +505,7 @@ pub(super) async fn handle_tile(
                         u16::try_from(tms.epsg).unwrap_or(0),
                     ) {
                     let geobox = GeoBox::from_bbox(tile_bounds, dst_crs.clone(), out_dim, out_dim)
-                        .map_err(|e| ZarrError::InvalidSelection {
-                            detail: e.to_string(),
-                        })?;
+                        .map_err(|e| invalid(e.to_string()))?;
                     reader.render(&geobox, &plan).await?
                 } else {
                     reader
@@ -586,9 +570,7 @@ pub(super) async fn handle_get_contours(
     let mode_extract = cogzilla_tiler::vector::VectorExtractMode::from_contours_route_algorithm(
         q.common.algorithm.as_deref(),
     )
-    .map_err(|e| ZarrError::InvalidSelection {
-        detail: e.to_string(),
-    })?;
+    .map_err(|e| invalid(e.to_string()))?;
     let vfmt = match q.common.format_param.as_deref().map(str::trim) {
         None | Some("") => cogzilla_tiler::vector::VectorTileFormat::GeoJson,
         Some(ext) => cogzilla_tiler::vector::VectorTileFormat::from_ext(ext).ok_or_else(|| {
@@ -624,11 +606,8 @@ pub(super) async fn handle_get_contours(
         cogzilla_tiler::vector::VectorTileFormat::GeoJson => TilerOutputFormat::GeoJson,
         cogzilla_tiler::vector::VectorTileFormat::Mvt => TilerOutputFormat::Mvt,
     };
-    let geobox = GeoBox::from_bbox(dst_bounds, dst_crs, out_w, out_h).map_err(|e| {
-        ZarrError::InvalidSelection {
-            detail: e.to_string(),
-        }
-    })?;
+    let geobox =
+        GeoBox::from_bbox(dst_bounds, dst_crs, out_w, out_h).map_err(|e| invalid(e.to_string()))?;
     let plan = RenderPlan {
         style: RenderStyle::Vector {
             band_1based: 1,
@@ -674,16 +653,12 @@ pub(super) async fn handle_point(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     coords: &str,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     if let Some(ref alg) = q.common.algorithm {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!("algorithm '{alg}' is not supported on /zarr/point"),
-        });
+        return Err(invalid(format!("algorithm '{alg}' is not supported on /zarr/point")).into());
     }
     if let Some(ref msg) = q.common.complex_mode_error {
-        return Err(ZarrError::InvalidSelection {
-            detail: msg.clone(),
-        });
+        return Err(invalid(msg.clone()).into());
     }
     if let Some(raw_expr) = q.common.expr_raw.as_deref() {
         // Validate syntax and reject spatial operators before opening the store.
