@@ -1,18 +1,21 @@
 use std::sync::Arc;
 
+use cogzilla_io::{MemoryByteStore, OpenedCog};
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
-#[cfg(feature = "zonal")]
-use cogzilla_zonal::PolygonMask;
 
 use crate::bbox::coord_map::BboxCoordMap;
+use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 use crate::test_support::{open_mem_cog as open_cog, wgs84_ref};
 
-use super::{BboxGridGeomParams, build_bbox_grid_geom, is_separable_crs, select_ifd_for_bbox};
+use super::{
+    BboxGridGeom, BboxGridGeomParams, PolygonMask, build_bbox_grid_geom, is_separable_crs,
+    select_ifd_for_bbox,
+};
 
 fn make_cog(
     w: u32,
@@ -31,6 +34,76 @@ fn make_cog(
             ..GeoTiffWriteOptions::default()
         })
         .build_f32_fn(1, |_, x, y| (y * w + x) as f32)
+}
+
+/// The [`BboxGridGeomParams`] these tests vary; the rest is north-up WGS84 without RPC.
+#[derive(Clone, Copy)]
+struct GeomCase<'a> {
+    bbox: [f64; 4],
+    w: usize,
+    h: usize,
+    native_preview: bool,
+    poly_mask: Option<&'a PolygonMask>,
+    resample: ResampleMode,
+    halo_out_px: usize,
+}
+
+impl GeomCase<'_> {
+    fn new(bbox: [f64; 4], w: usize, h: usize) -> Self {
+        Self {
+            bbox,
+            w,
+            h,
+            native_preview: false,
+            poly_mask: None,
+            resample: ResampleMode::Nearest,
+            halo_out_px: 0,
+        }
+    }
+}
+
+/// Select the IFD for `case` and build its grid geometry.
+async fn build_geom(
+    ctx: &TilerContext<MemoryByteStore>,
+    cog: &OpenedCog,
+    case: GeomCase<'_>,
+) -> Result<BboxGridGeom, TilerError> {
+    let GeomCase {
+        bbox,
+        w,
+        h,
+        native_preview,
+        poly_mask,
+        resample,
+        halo_out_px,
+    } = case;
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        select_ifd_for_bbox(ctx, cog, bbox, wgs84_ref(), native_preview, w, h)?;
+    build_bbox_grid_geom(
+        ctx,
+        &Default::default(),
+        cog,
+        BboxGridGeomParams {
+            crs: &crs,
+            ifd_idx,
+            bbox,
+            dst_affine: None,
+            dst_crs: wgs84_ref(),
+            native_preview,
+            w,
+            h,
+            dlx,
+            dly,
+            target_rx,
+            target_ry,
+            poly_mask,
+            resample,
+            halo_out_px,
+            ortho: &OrthoOptions::default(),
+            rpc_ctx: None,
+        },
+    )
+    .await
 }
 
 #[test]
@@ -210,41 +283,14 @@ async fn select_ifd_for_bbox_antimeridian_wrap_and_utm_out_of_domain_fallback() 
 async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
     let bytes = make_cog(64, 64, [0.0, 0.0, 64.0, 64.0], 4326, Some(16), false);
     let (ctx, cog) = open_cog("mem://sep_geom.tif", bytes).await;
-    let ortho = OrthoOptions::default();
 
     // 1. Native preview 32x32
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) = select_ifd_for_bbox(
+    let np = build_geom(
         &ctx,
         &cog,
-        [0.0, 0.0, 64.0, 64.0],
-        wgs84_ref(),
-        true,
-        32,
-        32,
-    )
-    .unwrap();
-    let np = build_bbox_grid_geom(
-        &ctx,
-        &Default::default(),
-        &cog,
-        BboxGridGeomParams {
-            crs: &crs,
-            ifd_idx,
-            bbox: [0.0, 0.0, 64.0, 64.0],
-            dst_affine: None,
-            dst_crs: wgs84_ref(),
+        GeomCase {
             native_preview: true,
-            w: 32,
-            h: 32,
-            dlx,
-            dly,
-            target_rx,
-            target_ry,
-            poly_mask: None,
-            resample: ResampleMode::Nearest,
-            halo_out_px: 0,
-            ortho: &ortho,
-            rpc_ctx: None,
+            ..GeomCase::new([0.0, 0.0, 64.0, 64.0], 32, 32)
         },
     )
     .await
@@ -262,35 +308,10 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
     }
 
     // 2. Separable sub-bbox [16, 16, 48, 48] at 32x32 -> covers internal tiles 1..=2
-    let sub_bbox = [16.0, 16.0, 48.0, 48.0];
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
-        select_ifd_for_bbox(&ctx, &cog, sub_bbox, wgs84_ref(), false, 32, 32).unwrap();
-    let sep = build_bbox_grid_geom(
-        &ctx,
-        &Default::default(),
-        &cog,
-        BboxGridGeomParams {
-            crs: &crs,
-            ifd_idx,
-            bbox: sub_bbox,
-            dst_affine: None,
-            dst_crs: wgs84_ref(),
-            native_preview: false,
-            w: 32,
-            h: 32,
-            dlx,
-            dly,
-            target_rx,
-            target_ry,
-            poly_mask: None,
-            resample: ResampleMode::Nearest,
-            halo_out_px: 0,
-            ortho: &ortho,
-            rpc_ctx: None,
-        },
-    )
-    .await
-    .expect("separable sub-bbox geom");
+    let sub = GeomCase::new([16.0, 16.0, 48.0, 48.0], 32, 32);
+    let sep = build_geom(&ctx, &cog, sub)
+        .await
+        .expect("separable sub-bbox geom");
     assert!(matches!(sep.coord_map, BboxCoordMap::Separable { .. }));
     assert_eq!((sep.tx0, sep.tx1, sep.ty0, sep.ty1), (1, 2, 1, 2));
     assert_eq!((sep.grid_w, sep.grid_h), (2, 2));
@@ -301,28 +322,12 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
         "coordinates": [[[20.0, 20.0], [30.0, 20.0], [30.0, 30.0], [20.0, 30.0], [20.0, 20.0]]]
     }))
     .expect("polygon mask");
-    let masked = build_bbox_grid_geom(
+    let masked = build_geom(
         &ctx,
-        &Default::default(),
         &cog,
-        BboxGridGeomParams {
-            crs: &crs,
-            ifd_idx,
-            bbox: sub_bbox,
-            dst_affine: None,
-            dst_crs: wgs84_ref(),
-            native_preview: false,
-            w: 32,
-            h: 32,
-            dlx,
-            dly,
-            target_rx,
-            target_ry,
+        GeomCase {
             poly_mask: Some(&poly_in),
-            resample: ResampleMode::Nearest,
-            halo_out_px: 0,
-            ortho: &ortho,
-            rpc_ctx: None,
+            ..sub
         },
     )
     .await
@@ -349,28 +354,12 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
         "coordinates": [[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [0.0, 0.0]]]
     }))
     .expect("disjoint polygon");
-    let empty_masked = build_bbox_grid_geom(
+    let empty_masked = build_geom(
         &ctx,
-        &Default::default(),
         &cog,
-        BboxGridGeomParams {
-            crs: &crs,
-            ifd_idx,
-            bbox: sub_bbox,
-            dst_affine: None,
-            dst_crs: wgs84_ref(),
-            native_preview: false,
-            w: 32,
-            h: 32,
-            dlx,
-            dly,
-            target_rx,
-            target_ry,
+        GeomCase {
             poly_mask: Some(&poly_disjoint),
-            resample: ResampleMode::Nearest,
-            halo_out_px: 0,
-            ortho: &ortho,
-            rpc_ctx: None,
+            ..sub
         },
     )
     .await
@@ -397,7 +386,6 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
         false,
     );
     let (ctx, cog) = open_cog("mem://utm_grid2d.tif", utm_bytes).await;
-    let ortho = OrthoOptions::default();
 
     // Compute WGS84 bounds of the UTM raster center
     let utm10 = CrsModel::from_epsg(32610).unwrap();
@@ -410,31 +398,12 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
         lat0.max(lat1),
     ];
 
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
-        select_ifd_for_bbox(&ctx, &cog, center_bbox, wgs84_ref(), false, 16, 16)
-            .expect("select_ifd for UTM");
-    let geom = build_bbox_grid_geom(
+    let geom = build_geom(
         &ctx,
-        &Default::default(),
         &cog,
-        BboxGridGeomParams {
-            crs: &crs,
-            ifd_idx,
-            bbox: center_bbox,
-            dst_affine: None,
-            dst_crs: wgs84_ref(),
-            native_preview: false,
-            w: 16,
-            h: 16,
-            dlx,
-            dly,
-            target_rx,
-            target_ry,
-            poly_mask: None,
+        GeomCase {
             resample: ResampleMode::Bilinear,
-            halo_out_px: 0,
-            ortho: &ortho,
-            rpc_ctx: None,
+            ..GeomCase::new(center_bbox, 16, 16)
         },
     )
     .await
@@ -452,36 +421,10 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
 
     // Request completely outside UTM raster bounds -> NotFound
     let oob_bbox = [10.0, 10.0, 20.0, 20.0];
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
-        select_ifd_for_bbox(&ctx, &cog, oob_bbox, wgs84_ref(), false, 8, 8)
-            .expect("select_ifd OOB");
-    let err = build_bbox_grid_geom(
-        &ctx,
-        &Default::default(),
-        &cog,
-        BboxGridGeomParams {
-            crs: &crs,
-            ifd_idx,
-            bbox: oob_bbox,
-            dst_affine: None,
-            dst_crs: wgs84_ref(),
-            native_preview: false,
-            w: 8,
-            h: 8,
-            dlx,
-            dly,
-            target_rx,
-            target_ry,
-            poly_mask: None,
-            resample: ResampleMode::Nearest,
-            halo_out_px: 0,
-            ortho: &ortho,
-            rpc_ctx: None,
-        },
-    )
-    .await
-    .err()
-    .expect("OOB bbox must fail with NotFound");
+    let err = build_geom(&ctx, &cog, GeomCase::new(oob_bbox, 8, 8))
+        .await
+        .err()
+        .expect("OOB bbox must fail with NotFound");
     assert!(
         matches!(&err, TilerError::OutOfBounds(m) if m.contains("outside dataset bounds")),
         "expected OutOfBounds outside dataset bounds, got {err:?}"
@@ -494,42 +437,12 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     // Tile (1, 1) spans source pixels u=[16..32), v=[16..32) -> lon=[16..32), lat=[32..48).
     let bytes = make_cog(64, 64, [0.0, 0.0, 64.0, 64.0], 4326, Some(16), false);
     let (ctx, cog) = open_cog("mem://margins_geom.tif", bytes).await;
-    let ortho = OrthoOptions::default();
 
     // Interior of tile (1, 1) near its edges: [16.5, 32.5, 31.5, 47.5] at 15x15 (1:1 scale)
-    let inner_bbox = [16.5, 32.5, 31.5, 47.5];
-    let (crs, ifd_idx, dlx, dly, rx, ry) =
-        select_ifd_for_bbox(&ctx, &cog, inner_bbox, wgs84_ref(), false, 15, 15).unwrap();
-
-    let make_params = |resample, halo_out_px| BboxGridGeomParams {
-        crs: &crs,
-        ifd_idx,
-        bbox: inner_bbox,
-        dst_affine: None,
-        dst_crs: wgs84_ref(),
-        native_preview: false,
-        w: 15,
-        h: 15,
-        dlx,
-        dly,
-        target_rx: rx,
-        target_ry: ry,
-        poly_mask: None,
-        resample,
-        halo_out_px,
-        ortho: &ortho,
-        rpc_ctx: None,
-    };
+    let inner = GeomCase::new([16.5, 32.5, 31.5, 47.5], 15, 15);
 
     // Nearest without halo stays strictly inside tile (1, 1)
-    let nearest = build_bbox_grid_geom(
-        &ctx,
-        &Default::default(),
-        &cog,
-        make_params(ResampleMode::Nearest, 0),
-    )
-    .await
-    .unwrap();
+    let nearest = build_geom(&ctx, &cog, inner).await.unwrap();
     assert!(!nearest.widen_kernel);
     assert_eq!(
         (nearest.tx0, nearest.tx1, nearest.ty0, nearest.ty1),
@@ -537,11 +450,13 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     );
 
     // Lanczos margin (lo=2, hi=3) crosses boundaries into neighboring tiles 0..=2
-    let lanczos = build_bbox_grid_geom(
+    let lanczos = build_geom(
         &ctx,
-        &Default::default(),
         &cog,
-        make_params(ResampleMode::Lanczos, 0),
+        GeomCase {
+            resample: ResampleMode::Lanczos,
+            ..inner
+        },
     )
     .await
     .unwrap();
@@ -551,42 +466,26 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     );
 
     // Nearest with halo_out_px=2 also expands into neighboring tiles 0..=2
-    let halo = build_bbox_grid_geom(
+    let halo = build_geom(
         &ctx,
-        &Default::default(),
         &cog,
-        make_params(ResampleMode::Nearest, 2),
+        GeomCase {
+            halo_out_px: 2,
+            ..inner
+        },
     )
     .await
     .unwrap();
     assert_eq!((halo.tx0, halo.tx1, halo.ty0, halo.ty1), (0, 2, 0, 2));
 
     // 4x downscale over tile (1, 1) with Bilinear triggers kernel widening
-    let tile_bbox = [16.0, 32.0, 32.0, 48.0];
-    let (crs, ifd_idx, dlx, dly, rx, ry) =
-        select_ifd_for_bbox(&ctx, &cog, tile_bbox, wgs84_ref(), false, 4, 4).unwrap();
-    let widened = build_bbox_grid_geom(
+    let tile = GeomCase::new([16.0, 32.0, 32.0, 48.0], 4, 4);
+    let widened = build_geom(
         &ctx,
-        &Default::default(),
         &cog,
-        BboxGridGeomParams {
-            crs: &crs,
-            ifd_idx,
-            bbox: tile_bbox,
-            dst_affine: None,
-            dst_crs: wgs84_ref(),
-            native_preview: false,
-            w: 4,
-            h: 4,
-            dlx,
-            dly,
-            target_rx: rx,
-            target_ry: ry,
-            poly_mask: None,
+        GeomCase {
             resample: ResampleMode::Bilinear,
-            halo_out_px: 0,
-            ortho: &ortho,
-            rpc_ctx: None,
+            ..tile
         },
     )
     .await
@@ -602,28 +501,12 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     );
 
     // Footprint mode (Average) at 4x downscale uses exact footprint bounds without kernel widening
-    let avg = build_bbox_grid_geom(
+    let avg = build_geom(
         &ctx,
-        &Default::default(),
         &cog,
-        BboxGridGeomParams {
-            crs: &crs,
-            ifd_idx,
-            bbox: tile_bbox,
-            dst_affine: None,
-            dst_crs: wgs84_ref(),
-            native_preview: false,
-            w: 4,
-            h: 4,
-            dlx,
-            dly,
-            target_rx: rx,
-            target_ry: ry,
-            poly_mask: None,
+        GeomCase {
             resample: ResampleMode::Average,
-            halo_out_px: 0,
-            ortho: &ortho,
-            rpc_ctx: None,
+            ..tile
         },
     )
     .await
@@ -660,42 +543,12 @@ async fn antimeridian_read_on_global_cog_splits_into_two_column_runs() {
     ifd.crs_to_pixel.f = 21_600.0;
     let tiles_across = ifd.tiles_across;
     idx.ifds = ifds.into();
-    let cog = Arc::new(cogzilla_io::OpenedCog::from_index(
-        777_001,
-        "mem://global.tif",
-        idx,
-    ));
+    let cog = Arc::new(OpenedCog::from_index(777_001, "mem://global.tif", idx));
 
     let bbox = [179.0, -5.0, 181.0, 0.0];
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
-        select_ifd_for_bbox(&ctx, &cog, bbox, wgs84_ref(), false, 480, 1200).unwrap();
-    let ortho = OrthoOptions::default();
-    let geom = build_bbox_grid_geom(
-        &ctx,
-        &Default::default(),
-        &cog,
-        BboxGridGeomParams {
-            crs: &crs,
-            ifd_idx,
-            bbox,
-            dst_affine: None,
-            dst_crs: wgs84_ref(),
-            native_preview: false,
-            w: 480,
-            h: 1200,
-            dlx,
-            dly,
-            target_rx,
-            target_ry,
-            poly_mask: None,
-            resample: ResampleMode::Nearest,
-            halo_out_px: 0,
-            ortho: &ortho,
-            rpc_ctx: None,
-        },
-    )
-    .await
-    .expect("antimeridian geom");
+    let geom = build_geom(&ctx, &cog, GeomCase::new(bbox, 480, 1200))
+        .await
+        .expect("antimeridian geom");
 
     // The single [tx0, tx1] rectangle spans the globe (500+ blocks, right at the 512 cap)...
     assert!(
