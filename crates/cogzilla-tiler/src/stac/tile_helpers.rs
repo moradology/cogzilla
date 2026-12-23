@@ -2,7 +2,8 @@
 
 use crate::array_type::ArrayRule;
 use crate::error::TilerError;
-use crate::stac::item::{rewrite_stac_expr_to, rewrite_stac_expr_with};
+use crate::stac::item::{rewrite_stac_expr_with, stacked_band_offsets};
+use crate::stac::server_helpers::rewrite_named_stac_point_expr;
 pub use crate::stac::server_helpers::{
     expression_parts, names_in_expression, substitute_band_tokens,
 };
@@ -170,15 +171,7 @@ pub fn expand_stac_asset_bidx_plan(
         });
     }
 
-    let mut at = 0usize;
-    let offsets: Vec<usize> = picked
-        .iter()
-        .map(|b| {
-            let f = at;
-            at += b.len();
-            f
-        })
-        .collect();
+    let offsets = stacked_band_offsets(&picked);
     if options.iter().any(|(own, _)| own.is_some()) {
         if named {
             return Err(TilerError::BadRequest(
@@ -218,19 +211,7 @@ pub fn expand_stac_asset_bidx_plan(
         });
         query_edit = AssetQueryEdit::ConsumeStackedAssetExpr;
     } else if named && let Some(expr) = original_expr {
-        expr_raw = Some(rewrite_stac_expr_to(&expr, names, |asset, name, band| {
-            let at = asset - 1;
-            let place = match band {
-                None => Some(0),
-                Some(k) => picked[at].iter().position(|&b| usize::from(b) == k),
-            };
-            place.map(|p| offsets[at] + p + 1).ok_or_else(|| {
-                TilerError::BadRequest(format!(
-                    "band {} of asset '{name}' is not read",
-                    band.unwrap_or(0)
-                ))
-            })
-        })?);
+        expr_raw = Some(rewrite_named_stac_point_expr(&expr, names, &picked)?);
     }
 
     if picked.iter().all(|bands| bands.as_slice() == [1]) {

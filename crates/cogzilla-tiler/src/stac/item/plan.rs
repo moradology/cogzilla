@@ -50,6 +50,18 @@ pub struct EpochAssetSelection {
     pub zarr_opts: StacZarrSlotOpts,
 }
 
+/// Zero-based position of each asset's first band once the chosen bands are stacked.
+pub(crate) fn stacked_band_offsets(bands: &[Vec<u16>]) -> Vec<usize> {
+    bands
+        .iter()
+        .scan(0, |next, b| {
+            let first = *next;
+            *next += b.len();
+            Some(first)
+        })
+        .collect()
+}
+
 /// Pre-open plan for a multi-epoch STAC request (`2..=4` epochs).
 #[derive(Debug, Clone)]
 pub struct MultiEpochPlan {
@@ -322,15 +334,7 @@ pub(crate) fn bind_multi_epoch_slots(
         )));
     }
 
-    let mut at = 0usize;
-    let offsets: Vec<usize> = picked
-        .iter()
-        .map(|b| {
-            let off = at;
-            at += b.len();
-            off
-        })
-        .collect();
+    let offsets = stacked_band_offsets(&picked);
 
     let mut slot_descriptions = Vec::with_capacity(total_slots);
     for (sel, bands) in plan.selections.iter().zip(&picked) {

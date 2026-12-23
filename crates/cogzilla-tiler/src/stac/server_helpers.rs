@@ -12,6 +12,7 @@ use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
 use crate::error::TilerError;
 use crate::stac::item::{
     EpochFootprintMode, StacItem, rewrite_stac_expr_to, rewrite_stac_expr_with,
+    stacked_band_offsets,
 };
 
 pub use crate::geo::{reproject_wgs84_bounds, wgs84_bboxes_intersect as wgs84_boxes_intersect};
@@ -467,15 +468,7 @@ pub(crate) fn rewrite_named_stac_point_expr(
     asset_names: &[String],
     stacked_bands: &[Vec<u16>],
 ) -> Result<String, TilerError> {
-    let mut at = 0usize;
-    let offsets: Vec<usize> = stacked_bands
-        .iter()
-        .map(|b| {
-            let first = at;
-            at += b.len();
-            first
-        })
-        .collect();
+    let offsets = stacked_band_offsets(stacked_bands);
     rewrite_stac_expr_to(expr, asset_names, |asset, name, band| {
         let place = match band {
             None => Some(0),

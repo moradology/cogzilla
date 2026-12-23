@@ -21,10 +21,10 @@ pub use self::expr::{
     rewrite_stac_expr, rewrite_stac_expr_to, rewrite_stac_expr_with, rewrite_temporal_window_expr,
     select_stac_asset_names,
 };
-pub(crate) use self::plan::bind_multi_epoch_slots;
 pub use self::plan::{
     AssetSpec, EpochAssetSelection, MultiEpochPlan, StacZarrSlotOpts, plan_multi_epoch_stac,
 };
+pub(crate) use self::plan::{bind_multi_epoch_slots, stacked_band_offsets};
 
 /// Maximum STAC Item JSON size (16 MiB) to prevent OOM on hostile/oversized metadata URLs.
 pub const MAX_STAC_JSON_BYTES: usize = 16 * 1024 * 1024;
