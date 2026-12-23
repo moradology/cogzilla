@@ -184,6 +184,148 @@ function fmtRange(arr, digits = 0) {
   return `${med.toFixed(digits)} [${mn.toFixed(digits)}–${mx.toFixed(digits)}]`;
 }
 
+const MIB = 1024 * 1024;
+const S2_BASE = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2B_10TET_20240921_0_L2A';
+
+const GRID = { gw: 4, gh: 4, order: 'spiral' };
+const SEATTLE = { lon: -122.35, lat: 47.62, z: 12, ...GRID };
+const TCI = { url: `${S2_BASE}/TCI.tif`, opts: { reproject: 'bilinear' }, ...SEATTLE };
+const RAINIER_3DEP = {
+  url: 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif',
+  opts: { algorithm: 'hillshade', reproject: 'cubic' },
+  lon: -121.50,
+  lat: 46.55,
+  z: 12,
+  ...GRID,
+};
+
+// Uint8×1 (1B/px)
+const SCL_Z11 = {
+  name: 'u8_1b_scl_z11',
+  url: `${S2_BASE}/SCL.tif`,
+  opts: { rescale: [0, 11], colormap_name: 'viridis', reproject: 'nearest' },
+  ...SEATTLE,
+  z: 11,
+};
+// Uint16×1 (2B/px)
+const B08_Z12 = {
+  name: 'u16_1b_b08_z12',
+  url: `${S2_BASE}/B08.tif`,
+  opts: { rescale: [0, 4000], colormap_name: 'inferno', reproject: 'bilinear' },
+  ...SEATTLE,
+};
+// Uint8×3 (3B/px)
+const TCI_Z12 = { name: 'u8_3b_tci_z12', ...TCI };
+// Uint8×3 (3B/px full-res)
+const TCI_Z13 = { name: 'u8_3b_tci_z13', ...TCI, z: 13 };
+// Float32×1 (4B/px GLO30)
+const COPDEM_Z11 = {
+  name: 'f32_1b_copdem_z11',
+  url: 'https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N46_00_W122_00_DEM/Copernicus_DSM_COG_10_N46_00_W122_00_DEM.tif',
+  opts: { algorithm: 'hillshade', reproject: 'cubic' },
+  lon: -121.50,
+  lat: 46.50,
+  z: 11,
+  ...GRID,
+};
+// Float32×1 (4B/px 10m)
+const DEM_3DEP_Z12 = { name: 'f32_1b_3dep_z12', ...RAINIER_3DEP };
+// 3×Uint16 (6B/px 3-file)
+const RGB_3FILE_Z12 = {
+  name: 'u16_3file_rgb_z12',
+  url: `${S2_BASE}/B04.tif`,
+  opts: {
+    extra_urls: [`${S2_BASE}/B03.tif`, `${S2_BASE}/B02.tif`],
+    expression: '(b1 + b2 + b3) / 3',
+    rescale: [0, 3500],
+    colormap_name: 'viridis',
+    reproject: 'bilinear',
+  },
+  ...SEATTLE,
+};
+const NDVI_Z12 = {
+  name: 's2_ndvi_4x4',
+  url: `${S2_BASE}/B08.tif`,
+  opts: {
+    extra_urls: [`${S2_BASE}/B04.tif`],
+    expression: '(b1 - b2) / (b1 + b2)',
+    rescale: [-0.2, 0.8],
+    colormap_name: 'rdylgn',
+    reproject: 'bilinear',
+  },
+  ...SEATTLE,
+};
+const DEFAULT_WORKLOADS = [
+  { ...RAINIER_3DEP, name: 'rainier_dem_4x4', z: 11 },
+  { ...RAINIER_3DEP, name: 'rainier_dem_6x4', z: 11, gw: 6 },
+  { ...TCI, name: 's2_rgb_4x4' },
+  NDVI_Z12,
+];
+
+const COALESCE_OFF = [false, 0, 32768, 2 * MIB];
+const baseline = (name) => ({ name, wasmCoalesce: COALESCE_OFF, poolAdaptive: null, strips: false });
+/** Pool-side coalescing with streaming 4 MiB spans, plus the settings a strategy changes. */
+const pooled = (name, adaptive, rest = {}) => ({
+  name,
+  wasmCoalesce: COALESCE_OFF,
+  poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * MIB, streaming: true, ...adaptive },
+  strips: false,
+  ...rest,
+});
+const BUDGET4 = { targetParallelSpans: 4, minParallelSpanBytes: 256 * 1024 };
+const UNBALANCED = { targetParallelSpans: 4, balanceSpans: false, headerFastPath: false };
+
+const S0_BASE = baseline('S0_base_off');
+const S2_STREAM_4M = pooled('S2_stream_4M', UNBALANCED);
+const W1_WAVE_PACK = pooled('W1_wave_pack', {
+  targetParallelSpans: 4, balanceSpans: true, minSplitSpanBytes: 3500 * 1024, headerFastPath: true,
+  hedgeMs: 1000, bodyStallMs: 700, bodyMinBytesPerSec: 600 * 1024, bodyRelativeRatio: 0.35,
+});
+
+// The first strategy of a suite is its speedup baseline.
+const SUITES = {
+  default: {
+    workloads: DEFAULT_WORKLOADS,
+    strategies: [
+      S0_BASE,
+      { ...S0_BASE, name: 'S1_wasm_1ms', wasmCoalesce: [true, 1, 32768, 2 * MIB] },
+      pooled('S2_buf_4M', { ...UNBALANCED, streaming: false }),
+      S2_STREAM_4M,
+      W1_WAVE_PACK,
+      pooled('S5_strips_stream_4M', { ...UNBALANCED, initialMs: 2, maxDeadlineMs: 8 }, { wasmCoalesce: [false, 0, 32768, 4 * MIB], strips: true }),
+    ],
+  },
+  w1: { workloads: DEFAULT_WORKLOADS, strategies: [S0_BASE, S2_STREAM_4M, W1_WAVE_PACK] },
+  dtypes: {
+    workloads: [SCL_Z11, B08_Z12, TCI_Z12, TCI_Z13, COPDEM_Z11, DEM_3DEP_Z12, RGB_3FILE_Z12],
+    strategies: [
+      S0_BASE,
+      pooled('S2_stream_1M', { maxSpanBytes: 1 * MIB }),
+      pooled('S2_stream_2M', { maxSpanBytes: 2 * MIB }),
+      pooled('S2_stream_4M', {}),
+    ],
+  },
+  stage8: {
+    workloads: [SCL_Z11, TCI_Z12, DEM_3DEP_Z12, NDVI_Z12],
+    strategies: [
+      baseline('P0_base_off'),
+      pooled('P1_budget4_3_2_12', { ...BUDGET4, hedgeMs: 0 }),
+      pooled('P2_budget4_hedge1000', { ...BUDGET4, hedgeMs: 1000 }),
+      pooled('P3_budget5_hedge1000', { ...BUDGET4, targetParallelSpans: 5, hedgeMs: 1000 }),
+      pooled('P4_fast_1_1_4_h1000', { ...BUDGET4, initialMs: 1, extendMs: 1, maxDeadlineMs: 4, hedgeMs: 1000 }),
+      pooled('P5_proactive_0ms_h1k', { ...BUDGET4, initialMs: 1, extendMs: 0, maxDeadlineMs: 1, hedgeMs: 1000 }, { noStagger: true }),
+    ],
+  },
+  stage9: {
+    workloads: [SCL_Z11, DEM_3DEP_Z12, NDVI_Z12],
+    strategies: [
+      S0_BASE,
+      pooled('S7_budget4', { ...BUDGET4, bodyStallMs: 0 }),
+      pooled('S9_resume_hedge', { ...BUDGET4, bodyStallMs: 1200, bodyMinBytesPerSec: 700 * 1024 }),
+    ],
+  },
+};
+
 async function main() {
   const argv = process.argv.slice(2);
   const argVal = (flag, fallback) => {
@@ -198,394 +340,7 @@ async function main() {
   const mod = await import(pathToFileURL(path.join(pkgDir, 'cogzilla_wasm.js')).href);
   await mod.default({ module_or_path: fs.readFileSync(path.join(pkgDir, 'cogzilla_wasm_bg.wasm')) });
 
-  const S2_BASE = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2B_10TET_20240921_0_L2A';
-
-  const workloads =
-    suite === 'stage9'
-      ? [
-          {
-            name: 'u8_1b_scl_z11',
-            url: `${S2_BASE}/SCL.tif`,
-            opts: { rescale: [0, 11], colormap_name: 'viridis', reproject: 'nearest' },
-            lon: -122.35,
-            lat: 47.62,
-            z: 11,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 'f32_1b_3dep_z12',
-            url: 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif',
-            opts: { algorithm: 'hillshade', reproject: 'cubic' },
-            lon: -121.50,
-            lat: 46.55,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 's2_ndvi_4x4',
-            url: `${S2_BASE}/B08.tif`,
-            opts: {
-              extra_urls: [`${S2_BASE}/B04.tif`],
-              expression: '(b1 - b2) / (b1 + b2)',
-              rescale: [-0.2, 0.8],
-              colormap_name: 'rdylgn',
-              reproject: 'bilinear',
-            },
-            lon: -122.35,
-            lat: 47.62,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-        ]
-      : suite === 'stage8'
-      ? [
-          {
-            name: 'u8_1b_scl_z11',
-            url: `${S2_BASE}/SCL.tif`,
-            opts: { rescale: [0, 11], colormap_name: 'viridis', reproject: 'nearest' },
-            lon: -122.35,
-            lat: 47.62,
-            z: 11,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 'u8_3b_tci_z12',
-            url: `${S2_BASE}/TCI.tif`,
-            opts: { reproject: 'bilinear' },
-            lon: -122.35,
-            lat: 47.62,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 'f32_1b_3dep_z12',
-            url: 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif',
-            opts: { algorithm: 'hillshade', reproject: 'cubic' },
-            lon: -121.50,
-            lat: 46.55,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 's2_ndvi_4x4',
-            url: `${S2_BASE}/B08.tif`,
-            opts: {
-              extra_urls: [`${S2_BASE}/B04.tif`],
-              expression: '(b1 - b2) / (b1 + b2)',
-              rescale: [-0.2, 0.8],
-              colormap_name: 'rdylgn',
-              reproject: 'bilinear',
-            },
-            lon: -122.35,
-            lat: 47.62,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-        ]
-      : suite === 'dtypes'
-      ? [
-          {
-            name: 'u8_1b_scl_z11',
-            dtype: 'Uint8×1 (1B/px)',
-            url: `${S2_BASE}/SCL.tif`,
-            opts: { rescale: [0, 11], colormap_name: 'viridis', reproject: 'nearest' },
-            lon: -122.35,
-            lat: 47.62,
-            z: 11,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 'u16_1b_b08_z12',
-            dtype: 'Uint16×1 (2B/px)',
-            url: `${S2_BASE}/B08.tif`,
-            opts: { rescale: [0, 4000], colormap_name: 'inferno', reproject: 'bilinear' },
-            lon: -122.35,
-            lat: 47.62,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 'u8_3b_tci_z12',
-            dtype: 'Uint8×3 (3B/px)',
-            url: `${S2_BASE}/TCI.tif`,
-            opts: { reproject: 'bilinear' },
-            lon: -122.35,
-            lat: 47.62,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 'u8_3b_tci_z13',
-            dtype: 'Uint8×3 (3B/px full-res)',
-            url: `${S2_BASE}/TCI.tif`,
-            opts: { reproject: 'bilinear' },
-            lon: -122.35,
-            lat: 47.62,
-            z: 13,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 'f32_1b_copdem_z11',
-            dtype: 'Float32×1 (4B/px GLO30)',
-            url: 'https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N46_00_W122_00_DEM/Copernicus_DSM_COG_10_N46_00_W122_00_DEM.tif',
-            opts: { algorithm: 'hillshade', reproject: 'cubic' },
-            lon: -121.50,
-            lat: 46.50,
-            z: 11,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 'f32_1b_3dep_z12',
-            dtype: 'Float32×1 (4B/px 10m)',
-            url: 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif',
-            opts: { algorithm: 'hillshade', reproject: 'cubic' },
-            lon: -121.50,
-            lat: 46.55,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 'u16_3file_rgb_z12',
-            dtype: '3×Uint16 (6B/px 3-file)',
-            url: `${S2_BASE}/B04.tif`,
-            opts: {
-              extra_urls: [`${S2_BASE}/B03.tif`, `${S2_BASE}/B02.tif`],
-              expression: '(b1 + b2 + b3) / 3',
-              rescale: [0, 3500],
-              colormap_name: 'viridis',
-              reproject: 'bilinear',
-            },
-            lon: -122.35,
-            lat: 47.62,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-        ]
-      : [
-          {
-            name: 'rainier_dem_4x4',
-            url: 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif',
-            opts: { algorithm: 'hillshade', reproject: 'cubic' },
-            lon: -121.50,
-            lat: 46.55,
-            z: 11,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 'rainier_dem_6x4',
-            url: 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif',
-            opts: { algorithm: 'hillshade', reproject: 'cubic' },
-            lon: -121.50,
-            lat: 46.55,
-            z: 11,
-            gw: 6,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 's2_rgb_4x4',
-            url: `${S2_BASE}/TCI.tif`,
-            opts: { reproject: 'bilinear' },
-            lon: -122.35,
-            lat: 47.62,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-          {
-            name: 's2_ndvi_4x4',
-            url: `${S2_BASE}/B08.tif`,
-            opts: {
-              extra_urls: [`${S2_BASE}/B04.tif`],
-              expression: '(b1 - b2) / (b1 + b2)',
-              rescale: [-0.2, 0.8],
-              colormap_name: 'rdylgn',
-              reproject: 'bilinear',
-            },
-            lon: -122.35,
-            lat: 47.62,
-            z: 12,
-            gw: 4,
-            gh: 4,
-            order: 'spiral',
-          },
-        ];
-
-  const W1_STRATEGY = {
-    name: 'W1_wave_pack',
-    wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-    poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: true, minSplitSpanBytes: 3500 * 1024, headerFastPath: true, streaming: true, hedgeMs: 1000, bodyStallMs: 700, bodyMinBytesPerSec: 600 * 1024, bodyRelativeRatio: 0.35 },
-    strips: false,
-  };
-  const strategies =
-    suite === 'stage9'
-      ? [
-          {
-            name: 'S0_base_off',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: null,
-            strips: false,
-          },
-          {
-            name: 'S7_budget4',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, minParallelSpanBytes: 256 * 1024, streaming: true, bodyStallMs: 0 },
-            strips: false,
-          },
-          {
-            name: 'S9_resume_hedge',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, minParallelSpanBytes: 256 * 1024, streaming: true, bodyStallMs: 1200, bodyMinBytesPerSec: 700 * 1024 },
-            strips: false,
-          },
-        ]
-      : suite === 'stage8'
-      ? [
-          {
-            name: 'P0_base_off',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: null,
-            strips: false,
-          },
-          {
-            name: 'P1_budget4_3_2_12',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, minParallelSpanBytes: 256 * 1024, streaming: true, hedgeMs: 0 },
-            strips: false,
-          },
-          {
-            name: 'P2_budget4_hedge1000',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, minParallelSpanBytes: 256 * 1024, streaming: true, hedgeMs: 1000 },
-            strips: false,
-          },
-          {
-            name: 'P3_budget5_hedge1000',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 5, minParallelSpanBytes: 256 * 1024, streaming: true, hedgeMs: 1000 },
-            strips: false,
-          },
-          {
-            name: 'P4_fast_1_1_4_h1000',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 1, extendMs: 1, maxDeadlineMs: 4, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, minParallelSpanBytes: 256 * 1024, streaming: true, hedgeMs: 1000 },
-            strips: false,
-          },
-          {
-            name: 'P5_proactive_0ms_h1k',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 1, extendMs: 0, maxDeadlineMs: 1, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, minParallelSpanBytes: 256 * 1024, streaming: true, hedgeMs: 1000 },
-            strips: false,
-            noStagger: true,
-          },
-        ]
-      : suite === 'dtypes'
-      ? [
-          {
-            name: 'S0_base_off',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: null,
-            strips: false,
-          },
-          {
-            name: 'S2_stream_1M',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 1 * 1024 * 1024, streaming: true },
-            strips: false,
-          },
-          {
-            name: 'S2_stream_2M',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 2 * 1024 * 1024, streaming: true },
-            strips: false,
-          },
-          {
-            name: 'S2_stream_4M',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, streaming: true },
-            strips: false,
-          },
-        ]
-      : suite === 'w1'
-      ? [
-          {
-            name: 'S0_base_off',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: null,
-            strips: false,
-          },
-          {
-            name: 'S2_stream_4M',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: false, headerFastPath: false, streaming: true },
-            strips: false,
-          },
-          W1_STRATEGY,
-        ]
-      : [
-          {
-            name: 'S0_base_off',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: null,
-            strips: false,
-          },
-          {
-            name: 'S1_wasm_1ms',
-            wasmCoalesce: [true, 1, 32768, 2 * 1024 * 1024],
-            poolAdaptive: null,
-            strips: false,
-          },
-          {
-            name: 'S2_buf_4M',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: false, headerFastPath: false, streaming: false },
-            strips: false,
-          },
-          {
-            name: 'S2_stream_4M',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: false, headerFastPath: false, streaming: true },
-            strips: false,
-          },
-          W1_STRATEGY,
-          {
-            name: 'S5_strips_stream_4M',
-            wasmCoalesce: [false, 0, 32768, 4 * 1024 * 1024],
-            poolAdaptive: { initialMs: 2, extendMs: 2, maxDeadlineMs: 8, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: false, headerFastPath: false, streaming: true },
-            strips: true,
-          },
-        ];
+  const { workloads, strategies } = SUITES[suite] ?? SUITES.default;
 
   const rawTrials = [];
   console.log(`# Live S3 6-Connection Benchmark: ${rounds} interleaved rounds × ${workloads.length} workloads × ${strategies.length} strategies`);
