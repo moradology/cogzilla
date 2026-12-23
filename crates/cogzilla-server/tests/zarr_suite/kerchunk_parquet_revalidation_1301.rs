@@ -5,14 +5,16 @@
 //! when `.zmetadata` is untouched.
 
 use crate::common;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cogzilla_catalog::parquet_fixture::writer::{
     ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
 };
+use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 use cogzilla_server::engine::TileEngine;
-use common::{MockHttpRangeServer, TempDir, decode_png_rgba, get, get_ok_json};
+use common::{MockHttpRangeServer, TempDir, decode_png_rgba, get, get_hdrs, get_ok_json};
 use hyper::StatusCode;
 use parqour::CompressionCodec;
 use serde_json::json;
@@ -308,4 +310,88 @@ async fn http_kerchunk_parquet_revalidates_replaced_refs_after_ttl_without_touch
         (get_ok_point(&engine, &pt_uri).await - 10.0).abs() < 1e-3,
         "HTTP Kerchunk Parquet must serve fresh v/refs.0.parq after .zmetadata ETag changes"
     );
+}
+
+/// #3471: TTL revalidation of an unchanged store must keep the tile `ETag` and every cached
+/// footer, row group and chunk, whichever validator headers the origin sends.
+#[tokio::test]
+async fn unchanged_http_zarr_kerchunk_parquet_keeps_etag_and_caches_across_ttl() {
+    const LM: &str = "Tue, 22 Dec 2026 00:00:00 GMT";
+    let ttl = Duration::from_millis(80);
+
+    for (send_etag, send_lm) in [(true, false), (true, true), (false, true)] {
+        let files = Arc::new(Mutex::new(HashMap::<String, Vec<u8>>::new()));
+        let log = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+        let (served, seen) = (Arc::clone(&files), Arc::clone(&log));
+        let srv = MockHttpServer::spawn(move |req| {
+            let range = req.header("range").map(str::to_string);
+            seen.lock()
+                .unwrap()
+                .push((req.method.clone(), req.path.clone(), range));
+            let files = served.lock().unwrap();
+            let Some(data) = files.get(&req.path) else {
+                return MockResponse::status(404, []);
+            };
+            let mut resp = if req.method == "HEAD" {
+                MockResponse::ok([]).header("content-length", data.len().to_string())
+            } else {
+                MockResponse::range_bytes(&req, data)
+            };
+            if send_etag {
+                resp = resp.header("etag", format!("\"{}\"", req.path));
+            }
+            if send_lm {
+                resp = resp.header("last-modified", LM);
+            }
+            resp
+        })
+        .await;
+
+        let (zmeta, lat_parq, lon_parq, chunk_10, _) = build_kerchunk_parquet_fixture();
+        let target = format!("{}/data.bin", srv.url());
+        let refs = build_refs_parquet(&[(&target, 0, chunk_10.len() as i64, None)]);
+        files.lock().unwrap().extend([
+            ("/data.bin".to_string(), chunk_10),
+            ("/store.parq/.zmetadata".to_string(), zmeta),
+            ("/store.parq/lat/refs.0.parq".to_string(), lat_parq),
+            ("/store.parq/lon/refs.0.parq".to_string(), lon_parq),
+            ("/store.parq/v/refs.0.parq".to_string(), refs),
+        ]);
+
+        let mut store = cogzilla_io::CogStore::new(64 * 1024 * 1024);
+        store.remote_cache_ttl = ttl;
+        // No tile cache: every request renders, so a dropped cache shows up as a refetch.
+        let engine = Arc::new(TileEngine::with_store_and_tile_cache(Arc::new(store), 0));
+        let uri = format!(
+            "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={}/store.parq&variable=v&rescale=0,250",
+            srv.url()
+        );
+        let case = format!("etag={send_etag} last_modified={send_lm}");
+
+        let first = get(&engine, &uri).await;
+        assert_eq!(first.status, StatusCode::OK, "{case}");
+        let etag = first.etag().expect("tile ETag").to_string();
+        log.lock().unwrap().clear();
+
+        for round in 2..=4 {
+            tokio::time::sleep(ttl + Duration::from_millis(40)).await;
+            let again = get(&engine, &uri).await;
+            assert_eq!(again.etag(), Some(etag.as_str()), "{case} request {round}");
+        }
+        tokio::time::sleep(ttl + Duration::from_millis(40)).await;
+        let cond = get_hdrs(&engine, &uri, &[("if-none-match", &etag)]).await;
+        assert_eq!(cond.status, StatusCode::NOT_MODIFIED, "{case}");
+
+        // Revalidation is `HEAD`s and 1-byte probes; anything else is a dropped cache.
+        let log = log.lock().unwrap();
+        let refetched: Vec<_> = log
+            .iter()
+            .filter(|(method, _, range)| method == "GET" && range.as_deref() != Some("bytes=0-0"))
+            .collect();
+        assert!(refetched.is_empty(), "{case}: {refetched:?}");
+        assert!(
+            log.iter().any(|(_, p, _)| p.ends_with("v/refs.0.parq")),
+            "{case}: partitions were not revalidated"
+        );
+    }
 }
