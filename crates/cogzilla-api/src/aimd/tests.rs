@@ -593,11 +593,13 @@ fn aimd_permit_drop_saturates_max_upstream_wait_without_panicking_1666() {
     let engine = Arc::new(crate::engine::TileEngine::with_store(Arc::new(
         cogzilla_tiler::CogStore::new(1024 * 1024),
     )));
-    let tracker = Arc::new(UpstreamWaitTracker::new());
-    tracker.enter();
-    std::thread::sleep(Duration::from_millis(1));
-    tracker.exit();
-    assert!(tracker.elapsed() > Duration::ZERO);
+    let track_positive_wait = |p: &mut AimdPermit<'_>| {
+        let tracker = p.track_upstream_waits();
+        tracker.enter();
+        std::thread::sleep(Duration::from_millis(1));
+        tracker.exit();
+        assert!(tracker.elapsed() > Duration::ZERO);
+    };
 
     // 1. Borrowed AimdPermit with Duration::MAX + positive tracker must not panic on drop.
     {
@@ -605,7 +607,7 @@ fn aimd_permit_drop_saturates_max_upstream_wait_without_panicking_1666() {
             .aimd
             .try_acquire_class(WorkloadClass::Tile)
             .expect("acquire Tile permit");
-        p.set_upstream_wait_tracker(Arc::clone(&tracker));
+        track_positive_wait(&mut p);
         p.record_upstream_wait(Duration::MAX);
         p.record_upstream_wait(Duration::from_secs(10));
     }
@@ -617,7 +619,7 @@ fn aimd_permit_drop_saturates_max_upstream_wait_without_panicking_1666() {
             .aimd
             .try_acquire_class(WorkloadClass::Tile)
             .expect("re-acquire Tile permit");
-        p.set_upstream_wait_tracker(Arc::clone(&tracker));
+        track_positive_wait(&mut p);
         p.record_upstream_wait(Duration::MAX);
         let _owned = p.into_owned(Arc::clone(&engine));
     }

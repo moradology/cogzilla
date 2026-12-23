@@ -675,21 +675,6 @@ impl<'a> AimdPermit<'a> {
         tracker
     }
 
-    /// Attach a task-local [`UpstreamWaitTracker`] whose accumulated remote I/O wait time is
-    /// subtracted from wall-clock RTT when this permit is dropped.
-    pub fn set_upstream_wait_tracker(&mut self, tracker: Arc<UpstreamWaitTracker>) {
-        let Some(core) = &mut self.core else {
-            return;
-        };
-        if let Some(existing) = &core.tracker {
-            if Arc::ptr_eq(existing, &tracker) {
-                return;
-            }
-            core.extra = core.extra.saturating_add(existing.finish());
-        }
-        core.tracker = Some(tracker);
-    }
-
     /// Record an explicit upstream origin wait duration to exclude from local server work time.
     pub fn record_upstream_wait(&mut self, wait: Duration) {
         if let Some(core) = &mut self.core {
@@ -921,14 +906,6 @@ impl AimdLimiter {
         }
         self.tile.decrease_limit(self.epoch);
         self.heavy.decrease_limit(self.epoch);
-    }
-
-    /// Record an overload signal for a specific [`WorkloadClass`].
-    #[deprecated(note = "use `record_overload`, which backs off every class")]
-    pub fn record_overload_class(&self, class: WorkloadClass) {
-        if self.enabled {
-            self.window(class).decrease_limit(self.epoch);
-        }
     }
 
     fn release(&self, class: WorkloadClass, local_work: Duration, record_rtt: bool) {

@@ -1493,30 +1493,6 @@ impl TileEngine {
     /// Enforces startup-catalog protection, the catalog count cap, and the aggregate byte budget.
     /// Returns `Ok(true)` if an existing catalog with `name` was replaced, or `Ok(false)` if `name`
     /// is newly registered.
-    pub fn register_dynamic_catalog(
-        &self,
-        name: String,
-        catalog: Arc<dyn SceneCatalog>,
-        approx_bytes: u64,
-    ) -> Result<bool, RegisterCatalogError> {
-        self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, None, None)
-    }
-
-    /// Register or replace a GeoParquet catalog, retaining its source URL and options so
-    /// subsequent requests revalidate through [`Self::geoparquet_cache`].
-    #[deprecated(note = "not used by any route")]
-    pub fn register_dynamic_geoparquet_catalog(
-        &self,
-        name: String,
-        url: String,
-        opts: cogzilla_tiler::GeoparquetOptions,
-        catalog: Arc<dyn SceneCatalog>,
-        approx_bytes: u64,
-    ) -> Result<bool, RegisterCatalogError> {
-        let source = Some((url, opts));
-        self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, source, None)
-    }
-
     pub(crate) fn register_dynamic_catalog_with_dtype(
         &self,
         name: String,
@@ -1802,10 +1778,6 @@ impl TileEngine {
         self.mosaicjson_cache.get(uri).map(|e| e.content_hash)
     }
 
-    pub fn catalog_count(&self) -> usize {
-        self.catalogs.len()
-    }
-
     /// Pre-register a multi-COG satellite scene.
     pub fn register_local_scene<P: AsRef<Path>>(
         &self,
@@ -1829,10 +1801,6 @@ impl TileEngine {
         drop(scene);
         self.tile_cache.clear();
         Ok(cogs)
-    }
-
-    pub fn get_scene(&self, name: &str) -> Option<Vec<Arc<OpenedCog>>> {
-        self.scenes.get(name).map(|v| v.clone())
     }
 
     /// Look up a registered multi-COG scene and validate each band's local `stat(len, mtime, inode)`

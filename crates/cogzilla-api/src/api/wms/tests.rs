@@ -2,8 +2,9 @@ use super::*;
 
 #[test]
 fn wms_online_resource_strips_protocol_params_and_keeps_dataset_params() {
-    let kept = wms_online_resource(
+    let kept = wms_online_resource_at(
         "https://tiles.example.com/",
+        "/cog/wms",
         "SERVICE=WMS&Request=GetCapabilities&VERSION=1.3.0&url=s3%3A%2F%2Fb%2Fa.tif&bidx=1&FORMAT=image/png&rescale=0,255",
     );
     assert_eq!(
@@ -11,7 +12,11 @@ fn wms_online_resource_strips_protocol_params_and_keeps_dataset_params() {
         "https://tiles.example.com/cog/wms?url=s3%3A%2F%2Fb%2Fa.tif&bidx=1&rescale=0,255&"
     );
 
-    let empty = wms_online_resource("tiles.example.com", "SERVICE=WMS&REQUEST=GetMap&LAYERS=cog");
+    let empty = wms_online_resource_at(
+        "tiles.example.com",
+        "/cog/wms",
+        "SERVICE=WMS&REQUEST=GetMap&LAYERS=cog",
+    );
     assert_eq!(empty, "http://tiles.example.com/cog/wms?");
 }
 

@@ -8,12 +8,8 @@ use cogzilla_tiler::output::select::parse_ext_format_with_quality;
 
 /// Strip WMS protocol parameters (case-insensitively) from a query string so `OnlineResource`
 /// in `GetCapabilities` retains only dataset/rendering parameters (e.g. `url`, `bidx`, `rescale`)
-/// and ends with `?` or `&` per OGC WMS 1.3.0 §6.3.3.
-pub fn wms_online_resource(host: &str, raw_query: &str) -> String {
-    wms_online_resource_at(host, "/cog/wms", raw_query)
-}
-
-/// [`wms_online_resource`] for the WMS endpoint at `path` (e.g. `/mosaic/{name}/wms`).
+/// and ends with `?` or `&` per OGC WMS 1.3.0 §6.3.3. `path` is the WMS endpoint (e.g. `/cog/wms`
+/// or `/mosaic/{name}/wms`).
 pub fn wms_online_resource_at(host: &str, path: &str, raw_query: &str) -> String {
     let base_url = format!("{}{path}", super::normalize_http_origin(host));
     let kept = wms_dataset_query(raw_query);

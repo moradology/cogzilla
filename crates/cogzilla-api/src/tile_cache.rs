@@ -98,23 +98,6 @@ impl TileHeaders {
     }
 }
 
-/// Returns `true` if `extra_headers` contains a non-empty `x-failed-assets` header,
-/// indicating one or more upstream scenes failed during a partial/mosaic render.
-pub fn has_failed_assets(extra_headers: &[(HeaderName, HeaderValue)]) -> bool {
-    extra_headers.iter().any(|(name, value)| {
-        if !name.as_str().eq_ignore_ascii_case("x-failed-assets") {
-            return false;
-        }
-        match value.to_str() {
-            Ok(s) => {
-                let trimmed = s.trim();
-                !trimmed.is_empty() && trimmed != "[]"
-            }
-            Err(_) => !value.as_bytes().is_empty(),
-        }
-    })
-}
-
 /// Format a redacted JSON asset list header (`x-assets` / `x-failed-assets`) and append it
 /// to `headers` if non-empty.
 pub fn push_redacted_asset_header(

@@ -291,7 +291,7 @@ async fn async_catalog_refresh_does_not_resurrect_deleted_or_overwrite_replaced_
         "in-flight async refresh must not resurrect a deleted catalog"
     );
     assert!(engine.resolve_catalog("live").await.unwrap().is_none());
-    assert_eq!(engine.catalog_count(), 0);
+    assert_eq!(engine.catalogs.len(), 0);
 
     // Case 2: Replacing a catalog while an async refresh is in flight must not overwrite the
     // newer registration.
@@ -315,7 +315,13 @@ async fn async_catalog_refresh_does_not_resurrect_deleted_or_overwrite_replaced_
     let replacement: Arc<dyn SceneCatalog> = dummy_mosaicjson();
     assert!(
         engine
-            .register_dynamic_catalog("live".into(), Arc::clone(&replacement), 128)
+            .register_dynamic_catalog_with_dtype(
+                "live".into(),
+                Arc::clone(&replacement),
+                128,
+                None,
+                None
+            )
             .unwrap()
     );
     assert_eq!(engine.registered_mosaic_bytes(), 128);

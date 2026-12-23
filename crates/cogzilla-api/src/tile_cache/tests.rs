@@ -272,27 +272,6 @@ fn tile_key_affected_by_uris_decodes_percent_escaped_keys() {
     ));
 }
 
-#[test]
-fn has_failed_assets_detects_non_empty_header_only() {
-    assert!(!has_failed_assets(&[]));
-    assert!(!has_failed_assets(&[(
-        HeaderName::from_static("x-assets"),
-        HeaderValue::from_static("[\"scene_a.tif\"]"),
-    )]));
-    assert!(!has_failed_assets(&[(
-        HeaderName::from_static("x-failed-assets"),
-        HeaderValue::from_static(""),
-    )]));
-    assert!(!has_failed_assets(&[(
-        HeaderName::from_static("x-failed-assets"),
-        HeaderValue::from_static("[]"),
-    )]));
-    assert!(has_failed_assets(&[(
-        HeaderName::from_static("x-failed-assets"),
-        HeaderValue::from_static("[\"scene_bad.tif\"]"),
-    )]));
-}
-
 #[tokio::test]
 async fn failed_assets_tile_coalesces_singleflight_but_is_not_cached() {
     let cache = Arc::new(TileCache::new(64 * 1024));
