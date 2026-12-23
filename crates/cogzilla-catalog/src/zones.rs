@@ -1069,45 +1069,37 @@ impl<S: ByteStore> FgbZoneSource<S> {
         max_features: usize,
     ) -> Result<FgbFeatureStream<S>, IoError> {
         let spatial_filter = spatial_filter.into();
+        let has_column = |name: &str| self.header.columns.iter().any(|c| c.name == name);
+        let available = || -> Vec<&str> {
+            let columns = self.header.columns.iter();
+            columns.map(|c| c.name.as_str()).collect()
+        };
         if let Some(field) = id_field
-            && !self.header.columns.iter().any(|c| c.name == field)
+            && !has_column(field)
         {
-            let avail: Vec<&str> = self
-                .header
-                .columns
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect();
             return Err(IoError::InvalidZone(format!(
-                "id_field '{field}' does not exist in FlatGeobuf columns {avail:?}"
+                "id_field '{field}' does not exist in FlatGeobuf columns {:?}",
+                available()
             )));
         }
-        let col_filter = if let Some(wanted) = columns {
-            let avail: Vec<&str> = self
-                .header
-                .columns
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect();
-            for req in wanted {
-                if !self.header.columns.iter().any(|c| &c.name == req) {
-                    return Err(IoError::InvalidZone(format!(
-                        "column '{req}' does not exist in FlatGeobuf columns {avail:?}"
-                    )));
-                }
-            }
-            Some(wanted.to_vec())
-        } else {
-            None
+        if let Some(req) = columns.and_then(|wanted| wanted.iter().find(|c| !has_column(c))) {
+            return Err(IoError::InvalidZone(format!(
+                "column '{req}' does not exist in FlatGeobuf columns {:?}",
+                available()
+            )));
+        }
+        let id_field = id_field.map(str::to_string);
+        let columns_filter = columns.map(<[String]>::to_vec);
+        let stream = move |reader: Self, plan: StreamPlan| FgbFeatureStream {
+            reader,
+            id_field,
+            columns_filter,
+            plan,
         };
 
         let query_bbox = match spatial_filter {
             SpatialFilter::Empty => {
-                return Ok(FgbFeatureStream::empty(
-                    self,
-                    id_field.map(str::to_string),
-                    col_filter,
-                ));
+                return Ok(stream(self, StreamPlan::Empty));
             }
             SpatialFilter::Unrestricted => None,
             SpatialFilter::Bounds(qb) => Some(qb),
@@ -1116,11 +1108,7 @@ impl<S: ByteStore> FgbZoneSource<S> {
         if let (Some(qb), Some(env)) = (query_bbox, self.header.envelope)
             && !bboxes_intersect(qb, env)
         {
-            return Ok(FgbFeatureStream::empty(
-                self,
-                id_field.map(str::to_string),
-                col_filter,
-            ));
+            return Ok(stream(self, StreamPlan::Empty));
         }
 
         let n_feats = self.header.features_count;
@@ -1204,11 +1192,7 @@ impl<S: ByteStore> FgbZoneSource<S> {
                         }
                     }
                     if next_intervals.is_empty() {
-                        return Ok(FgbFeatureStream::empty(
-                            self,
-                            id_field.map(str::to_string),
-                            col_filter,
-                        ));
+                        return Ok(stream(self, StreamPlan::Empty));
                     }
                     intervals = next_intervals;
                 } else {
@@ -1245,28 +1229,27 @@ impl<S: ByteStore> FgbZoneSource<S> {
                             feat_spans.len()
                         )));
                     }
-                    return Ok(FgbFeatureStream::indexed(
-                        self,
-                        id_field.map(str::to_string),
-                        col_filter,
-                        feat_spans,
-                    ));
+                    let plan = if feat_spans.is_empty() {
+                        StreamPlan::Empty
+                    } else {
+                        StreamPlan::Indexed {
+                            spans: feat_spans,
+                            cursor: 0,
+                        }
+                    };
+                    return Ok(stream(self, plan));
                 }
             }
-            Ok(FgbFeatureStream::empty(
-                self,
-                id_field.map(str::to_string),
-                col_filter,
-            ))
+            Ok(stream(self, StreamPlan::Empty))
         } else {
             // Unindexed `.fgb` (`index_node_size == 0`) — sequential stream from `features_offset`.
-            Ok(FgbFeatureStream::sequential(
-                self,
-                id_field.map(str::to_string),
-                col_filter,
+            let plan = StreamPlan::Sequential {
+                offset: self.header.features_offset,
                 query_bbox,
                 max_features,
-            ))
+                yielded: 0,
+            };
+            Ok(stream(self, plan))
         }
     }
 }
@@ -1303,59 +1286,6 @@ impl<S: ByteStore> std::fmt::Debug for FgbFeatureStream<S> {
 }
 
 impl<S: ByteStore> FgbFeatureStream<S> {
-    fn empty(
-        reader: FgbZoneSource<S>,
-        id_field: Option<String>,
-        columns_filter: Option<Vec<String>>,
-    ) -> Self {
-        Self {
-            reader,
-            id_field,
-            columns_filter,
-            plan: StreamPlan::Empty,
-        }
-    }
-
-    fn indexed(
-        reader: FgbZoneSource<S>,
-        id_field: Option<String>,
-        columns_filter: Option<Vec<String>>,
-        spans: Vec<(u64, Option<u64>)>,
-    ) -> Self {
-        let plan = if spans.is_empty() {
-            StreamPlan::Empty
-        } else {
-            StreamPlan::Indexed { spans, cursor: 0 }
-        };
-        Self {
-            reader,
-            id_field,
-            columns_filter,
-            plan,
-        }
-    }
-
-    fn sequential(
-        reader: FgbZoneSource<S>,
-        id_field: Option<String>,
-        columns_filter: Option<Vec<String>>,
-        query_bbox: Option<[f64; 4]>,
-        max_features: usize,
-    ) -> Self {
-        let off = reader.header.features_offset;
-        Self {
-            reader,
-            id_field,
-            columns_filter,
-            plan: StreamPlan::Sequential {
-                offset: off,
-                query_bbox,
-                max_features,
-                yielded: 0,
-            },
-        }
-    }
-
     pub fn header(&self) -> &ZoneHeader {
         self.reader.header()
     }
