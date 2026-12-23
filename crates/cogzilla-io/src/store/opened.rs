@@ -370,7 +370,7 @@ impl OpenedCog {
     /// preserving `source_id` and immutable physical/sparse fill metadata (#3353).
     /// Returns `None` if `rpc` is invalid or already attached.
     pub fn rpc_view(&self, rpc: cogzilla_tiff::RpcCoeffs) -> Option<Self> {
-        if !cogzilla_tiff::rpc::rpc_is_valid(&rpc) {
+        if !rpc.is_valid() {
             return None;
         }
         if self.index.rpc.as_deref() == Some(&rpc) {

@@ -506,7 +506,7 @@ impl CogStore {
     /// return the same `Arc<OpenedCog>` and `id`, so decoded block caches, raw caches, range
     /// coalescers, and downstream CRS/nodata caches all hit across requests (#1225).
     pub fn with_rpc(&self, cog: &Arc<OpenedCog>, rpc: cogzilla_tiff::RpcCoeffs) -> Arc<OpenedCog> {
-        if !cogzilla_tiff::rpc::rpc_is_valid(&rpc) {
+        if !rpc.is_valid() {
             return cog.clone();
         }
         if cog.index.rpc.as_deref() == Some(&rpc) {
