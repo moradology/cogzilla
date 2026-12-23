@@ -567,9 +567,9 @@ mod tests {
 
         // Size & full-object fetch also route through the custom scheme store.
         let size = store
-            .fetch_uri_size("mem://allowed/scene.tif")
+            .get_size("mem://allowed/scene.tif")
             .await
-            .expect("fetch_uri_size");
+            .expect("get_size");
         assert!(size.is_some_and(|n| n > 0));
         let full = store
             .fetch_uri_bytes("mem://allowed/scene.tif", 1024 * 1024)
@@ -590,9 +590,9 @@ mod tests {
         // CogStore::from_byte_store convenience one-liner works for arbitrary URIs.
         let fb = CogStore::from_byte_store(mem.clone(), 1 << 20);
         let fb_size = fb
-            .fetch_uri_size("mem://allowed/scene.tif")
+            .get_size("mem://allowed/scene.tif")
             .await
-            .expect("from_byte_store fetch_uri_size");
+            .expect("from_byte_store get_size");
         assert_eq!(fb_size, size);
     }
 }

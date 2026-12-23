@@ -719,6 +719,7 @@ async fn byte_store_coalesced_singleton_range_tracks_upstream_wait() {
 async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
     use crate::ByteRange;
     use crate::byte_store::{ByteStore, MemoryByteStore};
+    use crate::test_store::tile_reqs;
 
     let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let r1 = ByteRange::from_start_end(4, 10).unwrap();
@@ -753,7 +754,7 @@ async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
         Err(IoError::InvalidUri(ref msg)) if msg.contains("reversed")
     ));
 
-    // 2. CogStore fetch_uri_byte_range & fetch_uri_byte_ranges on a local file
+    // 2. CogStore get_byte_range & get_ranges on a local file
     let tmp_path =
         std::env::temp_dir().join(format!("cogzilla-io-byte-range-{}.bin", std::process::id()));
     std::fs::write(&tmp_path, payload).unwrap();
@@ -761,27 +762,15 @@ async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
 
     let store = CogStore::builder().range_coalescing(false).build();
 
-    // Single range matches fetch_uri_range
-    let single = store.fetch_uri_byte_range(uri, r1).await.unwrap();
-    let single_raw = store.fetch_uri_range(uri, r1.start, r1.end).await.unwrap();
-    assert_eq!(single, single_raw);
-    assert_eq!(&single[..], b"456789");
+    let single = store.get_byte_range(uri, r1).await.unwrap();
+    assert_eq!(&single.bytes[..], b"456789");
 
     // Empty slice returns empty vec
-    assert!(
-        store
-            .fetch_uri_byte_ranges(uri, &[])
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(store.get_ranges(uri, &[], 8).await.unwrap().is_empty());
 
-    // Multi-range matches fetch_uri_ranges and preserves caller order + empty ranges
-    let ranges = [r3, r_empty, r1, r2];
-    let offset_lens: Vec<(u64, u64)> = ranges.iter().map(|r| r.to_offset_len()).collect();
-    let batch = store.fetch_uri_byte_ranges(uri, &ranges).await.unwrap();
-    let batch_raw = store.fetch_uri_ranges(uri, &offset_lens).await.unwrap();
-    assert_eq!(batch, batch_raw);
+    // Multi-range preserves caller order + empty ranges
+    let reqs = tile_reqs(&[r3, r_empty, r1, r2].map(|r| (r.start, (r.end - r.start) as u32)));
+    let batch = store.get_ranges(uri, &reqs, 8).await.unwrap();
     assert_eq!(&batch[0][..], b"uvwxyz");
     assert!(batch[1].is_empty());
     assert_eq!(&batch[2][..], b"456789");
@@ -2484,7 +2473,9 @@ async fn gcs_limiter_for_uri_matches_fetch_uri_bytes_origin_key_1631() {
 
 #[tokio::test]
 async fn coalescer_sparse_uri_bypass_rejects_mid_file_truncation() {
+    use crate::byte_store::ByteStore;
     use crate::test_http::{MockHttpServer, MockResponse};
+    use crate::test_store::tile_reqs;
 
     let srv = MockHttpServer::spawn(|req| {
         let (start, end) = req.range_span(1000).unwrap();
@@ -2500,10 +2491,14 @@ async fn coalescer_sparse_uri_bypass_rejects_mid_file_truncation() {
         1024,
     ));
     let url = format!("http://{}/sparse", srv.addr());
-    assert_eq!(store.fetch_uri_range(&url, 0, 1).await.unwrap().len(), 1);
+    let first = store.get_ranges(&url, &tile_reqs(&[(0, 1)]), 8).await;
+    assert_eq!(first.unwrap()[0].len(), 1);
     tokio::time::sleep(Duration::from_millis(25)).await;
     // Batched errors are wrapped in Shared. A direct Transport error proves bypass ran.
-    let err = store.fetch_uri_range(&url, 100, 200).await.unwrap_err();
+    let err = store
+        .get_ranges(&url, &tile_reqs(&[(100, 100)]), 8)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, IoError::Transport(ref msg) if msg.contains("expected 100 bytes")
         && msg.contains("returned 50 bytes")),
@@ -2512,8 +2507,10 @@ async fn coalescer_sparse_uri_bypass_rejects_mid_file_truncation() {
 }
 
 #[tokio::test]
-async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
+async fn get_ranges_rejects_u64_overflow_without_upstream_request_1665() {
+    use crate::byte_store::ByteStore;
     use crate::test_http::{MockHttpServer, MockResponse};
+    use crate::test_store::tile_reqs;
 
     // 1. Local file path: overflowing ranges return explicit InvalidUri error instead of wrapping.
     let tmp = std::env::temp_dir().join(format!("cgz_overflow_1665_{}.bin", std::process::id()));
@@ -2521,8 +2518,11 @@ async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
     let store = CogStore::new(1024 * 1024);
     let path_str = tmp.to_str().unwrap();
 
-    for bad in [&[(u64::MAX, 1u64)][..], &[(u64::MAX - 10, 11u64)][..]] {
-        let err = store.fetch_uri_ranges(path_str, bad).await.unwrap_err();
+    for bad in [(u64::MAX, 1), (u64::MAX - 10, 11)] {
+        let err = store
+            .get_ranges(path_str, &tile_reqs(&[bad]), 8)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, IoError::InvalidUri(ref msg) if msg.contains("overflows u64")),
             "expected InvalidUri overflow error for {bad:?}, got {err:?}"
@@ -2543,7 +2543,7 @@ async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
     ));
     let url = format!("http://{addr}/overflow.tif");
     let err = coalesced_store
-        .fetch_uri_ranges(&url, &[(u64::MAX, 1)])
+        .get_ranges(&url, &tile_reqs(&[(u64::MAX, 1)]), 8)
         .await
         .unwrap_err();
     assert!(
@@ -2609,7 +2609,9 @@ fn open_publication_checks_only_its_uri_and_full_flushes() {
 
 #[tokio::test]
 async fn concurrent_multi_range_uri_reads_preserve_order_empty_ranges_and_eof() {
+    use crate::byte_store::ByteStore;
     use crate::test_http::{MockHttpServer, MockResponse};
+    use crate::test_store::tile_reqs;
     let server = MockHttpServer::spawn(|req| {
         assert_eq!(req.header("if-match"), Some("\"v1\""));
         MockResponse::range_bytes(&req, b"0123456789").header("ETag", "\"v1\"")
@@ -2621,9 +2623,13 @@ async fn concurrent_multi_range_uri_reads_preserve_order_empty_ranges_and_eof() 
         etag: Some("\"v1\"".into()),
         last_modified: None,
     };
+    let (a_reqs, b_reqs) = (
+        tile_reqs(&[(8, 8), (4, 0), (1, 2)]),
+        tile_reqs(&[(5, 2), (0, 1)]),
+    );
     let (a, b) = tokio::join!(
-        store.fetch_uri_ranges_validated(&uri, &[(8, 8), (4, 0), (1, 2)], Some(&validator)),
-        store.fetch_uri_ranges_validated(&uri, &[(5, 2), (0, 1)], Some(&validator)),
+        store.get_ranges_validated(&uri, &a_reqs, 8, Some(&validator)),
+        store.get_ranges_validated(&uri, &b_reqs, 8, Some(&validator)),
     );
     assert_eq!(
         a.unwrap().iter().map(AsRef::as_ref).collect::<Vec<_>>(),

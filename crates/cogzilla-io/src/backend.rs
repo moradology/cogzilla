@@ -13,8 +13,6 @@ use crate::cloud::{
     AzureConfig, AzureTarget, AzureTokenCache, GcsConfig, GcsTokenCache, parse_azure_uri,
     parse_gcs_uri,
 };
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub(crate) use crate::error::io_error_from_reqwest;
 pub use crate::error::{
     ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, redact_http_url,
     validate_content_range_headers,
@@ -872,22 +870,6 @@ impl CogSource {
             Self::Custom { uri, store } => store.get_suffix(uri, suffix_bytes).await,
             _ => unreachable!("cloud variants handled above"),
         }
-    }
-
-    /// Fetch the last `suffix_bytes` of this source AND its total byte size in a single round-trip
-    /// using HTTP `Range: bytes=-{suffix_bytes}` + `Content-Range` (supported by HTTP(S) and S3).
-    ///
-    /// Returns `Ok(None)` when the backend does not support suffix ranges, the origin rejects
-    /// suffix ranges (`416` / `RangeNotSupported`), or `Content-Range` omits the total size, so
-    /// callers can transparently fall back to `size()` + `fetch_range()`.
-    pub async fn fetch_suffix_with_size(
-        &self,
-        suffix_bytes: u64,
-    ) -> Result<Option<(Bytes, u64)>, IoError> {
-        Ok(self
-            .fetch_suffix_with_meta(suffix_bytes)
-            .await?
-            .and_then(|rr| rr.total_size.map(|tot| (rr.bytes, tot))))
     }
 
     /// Return the total byte length of this source (`Ok(None)` on `404`), using a 1-byte
