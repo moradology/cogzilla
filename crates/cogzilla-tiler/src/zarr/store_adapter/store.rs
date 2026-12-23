@@ -472,19 +472,6 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
-    fn get_suffix_with_size<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
-        Box::pin(async move {
-            Ok(self
-                .get_suffix_with_size_and_validator(key, suffix_bytes)
-                .await?
-                .map(|(raw, total_size, _)| (raw, total_size)))
-        })
-    }
-
     fn get_suffix_with_size_and_validator<'a>(
         &'a self,
         key: &'a str,
@@ -687,14 +674,6 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 uncompressed_shard_bytes,
             ),
         }
-    }
-
-    fn get_ranges_for_key<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        self.get_ranges_for_key_validated(key, ranges, None)
     }
 
     fn get_ranges_for_key_validated<'a>(

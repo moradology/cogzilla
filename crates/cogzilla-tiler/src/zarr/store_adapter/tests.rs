@@ -45,6 +45,12 @@ macro_rules! unreachable_reads {
     };
 }
 
+/// Suffix bytes and total size, without the validator.
+async fn suffix_with_size(store: &dyn ZarrStore, key: &str, n: u64) -> Option<(Vec<u8>, u64)> {
+    let suffix = store.get_suffix_with_size_and_validator(key, n).await;
+    suffix.unwrap().map(|(raw, total, _)| (raw, total))
+}
+
 #[tokio::test]
 async fn get_ranges_rejects_range_exceeding_u32_max() {
     let store = MemoryByteStore::new();
@@ -107,9 +113,9 @@ async fn adapter_get_ranges_for_key_rejects_range_exceeding_u32_max() {
 
     let oversized_len = u64::from(u32::MAX) + 1;
     let err = adapter
-        .get_ranges_for_key("shard.bin", &[(0, oversized_len)])
+        .get_ranges_for_key_validated("shard.bin", &[(0, oversized_len)], None)
         .await
-        .expect_err("ZarrStore::get_ranges_for_key must reject ranges > u32::MAX");
+        .expect_err("ZarrStore::get_ranges_for_key_validated must reject ranges > u32::MAX");
 
     match err {
         ZarrError::CapExceeded {
@@ -127,7 +133,7 @@ async fn adapter_get_ranges_for_key_rejects_range_exceeding_u32_max() {
 
     // Sanity check: valid range still succeeds.
     let ok = adapter
-        .get_ranges_for_key("shard.bin", &[(2, 4)])
+        .get_ranges_for_key_validated("shard.bin", &[(2, 4)], None)
         .await
         .unwrap();
     assert_eq!(ok, vec![Some(vec![2, 3, 4, 5])]);
@@ -608,14 +614,14 @@ async fn cache_scope_isolates_cached_objects_ranges_sizes_and_shards_across_gene
         Some(b"0123".as_slice())
     );
     assert_eq!(
-        gen1.get_ranges_for_key("shard/c/0", &[(4, 4)])
+        gen1.get_ranges_for_key_validated("shard/c/0", &[(4, 4)], None)
             .await
             .unwrap(),
         vec![Some(b"4567".to_vec())]
     );
     assert_eq!(gen1.size("shard/c/0").await.unwrap(), Some(16));
     assert_eq!(
-        gen1.get_suffix_with_size("shard/c/0", 4).await.unwrap(),
+        suffix_with_size(&gen1, "shard/c/0", 4).await,
         Some((b"cdef".to_vec(), 16))
     );
     let tail1 = gen1
@@ -642,14 +648,14 @@ async fn cache_scope_isolates_cached_objects_ranges_sizes_and_shards_across_gene
         Some(b"0123".as_slice())
     );
     assert_eq!(
-        gen1.get_ranges_for_key("shard/c/0", &[(4, 4)])
+        gen1.get_ranges_for_key_validated("shard/c/0", &[(4, 4)], None)
             .await
             .unwrap(),
         vec![Some(b"4567".to_vec())]
     );
     assert_eq!(gen1.size("shard/c/0").await.unwrap(), Some(16));
     assert_eq!(
-        gen1.get_suffix_with_size("shard/c/0", 4).await.unwrap(),
+        suffix_with_size(&gen1, "shard/c/0", 4).await,
         Some((b"cdef".to_vec(), 16))
     );
     let tail1_hit = gen1
@@ -675,14 +681,14 @@ async fn cache_scope_isolates_cached_objects_ranges_sizes_and_shards_across_gene
         Some(b"ABCD".as_slice())
     );
     assert_eq!(
-        gen2.get_ranges_for_key("shard/c/0", &[(4, 4)])
+        gen2.get_ranges_for_key_validated("shard/c/0", &[(4, 4)], None)
             .await
             .unwrap(),
         vec![Some(b"EFGH".to_vec())]
     );
     assert_eq!(gen2.size("shard/c/0").await.unwrap(), Some(20));
     assert_eq!(
-        gen2.get_suffix_with_size("shard/c/0", 4).await.unwrap(),
+        suffix_with_size(&gen2, "shard/c/0", 4).await,
         Some((b"QRST".to_vec(), 20))
     );
     let tail2 = gen2
@@ -700,7 +706,7 @@ async fn cache_scope_isolates_cached_objects_ranges_sizes_and_shards_across_gene
         Some(b"gen2-chunk-updated".as_slice())
     );
     assert_eq!(
-        gen2.get_suffix_with_size("shard/c/0", 4).await.unwrap(),
+        suffix_with_size(&gen2, "shard/c/0", 4).await,
         Some((b"QRST".to_vec(), 20))
     );
     let tail2_hit = gen2
@@ -1910,7 +1916,7 @@ async fn speculative_budget_bounds_suffix_reads_and_releases_credit() {
         (4, b"tail".as_slice())
     );
     assert_eq!(
-        adapter.get_suffix_with_size("b/normal", 4).await.unwrap(),
+        suffix_with_size(&adapter, "b/normal", 4).await,
         Some((b"tail".to_vec(), 8))
     );
     drop(held);

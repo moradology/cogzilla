@@ -2144,12 +2144,14 @@ async fn decoded_chunk_cache_reuses_decoded_5d_chunk_across_distinct_slices() {
             self.inner.get_range(key, start, end)
         }
 
-        fn get_suffix_with_size<'a>(
+        fn get_suffix_with_size_and_validator<'a>(
             &'a self,
             key: &'a str,
             suffix_bytes: u64,
-        ) -> crate::BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
-            self.inner.get_suffix_with_size(key, suffix_bytes)
+        ) -> crate::BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>>
+        {
+            self.inner
+                .get_suffix_with_size_and_validator(key, suffix_bytes)
         }
 
         decoded_map_cache!();
