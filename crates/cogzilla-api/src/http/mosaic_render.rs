@@ -161,6 +161,8 @@ pub(super) fn mosaic_look<'a>(
         colormap_explicit: pq.colormap_explicit,
         custom_colormap_json: pq.custom_colormap_json.as_deref(),
         colormap_type_linear: pq.colormap_type_linear,
+        colormap_space: pq.colormap_space,
+        registered_colormap: pq.registered_colormap.as_ref(),
         rescale: &pq.rescale,
         color_formula,
         resample: pq.resample,

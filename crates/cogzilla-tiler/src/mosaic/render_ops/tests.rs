@@ -1056,6 +1056,8 @@ fn plain_look(colormap_explicit: bool) -> MosaicLook<'static> {
         colormap_explicit,
         custom_colormap_json: None,
         colormap_type_linear: false,
+        colormap_space: cogzilla_kernel::ColormapSpace::Srgb,
+        registered_colormap: None,
         rescale: &[],
         color_formula: None,
         resample: ResampleMode::Nearest,

@@ -825,3 +825,64 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
         );
     }
 }
+
+#[tokio::test]
+async fn mosaics_apply_colormap_space_and_registered_colormaps_3478() {
+    let tif = TempTestFile::write_bytes(
+        "mosaicjson_colormap",
+        "tif",
+        &cogzilla_tiff::geotiff::write_geotiff_typed_f64(
+            &[128.0; 64],
+            1,
+            cogzilla_tiler::SampleType::Uint8,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
+                8,
+                8,
+                [-10.0, -10.0, 10.0, 10.0],
+                4326,
+                false,
+            ),
+        ),
+    );
+    let mj = temp_json(
+        &serde_json::json!({
+            "mosaicjson": "0.0.3",
+            "version": "1.0.0",
+            "minzoom": 0,
+            "maxzoom": 8,
+            "quadkey_zoom": 0,
+            "bounds": [-10.0, -10.0, 10.0, 10.0],
+            "tiles": { "": [tif.path_str()] }
+        })
+        .to_string(),
+    );
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    engine.register_colormap("brand", [[10, 20, 30, 255]; 256]);
+    let linear = "colormap=%7B%220%22%3A%5B255%2C0%2C0%2C255%5D%2C%22255%22%3A%5B0%2C255%2C0%2C255%5D%7D&colormap_type=linear&colormap_space=oklab";
+    let mosaic = mj.path_str();
+    let mut wrong = Vec::new();
+    for (query, expected) in [
+        (linear, [208, 169, 0, 255]),
+        ("colormap_name=brand", [10, 20, 30, 255]),
+        // A registered name wins over inline JSON.
+        (&format!("{linear}&colormap_name=brand"), [10, 20, 30, 255]),
+    ] {
+        // `first` and `mean` take different render paths.
+        for route in [
+            format!("/cog/bbox/-5,-5,5,5/8x8.png?url={}", tif.path_str()),
+            format!("/mosaicjson/bbox/-5,-5,5,5/8x8.png?url={mosaic}"),
+            format!("/mosaicjson/bbox/-5,-5,5,5/8x8.png?url={mosaic}&pixel_selection=mean"),
+            format!("/mosaicjson/tiles/6/32/31.png?url={mosaic}"),
+            format!("/mosaicjson/tiles/6/32/31.png?url={mosaic}&pixel_selection=mean"),
+        ] {
+            let uri = format!("{route}&{query}");
+            let (status, _, body) = send_req(&engine, Method::GET, &uri, Bytes::new()).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body:?}");
+            let (_, _, rgba) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+            if rgba[..4] != expected {
+                wrong.push(format!("{uri}: got {:?}, want {expected:?}", &rgba[..4]));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
