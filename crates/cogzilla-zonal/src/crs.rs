@@ -1129,7 +1129,9 @@ pub fn burn_zone_iter_to_grid(
 // Exact-grid statistics
 // ---------------------------------------------------------------------------------------------
 
-fn exact_grid_stats<T: exactcover::Sample>(
+/// [`compute_exact_grid_polygon_stats`] on a grid in `grid_crs` covering `grid_bbox`, preserving
+/// metric pixels for cross-UTM / shifted-origin evaluation without degree distortion.
+pub fn compute_exact_grid_polygon_stats_in_crs<T: exactcover::Sample>(
     planes: &[(&str, &str, &[T])],
     grid_bbox: [f64; 4],
     grid_crs: &CrsModel,
@@ -1197,54 +1199,15 @@ pub fn compute_exact_polygon_stats_on_grid<T: exactcover::Sample>(
 /// planes on a WGS84 geographic grid covering `wgs_bbox`. Each `planes` entry is
 /// `(key, description, pixels)` with `pixels.len() == win_w * win_h`; the result is a JSON
 /// object keyed by `key`.
-pub fn compute_exact_grid_polygon_stats(
-    planes: &[(&str, &str, &[f32])],
+pub fn compute_exact_grid_polygon_stats<T: exactcover::Sample>(
+    planes: &[(&str, &str, &[T])],
     wgs_bbox: [f64; 4],
     win_w: usize,
     win_h: usize,
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(planes, wgs_bbox, &WGS84, win_w, win_h, pm, opts)
-}
-
-/// `f64` twin of [`compute_exact_grid_polygon_stats`].
-pub fn compute_exact_grid_polygon_stats_f64(
-    planes: &[(&str, &str, &[f64])],
-    wgs_bbox: [f64; 4],
-    win_w: usize,
-    win_h: usize,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(planes, wgs_bbox, &WGS84, win_w, win_h, pm, opts)
-}
-
-/// [`compute_exact_grid_polygon_stats`] on a grid in `grid_crs` covering `grid_bbox`, preserving
-/// metric pixels for cross-UTM / shifted-origin evaluation without degree distortion.
-pub fn compute_exact_grid_polygon_stats_in_crs(
-    planes: &[(&str, &str, &[f32])],
-    grid_bbox: [f64; 4],
-    grid_crs: &CrsModel,
-    win_w: usize,
-    win_h: usize,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(planes, grid_bbox, grid_crs, win_w, win_h, pm, opts)
-}
-
-/// `f64` twin of [`compute_exact_grid_polygon_stats_in_crs`].
-pub fn compute_exact_grid_polygon_stats_in_crs_f64(
-    planes: &[(&str, &str, &[f64])],
-    grid_bbox: [f64; 4],
-    grid_crs: &CrsModel,
-    win_w: usize,
-    win_h: usize,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(planes, grid_bbox, grid_crs, win_w, win_h, pm, opts)
+    compute_exact_grid_polygon_stats_in_crs(planes, wgs_bbox, &WGS84, win_w, win_h, pm, opts)
 }
 
 /// Serialize a [`ZoneGeometry`] directly to RFC 7946 GeoJSON (reprojected to WGS84 when

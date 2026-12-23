@@ -13,8 +13,8 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::histogram::HistDtype;
 use cogzilla_zonal::{
-    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs,
-    compute_exact_grid_polygon_stats_in_crs_f64, compute_f32_band_stats, compute_f64_band_stats,
+    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs, compute_f32_band_stats,
+    compute_f64_band_stats,
 };
 use serde_json::{Map, Value};
 
@@ -1193,7 +1193,6 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             poly_mask,
             &eff_opts,
             &key_desc,
-            compute_exact_grid_polygon_stats_in_crs_f64,
             compute_f64_band_stats,
         )?
     } else {
@@ -1211,25 +1210,14 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             poly_mask,
             &eff_opts,
             &key_desc,
-            compute_exact_grid_polygon_stats_in_crs,
             compute_f32_band_stats,
         )?
     };
     Ok((json, used_assets, failed_assets))
 }
 
-type PolyStatsFn<T> = fn(
-    &[(&str, &str, &[T])],
-    [f64; 4],
-    &CrsModel,
-    usize,
-    usize,
-    &PolygonMask,
-    &StatsOptions,
-) -> Result<Value, cogzilla_zonal::ZonalError>;
-
 #[allow(clippy::too_many_arguments)]
-fn finalize_mosaic_stats_planes<T>(
+fn finalize_mosaic_stats_planes<T: cogzilla_zonal::Sample>(
     combined: &[T],
     out_nb: usize,
     total_px: usize,
@@ -1239,7 +1227,6 @@ fn finalize_mosaic_stats_planes<T>(
     poly_mask: Option<&PolygonMask>,
     eff_opts: &StatsOptions,
     key_desc: &impl Fn(usize) -> (String, String),
-    compute_poly: PolyStatsFn<T>,
     compute_band: fn(&[T], &str, &StatsOptions) -> Value,
 ) -> Result<Value, TilerError> {
     if let Some(mask) = poly_mask {
@@ -1255,7 +1242,7 @@ fn finalize_mosaic_stats_planes<T>(
                 )
             })
             .collect();
-        return Ok(compute_poly(
+        return Ok(compute_exact_grid_polygon_stats_in_crs(
             &plane_refs,
             eff_bbox,
             eff_opts.dst_crs.as_ref().unwrap_or(&CrsModel::WGS84),

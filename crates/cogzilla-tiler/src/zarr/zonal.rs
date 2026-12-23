@@ -790,9 +790,7 @@ async fn sampled_mask_stats<Z: ZarrStore>(
     expressions: Option<&[(String, crate::ExprProgram)]>,
 ) -> Result<Value, ZarrError> {
     use super::grid_coords::{ZarrRectCoordsParams, build_zarr_rect_coords};
-    use cogzilla_zonal::{
-        compute_exact_grid_polygon_stats_in_crs, compute_exact_grid_polygon_stats_in_crs_f64,
-    };
+    use cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs;
     let geo = req.geo;
     let mask = req.mask;
     let opts = &StatsOptions {
@@ -869,7 +867,7 @@ async fn sampled_mask_stats<Z: ZarrStore>(
         let source = blocks.source(&refs);
         let stats = if wide {
             let pixels = grid.sample_plane_cpu_f64(&source, opts.resample);
-            compute_exact_grid_polygon_stats_in_crs_f64(
+            compute_exact_grid_polygon_stats_in_crs(
                 &[(label, &var.name, &pixels)],
                 bbox,
                 dst,
