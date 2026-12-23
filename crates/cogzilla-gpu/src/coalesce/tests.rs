@@ -932,12 +932,10 @@ fn coalescer_shares_immutable_jpeg_pipeline_with_standalone_encoder() {
     assert_eq!(jpeg_out.len(), 192 * 4);
     let raw = coalescer.submit(mk_cm(CoalescedOutput::RawF32)).unwrap();
     let raw: Vec<f32> = bytemuck::pod_collect_to_vec(&raw);
-    let decoded = crate::stats::GpuStatsReducer::new(&ctx)
-        .reduce_f32(&raw, None, 16, None, &[])
-        .unwrap();
-    assert_eq!(decoded.valid_pixels, 256);
-    assert!((decoded.min.unwrap() - 1.0).abs() < 1e-5);
-    assert!((decoded.max.unwrap() - 256.0).abs() < 1e-5);
+    assert_eq!(raw.len(), data.len());
+    for (got, want) in raw.iter().zip(&data) {
+        assert!((got - want).abs() < 1e-5, "{got} != {want}");
+    }
 }
 
 #[test]

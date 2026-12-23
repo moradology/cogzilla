@@ -519,12 +519,20 @@ impl RgbStyle {
     /// channels.
     ///
     /// Reversed ranges (`min > max`) are supported and invert the output ramp; values outside
-    /// `[min, max]` are clamped to `0` or `255`. Set [`Self::rescale_min`] and
-    /// [`Self::rescale_max`] directly for independent per-channel bounds.
+    /// `[min, max]` are clamped to `0` or `255`. Use [`Self::rescale_channels`] for independent
+    /// per-channel bounds.
     #[inline]
     pub const fn rescale(mut self, min: f32, max: f32) -> Self {
         self.rescale_min = [min; 3];
         self.rescale_max = [max; 3];
+        self
+    }
+
+    /// Set independent per-channel `[R, G, B]` linear rescale ranges mapped onto `[0, 255]`.
+    #[inline]
+    pub const fn rescale_channels(mut self, min: [f32; 3], max: [f32; 3]) -> Self {
+        self.rescale_min = min;
+        self.rescale_max = max;
         self
     }
 

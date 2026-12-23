@@ -286,6 +286,18 @@ impl std::fmt::Debug for GpuContext {
 static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 impl GpuContext {
+    /// Enumerate available GPU adapters (hardware adapters first, excluding software CPU renderers
+    /// unless `allow_software` is true).
+    pub fn list_adapters(allow_software: bool) -> Vec<GpuAdapterInfo> {
+        let _init_guard = GPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let instance = Self::create_instance();
+        Self::enumerate_hardware(&instance, allow_software)
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| GpuAdapterInfo::from_wgpu(i, &a.get_info()))
+            .collect()
+    }
+
     fn create_instance() -> wgpu::Instance {
         let backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN | wgpu::Backends::DX12;
         wgpu::Instance::new(wgpu::InstanceDescriptor {
