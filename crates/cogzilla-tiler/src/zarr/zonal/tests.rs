@@ -1037,3 +1037,45 @@ fn zarr_mask_default_cap_and_native_override() {
     apply_mask_max_size(&geo, &mask, &mut opts, Some(1024));
     assert_eq!((opts.width, opts.height), (Some(1024), Some(512)));
 }
+
+#[test]
+fn zarr_mask_max_size_scales_the_uncapped_window_once() {
+    let geo = test_zarr_geo(
+        CrsModel::WGS84,
+        ZarrGrid::Regular(Affine2D {
+            a: 0.001,
+            b: 0.,
+            c: 0.,
+            d: 0.,
+            e: -0.001,
+            f: 0.005,
+        }),
+        5000,
+        5,
+        [0., 0., 5., 0.005],
+    );
+    let polygon = serde_json::json!({"type":"Polygon","coordinates":[[[0,0],[5,0],[5,0.005],[0,0.005],[0,0]]]});
+    let (mask, _) = PolygonMask::from_geojson_in_crs(&polygon, None).unwrap();
+    let dims = |max_size, width, height| {
+        let mut opts = StatsOptions {
+            width,
+            height,
+            ..Default::default()
+        };
+        apply_mask_max_size(&geo, &mask, &mut opts, max_size);
+        (opts.width, opts.height)
+    };
+    assert_eq!(dims(Some(1000), None, None), (Some(1000), Some(1)));
+    // Above the 4096 output ceiling, the ceiling applies.
+    for max_size in [4096, 4500, 5000, 6000, u32::MAX] {
+        assert_eq!(
+            dims(Some(max_size), None, None),
+            (Some(4096), Some(5)),
+            "max_size={max_size}"
+        );
+    }
+    assert_eq!(dims(None, None, None), (None, None));
+    assert_eq!(dims(Some(0), None, None), (None, None));
+    assert_eq!(dims(Some(1000), Some(7), None), (Some(7), None));
+    assert_eq!(dims(Some(1000), None, Some(3)), (None, Some(3)));
+}
