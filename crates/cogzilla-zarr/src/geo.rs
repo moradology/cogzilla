@@ -2006,7 +2006,8 @@ fn coord_matches_spatial_shape(arr: &ArrayMeta, h: usize, w: usize) -> bool {
             || (arr.shape[0] as usize == w && arr.shape[1] as usize == h))
 }
 
-fn collect_coord_attr_names(meta: &ArrayMeta) -> Vec<String> {
+/// Names listed by a CF `coordinates` attribute, written as a string or as a JSON array.
+pub(crate) fn collect_coord_attr_names(meta: &ArrayMeta) -> Vec<String> {
     if let Some(s) = meta.attributes.get("coordinates").and_then(Value::as_str) {
         return s.split_whitespace().map(str::to_string).collect();
     }
