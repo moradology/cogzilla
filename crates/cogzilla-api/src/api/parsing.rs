@@ -376,7 +376,11 @@ pub struct ValidateQueryInput<'a> {
 }
 
 pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), QueryParseError> {
-    let norm = normalize_mosaic_segs(segs);
+    let mut norm = normalize_mosaic_segs(segs);
+    // Drop `{name}` so `/datasets/{name}/...` has the same shape as `/cog/...`.
+    if let ["datasets", _, ..] = norm.as_ref() {
+        norm.to_mut().remove(1);
+    }
     let segs = norm.as_ref();
     let family = segs.first().copied().unwrap_or("");
     if !matches!(
@@ -411,11 +415,10 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
 
     if family != "tiles" && family != "colorMaps" {
         let last = segs.last().copied().unwrap_or("");
-        let min_tms_segs = if family == "datasets" { 4 } else { 3 };
         let tms = if matches!(last, "tilejson.json" | "map.html" | "WMTSCapabilities.xml")
             // These viewers resolve the TMS in map_viewer and report an unknown path as 404.
             && !(last == "map.html" && matches!(family, "cog" | "stac" | "mosaic" | "mosaicjson"))
-            && segs.len() >= min_tms_segs
+            && segs.len() >= 3
         {
             Some(segs[segs.len() - 2])
         } else {
@@ -470,7 +473,7 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     };
     let is_dataset_family = matches!(
         segs[0],
-        "cog" | "stac" | "mosaicjson" | "mosaic" | "zarr" | "pmtiles"
+        "cog" | "stac" | "mosaicjson" | "mosaic" | "zarr" | "pmtiles" | "datasets"
     );
     let route = |name: &str| {
         is_dataset_family
@@ -493,6 +496,36 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         || route("contours")
         || is_ogc_map
         || route("statistics");
+    // The `/datasets` handlers read less than their `/cog` namesakes.
+    if family == "datasets" {
+        let unread: &[&str] = if route("preview") || route("tiles") {
+            &["dst_crs"]
+        } else if route("info") {
+            &["crs"]
+        } else {
+            &[]
+        };
+        if let Some(k) = has(unread) {
+            return Err(unsupported(
+                k,
+                format!("parameter '{k}' is not supported on this route"),
+            ));
+        }
+        // Their preview sizes from `width` and `height` only as a pair.
+        if route("preview")
+            && segs.len() == 2
+            && has(&["width"]).is_some() != has(&["height"]).is_some()
+        {
+            return Err(unsupported(
+                if has(&["width"]).is_some() {
+                    "width"
+                } else {
+                    "height"
+                },
+                "parameters 'width' and 'height' must be given together".into(),
+            ));
+        }
+    }
     if family != "colorMaps"
         && let Some(k) = has(&["orientation"])
     {
