@@ -130,55 +130,6 @@ impl CoarseBlockSample {
     }
 }
 
-/// Choose at most `max_tiles` evenly spaced `(tx, ty)` coordinates across a `(tiles_across x tiles_down)` grid.
-pub fn pick_strided_coords(
-    tiles_across: u32,
-    tiles_down: u32,
-    max_tiles: usize,
-) -> Vec<(u32, u32)> {
-    if tiles_across == 0 || tiles_down == 0 || max_tiles == 0 {
-        return Vec::new();
-    }
-    let total = (tiles_across as usize).saturating_mul(tiles_down as usize);
-    if total <= max_tiles {
-        let mut out = Vec::with_capacity(total);
-        for ty in 0..tiles_down {
-            for tx in 0..tiles_across {
-                out.push((tx, ty));
-            }
-        }
-        return out;
-    }
-    let pick_axis = |len: u32, count: usize| -> Vec<u32> {
-        if count <= 1 {
-            return vec![len / 2];
-        }
-        let max_idx = (len - 1) as usize;
-        (0..count)
-            .map(|i| ((i * max_idx) / (count - 1)) as u32)
-            .collect()
-    };
-    let ratio = (tiles_across as f64) / (tiles_down as f64);
-    let mut ny = ((max_tiles as f64 / ratio).sqrt().round() as usize)
-        .clamp(1, (tiles_down as usize).min(max_tiles));
-    let mut nx = (max_tiles / ny).clamp(1, tiles_across as usize);
-    if nx * ny < max_tiles && (nx as u32) < tiles_across {
-        nx = (max_tiles / ny).clamp(1, tiles_across as usize);
-    }
-    if nx * ny < max_tiles && (ny as u32) < tiles_down {
-        ny = (max_tiles / nx).clamp(1, tiles_down as usize);
-    }
-    let xs = pick_axis(tiles_across, nx);
-    let ys = pick_axis(tiles_down, ny);
-    let mut out = Vec::with_capacity(xs.len() * ys.len());
-    for &ty in &ys {
-        for &tx in &xs {
-            out.push((tx, ty));
-        }
-    }
-    out
-}
-
 static NEXT_DATASET_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Allocate an [`OpenedCog::id`] that is unique in this process.

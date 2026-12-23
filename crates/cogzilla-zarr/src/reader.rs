@@ -286,41 +286,11 @@ impl ChunkWindow {
     pub fn strided_sample_coords(&self, max_chunks: usize) -> Vec<(u32, u32)> {
         let chunks_across = self.ifd_w.div_ceil(self.tile_w);
         let chunks_down = self.ifd_h.div_ceil(self.tile_h);
-        let cap = max_chunks.clamp(1, 64);
-        let total = (chunks_across as usize).saturating_mul(chunks_down as usize);
-        let mut coords = Vec::with_capacity(total.min(cap));
-        if total <= cap {
-            for ty in 0..chunks_down {
-                for tx in 0..chunks_across {
-                    coords.push((tx, ty));
-                }
-            }
-        } else {
-            let pick_axis = |len: u32, count: usize| -> Vec<u32> {
-                if count <= 1 {
-                    return vec![len / 2];
-                }
-                let max_idx = (len - 1) as usize;
-                (0..count)
-                    .map(|i| ((i * max_idx) / (count - 1)) as u32)
-                    .collect()
-            };
-            let ratio = (chunks_across as f64) / (chunks_down as f64);
-            let mut ny = ((cap as f64 / ratio).sqrt().round() as usize)
-                .clamp(1, (chunks_down as usize).min(cap));
-            let nx = (cap / ny).clamp(1, chunks_across as usize);
-            if nx * ny < cap && (ny as u32) < chunks_down {
-                ny = (cap / nx).clamp(1, chunks_down as usize);
-            }
-            let xs = pick_axis(chunks_across, nx);
-            let ys = pick_axis(chunks_down, ny);
-            for &ty in &ys {
-                for &tx in &xs {
-                    coords.push((tx, ty));
-                }
-            }
-        }
-        coords
+        cogzilla_raster::grid::pick_strided_coords(
+            chunks_across,
+            chunks_down,
+            max_chunks.clamp(1, 64),
+        )
     }
 
     fn chunk_coords(&self) -> Vec<(u32, u32)> {

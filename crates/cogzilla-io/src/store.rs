@@ -16,6 +16,7 @@ pub use blocks::heavy_lane_permits;
 pub use blocks::{fetch_cog_blocks_with_store, ifd_has_alpha_or_mask};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use builder::CogStoreBuilder;
+pub use cogzilla_raster::grid::pick_strided_coords;
 pub use header::{
     INITIAL_HEADER_FETCH_BYTES, MAX_HEADER_DISCOVERY_BYTES, MAX_HEADER_DISCOVERY_ITERS,
     open_cog_from_header, open_cog_with_store,
@@ -25,7 +26,7 @@ pub use opened::SourceFreshness;
 #[doc(hidden)]
 pub use opened::next_dataset_id;
 pub(crate) use opened::sparse_tile_for_cog;
-pub use opened::{CoarseBlockSample, OpenedCog, pick_strided_coords};
+pub use opened::{CoarseBlockSample, OpenedCog};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use ranges::{
     DEFAULT_RANGE_GAP_KB, MAX_RANGE_GAP_KB, RANGE_GAP_KB_ENV, range_gap_threshold_bytes,
