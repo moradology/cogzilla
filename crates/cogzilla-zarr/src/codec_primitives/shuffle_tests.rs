@@ -2,7 +2,7 @@ use std::{hint::black_box, time::Instant};
 
 // Keep the legacy bitshuffle tail on the original byte-unshuffle routine.
 use self::legacy_unshuffle_bytes as unshuffle_bytes;
-use super::{ZarrError, unbitshuffle_bytes, unbitshuffle_bytes_into};
+use super::{ZarrError, unbitshuffle_bytes_into, unshuffle_bytes_into};
 
 const CHUNK_KEY: &str = "c/0/0";
 
@@ -117,8 +117,10 @@ fn unshuffle_matches_the_plain_loop() {
     for elem_size in [1, 2, 3, 4, 5, 7, 8, 16] {
         for len in (0..=130).chain([4096, 65_536, 65_537, 1_048_579]) {
             let src = &input[..len];
+            let mut dst = vec![0xA5u8; len];
+            unshuffle_bytes_into(src, &mut dst, elem_size, CHUNK_KEY).unwrap();
             assert_eq!(
-                super::unshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
+                dst,
                 legacy_unshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
                 "unshuffle elem_size={elem_size} len={len}",
             );
@@ -139,16 +141,11 @@ fn unbitshuffle_matches_the_bitwise_loop() {
         for len in [1_048_579, 65_537, 65_536, 4096].into_iter().chain(0..=130) {
             let src = &input[..len];
             let expected = legacy_unbitshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap();
-            assert_eq!(
-                unbitshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
-                expected,
-                "unbitshuffle elem_size={elem_size} len={len}",
-            );
             let mut dst = vec![0xA5u8; len];
             unbitshuffle_bytes_into(src, &mut dst, &mut scratch, elem_size, CHUNK_KEY).unwrap();
             assert_eq!(
                 dst, expected,
-                "shared scratch elem_size={elem_size} len={len}"
+                "unbitshuffle elem_size={elem_size} len={len}"
             );
         }
     }
@@ -187,7 +184,11 @@ fn bench_unshuffle_unbitshuffle() {
             &input,
             [
                 &|src| legacy_unshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
-                &|src| super::unshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
+                &|src| {
+                    let mut dst = Vec::new();
+                    unshuffle_bytes_into(src, &mut dst, elem_size, CHUNK_KEY).unwrap();
+                    dst
+                },
             ],
         );
         println!("unshuffle\t{elem_size}\tlegacy={legacy:.6} MB/s\tnew={new:.6} MB/s");
@@ -196,7 +197,12 @@ fn bench_unshuffle_unbitshuffle() {
             &input,
             [
                 &|src| legacy_unbitshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
-                &|src| unbitshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
+                &|src| {
+                    let (mut dst, mut scratch) = (Vec::new(), Vec::new());
+                    unbitshuffle_bytes_into(src, &mut dst, &mut scratch, elem_size, CHUNK_KEY)
+                        .unwrap();
+                    dst
+                },
             ],
         );
         println!("unbitshuffle\t{elem_size}\tlegacy={legacy:.6} MB/s\tnew={new:.6} MB/s");
@@ -213,14 +219,14 @@ fn unshuffle_and_unbitshuffle_bytes_into_reuse_dst_without_stale_bytes() {
     for len in [1024usize, 256, 513] {
         let src = xorshift_bytes(len);
         for elem_size in [1usize, 2, 3, 4, 8] {
-            super::unshuffle_bytes_into(&src, &mut dst, elem_size, CHUNK_KEY).unwrap();
+            unshuffle_bytes_into(&src, &mut dst, elem_size, CHUNK_KEY).unwrap();
             assert_eq!(dst.as_ptr(), initial_ptr);
             assert_eq!(
                 dst,
                 legacy_unshuffle_bytes(&src, elem_size, CHUNK_KEY).unwrap()
             );
 
-            super::unbitshuffle_bytes_into(&src, &mut dst, &mut bit_scratch, elem_size, CHUNK_KEY)
+            unbitshuffle_bytes_into(&src, &mut dst, &mut bit_scratch, elem_size, CHUNK_KEY)
                 .unwrap();
             assert_eq!(dst.as_ptr(), initial_ptr);
             assert_eq!(

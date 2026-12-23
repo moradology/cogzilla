@@ -13,8 +13,7 @@ use crate::scientific::{self, native_endian};
 use crate::{ArrayMeta, CodecSpec, Endianness, SampleType, StringDtype, ZarrError, ZarrVersion};
 
 pub use crate::codec_primitives::{
-    MAX_DECODED_CHUNK_BYTES, decompress_lz4_block, unbitshuffle_bytes, unbitshuffle_bytes_into,
-    unshuffle_bytes, unshuffle_bytes_into,
+    MAX_DECODED_CHUNK_BYTES, decompress_lz4_block, unbitshuffle_bytes_into, unshuffle_bytes_into,
 };
 
 /// Human-readable list of codecs supported by this build (included in `UnsupportedCodec` errors).

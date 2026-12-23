@@ -614,12 +614,6 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         self.get_decoded_chunk_at(key, self.decoded_chunk_token())
     }
 
-    /// Convenience wrapper that captures [`Self::decoded_chunk_token`] and calls
-    /// [`Self::put_decoded_chunk_at`].
-    fn put_decoded_chunk(&self, key: &str, entry: Arc<ValidatedChunkEntry>) {
-        self.put_decoded_chunk_at(key, self.decoded_chunk_token(), entry);
-    }
-
     /// Atomically classify `keys` against the decoded-chunk cache and active in-flight decodes
     /// pinned to `token` so overlapping concurrent requests fetch and decode each chunk once.
     ///

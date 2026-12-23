@@ -60,19 +60,6 @@ pub fn unshuffle_bytes_into(
     })
 }
 
-/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle).
-pub fn unshuffle_bytes(
-    src: &[u8],
-    elem_size: usize,
-    chunk_key: &str,
-) -> Result<Vec<u8>, ZarrError> {
-    blosc_decode::shuffle::unshuffle_bytes(src, elem_size).map_err(|e| ZarrError::Codec {
-        codec: "shuffle".into(),
-        chunk_key: chunk_key.into(),
-        detail: e.to_string(),
-    })
-}
-
 /// Bit-unshuffle a buffer into a caller-supplied destination buffer (resized to `src.len()`,
 /// reusing its existing allocation without zeroing when `dst.len() >= src.len()`), using `scratch`
 /// for non-standard element widths (`elem_size` not in `{1, 2, 4, 8, 16}`).
@@ -92,19 +79,6 @@ pub fn unbitshuffle_bytes_into(
             chunk_key: chunk_key.into(),
             detail: e.to_string(),
         }
-    })
-}
-
-/// Bit-unshuffle a buffer whose bits were transposed across all of its elements.
-pub fn unbitshuffle_bytes(
-    src: &[u8],
-    elem_size: usize,
-    chunk_key: &str,
-) -> Result<Vec<u8>, ZarrError> {
-    blosc_decode::shuffle::unbitshuffle_bytes(src, elem_size).map_err(|e| ZarrError::Codec {
-        codec: "bitshuffle".into(),
-        chunk_key: chunk_key.into(),
-        detail: e.to_string(),
     })
 }
 

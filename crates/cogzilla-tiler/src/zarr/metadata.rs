@@ -40,15 +40,6 @@ pub fn resolve_default_multiscale_target(
     }
 }
 
-/// Resolve the default multiscale base group (`levels[0]`) when no explicit `group` is pinned.
-pub fn resolve_default_multiscale_group(
-    hierarchy: &ZarrHierarchy,
-    explicit_group: Option<&str>,
-    variable: Option<&str>,
-) -> Option<String> {
-    resolve_default_multiscale_target(hierarchy, explicit_group, variable).0
-}
-
 /// Parameters for [`resolve_multiscale_target_for_tile`] / [`resolve_multiscale_group_for_tile`].
 pub struct ZarrMultiscaleTileParams<'a, Z: ZarrStore> {
     pub caches: &'a ZarrCaches,
