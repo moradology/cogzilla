@@ -87,6 +87,20 @@ pub fn parse_bool_strict(s: &str) -> Option<bool> {
     crate::api::parsing::parse_bool_token(s.trim())
 }
 
+/// The strict boolean `name`, if the request has one.
+pub(super) fn bool_param(
+    pairs: &[(String, String)],
+    name: &'static str,
+) -> Result<Option<bool>, ParamError> {
+    query_value(pairs, name)
+        .map(|v| {
+            parse_bool_strict(v).ok_or_else(|| {
+                ParamError::invalid("query", name, "Input should be a valid boolean")
+            })
+        })
+        .transpose()
+}
+
 /// Parse `scan_limit`, `items_limit`, `time_limit`, `exitwhenfull`, and `skipcovered`.
 pub fn parse_limits(pairs: &[(String, String)]) -> Result<SearchLimits, ParamError> {
     let mut limits = SearchLimits::default();
@@ -111,16 +125,8 @@ pub fn parse_limits(pairs: &[(String, String)]) -> Result<SearchLimits, ParamErr
     int("scan_limit", 100_000, &mut limits.scan_limit)?;
     int("items_limit", 10_000, &mut limits.items_limit)?;
     int("time_limit", 60, &mut limits.time_limit_secs)?;
-    let boolean = |name: &'static str, slot: &mut bool| -> Result<(), ParamError> {
-        if let Some(v) = query_value(pairs, name) {
-            *slot = parse_bool_strict(v).ok_or_else(|| {
-                ParamError::invalid("query", name, "Input should be a valid boolean")
-            })?;
-        }
-        Ok(())
-    };
-    boolean("exitwhenfull", &mut limits.exitwhenfull)?;
-    boolean("skipcovered", &mut limits.skipcovered)?;
+    limits.exitwhenfull = bool_param(pairs, "exitwhenfull")?.unwrap_or(limits.exitwhenfull);
+    limits.skipcovered = bool_param(pairs, "skipcovered")?.unwrap_or(limits.skipcovered);
     Ok(limits)
 }
 
@@ -719,12 +725,7 @@ pub struct RawStatsParams {
 
 /// Parse TiTiler's statistics query parameters (`categorical`, `c`, `p`, `histogram_bins`, `histogram_range`, `cover_scale`).
 pub fn parse_raw_stats_params(pairs: &[(String, String)]) -> Result<RawStatsParams, ParamError> {
-    let categorical = match query_value(pairs, "categorical") {
-        None => false,
-        Some(v) => parse_bool_strict(v).ok_or_else(|| {
-            ParamError::invalid("query", "categorical", "Input should be a valid boolean")
-        })?,
-    };
+    let categorical = bool_param(pairs, "categorical")?.unwrap_or(false);
     let all = |name: &'static str| {
         pairs
             .iter()

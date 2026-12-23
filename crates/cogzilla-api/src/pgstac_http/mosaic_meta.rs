@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::query_params::{ParamError, parse_bool_strict, query_value, tile_bounds_error};
+use super::query_params::{ParamError, bool_param, query_value, tile_bounds_error};
 use super::search_meta::{
     PgStacWmtsRenderSpec, encoded_query, info_links, is_doc_negotiation_param, quote_plus,
     render_wmts_xml, search_json, unknown_asset_message,
@@ -74,17 +74,7 @@ pub fn build_wmts_xml(
             ));
         }
     };
-    let use_epsg = match query_value(pairs, "use_epsg").map(parse_bool_strict) {
-        None => false,
-        Some(Some(b)) => b,
-        Some(None) => {
-            return Err(ParamError::invalid(
-                "query",
-                "use_epsg",
-                "Input should be a valid boolean",
-            ));
-        }
-    };
+    let use_epsg = bool_param(pairs, "use_epsg")?.unwrap_or(false);
     let mut zoom_override = None;
     for (_, v) in pairs.iter().filter(|(k, _)| k == "zooms") {
         let parsed = v.split_once("::").and_then(|(tms, range)| {
@@ -439,24 +429,13 @@ pub fn validate_mosaic_query_raw(
         ));
     }
     for flag in ["unscale", "return_mask"] {
-        if query_value(pairs, flag).is_some_and(|v| parse_bool_strict(v).is_none()) {
-            return Err(ParamError::invalid(
-                "query",
-                flag,
-                "Input should be a valid boolean",
-            ));
-        }
+        bool_param(pairs, flag)?;
     }
     let assets = super::query_params::parse_assets_raw(pairs)?;
     if assets.is_empty() {
         return Err(ParamError::Missing("assets"));
     }
-    let asset_as_band = match query_value(pairs, "asset_as_band") {
-        None => false,
-        Some(v) => parse_bool_strict(v).ok_or_else(|| {
-            ParamError::invalid("query", "asset_as_band", "Input should be a valid boolean")
-        })?,
-    };
+    let asset_as_band = bool_param(pairs, "asset_as_band")?.unwrap_or(false);
     if assets.len() > max_assets_per_item {
         return Err(ParamError::BadRequest(format!(
             "at most {max_assets_per_item} assets per item are supported, got {}",
