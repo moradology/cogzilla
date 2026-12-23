@@ -13,15 +13,23 @@ use super::bitemporal::TemporalWindow;
 
 #[derive(Clone)]
 pub(crate) struct TimedScene {
-    pub(crate) uri: String,
-    pub(crate) bbox_3857: [f64; 4],
-    pub(crate) ts_ns: i128,
+    uri: String,
+    bbox_3857: [f64; 4],
+    ts_ns: i128,
 }
 
 impl TimedScene {
     fn overlaps(&self, [min_x, min_y, max_x, max_y]: [f64; 4]) -> bool {
         let b = self.bbox_3857;
         b[0] <= max_x && b[2] >= min_x && b[1] <= max_y && b[3] >= min_y
+    }
+}
+
+pub(crate) fn timed_scene(uri: impl Into<String>, bbox_3857: [f64; 4], iso: &str) -> TimedScene {
+    TimedScene {
+        uri: uri.into(),
+        bbox_3857,
+        ts_ns: ts_ns(iso),
     }
 }
 
@@ -86,7 +94,7 @@ pub(crate) fn make_window(raw_dt: &str, selection: Selection) -> TemporalWindow 
     }
 }
 
-pub(crate) fn ts_ns(iso: &str) -> i128 {
+fn ts_ns(iso: &str) -> i128 {
     DatetimeRange::parse(iso)
         .expect("valid iso timestamp")
         .start_ns

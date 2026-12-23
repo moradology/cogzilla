@@ -1,6 +1,6 @@
 use super::*;
 use crate::mosaic::temporal_test_support::{
-    TemporalTestCatalog, TimedScene, make_const_wgs84_cog, make_window, ts_ns,
+    TemporalTestCatalog, make_const_wgs84_cog, make_window, timed_scene,
 };
 
 use cogzilla_io::MemoryByteStore;
@@ -331,16 +331,8 @@ async fn query_catalog_windows_forwards_grid_only_for_first_and_propagates_error
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
     let cat = TemporalTestCatalog::new(vec![
-        TimedScene {
-            uri: "mem://bitemp/q_jan.tif".into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-01-15T00:00:00Z"),
-        },
-        TimedScene {
-            uri: "mem://bitemp/q_jul.tif".into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-07-15T00:00:00Z"),
-        },
+        timed_scene("mem://bitemp/q_jan.tif", bbox_3857, "2024-01-15T00:00:00Z"),
+        timed_scene("mem://bitemp/q_jul.tif", bbox_3857, "2024-07-15T00:00:00Z"),
     ]);
     let windows = vec![
         make_window("2024-01", Selection::First),
@@ -382,16 +374,16 @@ async fn query_catalog_windows_forwards_grid_only_for_first_and_propagates_error
 async fn prepare_temporal_tile_plan_validates_inputs_and_resolves_3857_and_4326() {
     let world_3857 = wgs84_bbox_to_3857([-179.0, -80.0, 179.0, 80.0]);
     let cat = TemporalTestCatalog::new(vec![
-        TimedScene {
-            uri: "mem://bitemp/plan_t1.tif".into(),
-            bbox_3857: world_3857,
-            ts_ns: ts_ns("2024-01-10T00:00:00Z"),
-        },
-        TimedScene {
-            uri: "mem://bitemp/plan_t2.tif".into(),
-            bbox_3857: world_3857,
-            ts_ns: ts_ns("2024-07-10T00:00:00Z"),
-        },
+        timed_scene(
+            "mem://bitemp/plan_t1.tif",
+            world_3857,
+            "2024-01-10T00:00:00Z",
+        ),
+        timed_scene(
+            "mem://bitemp/plan_t2.tif",
+            world_3857,
+            "2024-07-10T00:00:00Z",
+        ),
     ]);
     let windows = vec![
         make_window("2024-01", Selection::First),
@@ -842,11 +834,7 @@ async fn issue_3015_temporal_native_window_errors_and_tolerance() {
         Err(TilerError::NotFound(msg)) if msg == "no matching scenes in temporal windows"));
     assert!(matches!(query(&empty, false, Some("b1")).await,
         Err(TilerError::BadRequest(msg)) if msg.contains("quality_expr")));
-    let scene = |uri: &str, date: &str| TimedScene {
-        uri: uri.into(),
-        bbox_3857: wgs84_bbox_to_3857(bbox),
-        ts_ns: ts_ns(date),
-    };
+    let scene = |uri: &str, date: &str| timed_scene(uri, wgs84_bbox_to_3857(bbox), date);
     let catalog = TemporalTestCatalog::new(vec![
         scene("mem://bitemp/missing.tif", "2024-02-01T00:00:00Z"),
         scene(good, "2024-02-02T00:00:00Z"),
@@ -872,16 +860,8 @@ async fn compute_temporal_mask_and_global_stats_native_end_to_end() {
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
     let cat = TemporalTestCatalog::new(vec![
-        TimedScene {
-            uri: u1.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-02-01T00:00:00Z"),
-        },
-        TimedScene {
-            uri: u2.into(),
-            bbox_3857,
-            ts_ns: ts_ns("2024-08-01T00:00:00Z"),
-        },
+        timed_scene(u1, bbox_3857, "2024-02-01T00:00:00Z"),
+        timed_scene(u2, bbox_3857, "2024-08-01T00:00:00Z"),
     ]);
     let windows = vec![
         make_window("2024-02", Selection::First),
