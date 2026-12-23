@@ -601,10 +601,8 @@ async fn pmtiles_http_point_source_changed_recomputes_zoom_and_encoding() {
 #[tokio::test]
 async fn pmtiles_http_open_root_dir_source_changed_retries_tile_point_and_metadata() {
     use crate::engine::TileEngine;
-    use crate::http::router::handle_request;
+    use crate::http::test_support::get;
     use cogzilla_pmtiles::{Compression, PMTILES_HEADER_LEN, PmTilesBuilder, TileType};
-    use http_body_util::{BodyExt, Full};
-    use hyper::{Method, Request};
     use serde_json::{Value, json};
     use std::sync::Arc;
 
@@ -628,104 +626,39 @@ async fn pmtiles_http_open_root_dir_source_changed_retries_tile_point_and_metada
     bb.add_tile(0, 0, 0, tile_b.clone()).unwrap();
     let bytes_b = bb.build().unwrap();
 
+    // GET `path` from a fresh engine, off a fresh server that swaps A for B after the first GET.
+    let fetch = async |path: &str| {
+        let (url, server) = spawn_swapping_pmtiles_http_server_with_cap(
+            bytes_a.clone(),
+            "\"v1\"",
+            Some((bytes_b.clone(), "\"v2\"")),
+            0,
+            Some(PMTILES_HEADER_LEN),
+        )
+        .await;
+        let engine = Arc::new(TileEngine::new(0));
+        let (status, _, body) = get(&engine, &format!("/pmtiles/{path}?url={url}")).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        server.abort();
+        body
+    };
+
     // 1. Metadata handler (/pmtiles/info) retries SourceChanged raised inside open_pmtiles.
-    let (url_info, srv_info) = spawn_swapping_pmtiles_http_server_with_cap(
-        bytes_a.clone(),
-        "\"v1\"",
-        Some((bytes_b.clone(), "\"v2\"")),
-        0,
-        Some(PMTILES_HEADER_LEN),
-    )
-    .await;
-    let resp_info = handle_request(
-        Arc::new(TileEngine::new(0)),
-        Request::builder()
-            .method(Method::GET)
-            .uri(format!("/pmtiles/info?url={url_info}"))
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(resp_info.status(), StatusCode::OK);
-    let info_json: Value =
-        serde_json::from_slice(&resp_info.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(info_json["name"].as_str(), Some("archive-b"));
-    srv_info.abort();
+    let info: Value = serde_json::from_slice(&fetch("info").await).unwrap();
+    assert_eq!(info["name"].as_str(), Some("archive-b"));
 
     // 2. Tile handler (/pmtiles/tiles/0/0/0.png) retries SourceChanged raised inside open_pmtiles.
-    let (url_tile, srv_tile) = spawn_swapping_pmtiles_http_server_with_cap(
-        bytes_a.clone(),
-        "\"v1\"",
-        Some((bytes_b.clone(), "\"v2\"")),
-        0,
-        Some(PMTILES_HEADER_LEN),
-    )
-    .await;
-    let resp_tile = handle_request(
-        Arc::new(TileEngine::new(0)),
-        Request::builder()
-            .method(Method::GET)
-            .uri(format!("/pmtiles/tiles/0/0/0.png?url={url_tile}"))
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(resp_tile.status(), StatusCode::OK);
-    let got_tile = resp_tile.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(got_tile.as_ref(), tile_b.as_slice());
-    srv_tile.abort();
+    let tile = fetch("tiles/0/0/0.png").await;
+    assert_eq!(tile.as_ref(), tile_b.as_slice());
 
     // 3. Point handler (/pmtiles/point/0,0) retries SourceChanged raised inside open_pmtiles.
-    let (url_point, srv_point) = spawn_swapping_pmtiles_http_server_with_cap(
-        bytes_a.clone(),
-        "\"v1\"",
-        Some((bytes_b.clone(), "\"v2\"")),
-        0,
-        Some(PMTILES_HEADER_LEN),
-    )
-    .await;
-    let resp_point = handle_request(
-        Arc::new(TileEngine::new(0)),
-        Request::builder()
-            .method(Method::GET)
-            .uri(format!("/pmtiles/point/0,0?url={url_point}"))
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(resp_point.status(), StatusCode::OK);
-    let pt_json: Value =
-        serde_json::from_slice(&resp_point.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
-    let elev = pt_json["values"][0].as_f64().unwrap();
+    let point: Value = serde_json::from_slice(&fetch("point/0,0").await).unwrap();
+    let elev = point["values"][0].as_f64().unwrap();
     assert!(
         (elev - 700.0).abs() < 0.25,
         "expected ~700 m from archive B, got {elev}"
     );
-    srv_point.abort();
 
     // 4. Map HTML handler (/pmtiles/map.html) retries SourceChanged raised inside open_pmtiles.
-    let (url_map, srv_map) = spawn_swapping_pmtiles_http_server_with_cap(
-        bytes_a,
-        "\"v1\"",
-        Some((bytes_b, "\"v2\"")),
-        0,
-        Some(PMTILES_HEADER_LEN),
-    )
-    .await;
-    let resp_map = handle_request(
-        Arc::new(TileEngine::new(0)),
-        Request::builder()
-            .method(Method::GET)
-            .uri(format!("/pmtiles/map.html?url={url_map}"))
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(resp_map.status(), StatusCode::OK);
-    srv_map.abort();
+    fetch("map.html").await;
 }
