@@ -4392,3 +4392,33 @@ fn native_fractional_footprints_u8() {
         }
     }
 }
+
+#[test]
+fn round_integer_mean_restores_inexact_ties() {
+    use super::round_integer_mean;
+    for (mean, want) in [
+        (1.25, 1.),
+        (2.5, 3.),
+        (-2.5, -3.),
+        // 5/2 from thirds, a few rounding steps short of the tie.
+        (2.5 - 4. * f64::EPSILON, 3.),
+        (-2.5 + 4. * f64::EPSILON, -3.),
+        (65_534.5f64.next_down(), 65_535.),
+        // Real fractions, however close, are not ties.
+        (2.499_999_9, 2.),
+        (-2.499_999_9, -2.),
+        (0.499_999_999, 0.),
+        (65_534.499_998, 65_534.),
+        (1_000.499_951, 1_000.),
+        (-1_000.499_951, -1_000.),
+        (4_294_967_295., 4_294_967_295.),
+        (1e15, 1e15),
+        (1e9 + 0.499, 1e9),
+        // Adding 0.5 would move this odd integer above 2^52.
+        (4_503_599_627_370_497., 4_503_599_627_370_497.),
+        (0., 0.),
+    ] {
+        assert_eq!(round_integer_mean(mean), want, "{mean}");
+    }
+    assert!(round_integer_mean(f64::NAN).is_nan());
+}

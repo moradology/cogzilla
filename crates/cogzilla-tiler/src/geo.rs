@@ -1,6 +1,7 @@
 //! CRS parsing, bounding-box reprojection, and tile-footprint intersection helpers.
 
 use cogzilla_kernel::footprint_cells;
+use cogzilla_kernel::render::WindowAxis;
 use cogzilla_proj::edge_bounds::EdgeBoundsAcc;
 use cogzilla_proj::{
     Bounds, CrsModel, LonSpan, Projection, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857,
@@ -19,6 +20,40 @@ pub(crate) fn full_grid_bbox(ifd: &cogzilla_tiff::IfdMeta, bbox: [f64; 4]) -> bo
     let (left, top) = a.forward(0., 0.);
     let (right, bottom) = a.forward(ifd.width.into(), ifd.height.into());
     bbox == [left, bottom, right, top]
+}
+
+/// The whole source pixels under a `w` by `h` output spanning `x` (left, right) and `y`
+/// (top, bottom) in the raster's own CRS, whichever way either grid runs. `None` when an edge
+/// cuts a source pixel or the raster is not axis-aligned.
+pub(crate) fn whole_pixel_window(
+    ifd: &cogzilla_tiff::IfdMeta,
+    x: (f64, f64),
+    y: (f64, f64),
+    (w, h): (usize, usize),
+) -> Option<(WindowAxis, WindowAxis)> {
+    let a = ifd.pixel_to_crs;
+    if ifd.gcp_poly.is_some() || !a.is_axis_aligned() {
+        return None;
+    }
+    let axis = |(from, to): (f64, f64), origin: f64, step: f64, count: usize| {
+        // Undo only the rounding of the coordinates themselves: half a step in each of the edge
+        // and the origin, and as much again in the arithmetic that made the edge.
+        let noise = 2. * f64::EPSILON * from.abs().max(to.abs()).max(origin.abs()) / step.abs();
+        let whole = |edge: f64| {
+            let px = (edge - origin) / step;
+            let near = px.round();
+            ((px - near).abs() <= noise.clamp(1e-10, 1e-6) && near.abs() < 2f64.powi(31))
+                .then_some(near as i64)
+        };
+        let (from, to) = (whole(from)?, whole(to)?);
+        (from != to).then_some(WindowAxis {
+            start: from.min(to),
+            size: u32::try_from(from.abs_diff(to)).ok()?,
+            count,
+            flipped: to < from,
+        })
+    };
+    Some((axis(x, a.c, a.a, w)?, axis(y, a.f, a.e, h)?))
 }
 
 /// Parse a user CRS string (`EPSG:32610`, `CRS84`, URN, OGC URL, PROJ4 fragment, ...) into
@@ -947,19 +982,21 @@ pub(crate) struct PixelFootprint {
 }
 
 impl PixelFootprint {
-    pub(crate) fn for_rotated_ifd(
+    /// Basis at the middle of `bbox` for destination pixel edges `col` and `row`, in destination
+    /// CRS units. `None` when neither grid is rotated, since plain axis scales are exact there.
+    pub(crate) fn for_rotated_grids(
         ifd: &cogzilla_tiff::IfdMeta,
         src: &CrsModel,
         dst: &CrsModel,
         bbox: [f64; 4],
-        dx: f64,
-        dy: f64,
+        col: (f64, f64),
+        row: (f64, f64),
     ) -> Option<Self> {
-        if ifd.crs_to_pixel.is_axis_aligned() {
+        if ifd.crs_to_pixel.is_axis_aligned() && col.1 == 0. && row.0 == 0. {
             return None;
         }
         let (x, y) = (0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]));
-        let basis = |dx: f64, dy: f64| {
+        let basis = |(dx, dy): (f64, f64)| {
             let (dx, dy) = if src == dst {
                 (dx, dy)
             } else {
@@ -977,8 +1014,7 @@ impl PixelFootprint {
             let a = &ifd.crs_to_pixel;
             (a.a * dx + a.b * dy, a.d * dx + a.e * dy)
         };
-        let col = basis(dx, 0.0);
-        let row = basis(0.0, -dy);
+        let (col, row) = (basis(col), basis(row));
         [col.0, col.1, row.0, row.1]
             .iter()
             .all(|v| v.is_finite())
@@ -990,6 +1026,20 @@ impl PixelFootprint {
             self.col.0.abs() + self.row.0.abs(),
             self.col.1.abs() + self.row.1.abs(),
         )
+    }
+
+    /// Source pixels per output pixel for a convolution kernel, chosen as `GDALWarpKernel` does:
+    /// edge lengths up to a modest rotation (about 19 degrees), then the root of the pixel's area
+    /// on both axes, as neither edge follows a source axis any more (#3337).
+    pub(crate) fn kernel_scale(self) -> (f64, f64) {
+        const TAN_MODEST_ANGLE: f64 = 0.35;
+        let Self { col, row } = self;
+        if col.1.abs() < TAN_MODEST_ANGLE * col.0 {
+            (col.0.hypot(col.1), row.0.hypot(row.1))
+        } else {
+            let side = (col.0 * row.1 - col.1 * row.0).abs().sqrt();
+            (side, side)
+        }
     }
 
     pub(crate) fn oblique(self) -> bool {

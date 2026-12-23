@@ -398,6 +398,7 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
 
     let work_crs = &work_geobox.crs;
     let source_band = |slot: usize| slot_bands.and_then(|sb| sb.get(slot).copied()).unwrap_or(1);
+    let fractional_average = progs.is_some() || opts.unscale;
     let sample_futs = needed_slots.iter().map(|&slot| {
         let asset = &assets[slot];
         let src_b = source_band(slot);
@@ -416,6 +417,7 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
                         nodata_override: nodata_f32,
                         return_mask: opts.return_mask,
                         sub_unscale: opts.unscale,
+                        fractional_average,
                         ortho: &opts.ortho,
                         native_preview: false,
                     },

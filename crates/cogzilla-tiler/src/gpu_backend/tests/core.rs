@@ -1547,6 +1547,7 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
                     color_formula: None,
                     return_mask,
                     unscale: false,
+                    fractional_average: false,
                     ortho: &ortho,
                 };
                 let (gpu_bytes, gpu_path) = render_bbox_with_request_and_path(
@@ -1598,6 +1599,110 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
                     }
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn rotated_and_south_up_bbox_matches_cpu_3337() {
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_proj::CrsModel;
+    use cogzilla_raster::{Affine2D, SampleType};
+
+    use crate::bbox::{BboxRenderRequest, render_bbox_style_with_ortho_and_affine};
+    use crate::plan::{RenderPath, RenderStyle};
+
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_always_exclusive_async(64 * 1024 * 1024).await,
+        "rotated bbox parity test"
+    );
+    let tiff = bytes::Bytes::from(
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(96, 96)
+            .bounds([0., 0., 96., 96.])
+            .epsg(32631)
+            .build_typed_f64_fn(SampleType::Uint8, 1, |_, x, y| {
+                f64::from((x * 37 + y * 61 + x * y * 7) % 251)
+            }),
+    );
+    let crs = CrsModel::from_epsg(32631).unwrap();
+    let style = RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0., 255.),
+        colormap: ColormapName::Grayscale,
+    };
+    let turned = |deg: f64, kx: f64, ky: f64| {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        let (a, b, d, e) = (cos * kx, sin * ky, sin * kx, -cos * ky);
+        let (c, f) = (48.3 - 8. * (a + b), 47.8 - 8. * (d + e));
+        Affine2D { a, b, c, d, e, f }
+    };
+    let south_up = Affine2D {
+        a: 3.,
+        b: 0.,
+        c: 10.,
+        d: 0.,
+        e: 3.,
+        f: 11.,
+    };
+    let kernels = [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::Lanczos,
+    ];
+    let mut cases = vec![(south_up, ResampleMode::Average, false)];
+    for mode in kernels {
+        // Upsampling keeps the fixed kernel, so the GPU still takes it.
+        cases.push((turned(30., 0.5, 0.5), mode, true));
+        cases.push((turned(30., 3., 3.), mode, false));
+        // The pixel covers 0.95 source pixels, but its edges alone suggest widening.
+        cases.push((turned(30., 1.9, 0.5), mode, false));
+    }
+    for (aff, resample, on_gpu) in cases {
+        let corners = [(0., 0.), (16., 0.), (0., 16.), (16., 16.)].map(|(x, y)| aff.forward(x, y));
+        let bbox = corners.iter().fold(
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |b, &(x, y)| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)],
+        );
+        let req = BboxRenderRequest {
+            dst_crs: &crs,
+            ..BboxRenderRequest::new(bbox, 16, 16, &style, OutputFormat::RawF32)
+        }
+        .resample(resample);
+        let mut planes = Vec::new();
+        for slot in [
+            crate::gpu::GpuSlot::ready(Arc::clone(&gpu.gpu)),
+            crate::gpu::GpuSlot::none(),
+        ] {
+            let has_gpu = planes.is_empty();
+            let store = MemoryByteStore::new();
+            store.insert("mem://turned_3337.tif", tiff.clone());
+            let ctx = crate::context::TilerContext::new_with_gpu(store, 4 * 1024 * 1024, slot);
+            let cogs = [ctx.open_cog("mem://turned_3337.tif").await.unwrap()];
+            let (bytes, receipt) =
+                render_bbox_style_with_ortho_and_affine(&ctx, &cogs, &req, Some(aff))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                receipt.to_render_path() == RenderPath::Gpu,
+                has_gpu && on_gpu,
+                "{resample} {aff:?}"
+            );
+            planes.push(decode_f32_le(&bytes));
+        }
+        for (i, (g, c)) in planes[0].iter().zip(&planes[1]).enumerate() {
+            assert!(
+                (g - c).abs() < 0.05,
+                "{resample} {aff:?} at {i}: {g} vs {c}"
+            );
+            assert!(
+                resample != ResampleMode::Average || c.fract() == 0.,
+                "{c} is not an integer"
+            );
         }
     }
 }

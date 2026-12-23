@@ -285,10 +285,14 @@ pub(super) struct BboxSamplerParams<'a> {
     pub nodata_override: Option<f64>,
     pub resample: ResampleMode,
     pub direct_grid: bool,
+    /// The output is raw integer pixels, neither unscaled nor computed on, so an average rounds
+    /// to one as GDAL's does.
     pub integer_source: bool,
     pub footprint_sx: f32,
     pub footprint_sy: f32,
     pub oblique: Option<crate::geo::PixelFootprint>,
+    /// Rounded averages off the direct grid. `None` when the source is not integer.
+    pub integer_average: Option<&'a super::geom::IntegerAverageGrid>,
     pub widen_kernel: bool,
     pub native_dem_dxy: Option<(f32, f32)>,
     pub dlx: f64,
@@ -473,14 +477,31 @@ impl<'a> BboxSampler<'a> {
                 self.w,
                 self.h,
                 self.resample,
-                self.integer_source && src.scale_offset_f64().is_none(),
+                self.rounds_average(src),
             );
+        }
+        // The map says whether the pixel is drawn. Its f32 coordinates cannot settle a tie.
+        if let Some(average) = self.integer_average
+            && u.is_finite()
+            && v.is_finite()
+            && self.rounds_average(src)
+        {
+            return average.sample(src, (i % self.w, i / self.w)) as f32;
         }
         self.sample(src, u, v)
     }
 
     pub(super) fn sample(&self, src: &BandSource<'_>, u: f32, v: f32) -> f32 {
         self.sample_mode(src, u, v, self.resample)
+    }
+
+    /// GDAL keeps the source type through resampling, whichever way either grid is turned.
+    /// Scaled samples are no longer integers.
+    fn rounds_average(&self, src: &BandSource<'_>) -> bool {
+        self.resample == ResampleMode::Average
+            && self.integer_source
+            && src.scale_offset_f64().is_none()
+            && !src.is_complex()
     }
 
     /// Build tile-band references + `(scale, offset)` for a 1-based band index across single

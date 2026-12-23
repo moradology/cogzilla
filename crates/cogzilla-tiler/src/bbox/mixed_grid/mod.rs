@@ -296,6 +296,9 @@ pub struct SlotPlaneParams<'a> {
     pub return_mask: bool,
     /// Whether to apply band scale/offset unscaling.
     pub sub_unscale: bool,
+    /// Keep the fraction of an integer band's `average` (see
+    /// [`BboxRenderRequest::fractional_average`]).
+    pub fractional_average: bool,
     /// Orthorectification options.
     pub ortho: &'a OrthoOptions,
     /// Whether to render directly in native pixel space.
@@ -394,6 +397,7 @@ pub(crate) async fn sample_cog_slot_plane_inner<S: CogBlockStore>(
         nodata_override: p.nodata_override,
         return_mask: p.return_mask,
         unscale: p.sub_unscale,
+        fractional_average: p.fractional_average,
         ortho: p.ortho,
         ..BboxRenderRequest::new(
             p.eff_bbox,
@@ -890,9 +894,17 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
         .iter()
         .map(|&b| ((b - 1) as usize, slot_band_at(asset_bands, b)))
         .collect();
-    crate::exact_f64::render_exact_stack(ctx, cogs, &slots, exact, true, req.style)
-        .await
-        .map(Some)
+    crate::exact_f64::render_exact_stack(
+        ctx,
+        cogs,
+        &slots,
+        exact,
+        true,
+        req.style,
+        req.fractional_average,
+    )
+    .await
+    .map(Some)
 }
 
 /// Render a multi-COG bbox request when input COGs do not share the same native grid.
@@ -1009,8 +1021,11 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         color_formula,
         return_mask,
         unscale,
+        fractional_average,
         ortho,
     } = *req;
+    // Slots are sampled one band at a time, which hides what the samples are for.
+    let fractional_average = fractional_average || unscale || !bands.reads_raw_bands();
     let (w, h) = (width as usize, height as usize);
     check_slot_dims(w, h, "mixed-grid render")?;
     #[cfg(feature = "zonal")]
@@ -1284,6 +1299,7 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
                     nodata_override,
                     return_mask,
                     sub_unscale,
+                    fractional_average,
                     ortho,
                     native_preview: false,
                 };
@@ -1348,6 +1364,7 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
                         nodata_override,
                         return_mask,
                         sub_unscale,
+                        fractional_average,
                         ortho,
                         native_preview: any_halo == 0 && native_preview && slots.len() == 1,
                     };

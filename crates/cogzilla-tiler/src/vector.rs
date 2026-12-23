@@ -29,9 +29,8 @@ use crate::plan::{EncodedOutput, RenderPath, RenderPlan, TilerOutputFormat};
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 use cogzilla_tms::GeoBox;
 
-use super::bbox::{
-    ExactF64RenderRequest, render_bbox_with_request, render_exact_f64_array_with_ortho,
-};
+use super::bbox::{ExactF64RenderRequest, render_bbox_with_request};
+use crate::exact_f64::sample_exact_array_with_expr;
 
 /// Maximum number of contour levels per extraction.
 pub const MAX_CONTOUR_LEVELS: usize = 256;
@@ -850,29 +849,26 @@ pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
 
     let wide = cogs.len() == 1 && cogs[0].index.full_res().sample_type.needs_f64();
     if wide && let RenderStyle::SingleBand { band_1based, .. } = bands {
-        let raw = render_exact_f64_array_with_ortho(
-            engine,
-            &cogs[0],
-            &ExactF64RenderRequest {
-                bbox: render_bbox,
-                dst_crs: grid_crs,
-                native_preview: false,
-                width,
-                height,
-                poly_mask: None,
-                bands_1based: &[*band_1based],
-                resample,
-                nodata_override,
-                unscale,
-                out_kind: SampleType::Float64,
-                // RawF64 keeps one plane and represents masked elevations as NaN.
-                return_mask: true,
-                as_raw_f64: true,
-                allow_empty: true,
-                ortho,
-            },
-        )
-        .await?;
+        let exact = ExactF64RenderRequest {
+            bbox: render_bbox,
+            dst_crs: grid_crs,
+            native_preview: false,
+            width,
+            height,
+            poly_mask: None,
+            bands_1based: &[*band_1based],
+            resample,
+            nodata_override,
+            unscale,
+            out_kind: SampleType::Float64,
+            // RawF64 keeps one plane and represents masked elevations as NaN.
+            return_mask: true,
+            as_raw_f64: true,
+            allow_empty: true,
+            ortho,
+        };
+        let samples = sample_exact_array_with_expr(engine, &cogs[0], &exact, None, true).await?;
+        let raw = samples.encode(&exact, Some(&cogs[0].index), 1);
         return decode_scalar_grid(&raw, expected_len, true);
     }
 
@@ -898,6 +894,7 @@ pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
             nodata_override,
             return_mask: true,
             unscale,
+            fractional_average: true,
             ortho,
             ..crate::bbox::BboxRenderRequest::new(
                 render_bbox,
@@ -949,7 +946,7 @@ fn decode_scalar_grid(
 }
 
 /// Sample a single-band scalar `f64` grid from COG/STAC datasets via `render_bbox_with_request`
-/// (or lossless `render_exact_f64_array_with_ortho` for unstyled wide-dtype single-COG inputs),
+/// (or the lossless `f64` sampler for unstyled wide-dtype single-COG inputs),
 /// with explicit RPC00B height / DEM orthorectification options.
 pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,

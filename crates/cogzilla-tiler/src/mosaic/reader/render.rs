@@ -451,7 +451,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             .map(|slot| (slot.as_usize(), 1))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                sample_exact_stack(&self.ctx, &cogs, &slots, req, false).await
+                sample_exact_stack(&self.ctx, &cogs, &slots, req, false, false).await
             };
             let Some(mut scene) =
                 tracker.observe_render(res, hrefs, self.query.tolerate_asset_failure)?

@@ -233,16 +233,18 @@ pub(crate) async fn sample_exact_array<S: CogBlockStore>(
     cog: &OpenedCog,
     req: &ExactF64RenderRequest<'_>,
 ) -> Result<ExactSamples, TilerError> {
-    sample_exact_array_with_expr(engine, cog, req, None).await
+    sample_exact_array_with_expr(engine, cog, req, None, false).await
 }
 
 /// Expression inputs are sampled in VM slot order. The first plane becomes
 /// the scalar result, so even a many-band expression needs no extra plane.
+/// `fractional_average` is [`crate::bbox::BboxRenderRequest::fractional_average`].
 pub(crate) async fn sample_exact_array_with_expr<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
     req: &ExactF64RenderRequest<'_>,
     expr: Option<&crate::ExprProgram>,
+    fractional_average: bool,
 ) -> Result<ExactSamples, TilerError> {
     let bands = req.bands_1based.len();
     validate_bands(req.bands_1based, cog.index.full_res().samples_per_pixel)?;
@@ -255,6 +257,7 @@ pub(crate) async fn sample_exact_array_with_expr<S: CogBlockStore>(
         ExactPlanes::Samples(&mut samples),
         0,
         expr,
+        fractional_average,
     )
     .await?;
     if expr.is_some()
@@ -413,8 +416,17 @@ pub(crate) async fn render_exact_stack<S: CogBlockStore>(
     req: ExactF64RenderRequest<'_>,
     round_each_asset: bool,
     style: &crate::RenderStyle,
+    fractional_average: bool,
 ) -> Result<Bytes, TilerError> {
-    let mut stack = sample_exact_stack(engine, cogs, slots, req, round_each_asset).await?;
+    let mut stack = sample_exact_stack(
+        engine,
+        cogs,
+        slots,
+        req,
+        round_each_asset,
+        fractional_average,
+    )
+    .await?;
     if req.return_mask && style.requires_all_rgb_valid() {
         stack.mask_partial_rgb();
     }
@@ -493,6 +505,7 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
     slots: &[(usize, u16)],
     req: ExactF64RenderRequest<'_>,
     round_each_asset: bool,
+    fractional_average: bool,
 ) -> Result<ExactSamples, TilerError> {
     for &(slot, band) in slots {
         validate_bands(&[band], cogs[slot].index.full_res().samples_per_pixel)?;
@@ -513,6 +526,7 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
             ExactPlanes::Samples(&mut stack),
             plane,
             None,
+            fractional_average,
         )
         .await
         {
@@ -565,7 +579,7 @@ pub(crate) async fn present_samples<S: CogBlockStore>(
         out: &mut out,
         nodata,
     };
-    sample_exact_into(engine, cog, req, planes, 0, None).await?;
+    sample_exact_into(engine, cog, req, planes, 0, None, false).await?;
     Ok(out)
 }
 
@@ -576,6 +590,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     mut out: ExactPlanes<'_>,
     first_plane: usize,
     expr: Option<&crate::ExprProgram>,
+    fractional_average: bool,
 ) -> Result<(), TilerError> {
     let ExactF64RenderRequest {
         mut bbox,
@@ -627,6 +642,7 @@ async fn sample_exact_into<S: CogBlockStore>(
         footprint,
         scale_x_f64,
         scale_y_f64,
+        integer_average,
     } = crate::bbox::geom::resolve_footprint_grid_params(
         cog,
         ifd,
@@ -649,6 +665,11 @@ async fn sample_exact_into<S: CogBlockStore>(
     let (scale_x, scale_y) = (scale_x_f64 as f32, scale_y_f64 as f32);
     let widen_kernel = cogzilla_kernel::kernel_widens(resample, scale_x, scale_y);
     let is_footprint_mode = resample.is_footprint();
+    let integer = ifd.sample_type.storable_range().is_some() && !unscale;
+    // GDAL keeps the source type through resampling, whichever way either grid is turned (#3337).
+    // Samples that feed a computation keep their fraction.
+    let rounds =
+        integer && resample == ResampleMode::Average && expr.is_none() && !fractional_average;
     validate_bands(bands_1based, ifd.samples_per_pixel)?;
 
     let crate::bbox::geom::BboxUvF64Grid {
@@ -834,16 +855,24 @@ async fn sample_exact_into<S: CogBlockStore>(
                                     cogzilla_raster::ComplexMode::Amplitude,
                                 )
                             } else if direct_grid && is_footprint_mode {
-                                cogzilla_kernel::render::sample_native_footprint(
-                                    src,
-                                    i,
-                                    w,
-                                    h,
-                                    resample,
-                                    ifd.sample_type.storable_range().is_some() && !unscale,
-                                )
-                            } else if let Some(fp) = oblique {
-                                fp.sample(src, u, v, resample)
+                                let value = cogzilla_kernel::render::sample_native_footprint(
+                                    src, i, w, h, resample, integer,
+                                );
+                                if rounds { value.round() } else { value }
+                            } else if rounds && let Some(average) = &integer_average {
+                                average.sample(src, (px, py), (u, v))
+                            } else if is_footprint_mode {
+                                match oblique {
+                                    Some(fp) => fp.sample(src, u, v, resample),
+                                    None => cogzilla_kernel::sample_f64_scaled(
+                                        src,
+                                        u,
+                                        v,
+                                        scale_x_f64,
+                                        scale_y_f64,
+                                        resample,
+                                    ),
+                                }
                             } else if widen_kernel {
                                 cogzilla_kernel::sample_f64_kernel_widened(
                                     src, u, v, scale_x, scale_y, resample,

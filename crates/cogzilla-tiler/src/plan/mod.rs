@@ -449,6 +449,28 @@ pub enum RenderStyle {
 }
 
 impl RenderStyle {
+    /// Whether this style shows or returns bands as read. An integer band's average is then
+    /// rounded to its type, as GDAL does. Every other style computes on the samples, which
+    /// keep their fraction (#3337).
+    pub(crate) fn reads_raw_bands(&self) -> bool {
+        match self {
+            Self::SingleBand { .. } | Self::Rgb { .. } | Self::MultiBand { .. } => true,
+            Self::Spectral { .. }
+            | Self::SarRgb { .. }
+            | Self::LuptonRgb { .. }
+            | Self::ExprVm { .. }
+            | Self::ExprRgb { .. }
+            | Self::ExprMulti { .. }
+            | Self::Dem { .. }
+            | Self::Terrain { .. }
+            | Self::Speckle { .. }
+            | Self::Complex { .. }
+            | Self::ComplexCoherence { .. }
+            | Self::Pansharpen { .. }
+            | Self::Vector { .. } => false,
+        }
+    }
+
     /// The colour a `Terrarium` or `TerrainRgb` style gives a pixel with no elevation when a
     /// `nodata_height` was asked for (that height, opaque); `None` when the pixel stays masked.
     pub fn terrain_nodata_fill(&self) -> Option<[u8; 4]> {

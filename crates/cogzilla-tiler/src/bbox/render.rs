@@ -117,6 +117,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         color_formula,
         return_mask,
         unscale,
+        fractional_average,
         ..
     } = *req;
     let BboxResolvedRender {
@@ -134,6 +135,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         footprint_sx,
         footprint_sy,
         oblique,
+        integer_average,
         widen_kernel,
         tx0,
         tx1,
@@ -223,9 +225,12 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let ifd_tile_width = ifd.tile_width;
     let ifd_tile_height = ifd.tile_height;
     let num_cogs = cogs.len();
-    let integer_source = cogs
-        .iter()
-        .all(|c| c.index.full_res().sample_type.storable_range().is_some());
+    let integer_source = bands.reads_raw_bands()
+        && !fractional_average
+        && !unscale
+        && cogs
+            .iter()
+            .all(|c| c.index.full_res().sample_type.storable_range().is_some());
     let decode_mask = decode_mask_for_ifd(ifd, return_mask);
     let asset_decode_masks: Vec<crate::DecodeMask> = if num_cogs > 1 {
         cogs.iter()
@@ -282,7 +287,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let gpu_ctx = engine
         .gpu
         .get()
-        .filter(|_| !widen_kernel && oblique.is_none())
+        .filter(|_| !widen_kernel && oblique.is_none() && !coord_map.widens_on_gpu(resample, w, h))
         .map(|g| {
             let asset_ids: Vec<u64> = cogs.iter().map(|c| c.id).collect();
             (
@@ -302,7 +307,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     });
 
     macro_rules! build_sampler {
-        ($probe:expr, $planar:expr, $scale:expr, $unscale:expr, $coord:expr, $ring:expr, $tiles:expr $(,)?) => {{
+        ($probe:expr, $planar:expr, $scale:expr, $unscale:expr, $coord:expr, $ring:expr, $average:expr, $tiles:expr $(,)?) => {{
             let mut sampler = BboxSampler::new(BboxSamplerParams {
                 probe: $probe,
                 w,
@@ -327,6 +332,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 footprint_sx,
                 footprint_sy,
                 oblique,
+                integer_average: $average,
                 widen_kernel,
                 native_dem_dxy,
                 dlx,
@@ -361,6 +367,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         | OutputFormat::RawRgba => DispatchMode::Rgba,
     };
     let ring_cpu = halo_ring.clone();
+    let average_cpu = integer_average.clone();
     // Pure CPU-only renderer: never enters synchronous GPU dispatch (#3403).
     let render_cpu = move |probe: &cogzilla_rt::work::CancelProbe,
                            coord_map: BboxCoordMap,
@@ -380,6 +387,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             apply_source_unscale,
             &coord_map,
             ring_cpu.as_deref(),
+            average_cpu.as_deref(),
             &cog_tiles,
         );
         let continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
@@ -428,6 +436,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         let lut_p1 = lut_owned.clone();
         let cf_p1 = cf_owned.clone();
         let ring_p1 = halo_ring.clone();
+        let average_p1 = integer_average.clone();
 
         struct GpuAwaitState {
             prepared: crate::gpu::PreparedGpuBboxJob,
@@ -459,6 +468,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                         apply_source_unscale,
                         &coord_map,
                         ring_p1.as_deref(),
+                        average_p1.as_deref(),
                         &cog_tiles,
                     );
                     continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
@@ -548,6 +558,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 // Phase 3: finish GPU output or run pure CPU-only fallback (after cancel check).
                 let working_mem_p3 = Arc::clone(&engine.working_mem);
                 let ring_p3 = halo_ring.clone();
+                let average_p3 = integer_average.clone();
                 let run_phase3 =
                     move |probe: &cogzilla_rt::work::CancelProbe| -> Result<BboxRenderOutput, TilerError> {
                         probe.check()?;
@@ -602,6 +613,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             apply_source_unscale,
                             &coord_map,
                             ring_p3.as_deref(),
+average_p3.as_deref(),
                             &cog_tiles,
                         );
                         render_cpu_fallback(
