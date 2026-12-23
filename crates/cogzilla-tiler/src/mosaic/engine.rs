@@ -503,7 +503,11 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// Stream each contributing scene's raw CHW values over the tile to `each` in `format`
     /// ([`OutputFormat::RawF32`] or [`OutputFormat::RawF64`]), merging every opened scene's
     /// sample-type rule into `opened_rule` regardless of pixel content.
-    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "native-io",
+        any(feature = "zonal", test),
+        not(target_arch = "wasm32")
+    ))]
     pub(crate) async fn stream_mosaic_values(
         &self,
         scenes: &[Vec<String>],
