@@ -15,6 +15,7 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
+pub use crate::geo::mercator_bbox_to_wgs84;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc};
 use crate::plan::RenderStyle;
 use crate::stac::item::EpochFootprintMode;
@@ -104,7 +105,7 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
     resolve_dst_dims: impl FnOnce(&CrsModel, [f64; 4]) -> (u32, u32),
 ) -> Result<StacPreviewPlan, TilerError> {
     let first_cog = grid_asset.as_cog().map(|c| c.as_ref());
-    let (crs, full_w, full_h, source, _, nat_epsg, nat_bbox_opt) =
+    let (crs, full_w, full_h, source, nat_epsg, nat_bbox_opt) =
         grid_asset.crs_and_bounds_with_ortho(tiler, ortho)?;
     let rpc_active = first_cog
         .map(|c| resolve_cog_rpc(c, ortho))
@@ -629,13 +630,6 @@ pub async fn load_stac_urls_cached<S: ByteStore>(
             .map(|u| crate::stac::item::load_stac_item_with_cache(cache, store, u)),
     )
     .await
-}
-
-/// Convert a WebMercator EPSG:3857 bounding box to WGS84 `[min_lon, min_lat, max_lon, max_lat]`.
-pub fn mercator_bbox_to_wgs84(buf_bbox: [f64; 4]) -> [f64; 4] {
-    let (lo0, la0) = cogzilla_proj::mercator_to_lonlat_deg(buf_bbox[0], buf_bbox[1]);
-    let (lo1, la1) = cogzilla_proj::mercator_to_lonlat_deg(buf_bbox[2], buf_bbox[3]);
-    [lo0.min(lo1), la0.min(la1), lo0.max(lo1), la0.max(la1)]
 }
 
 /// Parse 2..=4 temporal window specifications into [`crate::plan::TemporalWindow`].

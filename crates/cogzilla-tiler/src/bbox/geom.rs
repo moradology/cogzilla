@@ -55,11 +55,7 @@ pub(crate) fn check_bbox_intersects_cog(
 ) -> Result<(), TilerError> {
     let full = primary.index.full_res();
     if let Some(resolved) = rpc_ctx {
-        let rb = resolved
-            .model
-            .wgs84_bounds(full.width, full.height, resolved.base_height)
-            .to_unwrapped_bounds()
-            .to_array();
+        let rb = resolved.wgs84_bounds(full);
         let wb = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
         if !has_dem && !crate::ortho::wgs84_boxes_intersect(rb, wb) {
             return Err(TilerError::OutOfBounds(format!(
@@ -68,15 +64,7 @@ pub(crate) fn check_bbox_intersects_cog(
             )));
         }
     } else if !crate::geo::tile_box_intersects_cog(crs, full, dst_crs, bbox) {
-        let rb = crs
-            .wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            )
-            .to_unwrapped_bounds()
-            .to_array();
+        let rb = crate::geo::ifd_wgs84_bounds(crs, full);
         return Err(TilerError::OutOfBounds(format!(
             "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
             rb[0], rb[1], rb[2], rb[3]
@@ -814,15 +802,7 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
         let (mut target_rx, mut target_ry) = probe_res(cx, cy);
         if !target_rx.is_finite() || !target_ry.is_finite() {
             let full = primary.index.full_res();
-            let rb = crs
-                .wgs84_bounds(
-                    &full.pixel_to_crs,
-                    full.gcp_poly.as_deref(),
-                    full.width,
-                    full.height,
-                )
-                .to_unwrapped_bounds()
-                .to_array();
+            let rb = crate::geo::ifd_wgs84_bounds(&crs, full);
             let (mut rcx_raw, rcy_raw) =
                 dst_crs.from_lonlat_deg_raw(0.5 * (rb[0] + rb[2]), 0.5 * (rb[1] + rb[3]));
             if dst_crs.is_geographic() && rcx_raw < bbox[0] && rcx_raw + 360.0 <= bbox[2] {

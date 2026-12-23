@@ -372,7 +372,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
             && multi_stack
             && let Some(bounds) = bounds
         {
-            let (crs, w, h, source, _, epsg, _) =
+            let (crs, w, h, source, epsg, _) =
                 assets[0].crs_and_bounds_with_ortho(ctx, &OrthoOptions::default())?;
             let (width, height) =
                 if crate::MaxSize::from_raw(settings.max_size) == crate::MaxSize::Native {
@@ -464,7 +464,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                 let i = style
                     .as_ref()
                     .map_or(0, |b| target_grid_asset_index(self.assets.len(), b));
-                let (_, w, h, bbox, _, _, _) =
+                let (_, w, h, bbox, _, _) =
                     self.assets[i].crs_and_bounds_with_ortho(ctx, &ortho)?;
                 let (w, h) = preview_scaled_dims(w, h, s.max_size, q.width, q.height);
                 (CrsModel::WGS84, bbox, w, h)

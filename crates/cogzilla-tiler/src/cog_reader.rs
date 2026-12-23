@@ -159,14 +159,7 @@ impl<S: CogBlockStore> CogReader<S> {
         let (bounds_wgs84, crs) =
             if let Some(resolved) = crate::ortho::resolve_cog_rpc(&self.cog, ortho)? {
                 rpc = true;
-                (
-                    resolved
-                        .model
-                        .wgs84_bounds(full.width, full.height, resolved.base_height)
-                        .to_unwrapped_bounds()
-                        .to_array(),
-                    CrsModel::WGS84,
-                )
+                (resolved.wgs84_bounds(full), CrsModel::WGS84)
             } else {
                 let crs = self.ctx.get_or_build_crs(&self.cog)?;
                 let bounds = self.ctx.cached_wgs84_bounds(&self.cog)?;

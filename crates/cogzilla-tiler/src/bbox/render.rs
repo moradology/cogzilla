@@ -253,15 +253,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             && primary.index.is_georeferenced()
         {
             let full = primary.index.full_res();
-            let wb = crs
-                .wgs84_bounds(
-                    &full.pixel_to_crs,
-                    full.gcp_poly.as_deref(),
-                    full.width,
-                    full.height,
-                )
-                .to_unwrapped_bounds()
-                .to_array();
+            let wb = crate::geo::ifd_wgs84_bounds(&crs, full);
             let mid_lat = 0.5 * (wb[1] + wb[3]);
             if crs.is_geographic() {
                 (

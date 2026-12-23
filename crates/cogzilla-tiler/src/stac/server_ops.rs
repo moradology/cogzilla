@@ -585,7 +585,7 @@ fn stats_grid_dims<S: CogBlockStore>(
     if crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native
         && let Some(first) = assets.first()
     {
-        let (_, w, h, source, _, _, _) = first.crs_and_bounds_with_ortho(ctx, ortho)?;
+        let (_, w, h, source, _, _) = first.crs_and_bounds_with_ortho(ctx, ortho)?;
         let (nw, nh) = crate::plan::dims::native_window_dims(wgs, source, w, h);
         return Ok(resolve_query_dims(nw, nh, width, height));
     }
@@ -697,7 +697,7 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     {
         cc.clone()
     } else if let Some(first) = assets.first()
-        && let Ok((c, _, _, _, _, epsg_opt, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
+        && let Ok((c, _, _, _, epsg_opt, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
         && epsg_opt.is_some()
         && !matches!(c, CrsModel::WGS84)
     {
@@ -709,7 +709,7 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     if eval_bbox[2] <= eval_bbox[0] || eval_bbox[3] <= eval_bbox[1] {
         let (px_dx, px_dy) = if matches!(eval_crs, CrsModel::WGS84) {
             if let Some(first) = assets.first()
-                && let Ok((_, fw, fh, b, _, _, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
+                && let Ok((_, fw, fh, b, _, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
             {
                 (
                     ((b[2] - b[0]).abs() / fw.max(1) as f64).max(1e-6),

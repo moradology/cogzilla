@@ -1637,16 +1637,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     pub fn cached_wgs84_bounds(&self, cog: &OpenedCog) -> Result<[f64; 4], TilerError> {
         let crs = self.get_or_build_crs_arc(cog)?;
         let full = cog.index.full_res();
-        Ok(cog.cached_wgs84_bounds(|| {
-            crs.wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            )
-            .to_unwrapped_bounds()
-            .to_array()
-        }))
+        Ok(cog.cached_wgs84_bounds(|| crate::geo::ifd_wgs84_bounds(&crs, full)))
     }
 }
 

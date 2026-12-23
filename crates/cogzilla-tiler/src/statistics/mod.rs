@@ -530,15 +530,7 @@ async fn compute_on_grid<S: CogBlockStore>(
     if cogs.len() > 1
         && let Some(exprs) = &opts.expressions
     {
-        let bbox = crs
-            .wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            )
-            .to_unwrapped_bounds()
-            .to_array();
+        let bbox = crate::geo::ifd_wgs84_bounds(&crs, full);
         let mut out = serde_json::Map::new();
         let render = async |style: &RenderStyle| {
             render_bbox_with_request(
