@@ -1926,6 +1926,16 @@ pub struct DemPlaneGrid {
     pub dy_m: f32,
 }
 
+/// `plane[row][col]`, or `NaN` outside the `w x h` plane. A wrapped-around index is outside.
+#[inline(always)]
+fn cell_or_nan(plane: &[f32], w: usize, h: usize, row: usize, col: usize) -> f32 {
+    if row < h && col < w {
+        plane[row * w + col]
+    } else {
+        f32::NAN
+    }
+}
+
 /// Evaluate any scalar [`DemAlgorithm`] (horizon, windowed TPI + optional normalization, or 3x3
 /// stencil) over a padded `(w + 2*halo) x (h + 2*halo)` elevation plane.
 ///
@@ -1992,25 +2002,21 @@ pub fn eval_dem_scalar_plane(padded: &[f32], grid: DemPlaneGrid, alg: DemAlgorit
             }
         }
     } else {
-        let at = |r: usize, c: usize, ok: bool| -> f32 {
-            if ok { padded[r * rw + c] } else { f32::NAN }
-        };
+        let at = |r: usize, c: usize| cell_or_nan(padded, rw, rh, r, c);
         for row in 0..h {
-            let rm = row.saturating_sub(1);
-            let rp = (row + 1).min(rh.saturating_sub(1));
+            let (rm, rp) = (row.wrapping_sub(1), row + 1);
             for col in 0..w {
-                let cm = col.saturating_sub(1);
-                let cp = (col + 1).min(rw.saturating_sub(1));
+                let (cm, cp) = (col.wrapping_sub(1), col + 1);
                 let stencil = DemStencil3x3::new(
-                    at(rm, cm, row > 0 && col > 0),
-                    at(rm, col, row > 0),
-                    at(rm, cp, row > 0 && col + 1 < rw),
-                    at(row, cm, col > 0),
+                    at(rm, cm),
+                    at(rm, col),
+                    at(rm, cp),
+                    at(row, cm),
                     padded[row * rw + col],
-                    at(row, cp, col + 1 < rw),
-                    at(rp, cm, row + 1 < rh && col > 0),
-                    at(rp, col, row + 1 < rh),
-                    at(rp, cp, row + 1 < rh && col + 1 < rw),
+                    at(row, cp),
+                    at(rp, cm),
+                    at(rp, col),
+                    at(rp, cp),
                 );
                 out[row * w + col] = eval_dem_stencil(stencil, inv_dx, inv_dy, resolved);
             }
@@ -2152,31 +2158,14 @@ fn eval_shaded_relief_into(
                     padded[r2 + c],
                 ]
             } else {
-                let rm = row.saturating_sub(1);
-                let rp = (row + 1).min(rh.saturating_sub(1));
-                let cm = col.saturating_sub(1);
-                let cp = (col + 1).min(rw.saturating_sub(1));
-                let n = if row > 0 {
-                    padded[rm * rw + col]
-                } else {
-                    f32::NAN
-                };
-                let s = if row + 1 < rh {
-                    padded[rp * rw + col]
-                } else {
-                    f32::NAN
-                };
-                let west = if col > 0 {
-                    padded[row * rw + cm]
-                } else {
-                    f32::NAN
-                };
-                let east = if col + 1 < rw {
-                    padded[row * rw + cp]
-                } else {
-                    f32::NAN
-                };
-                [n, west, padded[row * rw + col], east, s]
+                let at = |r: usize, c: usize| cell_or_nan(padded, rw, rh, r, c);
+                [
+                    at(row.wrapping_sub(1), col),
+                    at(row, col.wrapping_sub(1)),
+                    padded[row * rw + col],
+                    at(row, col + 1),
+                    at(row + 1, col),
+                ]
             };
             let px_rgba = eval_shaded_relief_pixel(stencil, style);
             if px_rgba[3] < 255 {
