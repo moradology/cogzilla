@@ -2,13 +2,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 
-use crate::backend::{CogSource, IoMetrics};
+use crate::backend::{CloudAuthCaches, CogSource, IoMetrics};
 use crate::cloud::{
-    AzureConfig, AzureTarget, GcsConfig, GcsRequestContext, GcsTokenCache, fetch_azure_range,
-    fetch_gcs_range,
+    AzureConfig, AzureRequestContext, AzureTarget, AzureTokenCache, GcsConfig, GcsRequestContext,
+    GcsTokenCache, fetch_azure, fetch_gcs,
 };
 use crate::limiter::AimdLimiter;
-use crate::s3::{S3Config, fetch_s3_object_capped};
+use crate::s3::{S3Config, fetch_s3};
 use crate::test_http::{MockHttpServer, MockResponse};
 
 mod content_encoding {
@@ -215,12 +215,14 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
     let ep_http = srv_http.url();
     let m_http = Arc::new(IoMetrics::default());
     let lim_http = Arc::new(AimdLimiter::new(1, 8));
-    let src_http = CogSource::open_remote_limited(
+    let src_http = CogSource::open_remote_with_configs(
         &format!("{ep_http}/tile.tif"),
         client.clone(),
         None,
+        None,
         Arc::clone(&m_http),
         Arc::clone(&lim_http),
+        CloudAuthCaches::default(),
     )
     .unwrap();
     let b = src_http.fetch_range(0, 8).await.unwrap();
@@ -238,7 +240,7 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
     s3_cfg.force_path_style = true;
     s3_cfg.no_sign_request = true;
     s3_cfg.max_retries = 3;
-    let b = fetch_s3_object_capped(
+    let b = fetch_s3(
         &crate::s3::S3RequestContext {
             client: &client,
             cfg: &s3_cfg,
@@ -250,10 +252,11 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         "tile.tif",
         Some("bytes=0-7"),
         8,
+        None,
     )
     .await
     .unwrap();
-    assert_eq!(&b[..], payload);
+    assert_eq!(&b.bytes[..], payload);
     assert_eq!(m_s3.remote_range_requests.load(Ordering::Relaxed), 3);
     assert_eq!(m_s3.remote_bytes_fetched.load(Ordering::Relaxed), 8);
 
@@ -272,7 +275,7 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         max_retries: 3,
     };
     let tc = GcsTokenCache::default();
-    let b = fetch_gcs_range(
+    let b = fetch_gcs(
         &GcsRequestContext {
             client: &client,
             cfg: &gcs_cfg,
@@ -282,12 +285,14 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         },
         "bkt",
         "tile.tif",
-        0,
-        8,
+        Some((0, 8)),
+        None,
+        None,
+        None,
     )
     .await
     .unwrap();
-    assert_eq!(&b[..], payload);
+    assert_eq!(&b.bytes[..], payload);
     assert_eq!(m_gcs.remote_range_requests.load(Ordering::Relaxed), 3);
     assert_eq!(m_gcs.remote_bytes_fetched.load(Ordering::Relaxed), 8);
 
@@ -310,10 +315,17 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         container: "cont".into(),
         blob: "tile.tif".into(),
     };
-    let b = fetch_azure_range(&client, &az_target, &az_cfg, 0, 8, &m_az, &lim_az)
+    let az_ctx = AzureRequestContext {
+        client: &client,
+        cfg: &az_cfg,
+        token_cache: &AzureTokenCache::default(),
+        metrics: &m_az,
+        limiter: &lim_az,
+    };
+    let b = fetch_azure(&az_ctx, &az_target, Some((0, 8)), None, None, None)
         .await
         .unwrap();
-    assert_eq!(&b[..], payload);
+    assert_eq!(&b.bytes[..], payload);
     assert_eq!(m_az.remote_range_requests.load(Ordering::Relaxed), 3);
     assert_eq!(m_az.remote_bytes_fetched.load(Ordering::Relaxed), 8);
 }

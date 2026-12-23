@@ -513,41 +513,15 @@ impl CogSource {
         s3_cfg: Option<S3Config>,
         metrics: Arc<IoMetrics>,
     ) -> Result<Self, IoError> {
-        Self::open_remote_limited(
+        Self::open_remote_with_configs(
             uri,
             client,
             s3_cfg,
+            None,
             metrics,
             Arc::new(AimdLimiter::from_env()),
-        )
-    }
-
-    pub fn open_remote_limited(
-        uri: &str,
-        client: reqwest::Client,
-        s3_cfg: Option<S3Config>,
-        metrics: Arc<IoMetrics>,
-        limiter: Arc<AimdLimiter>,
-    ) -> Result<Self, IoError> {
-        Self::open_remote_with_caches(
-            uri,
-            client,
-            s3_cfg,
-            metrics,
-            limiter,
             CloudAuthCaches::default(),
         )
-    }
-
-    pub fn open_remote_with_caches(
-        uri: &str,
-        client: reqwest::Client,
-        s3_cfg: Option<S3Config>,
-        metrics: Arc<IoMetrics>,
-        limiter: Arc<AimdLimiter>,
-        caches: CloudAuthCaches,
-    ) -> Result<Self, IoError> {
-        Self::open_remote_with_configs(uri, client, s3_cfg, None, metrics, limiter, caches)
     }
 
     pub(crate) fn open_remote_with_configs(
@@ -723,11 +697,11 @@ impl CogSource {
                 CloudTarget::S3 { ctx, bucket, key } => {
                     let range_hdr = format!("bytes={start}-{}", end.saturating_sub(1));
                     let expected_len = end.saturating_sub(start).min(64 * 1024 * 1024) as usize;
-                    crate::s3::fetch_s3_range_with_meta(
+                    crate::s3::fetch_s3(
                         &ctx,
                         bucket,
                         key,
-                        &range_hdr,
+                        Some(&range_hdr),
                         expected_len,
                         validator,
                     )

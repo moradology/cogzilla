@@ -301,7 +301,7 @@ async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets
         max_retries: 0,
         ..Default::default()
     };
-    let io_err = fetch_s3_object_capped(
+    let io_err = fetch_s3(
         &S3RequestContext {
             client: &client,
             cfg: &cfg,
@@ -313,6 +313,7 @@ async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets
         "scene.tif",
         None,
         1024,
+        None,
     )
     .await
     .unwrap_err();
@@ -421,7 +422,7 @@ async fn s3_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_upda
         ..mock_endpoint_cfg(format!("http://{addr}"), 0)
     };
     let err = tokio::time::timeout(Duration::from_secs(10), async {
-        let err = fetch_s3_range_with_meta(
+        let err = fetch_s3(
             &S3RequestContext {
                 client: &client,
                 cfg: &cfg,
@@ -431,7 +432,7 @@ async fn s3_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_upda
             },
             "priv-bucket",
             "scene.tif",
-            "bytes=0-7",
+            Some("bytes=0-7"),
             8,
             None,
         )
@@ -652,7 +653,7 @@ async fn s3_503_stalled_error_body_drops_connection_and_releases_permit_before_r
 
     let rr = tokio::time::timeout(
         Duration::from_secs(5),
-        fetch_s3_range_with_meta(&ctx, "test-bucket", "retry.tif", "bytes=0-3", 4, None),
+        fetch_s3(&ctx, "test-bucket", "retry.tif", Some("bytes=0-3"), 4, None),
     )
     .await
     .expect("S3 503 retry test timed out")
@@ -686,7 +687,7 @@ async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
         last_modified: None,
     };
     let err = tokio::time::timeout(Duration::from_secs(10), async {
-        let err = fetch_s3_range_with_meta(
+        let err = fetch_s3(
             &S3RequestContext {
                 client: &client,
                 cfg: &cfg,
@@ -696,7 +697,7 @@ async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
             },
             "priv-bucket",
             "scene.tif",
-            "bytes=0-3",
+            Some("bytes=0-3"),
             4,
             Some(&validator),
         )
@@ -734,7 +735,7 @@ async fn pinned_range_error(
         etag: Some("\"v1\"".into()),
         last_modified: None,
     };
-    let err = fetch_s3_range_with_meta(
+    let err = fetch_s3(
         &S3RequestContext {
             client: &client,
             cfg: &cfg,
@@ -744,7 +745,7 @@ async fn pinned_range_error(
         },
         "test-bucket",
         "shrunk.tif",
-        "bytes=4096-8191",
+        Some("bytes=4096-8191"),
         4096,
         Some(&validator),
     )
@@ -798,7 +799,7 @@ async fn s3_mixed_case_and_unparseable_range_headers_reject_200_1901() {
     };
 
     for rng in ["Bytes=5-9", "items=0-9"] {
-        let err = fetch_s3_object_capped(&ctx, "test-bucket", "obj.bin", Some(rng), 1024)
+        let err = fetch_s3(&ctx, "test-bucket", "obj.bin", Some(rng), 1024, None)
             .await
             .unwrap_err();
         assert!(

@@ -1267,12 +1267,14 @@ async fn promotion_joins_new_coverage_and_sparse_bypass_checks_the_requested_ran
     );
     let limiter = Arc::new(crate::limiter::AimdLimiter::new(1, 1));
     let _hold_permit = limiter.acquire().await;
-    let source = CogSource::open_remote_limited(
+    let source = CogSource::open_remote_with_configs(
         "http://localhost/promotion",
         reqwest::Client::new(),
         None,
+        None,
         Default::default(),
         limiter.clone(),
+        Default::default(),
     )
     .unwrap();
     let object = coalescer.object_flights(&source);

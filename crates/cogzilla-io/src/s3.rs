@@ -1190,24 +1190,10 @@ pub fn sign_s3_get_with_query(req: &S3SignRequest<'_>) -> Vec<(&'static str, Str
     out
 }
 
-/// Execute a robust GET request against an S3 object (optional `Range` header), gated per-attempt
-/// by an optional [`crate::limiter::AimdLimiter`], with a hard streaming byte cap (`max_bytes`)
-/// to prevent OOM and unified [`crate::error::IoMetrics`] accounting (counting each upstream
-/// attempt uniformly with HTTP, GCS, and Azure).
-pub async fn fetch_s3_object_capped(
-    ctx: &S3RequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    range_header: Option<&str>,
-    max_bytes: usize,
-) -> Result<bytes::Bytes, IoError> {
-    Ok(fetch_s3(ctx, bucket, key, range_header, max_bytes, None)
-        .await?
-        .bytes)
-}
-
-/// GET an S3 object (optional `Range`) capped at `max_bytes`, returning full
-/// [`crate::error::RangeResponse`] metadata (`ETag`, `Last-Modified`, total size) and enforcing
+/// GET an S3 object (optional `Range`), gated per attempt by the optional
+/// [`crate::limiter::AimdLimiter`] and counted in [`crate::error::IoMetrics`] like HTTP, GCS and
+/// Azure. `max_bytes` is a hard streaming cap that prevents OOM. Returns full
+/// [`crate::error::RangeResponse`] metadata (`ETag`, `Last-Modified`, total size) and enforces
 /// optional conditional `If-Match` / validator freshness checks (`412 Precondition Failed` or
 /// ETag/Last-Modified mismatch -> [`IoError::SourceChanged`]).
 pub(crate) async fn fetch_s3(
@@ -1230,18 +1216,6 @@ pub(crate) async fn fetch_s3(
         validator,
     )
     .await
-}
-
-/// [`fetch_s3`] for a ranged `GET`.
-pub(crate) async fn fetch_s3_range_with_meta(
-    ctx: &S3RequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    range_header: &str,
-    max_bytes: usize,
-    validator: Option<&crate::error::RemoteValidator>,
-) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_s3(ctx, bucket, key, Some(range_header), max_bytes, validator).await
 }
 
 /// Extract a validated S3 bucket region redirect header (`x-amz-bucket-region`) on `301`/`307`/
