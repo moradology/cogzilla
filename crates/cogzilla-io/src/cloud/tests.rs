@@ -1460,3 +1460,185 @@ async fn resolve_with_deadline_cancels_refresh_owner_and_next_caller_succeeds() 
     .expect("cache refresh must return recovered token");
     assert_eq!(tok, "tok-recovered");
 }
+
+type FakeToken = (String, Instant);
+type FakeRefresh = Result<Option<FakeToken>, CredentialError>;
+
+/// Token cache on a fake clock for #3482, holding `tok-v1` (fresh for 60s, expired after 120s).
+struct RefreshFixture {
+    clock: FakeClock,
+    cache: SingleflightExpiringCache<FakeToken, FakeClock>,
+    fetches: AtomicUsize,
+}
+
+impl RefreshFixture {
+    async fn new() -> Self {
+        let clock = FakeClock::new(Instant::now());
+        let fixture = Self {
+            cache: SingleflightExpiringCache::with_clock(clock.clone()),
+            clock,
+            fetches: AtomicUsize::new(0),
+        };
+        let v1 = fixture.token("tok-v1", 120);
+        assert_eq!(fixture.get(async { v1 }).await.unwrap(), "tok-v1");
+        fixture
+    }
+
+    fn token(&self, name: &str, ttl_secs: u64) -> FakeRefresh {
+        let expiry = self.clock.now() + Duration::from_secs(ttl_secs);
+        Ok(Some((name.to_string(), expiry)))
+    }
+
+    /// Resolve the token, counting a fetch and awaiting `response` only if this caller refreshes.
+    async fn get(
+        &self,
+        response: impl std::future::Future<Output = FakeRefresh>,
+    ) -> Result<String, Option<CredentialError>> {
+        self.cache
+            .get_or_refresh(
+                "test",
+                |(_, exp), now| now + Duration::from_secs(60) < *exp,
+                |(_, exp)| Some(*exp),
+                || {
+                    self.fetches.fetch_add(1, Ordering::SeqCst);
+                    response
+                },
+            )
+            .await
+            .map(|(tok, _)| tok)
+    }
+
+    fn fetches(&self) -> usize {
+        self.fetches.load(Ordering::SeqCst)
+    }
+}
+
+async fn unexpected_fetch() -> FakeRefresh {
+    panic!("only one caller may refresh");
+}
+
+/// #3482: callers get the still-usable token while another caller refreshes it early.
+#[tokio::test]
+async fn usable_token_is_served_while_another_caller_refreshes_3482() {
+    use futures_util::FutureExt;
+
+    let fx = RefreshFixture::new().await;
+    fx.clock.advance(Duration::from_secs(70));
+
+    let (respond, response) = tokio::sync::oneshot::channel();
+    let mut refresher = Box::pin(fx.get(async { response.await.unwrap() }));
+    assert!(refresher.as_mut().now_or_never().is_none());
+    assert_eq!(fx.fetches(), 2);
+
+    for _ in 0..3 {
+        let served = fx
+            .get(unexpected_fetch())
+            .now_or_never()
+            .expect("caller must not wait for the refresh while tok-v1 is usable");
+        assert_eq!(served.unwrap(), "tok-v1");
+    }
+
+    respond.send(fx.token("tok-v2", 120)).unwrap();
+    assert_eq!(refresher.await.unwrap(), "tok-v2");
+    assert_eq!(fx.get(unexpected_fetch()).await.unwrap(), "tok-v2");
+    assert_eq!(fx.fetches(), 2);
+}
+
+/// #3482: a caller that arrives after another took `refresh_lock`, but before that caller marked
+/// the refresh `InFlight`, also gets the usable token.
+#[tokio::test]
+async fn usable_token_is_served_before_refresh_is_marked_in_flight_3482() {
+    use futures_util::FutureExt;
+
+    let fx = RefreshFixture::new().await;
+    fx.clock.advance(Duration::from_secs(70));
+
+    let _claimed = fx.cache.refresh_lock.try_lock().unwrap();
+    assert_eq!(fx.cache.state.lock().refresh_state, RefreshState::Idle);
+    let served = fx
+        .get(unexpected_fetch())
+        .now_or_never()
+        .expect("caller must not wait for refresh_lock while tok-v1 is usable");
+    assert_eq!(served.unwrap(), "tok-v1");
+}
+
+/// #3482: once the token expires, callers wait for the in-flight refresh and share its result.
+#[tokio::test]
+async fn expired_token_waits_for_in_flight_refresh_3482() {
+    use futures_util::FutureExt;
+
+    let fx = RefreshFixture::new().await;
+    fx.clock.advance(Duration::from_secs(70));
+
+    let (respond, response) = tokio::sync::oneshot::channel();
+    let mut refresher = Box::pin(fx.get(async { response.await.unwrap() }));
+    assert!(refresher.as_mut().now_or_never().is_none());
+
+    // tok-v1 reaches its hard expiry while the refresh is still running.
+    fx.clock.advance(Duration::from_secs(50));
+    let mut waiter = Box::pin(fx.get(unexpected_fetch()));
+    assert!(waiter.as_mut().now_or_never().is_none());
+
+    respond.send(fx.token("tok-v2", 120)).unwrap();
+    assert_eq!(refresher.await.unwrap(), "tok-v2");
+    assert_eq!(waiter.await.unwrap(), "tok-v2");
+    assert_eq!(fx.fetches(), 2);
+}
+
+/// #3482: dropping the refresher mid-fetch lets the next caller refresh, both for a new caller
+/// with a usable token and for one already waiting with an expired token.
+#[tokio::test]
+async fn dropped_refresher_hands_over_to_next_caller_3482() {
+    use futures_util::FutureExt;
+
+    let fx = RefreshFixture::new().await;
+    fx.clock.advance(Duration::from_secs(70));
+
+    let mut dropped = Box::pin(fx.get(std::future::pending()));
+    assert!(dropped.as_mut().now_or_never().is_none());
+    assert_eq!(fx.cache.state.lock().refresh_state, RefreshState::InFlight);
+    drop(dropped);
+    assert_eq!(fx.cache.state.lock().refresh_state, RefreshState::Idle);
+    let v2 = fx.token("tok-v2", 120);
+    assert_eq!(fx.get(async { v2 }).await.unwrap(), "tok-v2");
+    assert_eq!(fx.fetches(), 3);
+
+    fx.clock.advance(Duration::from_secs(120));
+    let mut dropped = Box::pin(fx.get(std::future::pending()));
+    assert!(dropped.as_mut().now_or_never().is_none());
+    let v3 = fx.token("tok-v3", 120);
+    let mut waiter = Box::pin(fx.get(async { v3 }));
+    assert!(waiter.as_mut().now_or_never().is_none());
+    drop(dropped);
+    assert_eq!(waiter.await.unwrap(), "tok-v3");
+    assert_eq!(fx.fetches(), 5);
+}
+
+/// #3482: a failed early refresh still backs off, and a failure after hard expiry still reaches
+/// waiting callers instead of the expired token.
+#[tokio::test]
+async fn failed_in_flight_refresh_keeps_backoff_and_error_3482() {
+    use futures_util::FutureExt;
+
+    let fx = RefreshFixture::new().await;
+    let failure = || Err(CredentialError::new("test", "fetch", "unavailable"));
+
+    fx.clock.advance(Duration::from_secs(70));
+    assert_eq!(fx.get(async { failure() }).await.unwrap(), "tok-v1");
+    assert_eq!(fx.get(unexpected_fetch()).await.unwrap(), "tok-v1");
+    assert_eq!(fx.fetches(), 2);
+
+    // The backoff has passed; tok-v1 expires during the next refresh, which also fails.
+    fx.clock.advance(Duration::from_secs(10));
+    let (respond, response) = tokio::sync::oneshot::channel();
+    let mut refresher = Box::pin(fx.get(async { response.await.unwrap() }));
+    assert!(refresher.as_mut().now_or_never().is_none());
+    fx.clock.advance(Duration::from_secs(40));
+    let mut waiter = Box::pin(fx.get(unexpected_fetch()));
+    assert!(waiter.as_mut().now_or_never().is_none());
+
+    respond.send(failure()).unwrap();
+    assert!(refresher.await.unwrap_err().is_some());
+    assert!(waiter.await.unwrap_err().is_some());
+    assert_eq!(fx.fetches(), 3);
+}

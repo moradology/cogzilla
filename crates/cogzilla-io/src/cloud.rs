@@ -531,6 +531,16 @@ impl<T: Clone, C: CacheClock> SingleflightExpiringCache<T, C> {
         None
     }
 
+    /// The cached value if it is before its hard expiry, even when it is due for a refresh.
+    fn usable_value(&self) -> Option<T> {
+        let lock = self.state.lock();
+        let now = self.clock.now();
+        lock.current_value
+            .as_ref()
+            .filter(|cv| cv.is_usable_at(now))
+            .map(|cv| cv.value.clone())
+    }
+
     pub(crate) async fn get_or_refresh<F, Fut>(
         &self,
         provider_label: &str,
@@ -545,7 +555,17 @@ impl<T: Clone, C: CacheClock> SingleflightExpiringCache<T, C> {
         if let Some(hit) = self.check_cached(&is_fresh) {
             return hit;
         }
-        let _refresh_guard = self.refresh_lock.lock().await;
+        let _refresh_guard = match self.refresh_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                // Another caller holds the lock and is refreshing. Checking the lock rather than
+                // `InFlight` also covers the moment before that caller sets `InFlight` (#3482).
+                if let Some(value) = self.usable_value() {
+                    return Ok(value);
+                }
+                self.refresh_lock.lock().await
+            }
+        };
         if let Some(hit) = self.check_cached(&is_fresh) {
             return hit;
         }
