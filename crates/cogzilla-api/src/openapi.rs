@@ -126,6 +126,11 @@ const TMS_DESC: &str = "TileMatrixSet identifier";
 const PMTILES_TMS_DESC: &str = "TileMatrixSet identifier (WebMercatorQuad)";
 const F_JSON_HTML: P<'static> = P::Str("f", "Response format (json or html)");
 
+const VERTICAL_DATUM: P<'static> = P::Str(
+    "vertical_datum",
+    "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights",
+);
+
 /// `variables=`: only `/zarr` tiles and bbox read a `(U, V)` pair.
 const ZARR_VARIABLES: P<'static> = P::Arr(
     "variables",
@@ -691,7 +696,7 @@ fn add_family_routes(r: &mut Routes<'_>, prefix: &str, url_desc: &str, caps: Fam
     };
     tile_q.extend_from_slice(&bivariate);
     if prefix == "/cog" {
-        tile_q.push(P::Str("vertical_datum", "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights").to_json());
+        tile_q.push(VERTICAL_DATUM.to_json());
     }
     if prefix == "/zarr" {
         tile_q.push(ZARR_VARIABLES.to_json());
@@ -776,10 +781,7 @@ fn add_family_routes(r: &mut Routes<'_>, prefix: &str, url_desc: &str, caps: Fam
 
     // Point
     let point_vd = if prefix == "/cog" {
-        ps(&[P::Str(
-            "vertical_datum",
-            "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights",
-        )])
+        ps(&[VERTICAL_DATUM])
     } else {
         Vec::new()
     };
@@ -900,77 +902,54 @@ fn add_family_routes(r: &mut Routes<'_>, prefix: &str, url_desc: &str, caps: Fam
 
     // Statistics, Batch Points & Transect Profile
     let mut sp = concat(&[&extra_render, &stats_params()]);
-    let (zones_label, sp_extra) = if caps.mosaic {
+    let (zones_label, zones_crs_desc, zones_url_desc) = if caps.mosaic {
         (
             "FlatGeobuf",
-            ps(&[
-                P::Str(
-                    "coord_crs",
-                    "CRS of incoming GeoJSON or external FlatGeobuf zones geometry (overrides FlatGeobuf header CRS)",
-                ),
-                P::Bool(
-                    "area_weighted",
-                    "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)",
-                ),
-                P::Str(
-                    "zones_url",
-                    "Cloud-native FlatGeobuf (.fgb) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree bbox pruning (.parquet returns 501 Not Implemented until GeoParquet lands)",
-                ),
-                P::Str(
-                    "id_field",
-                    "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)",
-                ),
-                P::Bool(
-                    "return_geometry",
-                    "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)",
-                ),
-                P::Str(
-                    "f",
-                    "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)",
-                ),
-            ]),
+            "CRS of incoming GeoJSON or external FlatGeobuf zones geometry (overrides FlatGeobuf header CRS)",
+            "Cloud-native FlatGeobuf (.fgb) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree bbox pruning (.parquet returns 501 Not Implemented until GeoParquet lands)",
         )
     } else {
         (
             "FlatGeobuf/GeoParquet",
-            ps(&[
-                P::Str(
-                    "coord_crs",
-                    "CRS of incoming GeoJSON or external FlatGeobuf/GeoParquet zones geometry (overrides header / 'geo' CRS metadata)",
-                ),
-                P::Bool(
-                    "area_weighted",
-                    "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)",
-                ),
-                P::Str(
-                    "zones_url",
-                    "Cloud-native FlatGeobuf (.fgb) or GeoParquet (.parquet / .geoparquet) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree / RowGroup bbox pruning (native GeoArrow geometry encodings return 501 Not Implemented)",
-                ),
-                P::Str(
-                    "id_field",
-                    "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)",
-                ),
-                P::Str(
-                    "columns",
-                    "Comma-separated zone attribute columns to project from zones_url (by default projects flat scalar columns; nested LIST/MAP columns are skipped unless requested)",
-                ),
-                P::Str(
-                    "bbox",
-                    "Optional spatial filter bbox (minx,miny,maxx,maxy) intersected with dataset bounds when pruning zones_url",
-                ),
-                P::Str("bbox_crs", "CRS of optional ?bbox= filter (default WGS84)"),
-                P::Bool(
-                    "return_geometry",
-                    "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)",
-                ),
-                P::Str(
-                    "f",
-                    "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)",
-                ),
-            ]),
+            "CRS of incoming GeoJSON or external FlatGeobuf/GeoParquet zones geometry (overrides header / 'geo' CRS metadata)",
+            "Cloud-native FlatGeobuf (.fgb) or GeoParquet (.parquet / .geoparquet) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree / RowGroup bbox pruning (native GeoArrow geometry encodings return 501 Not Implemented)",
         )
     };
-    sp.extend(sp_extra);
+    sp.extend(ps(&[
+        P::Str("coord_crs", zones_crs_desc),
+        P::Bool(
+            "area_weighted",
+            "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)",
+        ),
+        P::Str("zones_url", zones_url_desc),
+        P::Str(
+            "id_field",
+            "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)",
+        ),
+    ]));
+    if !caps.mosaic {
+        sp.extend(ps(&[
+            P::Str(
+                "columns",
+                "Comma-separated zone attribute columns to project from zones_url (by default projects flat scalar columns; nested LIST/MAP columns are skipped unless requested)",
+            ),
+            P::Str(
+                "bbox",
+                "Optional spatial filter bbox (minx,miny,maxx,maxy) intersected with dataset bounds when pruning zones_url",
+            ),
+            P::Str("bbox_crs", "CRS of optional ?bbox= filter (default WGS84)"),
+        ]));
+    }
+    sp.extend(ps(&[
+        P::Bool(
+            "return_geometry",
+            "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)",
+        ),
+        P::Str(
+            "f",
+            "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)",
+        ),
+    ]));
     let post_sp = concat(&[
         &sp,
         &ps(&[
