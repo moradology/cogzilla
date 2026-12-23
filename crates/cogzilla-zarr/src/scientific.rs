@@ -882,97 +882,29 @@ pub(crate) fn decode_pcodec(
     })?;
     let elem_bytes = dtype.bytes_per_sample();
 
+    macro_rules! decode_as {
+        ($t:ty) => {
+            decode_pco_typed::<$t, _>(
+                src,
+                num_type,
+                expected_elems,
+                elem_bytes,
+                chunk_key,
+                |o, v| o.extend_from_slice(&v.to_ne_bytes()),
+            )
+        };
+    }
+
     match dtype {
-        SampleType::Uint16 => decode_pco_typed::<u16, _>(
-            src,
-            num_type,
-            expected_elems,
-            elem_bytes,
-            chunk_key,
-            |o, v| {
-                o.extend_from_slice(&v.to_ne_bytes());
-            },
-        ),
-        SampleType::Uint32 => decode_pco_typed::<u32, _>(
-            src,
-            num_type,
-            expected_elems,
-            elem_bytes,
-            chunk_key,
-            |o, v| {
-                o.extend_from_slice(&v.to_ne_bytes());
-            },
-        ),
-        SampleType::Uint64 => decode_pco_typed::<u64, _>(
-            src,
-            num_type,
-            expected_elems,
-            elem_bytes,
-            chunk_key,
-            |o, v| {
-                o.extend_from_slice(&v.to_ne_bytes());
-            },
-        ),
-        SampleType::Int16 => decode_pco_typed::<i16, _>(
-            src,
-            num_type,
-            expected_elems,
-            elem_bytes,
-            chunk_key,
-            |o, v| {
-                o.extend_from_slice(&v.to_ne_bytes());
-            },
-        ),
-        SampleType::Int32 => decode_pco_typed::<i32, _>(
-            src,
-            num_type,
-            expected_elems,
-            elem_bytes,
-            chunk_key,
-            |o, v| {
-                o.extend_from_slice(&v.to_ne_bytes());
-            },
-        ),
-        SampleType::Int64 => decode_pco_typed::<i64, _>(
-            src,
-            num_type,
-            expected_elems,
-            elem_bytes,
-            chunk_key,
-            |o, v| {
-                o.extend_from_slice(&v.to_ne_bytes());
-            },
-        ),
-        SampleType::Float16 => decode_pco_typed::<f16, _>(
-            src,
-            num_type,
-            expected_elems,
-            elem_bytes,
-            chunk_key,
-            |o, v| {
-                o.extend_from_slice(&v.to_bits().to_ne_bytes());
-            },
-        ),
-        SampleType::Float32 => decode_pco_typed::<f32, _>(
-            src,
-            num_type,
-            expected_elems,
-            elem_bytes,
-            chunk_key,
-            |o, v| {
-                o.extend_from_slice(&v.to_ne_bytes());
-            },
-        ),
-        SampleType::Float64 => decode_pco_typed::<f64, _>(
-            src,
-            num_type,
-            expected_elems,
-            elem_bytes,
-            chunk_key,
-            |o, v| {
-                o.extend_from_slice(&v.to_ne_bytes());
-            },
-        ),
+        SampleType::Uint16 => decode_as!(u16),
+        SampleType::Uint32 => decode_as!(u32),
+        SampleType::Uint64 => decode_as!(u64),
+        SampleType::Int16 => decode_as!(i16),
+        SampleType::Int32 => decode_as!(i32),
+        SampleType::Int64 => decode_as!(i64),
+        SampleType::Float16 => decode_as!(f16),
+        SampleType::Float32 => decode_as!(f32),
+        SampleType::Float64 => decode_as!(f64),
         _ => unreachable!(),
     }
 }
