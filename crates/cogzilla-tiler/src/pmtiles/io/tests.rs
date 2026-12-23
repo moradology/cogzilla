@@ -239,43 +239,18 @@ async fn pmtiles_open_and_tile_read_over_memory_byte_store() {
     assert_eq!(meta.name.as_deref(), Some("memory-test-archive"));
 
     // Read tiles via lookup + passthrough fetch with zero sockets or files.
-    let got_z0 = fetch_passthrough_tile_with_retry(
-        &store_a,
-        &pmtiles,
-        "mem://tiles/sample.pmtiles",
-        &arch_a1,
-        0,
-        0,
-        0,
-    )
-    .await
+    let got_z0 = fetch_passthrough_tile(&pmtiles, &arch_a1, 0, 0, 0)
+        .await
     .expect("fetch z0 tile");
     assert_eq!(got_z0.as_ref(), payload_z0.as_slice());
 
-    let got_z1 = fetch_passthrough_tile_with_retry(
-        &store_a,
-        &pmtiles,
-        "mem://tiles/sample.pmtiles",
-        &arch_a1,
-        1,
-        1,
-        0,
-    )
-    .await
+    let got_z1 = fetch_passthrough_tile(&pmtiles, &arch_a1, 1, 1, 0)
+        .await
     .expect("fetch z1 tile");
     assert_eq!(got_z1.as_ref(), payload_z1.as_slice());
 
     // Missing tile returns NoContent.
-    let missing = fetch_passthrough_tile_with_retry(
-        &store_a,
-        &pmtiles,
-        "mem://tiles/sample.pmtiles",
-        &arch_a1,
-        1,
-        0,
-        1,
-    )
-    .await;
+    let missing = fetch_passthrough_tile(&pmtiles, &arch_a1, 1, 0, 1).await;
     assert!(matches!(missing, Err(TilerError::Empty)));
 
     assert!(store_a.requests() > 0);
@@ -681,7 +656,7 @@ async fn point_query_source_changed_retry_recomputes_zoom_and_encoding_from_b() 
     let store = SwapOnValidatedFetchStore::new(uri, bytes_a, bytes_b);
     let pmtiles = PmTilesState::new();
 
-    let sample = sample_pmtiles_point_elevation(
+    let sample = sample_pmtiles_point(
         &store, &pmtiles, uri, 10.0, 10.0, 10.0, 10.0, None, None, None,
     )
     .await
@@ -691,9 +666,9 @@ async fn point_query_source_changed_retry_recomputes_zoom_and_encoding_from_b() 
         "retry must recompute max_zoom from archive B"
     );
     assert!(
-        (sample.elevation - 450.0).abs() < 0.25,
-        "retry must decode with B's terrainrgb encoding (~450 m), got {}",
-        sample.elevation
+        matches!(sample.values, PmTilesPointValues::Elevation(e) if (e - 450.0).abs() < 0.25),
+        "retry must decode with B's terrainrgb encoding (~450 m), got {:?}",
+        sample.values
     );
 }
 
@@ -739,14 +714,13 @@ async fn open_pmtiles_root_dir_source_changed_retries_in_point_query_and_preserv
 
     // Point query must catch SourceChanged raised inside open_pmtiles (root dir fetch),
     // retry once, and succeed with archive B.
-    let sample =
-        sample_pmtiles_point_elevation(&store, &pmtiles, uri, 0.0, 0.0, 0.0, 0.0, None, None, None)
-            .await
-            .expect("point query should retry SourceChanged from open_pmtiles root dir fetch");
+    let sample = sample_pmtiles_point(&store, &pmtiles, uri, 0.0, 0.0, 0.0, 0.0, None, None, None)
+        .await
+        .expect("point query should retry SourceChanged from open_pmtiles root dir fetch");
     assert!(
-        (sample.elevation - 625.0).abs() < 0.25,
-        "expected ~625 m from archive B, got {}",
-        sample.elevation
+        matches!(sample.values, PmTilesPointValues::Elevation(e) if (e - 625.0).abs() < 0.25),
+        "expected ~625 m from archive B, got {:?}",
+        sample.values
     );
     assert!(store.swapped.load(Ordering::SeqCst));
 }

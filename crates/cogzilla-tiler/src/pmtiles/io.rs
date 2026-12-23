@@ -487,27 +487,6 @@ pub async fn fetch_passthrough_tile(
     Ok(bytes)
 }
 
-/// Fetch a zero-decode pass-through tile payload, retrying once if the remote archive changed.
-pub async fn fetch_passthrough_tile_with_retry<S: CogBlockStore>(
-    io: &S,
-    pmtiles: &PmTilesState,
-    url: &str,
-    archive: &OpenedPmTiles,
-    z: u8,
-    x: u32,
-    y: u32,
-) -> Result<Bytes, TilerError> {
-    match fetch_passthrough_tile(pmtiles, archive, z, x, y).await {
-        Ok(bytes) => Ok(bytes),
-        Err(e) if is_source_changed(&e) => {
-            pmtiles.archive_cache.remove_if_same(archive);
-            let fresh = open_pmtiles(io, pmtiles, url).await?;
-            fetch_passthrough_tile(pmtiles, &fresh, z, x, y).await
-        }
-        Err(e) => Err(e),
-    }
-}
-
 pub(super) struct GridDecodeBudget<'a> {
     budget: &'a Arc<cogzilla_rt::WorkingMemoryBudget>,
     retained: std::sync::Mutex<Vec<cogzilla_rt::WorkingMemoryLease>>,
@@ -656,13 +635,6 @@ pub(super) async fn fetch_grid_raster(
     }))
 }
 
-/// Result of sampling a single elevation point from a terrain PMTiles archive.
-#[derive(Debug, Clone, Copy)]
-pub struct PmTilesPointSample {
-    pub elevation: f32,
-    pub zoom: u8,
-}
-
 /// Sampled pixel values returned by [`sample_pmtiles_point`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum PmTilesPointValues {
@@ -695,8 +667,13 @@ fn mask_point_nodata(val: f32, nodata: Option<f64>) -> f32 {
     }
 }
 
+/// Sample a point at `(norm_lon, lat)` from a terrain or ordinary raster PMTiles archive.
+///
+/// When `encoding_override` or the archive metadata specifies a terrain encoding, returns
+/// [`PmTilesPointValues::Elevation`] in meters. Otherwise decodes the raster tile and returns
+/// [`PmTilesPointValues::Raster`] (with alpha-zero and `nodata` pixels mapped to `f32::NAN`).
 #[allow(clippy::too_many_arguments)]
-async fn sample_pmtiles_point_inner<S: CogBlockStore>(
+pub async fn sample_pmtiles_point<S: CogBlockStore>(
     io: &S,
     pmtiles: &PmTilesState,
     url: &str,
@@ -707,7 +684,6 @@ async fn sample_pmtiles_point_inner<S: CogBlockStore>(
     z_override: Option<u8>,
     encoding_override: Option<TerrainEncoding>,
     nodata: Option<f64>,
-    require_terrain: bool,
 ) -> Result<PmTilesPointResult, TilerError> {
     for attempt in 0..2 {
         let archive = match open_pmtiles(io, pmtiles, url).await {
@@ -734,11 +710,6 @@ async fn sample_pmtiles_point_inner<S: CogBlockStore>(
         }
         let meta = retry_if_changed!(archive.metadata(pmtiles).await);
         let encoding = encoding_override.or(meta.terrain_encoding);
-        if require_terrain && encoding.is_none() {
-            return Err(TilerError::BadRequest(
-                "PMTiles archive has no terrain encoding (metadata 'encoding' or terrain_encoding='terrarium'|'terrainrgb' required for point sampling)".into(),
-            ));
-        }
         if !archive.header.point_within_bounds(norm_lon, lat) {
             return Err(TilerError::OutOfBounds(format!(
                 "point ({orig_px}, {orig_py}) is outside PMTiles archive bounds"
@@ -801,79 +772,6 @@ async fn sample_pmtiles_point_inner<S: CogBlockStore>(
         });
     }
     unreachable!("point sampling loop returns on attempt 0 or 1")
-}
-
-/// Sample a point at `(norm_lon, lat)` from a terrain or ordinary raster PMTiles archive.
-///
-/// When `encoding_override` or the archive metadata specifies a terrain encoding, returns
-/// [`PmTilesPointValues::Elevation`] in meters. Otherwise decodes the raster tile and returns
-/// [`PmTilesPointValues::Raster`] (with alpha-zero and `nodata` pixels mapped to `f32::NAN`).
-#[allow(clippy::too_many_arguments)]
-pub async fn sample_pmtiles_point<S: CogBlockStore>(
-    io: &S,
-    pmtiles: &PmTilesState,
-    url: &str,
-    orig_px: f64,
-    orig_py: f64,
-    norm_lon: f64,
-    lat: f64,
-    z_override: Option<u8>,
-    encoding_override: Option<TerrainEncoding>,
-    nodata: Option<f64>,
-) -> Result<PmTilesPointResult, TilerError> {
-    sample_pmtiles_point_inner(
-        io,
-        pmtiles,
-        url,
-        orig_px,
-        orig_py,
-        norm_lon,
-        lat,
-        z_override,
-        encoding_override,
-        nodata,
-        false,
-    )
-    .await
-}
-
-/// Sample a single elevation value at `(norm_lon, lat)` from a terrain PMTiles archive.
-#[allow(clippy::too_many_arguments)]
-pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
-    io: &S,
-    pmtiles: &PmTilesState,
-    url: &str,
-    orig_px: f64,
-    orig_py: f64,
-    norm_lon: f64,
-    lat: f64,
-    z_override: Option<u8>,
-    encoding_override: Option<TerrainEncoding>,
-    nodata: Option<f64>,
-) -> Result<PmTilesPointSample, TilerError> {
-    let res = sample_pmtiles_point_inner(
-        io,
-        pmtiles,
-        url,
-        orig_px,
-        orig_py,
-        norm_lon,
-        lat,
-        z_override,
-        encoding_override,
-        nodata,
-        true,
-    )
-    .await?;
-    match res.values {
-        PmTilesPointValues::Elevation(elevation) => Ok(PmTilesPointSample {
-            elevation,
-            zoom: res.zoom,
-        }),
-        PmTilesPointValues::Raster(_) => {
-            unreachable!("require_terrain=true only returns Elevation")
-        }
-    }
 }
 
 #[cfg(test)]

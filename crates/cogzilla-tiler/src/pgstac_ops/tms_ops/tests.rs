@@ -1,5 +1,4 @@
 use super::*;
-use serde_json::json;
 
 #[test]
 fn parse_pixel_selection_with_quality_accepts_canonical_names_and_aliases() {
