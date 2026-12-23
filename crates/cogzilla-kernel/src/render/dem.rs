@@ -1914,10 +1914,15 @@ pub fn eval_tpi_windowed(elev: &[f32], w: usize, h: usize, halo: usize) -> Vec<f
 /// Grid geometry for evaluating a padded `(w + 2*halo) x (h + 2*halo)` DEM elevation plane.
 #[derive(Debug, Clone, Copy)]
 pub struct DemPlaneGrid {
+    /// Output width in pixels.
     pub w: usize,
+    /// Output height in pixels.
     pub h: usize,
+    /// Padding halo around the output plane in pixels.
     pub halo: usize,
+    /// Ground pixel width in meters.
     pub dx_m: f32,
+    /// Ground pixel height in meters.
     pub dy_m: f32,
 }
 
@@ -2024,31 +2029,14 @@ fn eval_shaded_relief_into(
     halo_clean: bool,
     rgba: &mut [u8],
 ) -> bool {
-    let DemPlaneGrid {
-        w,
-        h,
-        halo,
-        dx_m,
-        dy_m,
-    } = grid;
+    let DemPlaneGrid { w, h, halo, .. } = grid;
     let rw = w + 2 * halo;
     let rh = h + 2 * halo;
     let mut all_opaque = true;
 
     if style.alg.uses_horizon_lighting() {
         let all_fin = halo_clean || padded.iter().all(|v| v.is_finite());
-        let h_rgba = super::horizon::eval_shaded_relief_horizon_plane(
-            padded,
-            super::horizon::HorizonPlaneGrid {
-                w,
-                h,
-                halo,
-                dx_m,
-                dy_m,
-            },
-            style,
-            all_fin,
-        );
+        let h_rgba = super::horizon::eval_shaded_relief_horizon_plane(padded, grid, style, all_fin);
         for (dst, px_rgba) in rgba.chunks_exact_mut(4).zip(&h_rgba) {
             if px_rgba[3] < 255 {
                 all_opaque = false;
@@ -2428,16 +2416,7 @@ pub fn render_dem_algorithm<const N: usize>(
                 | OutputFormat::NpyF64 => {
                     let horizon_rgba = alg.uses_horizon_lighting().then(|| {
                         super::horizon::eval_shaded_relief_horizon_plane(
-                            elev,
-                            super::horizon::HorizonPlaneGrid {
-                                w: N,
-                                h: N,
-                                halo,
-                                dx_m: pixel_size,
-                                dy_m: pixel_size,
-                            },
-                            sr_style,
-                            halo_clean,
+                            elev, grid, sr_style, halo_clean,
                         )
                     });
                     super::rgb::encode_sampled_planes(plan, style.format, |px, py, _, _| {

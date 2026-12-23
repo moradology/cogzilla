@@ -1418,23 +1418,11 @@ pub fn oklab_modulate_rgb_horizon(rgb: [u8; 3], p: HorizonModulateParams) -> [u8
     plan.with_lightness(l_new)
 }
 
+/// Output dimensions, halo width, and ground pixel spacing for horizon shaded-relief evaluation.
+pub type HorizonPlaneGrid = super::dem::DemPlaneGrid;
+
 /// Evaluate fused hypsometric `ShadedRelief` with optional horizon cast shadows and Sky-View Factor
 /// ambient occlusion over an `(h + 2*halo) x (w + 2*halo)` padded elevation buffer.
-/// Output dimensions, halo width, and ground pixel spacing for horizon shaded-relief evaluation.
-#[derive(Debug, Clone, Copy)]
-pub struct HorizonPlaneGrid {
-    /// Output width in pixels.
-    pub w: usize,
-    /// Output height in pixels.
-    pub h: usize,
-    /// Padding halo around the output plane in pixels.
-    pub halo: usize,
-    /// Ground pixel width in meters.
-    pub dx_m: f32,
-    /// Ground pixel height in meters.
-    pub dy_m: f32,
-}
-
 pub fn eval_shaded_relief_horizon_plane(
     elev: &[f32],
     grid: HorizonPlaneGrid,
