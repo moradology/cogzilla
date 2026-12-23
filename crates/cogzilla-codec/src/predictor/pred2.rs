@@ -351,7 +351,7 @@ pub fn reconstruct_i16(
 
 /// Reconstruct `int8` Predictor 1 or Predictor 2 -> `AlignedF32Slab`.
 ///
-/// Has a loop of its own because [`reconstruct_words`] is slower for single bytes on WebAssembly.
+/// Has a loop of its own because the shared one is slower for single bytes on WebAssembly.
 #[inline(never)]
 pub fn reconstruct_i8(
     raw: &[u8],
@@ -363,17 +363,38 @@ pub fn reconstruct_i8(
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 1)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
+    let convert_and_record = |val: i8, stat: &mut BandStatAcc<f32>| {
+        let v = val as f32;
+        let (v, is_nd) = if v.is_nan() {
+            (f32::NAN, true)
+        } else if let Some(nd) = finite_nodata {
+            if v == nd {
+                (f32::NAN, true)
+            } else {
+                (v, false)
+            }
+        } else {
+            (v, false)
+        };
+        stat.record(v, is_nd);
+        v
+    };
     let w = tile_w as usize;
+    let h = tile_h as usize;
+
     let mut slabs: Vec<_> = (0..bands_in_tile)
         .map(|_| AlignedF32Slab::new_uninit(pixels))
         .collect();
     let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
-    for y in 0..tile_h as usize {
+
+    for y in 0..h {
         let row_off = y * w;
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
         for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+            let dst = &mut slab[row_off..row_off + w];
             let mut s = *stat;
             let mut acc = 0i8;
-            for (x, out) in slab[row_off..row_off + w].iter_mut().enumerate() {
+            for (x, out) in dst.iter_mut().enumerate() {
                 let sample = raw[(row_off + x) * bands_in_tile + b] as i8;
                 let val = if horizontal_diff {
                     acc = acc.wrapping_add(sample);
@@ -381,24 +402,12 @@ pub fn reconstruct_i8(
                 } else {
                     sample
                 };
-                let v = f32::from(val);
-                let (v, is_nd) = if v.is_nan() {
-                    (f32::NAN, true)
-                } else if let Some(nd) = finite_nodata {
-                    if v == nd {
-                        (f32::NAN, true)
-                    } else {
-                        (v, false)
-                    }
-                } else {
-                    (v, false)
-                };
-                *out = v;
-                s.record(v, is_nd);
+                *out = convert_and_record(val, &mut s);
             }
             *stat = s;
         }
     }
+
     Ok(float_bands::<f32>(slabs, stats, tile_w, tile_h))
 }
 
