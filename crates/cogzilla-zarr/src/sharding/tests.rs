@@ -264,9 +264,12 @@ async fn shard_replacement_between_index_and_payload_detects_mismatch_and_return
         swap_on_payload: true,
     };
     let index_cache = ShardIndexCache::new();
-    let batch = fetch_sharded_raw_batch(&store, "", &meta, &cfg, &index_cache, &[vec![0, 0]], 4)
-        .await
-        .expect("bounded retry after revision mismatch should succeed with consistent v2 chunk");
+    let (batch, _) =
+        fetch_sharded_raw_batch_with_meta(&store, "", &meta, &cfg, &index_cache, &[vec![0, 0]], 4)
+            .await
+            .expect(
+                "bounded retry after revision mismatch should succeed with consistent v2 chunk",
+            );
     assert_eq!(store.range_mismatches.load(Ordering::SeqCst), 1);
     assert_eq!(store.tail_reads.load(Ordering::SeqCst), 2);
     let (raw, _) = batch[0].as_ref().expect("inner chunk present");
@@ -305,7 +308,7 @@ async fn shard_replacement_between_index_and_payload_detects_mismatch_and_return
         swap_on_payload: true,
     };
     let index_cache_thrash = ShardIndexCache::new();
-    let err = fetch_sharded_raw_batch(
+    let err = fetch_sharded_raw_batch_with_meta(
         &store_thrash,
         "",
         &meta,
@@ -504,7 +507,7 @@ async fn single_shard_then_batched_lookup_issues_exactly_one_shard_footer_get() 
     assert_eq!(store.payload_range_gets(), vec![(shard_key.clone(), 0, 16)]);
 
     // 2. Follow-up batched lookup in the same shard hits the cached index (still 1 footer GET total).
-    let batch = fetch_sharded_raw_batch(
+    let (batch, _) = fetch_sharded_raw_batch_with_meta(
         &store,
         "arr",
         &meta,
@@ -547,7 +550,7 @@ async fn batched_then_single_shard_lookup_issues_exactly_one_shard_footer_get() 
     let index_bytes = cfg.index_encoded_bytes(&shard_key).unwrap();
 
     // 1. Batched multi-chunk lookup populates the shared ShardIndexCache with one footer GET.
-    let batch = fetch_sharded_raw_batch(
+    let (batch, _) = fetch_sharded_raw_batch_with_meta(
         &store,
         "arr",
         &meta,

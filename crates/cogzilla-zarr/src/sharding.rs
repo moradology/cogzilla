@@ -591,21 +591,7 @@ pub async fn read_sharded_inner_chunk(
     index_cache: &ShardIndexCache,
     inner_idx: &[u64],
 ) -> Result<Option<Vec<u8>>, ZarrError> {
-    fetch_sharded_inner_chunk_raw(store, array_prefix, meta, cfg, index_cache, inner_idx)
-        .await?
-        .map(|(raw, key)| decode_sharded_inner_chunk(meta, cfg, &raw, &key))
-        .transpose()
-}
-
-pub(crate) async fn fetch_sharded_inner_chunk_raw(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    cfg: &ShardingConfig,
-    index_cache: &ShardIndexCache,
-    inner_idx: &[u64],
-) -> Result<Option<(Vec<u8>, String)>, ZarrError> {
-    let mut batch = fetch_sharded_raw_batch(
+    let (mut batch, _) = fetch_sharded_raw_batch_with_meta(
         store,
         array_prefix,
         meta,
@@ -615,7 +601,11 @@ pub(crate) async fn fetch_sharded_inner_chunk_raw(
         1,
     )
     .await?;
-    Ok(batch.pop().flatten())
+    batch
+        .pop()
+        .flatten()
+        .map(|(raw, key)| decode_sharded_inner_chunk(meta, cfg, &raw, &key))
+        .transpose()
 }
 
 /// Per-shard revision metadata observed during [`fetch_sharded_raw_batch_with_meta`].
@@ -681,36 +671,6 @@ pub(crate) fn check_batch_revisions(
     Ok(())
 }
 
-/// Group an admitted list of N-D inner-chunk coordinates by physical shard, resolve each unique
-/// shard index once in parallel (up to `max_concurrency`), and fetch all needed inner-chunk byte
-/// ranges per shard via a single [`ZarrStore::get_ranges_for_key`] call.
-///
-/// Output slots correspond 1-to-1 with `inner_indices`. Unwritten shards or sentinel holes yield
-/// `Ok(None)` when `meta.fill_value.is_some()` and `Err(ZarrError::MissingChunk)` otherwise.
-/// A payload promised by a valid shard index that returns `None` from the store is always an
-/// error, even when `fill_value` is configured.
-pub(crate) async fn fetch_sharded_raw_batch(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    cfg: &ShardingConfig,
-    index_cache: &ShardIndexCache,
-    inner_indices: &[Vec<u64>],
-    max_concurrency: usize,
-) -> Result<Vec<Option<(Vec<u8>, String)>>, ZarrError> {
-    let (out, _) = fetch_sharded_raw_batch_with_meta(
-        store,
-        array_prefix,
-        meta,
-        cfg,
-        index_cache,
-        inner_indices,
-        max_concurrency,
-    )
-    .await?;
-    Ok(out)
-}
-
 /// Raw inner-chunk payload returned by [`fetch_sharded_raw_batch_with_meta_and_prefix`].
 pub(crate) struct ShardedRawChunk {
     pub(crate) raw: Vec<u8>,
@@ -720,9 +680,18 @@ pub(crate) struct ShardedRawChunk {
     pub(crate) full_compressed_len: Option<u64>,
 }
 
-/// Like [`fetch_sharded_raw_batch`], also returning per-shard revision metadata (`validator` and
-/// whether a `SourceChanged` retry occurred) so callers can keep warm decoded-chunk hits
-/// consistent with cold sibling fetches from the same shard.
+/// Group an admitted list of N-D inner-chunk coordinates by physical shard, resolve each unique
+/// shard index once in parallel (up to `max_concurrency`), and fetch all needed inner-chunk byte
+/// ranges per shard via a single [`ZarrStore::get_ranges_for_key_validated`] call.
+///
+/// Output slots correspond 1-to-1 with `inner_indices`. Unwritten shards or sentinel holes yield
+/// `Ok(None)` when `meta.fill_value.is_some()` and `Err(ZarrError::MissingChunk)` otherwise.
+/// A payload promised by a valid shard index that returns `None` from the store is always an
+/// error, even when `fill_value` is configured.
+///
+/// Also returns per-shard revision metadata (`validator` and whether a `SourceChanged` retry
+/// occurred) so callers can keep warm decoded-chunk hits consistent with cold sibling fetches
+/// from the same shard.
 pub(crate) async fn fetch_sharded_raw_batch_with_meta(
     store: &dyn ZarrStore,
     array_prefix: &str,
