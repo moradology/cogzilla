@@ -342,9 +342,129 @@ pub fn wgs84_bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
     a[1] <= b[3] && b[1] <= a[3] && Bounds::from(a).intersects_wgs84(Bounds::from(b))
 }
 
-/// Exact geometric test: returns `true` iff at least one point of the tile box `tb` in `dst_crs`
-/// maps onto `[0..full.width, 0..full.height]` in `src_crs`, OR a corner/center of the dataset
-/// maps inside `tb`. Failed / non-finite reprojections are treated as outside (never as inside).
+/// Range of `t` in `[0, 1]` over which the segment `p -> q` lies inside `[x0, y0, x1, y1]`.
+fn clip_segment(p: [f64; 2], q: [f64; 2], rect: [f64; 4]) -> Option<(f64, f64)> {
+    let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
+    for axis in 0..2 {
+        let (lo, hi) = (rect[axis] - p[axis], rect[axis + 2] - p[axis]);
+        let d = q[axis] - p[axis];
+        if d == 0.0 {
+            if lo > 0.0 || hi < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = (lo / d, hi / d);
+        enter = enter.max(a.min(b));
+        exit = exit.min(a.max(b));
+    }
+    (enter <= exit).then_some((enter, exit))
+}
+
+#[derive(Clone, Copy)]
+enum EdgeSplit {
+    Direct(f64),
+    Speculative(f64),
+}
+
+impl EdgeSplit {
+    fn frac(self) -> f64 {
+        match self {
+            Self::Direct(f) | Self::Speculative(f) => f,
+        }
+    }
+}
+
+type EdgeInterval = ((f64, [f64; 2]), (f64, [f64; 2]), u32, EdgeSplit);
+
+/// Whether the tile edge between two projected samples enters `rect` (source pixels).
+///
+/// The chord between the samples only says where to look: the edge point there is projected, and
+/// counts only if it lands in `rect` itself. A chord across a projection seam therefore never
+/// matches, because no edge point projects onto it. Uses priority BFS (direct chord intersections
+/// before speculative curvature/seam splits) with quadratic sagitta shrinkage so one subtree cannot
+/// starve its sibling.
+#[allow(clippy::too_many_arguments)]
+fn edge_enters_rect(
+    project: &impl Fn(f64) -> [f64; 2],
+    is_seam: &impl Fn([f64; 2], [f64; 2]) -> bool,
+    curvature_pad: &impl Fn([f64; 2], [f64; 2], f64) -> Option<[f64; 2]>,
+    rect: [f64; 4],
+    a: (f64, [f64; 2]),
+    b: (f64, [f64; 2]),
+    max_splits: u32,
+    budget: &mut usize,
+    queue: &mut std::collections::VecDeque<EdgeInterval>,
+) -> bool {
+    let classify = |p0: [f64; 2], p1: [f64; 2], level: u32| -> Option<EdgeSplit> {
+        let p0_ok = p0[0].is_finite() && p0[1].is_finite();
+        let p1_ok = p1[0].is_finite() && p1[1].is_finite();
+        if p0_ok != p1_ok {
+            // One endpoint fell outside the projection domain; bisect toward the valid half.
+            Some(EdgeSplit::Speculative(0.5))
+        } else if !p0_ok {
+            None
+        } else if is_seam(p0, p1) {
+            Some(EdgeSplit::Speculative(0.5))
+        } else if let Some((enter, exit)) = clip_segment(p0, p1, rect) {
+            Some(EdgeSplit::Direct(0.5 * (enter + exit)))
+        } else {
+            // Circular sagitta scales as L^2 / (8R), so relative pad/L halves with each split.
+            let ratio = 0.08 / f64::from(1u32 << level.min(16));
+            let [pad_c, pad_r] = curvature_pad(p0, p1, ratio)?;
+            let inflated = [
+                rect[0] - pad_c,
+                rect[1] - pad_r,
+                rect[2] + pad_c,
+                rect[3] + pad_r,
+            ];
+            (pad_c.is_finite()
+                && pad_r.is_finite()
+                && (pad_c > 0.0 || pad_r > 0.0)
+                && clip_segment(p0, p1, inflated).is_some())
+            .then_some(EdgeSplit::Speculative(0.5))
+        }
+    };
+
+    if max_splits == 0 || *budget == 0 {
+        return false;
+    }
+    let Some(first_split) = classify(a.1, b.1, 0) else {
+        return false;
+    };
+    queue.clear();
+    queue.push_back((a, b, 0, first_split));
+
+    while *budget > 0 {
+        let Some((s0, s1, level, split)) = queue.pop_front() else {
+            break;
+        };
+        *budget -= 1;
+        let t = s0.0 + split.frac() * (s1.0 - s0.0);
+        let p = project(t);
+        if p[0] >= rect[0] && p[0] <= rect[2] && p[1] >= rect[1] && p[1] <= rect[3] {
+            return true;
+        }
+        let next_level = level + 1;
+        if next_level < max_splits {
+            for (c0, c1) in [(s0, (t, p)), ((t, p), s1)] {
+                if let Some(child_split) = classify(c0.1, c1.1, next_level) {
+                    let item = (c0, c1, next_level, child_split);
+                    match child_split {
+                        EdgeSplit::Direct(_) => queue.push_front(item),
+                        EdgeSplit::Speculative(_) => queue.push_back(item),
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Geometric intersection test: returns `true` when a sampled point of the tile box `tb` in
+/// `dst_crs` maps onto `[0..full.width, 0..full.height]` in `src_crs`, a corner/center of the
+/// dataset maps inside `tb`, or bounded outline subdivision finds a tile edge point inside the
+/// dataset between samples (#3485). Failed / non-finite reprojections are treated as outside.
 pub fn tile_box_intersects_cog(
     src_crs: &CrsModel,
     full: &cogzilla_tiff::IfdMeta,
@@ -356,39 +476,51 @@ pub fn tile_box_intersects_cog(
     let hf = full.height as f64;
     let lon_domain = src_crs.lon_domain(&full.pixel_to_crs, full.width);
 
-    let dst_pt_in_src = |dx: f64, dy: f64| -> bool {
+    let rect = [-0.5, -0.5, wf + 0.5, hf + 0.5];
+    let project = |dx: f64, dy: f64| -> [f64; 2] {
         let (sx, sy) = dst_to_src_crs(dst_crs, src_crs, lon_domain, dx, dy);
         if !sx.is_finite() || !sy.is_finite() {
-            return false;
+            return [f64::NAN; 2];
         }
-        let (col, row) = full.crs_to_pixel_pt(sx, sy);
-        col.is_finite()
-            && row.is_finite()
-            && col >= -0.5
-            && col <= wf + 0.5
-            && row >= -0.5
-            && row <= hf + 0.5
+        full.crs_to_pixel_pt(sx, sy).into()
     };
+    // NaN and infinity fail these comparisons.
+    let inside =
+        |[col, row]: [f64; 2]| col >= rect[0] && col <= rect[2] && row >= rect[1] && row <= rect[3];
+    let dst_pt_in_src = |dx: f64, dy: f64| inside(project(dx, dy));
 
-    let cx = 0.5 * (tx0 + tx1);
-    let cy = 0.5 * (ty0 + ty1);
-    for (dx, dy) in [(cx, cy), (tx0, ty0), (tx1, ty0), (tx0, ty1), (tx1, ty1)] {
-        if dst_pt_in_src(dx, dy) {
+    if dst_pt_in_src(0.5 * (tx0 + tx1), 0.5 * (ty0 + ty1)) {
+        return true;
+    }
+    let corners = [(tx0, ty0), (tx1, ty0), (tx0, ty1), (tx1, ty1)];
+    let mut corner_px = [[f64::NAN; 2]; 4];
+    for (px, (dx, dy)) in corner_px.iter_mut().zip(corners) {
+        *px = project(dx, dy);
+        if inside(*px) {
             return true;
         }
     }
 
     const STEPS: usize = 16;
+    // Corner indices of each side, and the side's samples kept for the outline test below.
+    const SIDES: [(usize, usize); 4] = [(0, 1), (2, 3), (0, 2), (1, 3)];
+    let side_pt = |(a, b): (usize, usize), t: f64| {
+        let ((ax, ay), (bx, by)) = (corners[a], corners[b]);
+        project(ax + t * (bx - ax), ay + t * (by - ay))
+    };
+    let mut outline = SIDES.map(|(a, b)| {
+        let mut side = [[f64::NAN; 2]; STEPS + 1];
+        side[0] = corner_px[a];
+        side[STEPS] = corner_px[b];
+        side
+    });
     for i in 1..STEPS {
         let t = (i as f64) / (STEPS as f64);
-        let x = tx0 + t * (tx1 - tx0);
-        let y = ty0 + t * (ty1 - ty0);
-        if dst_pt_in_src(x, ty0)
-            || dst_pt_in_src(x, ty1)
-            || dst_pt_in_src(tx0, y)
-            || dst_pt_in_src(tx1, y)
-        {
-            return true;
+        for (samples, side) in outline.iter_mut().zip(SIDES) {
+            samples[i] = side_pt(side, t);
+            if inside(samples[i]) {
+                return true;
+            }
         }
     }
     for iy in 1..=3 {
@@ -423,7 +555,74 @@ pub fn tile_box_intersects_cog(
             return true;
         }
     }
-    false
+
+    // A thin raster can pass between all of the points above (#3485).
+    const MAX_SPLITS: u32 = 16;
+    const MAX_INTERVAL_PROJECTIONS: usize = 24;
+    const MAX_TILE_PROJECTIONS: usize = 256;
+    let curved = src_crs != dst_crs;
+    let inv_col_scale = full.crs_to_pixel.a.hypot(full.crs_to_pixel.b);
+    let inv_row_scale = full.crs_to_pixel.d.hypot(full.crs_to_pixel.e);
+    let curvature_pad = |p0: [f64; 2], p1: [f64; 2], ratio: f64| -> Option<[f64; 2]> {
+        if !curved {
+            return None;
+        }
+        if full.gcp_poly.is_none() {
+            // Compute chord sagitta in source CRS units, then map through the inverse affine so
+            // anisotropic pixels do not distort the curvature envelope.
+            let (x0, y0) = full.pixel_to_crs_pt(p0[0], p0[1]);
+            let (x1, y1) = full.pixel_to_crs_pt(p1[0], p1[1]);
+            let crs_pad = ratio * (x1 - x0).hypot(y1 - y0);
+            Some([crs_pad * inv_col_scale, crs_pad * inv_row_scale])
+        } else {
+            let pad = ratio * (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+            Some([pad, pad])
+        }
+    };
+    let is_seam = |p: [f64; 2], q: [f64; 2]| {
+        if src_crs.is_geographic() {
+            let x = |[col, row]: [f64; 2]| full.pixel_to_crs_pt(col, row).0;
+            (x(p) - x(q)).abs() > 180.0
+        } else if src_crs.is_web_mercator()
+            || matches!(src_crs.projection(), Projection::WorldMercator)
+        {
+            let x = |[col, row]: [f64; 2]| full.pixel_to_crs_pt(col, row).0;
+            (x(p) - x(q)).abs() > cogzilla_proj::ORIGIN_SHIFT
+        } else if matches!(
+            src_crs.projection(),
+            Projection::CylindricalEqualArea(_) | Projection::EqualEarth(_)
+        ) {
+            let (px, py) = full.pixel_to_crs_pt(p[0], p[1]);
+            let (qx, qy) = full.pixel_to_crs_pt(q[0], q[1]);
+            (px - qx).abs() > 1_000_000.0
+                && (src_crs.to_lonlat_deg_raw(px, py).0 - src_crs.to_lonlat_deg_raw(qx, qy).0).abs()
+                    > 180.0
+        } else {
+            false
+        }
+    };
+    let mut tile_budget = MAX_TILE_PROJECTIONS;
+    let mut queue = std::collections::VecDeque::new();
+    outline.iter().zip(SIDES).any(|(samples, side)| {
+        samples.windows(2).enumerate().any(|(i, pair)| {
+            let t = |i: usize| (i as f64) / (STEPS as f64);
+            let mut interval_budget = MAX_INTERVAL_PROJECTIONS.min(tile_budget);
+            let start = interval_budget;
+            let hit = edge_enters_rect(
+                &|t| side_pt(side, t),
+                &is_seam,
+                &curvature_pad,
+                rect,
+                (t(i), pair[0]),
+                (t(i + 1), pair[1]),
+                MAX_SPLITS,
+                &mut interval_budget,
+                &mut queue,
+            );
+            tile_budget -= start - interval_budget;
+            hit
+        })
+    })
 }
 
 /// Check whether a requested tile intersects the dataset's footprint across all TileMatrixSets.
