@@ -1364,28 +1364,12 @@ async fn handle_cog_map(
         if pq.width.is_some() || pq.height.is_some() {
             resolve_query_dims_f64(nat_w_f, nat_h_f, pq.width, pq.height)
         } else {
-            let (nat_w, nat_h) = (
-                nat_w_f.round().clamp(1.0, 4096.0) as u32,
-                nat_h_f.round().clamp(1.0, 4096.0) as u32,
-            );
-            let cap = pq.image_max_size();
-            if nat_w.max(nat_h) <= cap {
-                (nat_w, nat_h)
-            } else if nat_w >= nat_h {
-                (
-                    cap,
-                    ((nat_h as f64 / nat_w as f64) * cap as f64)
-                        .ceil()
-                        .clamp(1.0, cap as f64) as u32,
-                )
-            } else {
-                (
-                    ((nat_w as f64 / nat_h as f64) * cap as f64)
-                        .ceil()
-                        .clamp(1.0, cap as f64) as u32,
-                    cap,
-                )
-            }
+            // Scale both sides together, rounding the window once as rio-tiler does.
+            cogzilla_tiler::plan::dims::max_size_dims(
+                nat_w_f.round_ties_even() as u32,
+                nat_h_f.round_ties_even() as u32,
+                pq.image_max_size(),
+            )
         }
     } else {
         r.resolve_dims(engine, pq, &r.cogs[0], (&dst_crs, wgs_bbox, out_bbox), pq.image_max_size(), None)

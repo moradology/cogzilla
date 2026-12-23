@@ -1742,3 +1742,34 @@ async fn cog_preview_unscale_applies_with_or_without_georeferencing() {
         }
     }
 }
+
+#[tokio::test]
+async fn cog_map_keeps_aspect_ratio_over_4096() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    for (w, h, sized, native) in [
+        (10000u32, 5000u32, (1024, 512), (4096, 2048)),
+        (5000, 1000, (1024, 205), (4096, 820)),
+    ] {
+        // Sparse tiles keep the fixture to a few hundred bytes.
+        let tiles = (w.div_ceil(512) * h.div_ceil(512)) as usize;
+        let tif = cogzilla_tiff::fixture::RawTiffBuilder::new(w, h)
+            .tiled(512, 512)
+            .geo_projected(32610, 500_000.0, 4_200_000.0, 1.0)
+            .tiles_bytes(vec![Vec::new(); tiles])
+            .build();
+        let tif = TempTestFile::write_bytes("map-aspect", "tif", &tif);
+        let url = tif.url();
+        for (route, query, expected) in [
+            ("preview.png", "", sized),
+            ("map", "&f=png", sized),
+            ("preview.png", "&max_size=0", native),
+            ("map", "&f=png&max_size=0", native),
+        ] {
+            let uri = format!("/cog/{route}?url={url}{query}");
+            let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body:?}");
+            let (out_w, out_h, _) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+            assert_eq!((out_w, out_h), expected, "{w}x{h} {uri}");
+        }
+    }
+}
