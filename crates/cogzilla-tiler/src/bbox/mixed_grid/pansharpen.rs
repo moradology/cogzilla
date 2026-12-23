@@ -270,7 +270,7 @@ fn write_pan_rgb_chunk(
     } else {
         for i in 0..len {
             let (ro, go, bo) = (r[i], g[i], b[i]);
-            if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
+            if ro.is_finite() && go.is_finite() && bo.is_finite() {
                 let px = (dst_off + i) * 4;
                 rgba[px] = ramps[0].apply_u8(ro);
                 rgba[px + 1] = ramps[1].apply_u8(go);

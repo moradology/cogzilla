@@ -6,7 +6,9 @@ crates:
   - cogzilla-tiff
   - cogzilla-raster
 paths:
+  - crates/cogzilla-kernel/src/render.rs
   - crates/cogzilla-kernel/src/render/dem.rs
+  - crates/cogzilla-kernel/src/render/rgb.rs
   - crates/cogzilla-kernel/src/render/single_band.rs
   - crates/cogzilla-kernel/src/source.rs
   - crates/cogzilla-kernel/src/source/tests.rs
@@ -20,6 +22,11 @@ enforced_by:
   - crates/cogzilla-kernel/src/source/tests.rs::copy_band_data_rect_to_f64_preserves_wide_values_and_exact_nodata
   - crates/cogzilla-kernel/src/render/single_band/tests.rs::infinite_pixels_encode_like_nan
   - crates/cogzilla-kernel/src/render/single_band/tests.rs::infinity_leaves_finite_bilinear_neighborhoods_alone
+  - crates/cogzilla-kernel/src/render/rgb/tests.rs::nearest_draws_infinity_like_nan
+  - crates/cogzilla-kernel/src/render/rgb/tests.rs::interpolated_infinity_is_missing_and_leaves_finite_neighborhoods_alone
+  - crates/cogzilla-kernel/src/render/rgb/tests.rs::strict_interpolation_drops_only_pixels_that_blend_an_infinity
+  - crates/cogzilla-kernel/src/render/speckle/tests.rs::filtered_sar_rgb_needs_both_polarizations
+  - crates/cogzilla-tiler/src/bbox/cpu_render/tests.rs::infinite_rgb_and_sar_bands_paint_like_nan
   - crates/cogzilla-raster/src/tests.rs::mask_validity_retype_and_exact_int_conversions
   - crates/cogzilla-raster/src/scalar.rs::scalar_value_preserves_64bit_integers_beyond_2_pow_53_3304
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::a_float32_geotiff_is_rewritten_in_another_type
@@ -37,7 +44,8 @@ Narrowing sample values through `f32` or treating non-zero mask sentinels as val
 3. **`NaN` on mask-valid pixels is replaced, not passed through:** Retyping replaces `NaN` on valid pixels with `nodata_fill.unwrap_or(0.0)` while preserving the raster's own sentinel such as `-9999.0` (#636). `NaN` on already-masked pixels is left untouched.
 4. **Float32 GeoTIFF `NaN` nodata moves into an internal 1-bit mask IFD on retype:** Retyped outputs carry validity in the internal mask IFD with `nodata: None` rather than leaking `NaN` into integer or non-NaN-nodata types (#1158).
 5. **Decode-mask bypass uses `DecodeMask::from_validity_need`:** All block-fetch mask-bypass decisions route through `bbox::resolved_grid::decode_mask_for_ifd` → `DecodeMask::from_validity_need` (#3286).
-6. **`BandSource::no_nodata` selects sampling; `BandSource::all_finite` gates opaque images:** Decoders count infinities as valid samples, so `no_nodata` and `clean_interpolation` allow them, and an infinity must not move finite neighborhoods off the clean blend (its f64 intermediates neither round `100.0` nor overflow `f32::MAX`). Single-band images draw `±Inf` transparent: an opaque encoder needs `all_finite` as well as a clean sampler, and masked encoders test finiteness, not `is_nan()` (#3489).
+6. **`BandSource::no_nodata` selects sampling; `BandSource::all_finite` gates opaque images:** Decoders count infinities as valid samples, so `no_nodata` and `clean_interpolation` allow them, and an infinity must not move finite neighborhoods off the clean blend (its f64 intermediates neither round `100.0` nor overflow `f32::MAX`). Single-band images draw `±Inf` transparent: an opaque encoder needs `all_finite` as well as a clean sampler, and masked encoders test finiteness, not `is_nan()` (#3489). The same holds for three-band images: an infinite RGB band takes the nodata fill a NaN band takes, a pixel without a finite band is transparent, and SAR RGB, which needs both polarizations, is transparent if either is infinite, with or without a speckle filter (#3510).
+7. **A tap of zero weight is never read into a blend:** `0 * Inf` is `NaN`, so an infinity would erase the finite pixels beside it at whole-pixel offsets. Checked samplers and the GPU shaders skip such taps. The clean blends of single-band, RGB, SAR and speckle images do not test weights: if the source is not `all_finite` and a clean blend is non-finite, the pixel is sampled again with the checked sampler (#3510).
 
 ## Verify
 

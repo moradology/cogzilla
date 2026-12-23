@@ -273,7 +273,7 @@ fn paint_rgb_planes(
     let validity = if require_all_valid {
         crate::encode::RgbValidity::AllFinite
     } else {
-        crate::encode::RgbValidity::AnyNonNan
+        crate::encode::RgbValidity::AnyFinite
     };
     crate::encode::paint_rgb_planes_rgba(&mut rgba[..npix * 4], planes, rmin, rmax, None, validity);
 }
@@ -400,7 +400,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                     validity: if *require_all_valid {
                         crate::encode::RgbValidity::AllFinite
                     } else {
-                        crate::encode::RgbValidity::AnyNonNan
+                        crate::encode::RgbValidity::AnyFinite
                     },
                 },
                 crate::output::post::PostFinish::Rgba {

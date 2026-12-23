@@ -1126,9 +1126,20 @@ fn rgb_planes_rescale_channels_independently_and_preserve_nodata() {
         [&[43., 43.], &[0., f32::NAN], &[5e-26, 0.]],
         [42., -3e38, 0.],
         [42., 3e38, 1e-25],
-        false,
     );
     assert_eq!(rgba, [0, 127, 127, 255, 0, 0, 0, 0]);
+}
+
+/// An infinite expression output is missing, like a NaN one (#3510).
+#[test]
+fn rgb_planes_rescale_drops_infinite_outputs() {
+    let (inf, one) = (f32::INFINITY, 1.0);
+    let rgba = rescale_rgb_planes_to_rgba(
+        [&[inf, inf, one], &[inf, one, -inf], &[inf, one, one]],
+        [0.; 3],
+        [1.; 3],
+    );
+    assert_eq!(rgba, [0; 12]);
 }
 
 // ------------------------------------------------------------------------

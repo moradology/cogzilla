@@ -411,7 +411,6 @@ pub fn render_pmtiles_general_raster(
                 [&p0, &p1, &p2],
                 *rescale_min,
                 *rescale_max,
-                true,
             );
             let alpha = sample_alpha_plane();
             Ok(finalize_pmtiles_rgba(

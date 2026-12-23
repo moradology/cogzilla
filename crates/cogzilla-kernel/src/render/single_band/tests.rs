@@ -1163,7 +1163,8 @@ fn infinite_pixels_encode_like_nan() {
 /// clean blend, whose f64 intermediates neither round `100.0` nor overflow `f32::MAX` (#3489).
 #[test]
 fn infinity_leaves_finite_bilinear_neighborhoods_alone() {
-    for (value, frac) in [(100.0, 0.04), (f32::MAX, 0.16)] {
+    // At whole offsets the infinity is the last pixel, and a zero-weight tap of its neighbors.
+    for (value, frac) in [(100.0, 0.04), (f32::MAX, 0.16), (100.0, 1.0)] {
         let mut band = f32_band(8, 8, true, |c, r| {
             if (c, r) == (4, 4) {
                 f32::INFINITY
@@ -1187,8 +1188,11 @@ fn infinity_leaves_finite_bilinear_neighborhoods_alone() {
                 .resample(ResampleMode::Bilinear);
             let mut sampled = [0.0f32; 16];
             sample_single_band_into(&plan, &src, ResampleMode::Bilinear, &mut sampled);
+            let srcs = [(); 3].map(|()| BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &blocks));
+            let mut fused = [0.0f32; 48];
+            sample_bands_into(&plan, &srcs, ResampleMode::Bilinear, &mut fused);
             let raw = render_single_band(&plan, &src, &style.format(OutputFormat::RawF32));
-            for plane in [&sampled[..], &bytes_to_f32s(&raw)] {
+            for plane in [&sampled[..], &fused[32..], &bytes_to_f32s(&raw)] {
                 assert_eq!(plane[..15], [value; 15]);
                 assert!(!plane[15].is_finite());
             }

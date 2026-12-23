@@ -677,3 +677,110 @@ fn lee_and_refined_lee_use_lee_weight_on_symmetric_point_target() {
         assert_eq!(speckle_filter_plane(&patch, 1, 1, alg), [6.0]);
     }
 }
+
+/// An infinite channel is drawn like a NaN one: byte 0, or transparent when all three are (#3510).
+#[test]
+fn filtered_rgb_planes_draw_infinity_like_nan() {
+    const N: usize = 2;
+    let (inf, nan) = (f32::INFINITY, f32::NAN);
+    let style = RgbStyle {
+        rescale_min: [-51.0; 3],
+        rescale_max: [204.0; 3],
+        format: OutputFormat::RawRgba,
+        ..RgbStyle::default()
+    };
+    let rgba = encode_rgb_planes::<N>(
+        &[inf, -inf, inf, 9.0],
+        &[inf, nan, 9.0, -inf],
+        &[inf, inf, -inf, 9.0],
+        &style,
+    );
+    assert_eq!(rgba[..8], [0; 8]);
+    assert_eq!(rgba[8..], [0, 60, 0, 255, 60, 0, 60, 255]);
+}
+
+/// Filtered SAR RGB needs both polarizations: a pixel missing either is NaN in every channel, and
+/// transparent. Its neighbors stay valid, also when bilinear gives it zero weight (#3510).
+#[test]
+fn filtered_sar_rgb_needs_both_polarizations() {
+    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
+    const N: usize = 4;
+    const ODD: usize = 5;
+    let (inf, nan) = (f32::INFINITY, f32::NAN);
+    let band = |odd: f32| {
+        let mut slab = AlignedF32Slab::filled(N * N, 10.0);
+        slab.as_mut_slice()[ODD] = odd;
+        DecodedBand {
+            width: N as u32,
+            height: N as u32,
+            data: BandData::F32(slab),
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: !odd.is_nan(),
+                min: odd.min(10.0),
+                max: odd.max(10.0),
+            },
+        }
+    };
+    let plan = CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
+        u: Box::new(std::array::from_fn(|i| i as f32)),
+        v: Box::new(std::array::from_fn(|i| i as f32)),
+        src_min_col: 0,
+        src_max_col: N as i32 - 1,
+        src_min_row: 0,
+        src_max_row: N as i32 - 1,
+        all_in_bounds: true,
+    };
+    let alg = SpeckleAlgorithm::Lee {
+        window: 3,
+        looks: 1.0,
+        to_db: false,
+    };
+    for [vv, vh] in [
+        [10.0, inf],
+        [10.0, -inf],
+        [10.0, nan],
+        [inf, 10.0],
+        [-inf, 10.0],
+        [nan, 10.0],
+        [inf, inf],
+    ] {
+        for already_db in [false, true] {
+            let planes = [vec![10.0, vv], vec![10.0, vh]];
+            let rgb = apply_speckle_post_planes(&planes, SpectralExpr::SarRgb, already_db);
+            assert_eq!(rgb.len(), 3);
+            for plane in &rgb {
+                assert!(plane[0].is_finite() && plane[1].is_nan(), "{vv} {vh}");
+            }
+        }
+        let bands = [band(vv), band(vh)];
+        let blocks = bands.each_ref().map(|band| [Some(band)]);
+        let n = N as u32;
+        let srcs = blocks
+            .each_ref()
+            .map(|blocks| BandSource::new(n, n, n, n, 0, 0, 1, 1, blocks));
+        for resample in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+            let style = SingleBandStyle {
+                rescale_min: 0.0,
+                rescale_max: 20.0,
+                colormap: crate::colormap::ColormapName::Grayscale,
+                resample,
+                format: OutputFormat::RawRgba,
+            };
+            let rgba = render_speckle_tile::<N>(
+                &plan,
+                &srcs.each_ref(),
+                alg,
+                Some(SpectralExpr::SarRgb),
+                &style,
+                None,
+            )
+            .unwrap();
+            for (i, px) in rgba.chunks_exact(4).enumerate() {
+                let want = if i == ODD { [0; 4] } else { [127, 127, 0, 255] };
+                assert_eq!(px, want, "{resample:?} {vv} {vh} px={i}");
+            }
+        }
+    }
+}

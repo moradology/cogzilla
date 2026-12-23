@@ -1082,6 +1082,8 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
     }
 }
 
+/// Write one RGBA pixel: a non-finite band takes its nodata `fill`, and a pixel without a finite
+/// band is transparent.
 #[inline(always)]
 fn write_rgb_nonclean_px(
     row_rgba: &mut [u8],
@@ -1091,15 +1093,15 @@ fn write_rgb_nonclean_px(
     fill: [f32; 3],
 ) {
     let [r, g, b] = rgb;
-    if r.is_nan() && g.is_nan() && b.is_nan() {
+    if !r.is_finite() && !g.is_finite() && !b.is_finite() {
         row_rgba[off] = 0;
         row_rgba[off + 1] = 0;
         row_rgba[off + 2] = 0;
         row_rgba[off + 3] = 0;
     } else {
-        let r = if r.is_nan() { fill[0] } else { r };
-        let g = if g.is_nan() { fill[1] } else { g };
-        let b = if b.is_nan() { fill[2] } else { b };
+        let r = if r.is_finite() { r } else { fill[0] };
+        let g = if g.is_finite() { g } else { fill[1] };
+        let b = if b.is_finite() { b } else { fill[2] };
         row_rgba[off] = ramps[0].apply_u8(r);
         row_rgba[off + 1] = ramps[1].apply_u8(g);
         row_rgba[off + 2] = ramps[2].apply_u8(b);
@@ -1296,11 +1298,14 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
                     let r = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
                     let g = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
                     let b = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
-                    row_rgba[off] = ramps[0].apply_u8(r);
-                    row_rgba[off + 1] = ramps[1].apply_u8(g);
-                    row_rgba[off + 2] = ramps[2].apply_u8(b);
-                    row_rgba[off + 3] = 255;
-                    return;
+                    // An infinite tap goes to the checked sampler, which skips it at zero weight.
+                    if r.is_finite() && g.is_finite() && b.is_finite() {
+                        row_rgba[off] = ramps[0].apply_u8(r);
+                        row_rgba[off + 1] = ramps[1].apply_u8(g);
+                        row_rgba[off + 2] = ramps[2].apply_u8(b);
+                        row_rgba[off + 3] = 255;
+                        return;
+                    }
                 }
             }
             let r = sample_bilinear_outlined::<false>(s0, u, v);
@@ -1479,6 +1484,41 @@ pub(super) fn sample_bands_f64<const B: usize>(
         .map(|src| super::sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode))
 }
 
+/// Expand a row from the clean samplers to RGBA, for a source without nodata that holds an
+/// infinity. Finite samples keep their clean bytes, and the rest are as in
+/// [`write_rgb_nonclean_px`].
+#[inline(never)]
+fn mask_infinite_row<const N: usize, const BILINEAR: bool>(
+    plan: &CoordPlan<N>,
+    py: usize,
+    srcs: &[BandSource<'_>; 3],
+    ramps: [RescaleSpec; 3],
+    fill: [f32; 3],
+    row_rgb: &[u8],
+    row_rgba: &mut [u8],
+) {
+    for_each_pixel_in_row(plan, py, |px, u, v| {
+        let dst = &mut row_rgba[px * 4..px * 4 + 4];
+        let mut visible = false;
+        for ch in 0..3 {
+            dst[ch] = if sample_val::<BILINEAR, true>(&srcs[ch], u, v).is_finite() {
+                visible = true;
+                row_rgb[px * 3 + ch]
+            } else {
+                // The clean blend turns an infinite tap of zero weight into NaN; this one skips it.
+                let value = sample_val::<BILINEAR, false>(&srcs[ch], u, v);
+                visible |= value.is_finite();
+                ramps[ch].apply_u8(if value.is_finite() { value } else { fill[ch] })
+            };
+        }
+        if visible {
+            dst[3] = 255;
+        } else {
+            dst.fill(0);
+        }
+    });
+}
+
 fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: bool>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>; 3],
@@ -1507,13 +1547,25 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
             if CLEAN {
                 let nearest_plan =
                     (!BILINEAR).then(|| CleanRgbNearestPlan::build(plan, srcs, ramps));
-                encode_packed_rgb_rows::<N, false>(style.format, |py, row_rgb| {
+                let sample_row = |py: usize, row_rgb: &mut [u8]| {
                     if BILINEAR {
                         sample_rgb_bilinear_row_clean(plan, py, srcs, ramps, row_rgb);
                     } else if let Some(ref np) = nearest_plan {
                         np.sample_row(plan, py, srcs, ramps, row_rgb);
                     }
-                })
+                };
+                // `CLEAN` picks the sampling arithmetic; an infinity also needs transparency.
+                if srcs.iter().all(BandSource::all_finite) {
+                    encode_packed_rgb_rows::<N, false>(style.format, sample_row)
+                } else {
+                    let mut row_rgb = vec![0u8; N * 3];
+                    encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
+                        sample_row(py, &mut row_rgb);
+                        mask_infinite_row::<N, BILINEAR>(
+                            plan, py, srcs, ramps, fill, &row_rgb, row_rgba,
+                        );
+                    })
+                }
             } else {
                 encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
                     sample_rgb_row_nonclean::<N, BILINEAR>(plan, py, srcs, ramps, fill, row_rgba);
@@ -1530,7 +1582,9 @@ pub fn render_rgb_bands_strict<const N: usize>(
     srcs: &[BandSource<'_>; 3],
     style: &RgbStyle,
 ) -> Bytes {
-    if srcs.iter().all(super::clean_sampler(plan, style.resample)) {
+    if srcs.iter().all(super::clean_sampler(plan, style.resample))
+        && srcs.iter().all(BandSource::all_finite)
+    {
         return render_rgb_bands(plan, srcs, style);
     }
     if matches!(style.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
@@ -1585,6 +1639,8 @@ pub fn render_rgb_bands<const N: usize>(
         srcs[2].nodata_fill(),
     ];
     let clean = srcs.iter().all(super::clean_sampler(plan, style.resample));
+    let all_finite = srcs.iter().all(BandSource::all_finite);
+    let opaque = clean && all_finite;
 
     match (style.resample, clean) {
         (ResampleMode::Nearest, true) => {
@@ -1611,7 +1667,8 @@ pub fn render_rgb_bands<const N: usize>(
                     AxisTapTable::build(mode, &v[..], sy, srcs[0].ifd_h(), srcs[0].origin().row);
                 // Clean RGB JPEG/WebP/PNG hot path: stream row-by-row from L1-resident ring
                 // buffers straight into `sc.img_buf`, avoiding 3 MiB of intermediate planes.
-                if cols.all_taps_in_bounds(&rows, srcs)
+                if all_finite
+                    && cols.all_taps_in_bounds(&rows, srcs)
                     && matches!(
                         style.format,
                         OutputFormat::Jpeg { .. }
@@ -1683,7 +1740,7 @@ pub fn render_rgb_bands<const N: usize>(
                         plan,
                         planes.each_ref().map(|p| &p[..len]),
                         style,
-                        clean,
+                        opaque,
                         fill,
                     );
                     for p in planes.iter_mut() {
@@ -1699,7 +1756,7 @@ pub fn render_rgb_bands<const N: usize>(
                     plan,
                     [&planes[0], &planes[1], &planes[2]],
                     style,
-                    clean,
+                    opaque,
                     fill,
                 )
             }
@@ -1712,7 +1769,7 @@ pub fn render_rgb_bands<const N: usize>(
         }
         (mode, _) => {
             let (sx, sy) = coord_plan_scale(plan);
-            render_rgb_cubic::<N>(plan, style, clean, fill, |b, u, v| {
+            render_rgb_cubic::<N>(plan, style, opaque, fill, |b, u, v| {
                 if mode == ResampleMode::Cubic {
                     sample_cubic(&srcs[b], u, v)
                 } else {
@@ -1784,7 +1841,7 @@ fn render_rgb_from_source<const N: usize>(
     plan: &CoordPlan<N>,
     source: impl RgbRowSource<N>,
     style: &RgbStyle,
-    clean: bool,
+    opaque: bool,
     fill: [f32; 3],
 ) -> Bytes {
     let ramps = style.ramps();
@@ -1800,7 +1857,7 @@ fn render_rgb_from_source<const N: usize>(
         | OutputFormat::Jxl { .. }
         | OutputFormat::Jpeg { .. }
         | OutputFormat::RawRgba => {
-            if clean && !matches!(style.format, OutputFormat::RawRgba) {
+            if opaque && !matches!(style.format, OutputFormat::RawRgba) {
                 encode_packed_rgb_rows::<N, false>(style.format, |py, row| {
                     source.for_each_row_pixel(plan, py, |px, [r, g, b]| {
                         let off = px * 3;
@@ -1826,20 +1883,20 @@ fn render_rgb_planes<const N: usize>(
     plan: &CoordPlan<N>,
     planes: [&[f32]; 3],
     style: &RgbStyle,
-    clean: bool,
+    opaque: bool,
     fill: [f32; 3],
 ) -> Bytes {
-    render_rgb_from_source(plan, PlanesRgbSource(planes), style, clean, fill)
+    render_rgb_from_source(plan, PlanesRgbSource(planes), style, opaque, fill)
 }
 
 fn render_rgb_cubic<const N: usize>(
     plan: &CoordPlan<N>,
     style: &RgbStyle,
-    clean: bool,
+    opaque: bool,
     fill: [f32; 3],
     sample_band: impl Fn(usize, f32, f32) -> f32,
 ) -> Bytes {
-    render_rgb_from_source(plan, SamplerRgbSource(sample_band), style, clean, fill)
+    render_rgb_from_source(plan, SamplerRgbSource(sample_band), style, opaque, fill)
 }
 
 /// Parameters for Lupton (2004) intensity-coupled `asinh` highlight-preserving RGB stretch.
@@ -1927,7 +1984,15 @@ pub(super) fn sample_band_with_widened(
     }
     match (resample, clean) {
         (ResampleMode::Cubic, _) => sample_cubic(src, u, v),
-        (ResampleMode::Bilinear, true) => sample_bilinear::<true>(src, u, v),
+        (ResampleMode::Bilinear, true) => {
+            let value = sample_bilinear::<true>(src, u, v);
+            if src.all_finite() || value.is_finite() {
+                value
+            } else {
+                // The checked sampler skips an infinite tap of zero weight.
+                sample_bilinear_outlined::<false>(src, u, v)
+            }
+        }
         (ResampleMode::Bilinear, false) => sample_bilinear::<false>(src, u, v),
         (ResampleMode::Nearest, true) => sample_nearest::<true>(src, u, v),
         (ResampleMode::Nearest, false) => sample_nearest::<false>(src, u, v),

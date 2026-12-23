@@ -1118,3 +1118,87 @@ fn multi_expr_partial_nodata_3147() {
     let (_, _, rgba) = cogzilla_codec::decode_png_rgba(&png).unwrap();
     assert_eq!((rgba[3], rgba[7]), (0, 255));
 }
+
+/// Infinite bands are painted like NaN ones by every three-band `/bbox` style (#3510).
+#[test]
+fn infinite_rgb_and_sar_bands_paint_like_nan() {
+    let (inf, nan) = (f32::INFINITY, f32::NAN);
+    // One triple per pixel: none, some, or all of its bands infinite.
+    let pixels: [[f32; 3]; 9] = [
+        [10.0, 20.0, 30.0],
+        [inf; 3],
+        [-inf; 3],
+        [nan, inf, -inf],
+        [inf, nan, nan],
+        [inf, 100.0, 50.0],
+        [40.0, -inf, inf],
+        [nan, inf, 60.0],
+        [70.0, 80.0, -inf],
+    ];
+    let tiles = |pixels: [[f32; 3]; 9]| {
+        make_tile(
+            (0..3)
+                .map(|b| make_f32_band(3, 3, &pixels.map(|px| px[b])))
+                .collect(),
+        )
+    };
+    let infinite = tiles(pixels);
+    let missing = tiles(pixels.map(|px| px.map(|v| if v.is_finite() { v } else { nan })));
+    let (lo, hi) = ([-51.0; 3], [204.0; 3]);
+    let styles = [
+        rgb_style([1, 2, 3], lo, hi),
+        RenderStyle::Rgb {
+            require_all_valid: true,
+            bands_1based: [1, 2, 3],
+            rescale_min: lo,
+            rescale_max: hi,
+        },
+        RenderStyle::SarRgb {
+            bands_1based: [1, 2],
+            rescale_min: lo,
+            rescale_max: hi,
+        },
+        RenderStyle::Speckle {
+            bands_1based: vec![1, 2],
+            algorithm: SpeckleAlgorithm::Lee {
+                window: 3,
+                looks: 1.0,
+                to_db: false,
+            },
+            post: Some(SpectralExpr::SarRgb),
+            rescale_min: lo,
+            rescale_max: hi,
+            colormap: ColormapName::Grayscale,
+        },
+    ];
+    for coords in [identity_separable(3, 3), identity_exact2d(3, 3)] {
+        for (s, style) in styles.iter().enumerate() {
+            let [got, want] = [&infinite, &missing].map(|tiles| {
+                let sampler = BboxSampler::new(sampler_params(3, 3, 3, 3, &coords, tiles));
+                render_cpu_rgba(
+                    &sampler,
+                    style,
+                    OutputFormat::RawRgba,
+                    true,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            assert_eq!(got, want, "style {s}");
+            let opaque: Vec<usize> = (0..9).filter(|i| got[i * 4 + 3] != 0).collect();
+            match s {
+                0 => {
+                    assert_eq!(opaque, [0, 5, 6, 7, 8]);
+                    // The infinite band takes the 0.0 nodata fill, byte 51 on this ramp.
+                    assert_eq!(got[20..24], [51, 151, 101, 255]);
+                    assert_eq!(got[24..28], [91, 51, 51, 255]);
+                }
+                1 => assert_eq!(opaque, [0]),
+                // Direct and speckle-filtered SAR both need the two polarizations.
+                _ => assert_eq!(opaque, [0, 8]),
+            }
+        }
+    }
+}

@@ -697,3 +697,24 @@ async fn try_render_pansharpen_gpu_returns_none_without_gpu() {
         .unwrap();
     assert!(res.is_none());
 }
+
+/// A fused channel that overflowed is missing, as in the GPU shader (#3510).
+#[test]
+fn infinite_pansharpened_channel_is_transparent() {
+    let inf = f32::INFINITY;
+    let mut rgba = [0u8; 16];
+    write_pan_rgb_chunk(
+        false,
+        &mut [Vec::new(), Vec::new(), Vec::new()],
+        &mut rgba,
+        0,
+        [
+            &[inf, 1.0, f32::NAN, 255.0],
+            &[inf, -inf, 1.0, 0.0],
+            &[inf, 1.0, 1.0, 255.0],
+        ],
+        cogzilla_raster::RescaleSpec::rgb([0.0; 3], [255.0; 3]),
+    );
+    assert_eq!(rgba[..12], [0; 12]);
+    assert_eq!(rgba[12..], [255, 0, 255, 255]);
+}

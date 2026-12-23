@@ -1669,6 +1669,19 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
                 elev[row_off + halo + px] = sample_px(u_row[px], v_row[px]);
             }
         }
+        if resample == ResampleMode::Bilinear
+            && clean
+            && !widen
+            && !src.is_complex()
+            && !src.all_finite()
+        {
+            super::resample_nonfinite_bilinear_row(
+                plan,
+                py,
+                src,
+                &mut elev[row_off + halo..row_off + halo + N],
+            );
+        }
         // Left/right `halo`-px extrapolated border using the exact same sub-pixel interpolation.
         let (du_l, dv_l) = if N >= 2 {
             (u_row[1] - u_row[0], v_row[1] - v_row[0])

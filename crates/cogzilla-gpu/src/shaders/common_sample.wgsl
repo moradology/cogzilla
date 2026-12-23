@@ -35,13 +35,14 @@ fn sample_bilinear_raw(band: u32, u: f32, v: f32) -> f32 {
     let in0y = y0 >= 0 && y0 < h_lim;
     let in1y = y0 + 1 >= 0 && y0 + 1 < h_lim;
 
+    // Match BandStencil::bilinear: a zero-weight tap is skipped, as 0 * Inf is NaN.
     var sum = 0.0;
     var wsum = 0.0;
     var wtot = 0.0;
-    if (in0x && in0y) { wtot += w00; if (!is_nan_f32(v00)) { sum += v00 * w00; wsum += w00; } }
-    if (in1x && in0y) { wtot += w10; if (!is_nan_f32(v10)) { sum += v10 * w10; wsum += w10; } }
-    if (in0x && in1y) { wtot += w01; if (!is_nan_f32(v01)) { sum += v01 * w01; wsum += w01; } }
-    if (in1x && in1y) { wtot += w11; if (!is_nan_f32(v11)) { sum += v11 * w11; wsum += w11; } }
+    if (in0x && in0y) { wtot += w00; if (w00 != 0.0 && !is_nan_f32(v00)) { sum += v00 * w00; wsum += w00; } }
+    if (in1x && in0y) { wtot += w10; if (w10 != 0.0 && !is_nan_f32(v10)) { sum += v10 * w10; wsum += w10; } }
+    if (in0x && in1y) { wtot += w01; if (w01 != 0.0 && !is_nan_f32(v01)) { sum += v01 * w01; wsum += w01; } }
+    if (in1x && in1y) { wtot += w11; if (w11 != 0.0 && !is_nan_f32(v11)) { sum += v11 * w11; wsum += w11; } }
 
     if (wsum >= 0.5 * wtot && wsum > 1e-6) {
         return sum / wsum;
@@ -105,9 +106,11 @@ fn sample_lanczos3(band: u32, u: f32, v: f32) -> f32 {
         let ry = y0 + j - 2;
         let wyj = wy[j];
         for (var i: i32 = 0; i < 6; i = i + 1) {
+            let w = wx[i] * wyj;
+            // An infinite tap of zero weight must not make the sum NaN.
+            if (w == 0.0) { continue; }
             let s = sample_checked(band, x0 + i - 2, ry);
             if (!is_nan_f32(s)) {
-                let w = wx[i] * wyj;
                 sum += s * w;
                 wsum += w;
             }
@@ -182,13 +185,16 @@ fn sample_widened_band_pass(band: u32, mode: u32, u: f32, v: f32, sx: f32, sy: f
             continue;
         }
         in_wy += wy;
+        // An infinite tap of zero weight must not make the sum NaN.
+        if (wy == 0.0) { continue; }
         let row_off = b_off + u32(y) * params.src_stride;
         var rs = 0.0;
         var rw = 0.0;
         for (var x: i32 = x_lo; x <= x_hi; x = x + 1) {
+            let wx = wx_buf[u32(x - x_lo)];
+            if (wx == 0.0) { continue; }
             let s = sample_load(row_off + u32(x));
             if (!is_nan_f32(s)) {
-                let wx = wx_buf[u32(x - x_lo)];
                 rs += s * wx;
                 rw += wx;
             }

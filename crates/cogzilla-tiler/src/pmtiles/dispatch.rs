@@ -105,19 +105,13 @@ pub(super) fn rescale_rgb_planes_to_rgba(
     planes: [&[f32]; 3],
     rescale_min: [f32; 3],
     rescale_max: [f32; 3],
-    require_finite: bool,
 ) -> Vec<u8> {
     let n_px = planes[0].len();
     let mut rgba = vec![0u8; n_px * 4];
     let ramps = cogzilla_raster::RescaleSpec::rgb(rescale_min, rescale_max);
     for i in 0..n_px {
         let vals = [planes[0][i], planes[1][i], planes[2][i]];
-        let valid = if require_finite {
-            vals.iter().all(|v| v.is_finite())
-        } else {
-            vals.iter().all(|v| !v.is_nan())
-        };
-        if valid {
+        if vals.iter().all(|v| v.is_finite()) {
             for ch in 0..3 {
                 rgba[i * 4 + ch] = ramps[ch].apply_u8(vals[ch]);
             }
@@ -521,7 +515,6 @@ pub async fn dispatch_raster_n<const N: usize>(
                     [&planes[0], &planes[1], &planes[2]],
                     *rescale_min,
                     *rescale_max,
-                    false,
                 );
                 encode_rgba_output(N, N, &rgba, format, true)
             })

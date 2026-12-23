@@ -257,11 +257,11 @@ pub(crate) fn encode_typed_f32_chw_to_geotiff(
 pub(crate) enum RgbValidity {
     /// Pixel is valid only when all three channels are finite (and `alpha != 0`).
     AllFinite,
-    /// Pixel is valid when at least one channel is non-NaN (and `alpha != 0`); NaN channels
+    /// Pixel is valid when at least one channel is finite (and `alpha != 0`); non-finite channels
     /// evaluate as `0.0`.
-    AnyNonNan,
-    /// Pixel validity is governed solely by `alpha != 0`; non-finite channels leave their
-    /// destination byte untouched (0 for a zero-initialized RGBA buffer).
+    AnyFinite,
+    /// As [`Self::AnyFinite`], but non-finite channels leave their destination byte untouched
+    /// (0 for a zero-initialized RGBA buffer).
     #[cfg(feature = "mosaic")]
     MaskDriven,
 }
@@ -338,10 +338,10 @@ pub(crate) fn paint_rgb_planes_rgba(
                     dst[3] = a;
                 }
             }
-            RgbValidity::AnyNonNan => {
-                if !(ch[0].is_nan() && ch[1].is_nan() && ch[2].is_nan()) {
+            RgbValidity::AnyFinite => {
+                if ch.iter().any(|v| v.is_finite()) {
                     for c in 0..3 {
-                        let v = if ch[c].is_nan() { 0.0 } else { ch[c] };
+                        let v = if ch[c].is_finite() { ch[c] } else { 0.0 };
                         dst[c] = ramps[c].apply_u8(v);
                     }
                     dst[3] = a;
@@ -352,9 +352,9 @@ pub(crate) fn paint_rgb_planes_rgba(
                 for c in 0..3 {
                     if ch[c].is_finite() {
                         dst[c] = ramps[c].apply_u8(ch[c]);
+                        dst[3] = a;
                     }
                 }
-                dst[3] = a;
             }
         }
     }
@@ -1172,8 +1172,7 @@ pub fn encode_picture(
                 .for_each(|p| (p[1], p[2]) = (p[0], p[0]));
         }
     }
-    let all_opaque =
-        rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
+    let all_opaque = rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
     let auto_opaque = if two_band {
         rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[2] == 255)
     } else {

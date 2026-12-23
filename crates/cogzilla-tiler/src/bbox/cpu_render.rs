@@ -467,13 +467,13 @@ pub(super) fn render_cpu_rgba(
                 if *require_all_valid && ![r, g, b].into_iter().all(f32::is_finite) {
                     return;
                 }
-                if !(r.is_nan() && g.is_nan() && b.is_nan()) {
+                if r.is_finite() || g.is_finite() || b.is_finite() {
                     write_rgb_px(
                         dst,
                         [
-                            if r.is_nan() { fill[0] } else { r },
-                            if g.is_nan() { fill[1] } else { g },
-                            if b.is_nan() { fill[2] } else { b },
+                            if r.is_finite() { r } else { fill[0] },
+                            if g.is_finite() { g } else { fill[1] },
+                            if b.is_finite() { b } else { fill[2] },
                         ],
                         ramps,
                     );
@@ -522,7 +522,7 @@ pub(super) fn render_cpu_rgba(
                 .for_each_uv_checked(probe, w, h, |i, u, v| {
                     let vv = fast_db_from_power(sampler.sample_at(i, &s0, u, v));
                     let vh = fast_db_from_power(sampler.sample_at(i, &s1, u, v));
-                    if !vv.is_nan() && !vh.is_nan() {
+                    if vv.is_finite() && vh.is_finite() {
                         write_rgb_px(&mut rgba[i * 4..i * 4 + 4], [vv, vh, vv - vh], ramps);
                     }
                 })?;
@@ -621,14 +621,14 @@ pub(super) fn render_cpu_rgba(
         } => {
             let [r_plane, g_plane, b_plane] =
                 sampler.eval_pansharpen_planes(bands_1based, *band_count, params, *ms_resample);
-            // Inf channels still paint here, so neither `RgbValidity` is bit-exact.
-            let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
-            for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
-                let px = [r_plane[i], g_plane[i], b_plane[i]];
-                if !px.iter().any(|v| v.is_nan()) {
-                    write_rgb_px(dst, px, ramps);
-                }
-            }
+            crate::encode::paint_rgb_planes_rgba(
+                &mut rgba,
+                [&r_plane, &g_plane, &b_plane],
+                *rescale_min,
+                *rescale_max,
+                None,
+                crate::encode::RgbValidity::AllFinite,
+            );
         }
         RenderStyle::MultiBand { .. }
         | RenderStyle::ExprMulti { .. }
@@ -650,10 +650,8 @@ pub(super) fn render_cpu_rgba(
                 let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
                 for (i, dst) in rgba[..npix * 4].chunks_exact_mut(4).enumerate() {
                     let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
-                    if !(r.is_nan() && g.is_nan() && b.is_nan()) {
-                        let ch = |v: f32, c: usize| {
-                            if v.is_nan() { 0 } else { ramps[c].apply_u8(v) }
-                        };
+                    if r.is_finite() || g.is_finite() || b.is_finite() {
+                        let ch = |v: f32, c: usize| ramps[c].apply_finite_u8(v).unwrap_or(0);
                         dst.copy_from_slice(&[ch(r, 0), ch(g, 1), ch(b, 2), 255]);
                     }
                 }
