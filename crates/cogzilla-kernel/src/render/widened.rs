@@ -1493,18 +1493,40 @@ pub(super) fn widened_plane_separable_into_with_tables(
                     tags[slot] = r;
                     let hs_row = &mut hs[slot * w..(slot + 1) * w];
                     if clean {
-                        h_pass_clean_dispatch(
-                            src,
-                            r,
-                            gc0,
-                            seg_w,
-                            pad,
-                            seg,
-                            cols,
-                            col_ok,
-                            all_cols_ok,
-                            hs_row,
-                        );
+                        // Zero-copy slice into the decoded F32 block when the full padded span
+                        // lies inside one block; falls back to `read_row_segment` at tile seams.
+                        let row_slice: &[f32] =
+                            if let Some(direct) = src.row_segment_f32_ref(r, gc0, seg_w + pad) {
+                                direct
+                            } else {
+                                src.read_row_segment(r, gc0, &mut seg[..seg_w]);
+                                seg
+                            };
+                        match cols.stride {
+                            4 => {
+                                h_pass_fixed::<4>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row)
+                            }
+                            8 => {
+                                h_pass_fixed::<8>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row)
+                            }
+                            12 => h_pass_fixed::<12>(
+                                row_slice,
+                                gc0,
+                                cols,
+                                col_ok,
+                                all_cols_ok,
+                                hs_row,
+                            ),
+                            16 => h_pass_fixed::<16>(
+                                row_slice,
+                                gc0,
+                                cols,
+                                col_ok,
+                                all_cols_ok,
+                                hs_row,
+                            ),
+                            _ => h_pass_chunks4(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row),
+                        }
                     } else {
                         src.read_row_segment(r, gc0, &mut seg[..seg_w]);
                         let hw_row = &mut hw[slot * w..(slot + 1) * w];
@@ -1614,9 +1636,8 @@ pub(super) fn widened_plane_separable_into_with_tables(
     }
 }
 
-/// Horizontal pass of one clean source row into `hs_row`. Reads the decoded F32 block without a
-/// copy when the full padded span lies inside one block; falls back to `read_row_segment` at tile
-/// seams.
+/// Zero-copy slice of `len` contiguous `f32` pixels helper, dispatch horizontal pass for a
+/// clean band row into `hs_row`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn h_pass_clean_dispatch(
