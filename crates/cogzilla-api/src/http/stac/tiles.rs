@@ -50,7 +50,6 @@ pub(super) struct StacTileReq<'a> {
     pub(super) path: &'a str,
     pub(super) raw_query: &'a str,
     pub(super) if_none_match: Option<&'a str>,
-    pub(super) stac_has_typed_retype: bool,
 }
 
 /// Unambiguous 64-bit fingerprint of the resolved STAC assets for a tile request, so editing
@@ -85,7 +84,6 @@ pub(super) async fn handle_tile(
         path,
         raw_query,
         if_none_match,
-        stac_has_typed_retype,
     } = *req;
     let plan = match plan_stac_tile_assets(engine, &stac_source, &pq).await {
         Ok(p) => p,
@@ -265,7 +263,7 @@ pub(super) async fn handle_tile(
                             style: &treq.style,
                             sample_type: st,
                             allow_f64: all_cog,
-                            will_retype: stac_has_typed_retype,
+                            will_retype: matches!(stac_array, Some(ArrayAsked::Typed(..))),
                         })?;
                     check_stac_tile_bounds_native(
                         &engine.tiler,

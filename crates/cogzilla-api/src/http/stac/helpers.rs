@@ -383,28 +383,42 @@ pub(super) async fn compute_epochs_wgs84_bounds(
     .await
 }
 
+/// [`compute_epochs_wgs84_bounds`] over `raw`'s already opened `assets`.
+pub(super) async fn raw_epochs_wgs84_bounds(
+    engine: &TileEngine,
+    raw: &ResolvedStacRaw,
+    assets: &[StacRasterAsset],
+    pq: &ParsedQuery,
+) -> Result<[f64; 4], TilerError> {
+    let slot_epochs = raw.slot_epochs();
+    let pre_resolved = (
+        assets,
+        slot_epochs.as_slice(),
+        raw.referenced_epochs(),
+        raw.footprint_mode(),
+    );
+    compute_epochs_wgs84_bounds(engine, raw.items(), Some(pre_resolved), pq).await
+}
+
 pub(super) fn check_epochs_intersect_wgs84(
     engine: &TileEngine,
-    items: &[Arc<StacItem>],
-    assets: &[StacRasterAsset],
-    slot_epochs: &[usize],
-    referenced_epochs: &[usize],
-    footprint_mode: EpochFootprintMode,
+    r: &ResolvedStacExpanded,
     query_wgs: [f64; 4],
 ) -> Result<(), TilerError> {
-    if items.len() <= 1 {
+    if r.items.len() <= 1 {
         return Ok(());
     }
     let ortho = cogzilla_tiler::ortho::OrthoOptions::default();
-    let bounds: Vec<_> = assets
+    let bounds: Vec<_> = r
+        .assets
         .iter()
         .map(|a| a.wgs84_bounds_with_ortho(&engine.tiler, &ortho).ok())
         .collect();
     check_epoch_bounds_overlap(
         &bounds,
-        slot_epochs,
-        referenced_epochs,
-        footprint_mode,
+        &r.slot_epochs,
+        &r.referenced_epochs,
+        r.footprint_mode,
         query_wgs,
     )
 }
@@ -455,6 +469,23 @@ impl std::ops::Deref for StacOpenedForRender {
     type Target = ResolvedStacExpanded;
     fn deref(&self) -> &Self::Target {
         &self.expanded
+    }
+}
+
+impl StacOpenedForRender {
+    /// [`compute_epochs_wgs84_bounds`] over the assets already opened here.
+    pub(super) async fn epochs_wgs84_bounds(
+        &self,
+        engine: &TileEngine,
+        pq: &ParsedQuery,
+    ) -> Result<[f64; 4], TilerError> {
+        let pre_resolved = (
+            self.assets.as_slice(),
+            self.slot_epochs.as_slice(),
+            self.referenced_epochs.as_slice(),
+            self.footprint_mode,
+        );
+        compute_epochs_wgs84_bounds(engine, &self.items, Some(pre_resolved), pq).await
     }
 }
 

@@ -288,18 +288,7 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
     );
 
     // check_epochs_intersect_wgs84 short-circuits for <= 1 item
-    assert!(
-        check_epochs_intersect_wgs84(
-            &engine,
-            &[Arc::clone(&item1)],
-            &[],
-            &[],
-            &[1],
-            EpochFootprintMode::Union,
-            [100.0, 50.0, 101.0, 51.0],
-        )
-        .is_ok()
-    );
+    assert!(check_epochs_intersect_wgs84(&engine, &expanded1, [100.0, 50.0, 101.0, 51.0]).is_ok());
 
     // Multi-epoch via local JSON files: plan -> open -> bounds -> overlap check
     let j1 = item_json_with_assets("synth-1", [0.0, 0.0, 2.0, 2.0], &href1, &href1, None);
@@ -317,19 +306,7 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
     assert_eq!(expanded2.items.len(), 2);
     assert_eq!(expanded2.assets.len(), 2);
 
-    let epoch_bounds = compute_epochs_wgs84_bounds(
-        &engine,
-        &expanded2.items,
-        Some((
-            &expanded2.assets,
-            &expanded2.slot_epochs,
-            &expanded2.referenced_epochs,
-            expanded2.footprint_mode,
-        )),
-        &pq2,
-    )
-    .await
-    .unwrap();
+    let epoch_bounds = expanded2.epochs_wgs84_bounds(&engine, &pq2).await.unwrap();
     let expected_bounds = match expanded2.footprint_mode {
         EpochFootprintMode::Intersection => [1.0, 1.0, 2.0, 2.0],
         EpochFootprintMode::Union => [0.0, 0.0, 3.0, 3.0],
@@ -342,30 +319,8 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
     }
 
     // Overlapping query succeeds; disjoint query fails
-    assert!(
-        check_epochs_intersect_wgs84(
-            &engine,
-            &expanded2.items,
-            &expanded2.assets,
-            &expanded2.slot_epochs,
-            &expanded2.referenced_epochs,
-            expanded2.footprint_mode,
-            [0.5, 0.5, 1.5, 1.5],
-        )
-        .is_ok()
-    );
-    assert!(
-        check_epochs_intersect_wgs84(
-            &engine,
-            &expanded2.items,
-            &expanded2.assets,
-            &expanded2.slot_epochs,
-            &expanded2.referenced_epochs,
-            expanded2.footprint_mode,
-            [50.0, 50.0, 51.0, 51.0],
-        )
-        .is_err()
-    );
+    assert!(check_epochs_intersect_wgs84(&engine, &expanded2, [0.5, 0.5, 1.5, 1.5]).is_ok());
+    assert!(check_epochs_intersect_wgs84(&engine, &expanded2, [50.0, 50.0, 51.0, 51.0]).is_err());
 }
 
 #[derive(Clone, Debug)]

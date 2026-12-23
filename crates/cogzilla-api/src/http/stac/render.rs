@@ -17,8 +17,8 @@ use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_feature_polygon_mask;
 use crate::http::stac::helpers::{
     StacOpenedForRender, build_resolved_style_for_assets, check_epochs_intersect_wgs84,
-    compute_epochs_wgs84_bounds, primary_query_dims_with_ortho, primary_resample,
-    render_stac_with_plan, resolve_stac_epochs_for_render, target_grid_asset,
+    primary_query_dims_with_ortho, primary_resample, render_stac_with_plan,
+    resolve_stac_epochs_for_render, target_grid_asset,
 };
 use crate::stac::StacRasterAsset;
 use crate::stac::StacSource;
@@ -39,7 +39,6 @@ pub(super) struct StacRenderCtx<'a> {
     pub(super) engine: &'a TileEngine,
     pub(super) stac_source: &'a StacSource,
     pub(super) route_mode: StacRouteMode<'a>,
-    pub(super) stac_has_typed_retype: bool,
     pub(super) stac_array: Option<&'a ArrayAsked>,
 }
 
@@ -100,7 +99,6 @@ struct StacFinalizeTarget<'a> {
     resample: ResampleMode,
     ortho: &'a cogzilla_tiler::ortho::OrthoOptions,
     out_epsg: u16,
-    stac_has_typed_retype: bool,
     stac_array: Option<&'a ArrayAsked>,
 }
 
@@ -171,7 +169,7 @@ async fn render_and_finalize(
             out_h: target.out_h,
             out_bbox: target.out_bbox,
             out_epsg: target.out_epsg,
-            has_typed_retype: target.stac_has_typed_retype,
+            has_typed_retype: matches!(target.stac_array, Some(ArrayAsked::Typed(..))),
             set_geo_meta: true,
         },
         geo_meta,
@@ -197,7 +195,6 @@ pub(super) async fn handle_map(
         engine,
         stac_source,
         route_mode,
-        stac_has_typed_retype,
         stac_array,
     } = *ctx;
     let ortho = pq.ortho_options();
@@ -210,33 +207,14 @@ pub(super) async fn handle_map(
     let out_bbox = if let Some(raw_bbox) = pq.bbox_param {
         let raw_bbox = resolve_input_bbox(raw_bbox, pq.bbox_crs.as_ref().map(|(c, _)| c))?;
         let wb = bbox_to_wgs84(raw_bbox, pq.bbox_crs.as_ref().map(|(c, _)| c))?;
-        check_epochs_intersect_wgs84(
-            engine,
-            &r.items,
-            &r.assets,
-            &r.slot_epochs,
-            &r.referenced_epochs,
-            r.footprint_mode,
-            wb,
-        )?;
+        check_epochs_intersect_wgs84(engine, &r, wb)?;
         cogzilla_tiler::geo::map_output_bbox(
             raw_bbox,
             pq.bbox_crs.as_ref().map(|(c, _)| c),
             &dst_crs,
         )?
     } else {
-        let wb = compute_epochs_wgs84_bounds(
-            engine,
-            &r.items,
-            Some((
-                &r.assets,
-                &r.slot_epochs,
-                &r.referenced_epochs,
-                r.footprint_mode,
-            )),
-            &pq,
-        )
-        .await?;
+        let wb = r.epochs_wgs84_bounds(engine, &pq).await?;
         normalize_render_bbox(reproject_wgs84_bounds(wb, &dst_crs)?, &dst_crs)?
     };
     let (out_w, out_h) = cogzilla_tiler::plan::dims::bbox_aspect_dims(
@@ -269,7 +247,6 @@ pub(super) async fn handle_map(
             resample,
             ortho: &ortho,
             out_epsg: dst_epsg,
-            stac_has_typed_retype,
             stac_array,
         },
         &style,
@@ -328,7 +305,6 @@ pub(super) async fn handle_preview(
         engine,
         stac_source,
         route_mode,
-        stac_has_typed_retype,
         stac_array,
     } = *ctx;
     let (ortho, auto_fmt) = (
@@ -349,18 +325,7 @@ pub(super) async fn handle_preview(
     let sources = grid_sources(&r.assets, &style.style);
     let grid_asset = &sources[0];
     let bbox = if r.items.len() > 1 {
-        compute_epochs_wgs84_bounds(
-            engine,
-            &r.items,
-            Some((
-                &r.assets,
-                &r.slot_epochs,
-                &r.referenced_epochs,
-                r.footprint_mode,
-            )),
-            &pq,
-        )
-        .await?
+        r.epochs_wgs84_bounds(engine, &pq).await?
     } else {
         grid_asset.wgs84_bounds_with_ortho(&engine.tiler, &ortho)?
     };
@@ -418,7 +383,6 @@ pub(super) async fn handle_preview(
             resample: rs,
             ortho: &eff_ortho,
             out_epsg: plan.out_epsg,
-            stac_has_typed_retype,
             stac_array,
         },
         &style,
@@ -439,7 +403,6 @@ pub(super) async fn handle_bbox(
         engine,
         stac_source,
         route_mode,
-        stac_has_typed_retype,
         stac_array,
     } = *ctx;
     let Some((raw_bbox, bbox_ext)) = parse_bbox4(bbox_seg) else {
@@ -454,15 +417,7 @@ pub(super) async fn handle_bbox(
         && crate::http::format::FormatRequest::is_auto_request(ext_opt, &pq);
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
     let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
-    check_epochs_intersect_wgs84(
-        engine,
-        &r.items,
-        &r.assets,
-        &r.slot_epochs,
-        &r.referenced_epochs,
-        r.footprint_mode,
-        wgs_bbox,
-    )?;
+    check_epochs_intersect_wgs84(engine, &r, wgs_bbox)?;
     let style = prepare_render_style(
         engine,
         &mut pq,
@@ -512,7 +467,6 @@ pub(super) async fn handle_bbox(
             resample: primary_resample(engine, &pq, grid_asset, epsg),
             ortho: &ortho,
             out_epsg: epsg,
-            stac_has_typed_retype,
             stac_array,
         },
         &style,
@@ -538,7 +492,6 @@ where
         engine,
         stac_source,
         route_mode,
-        stac_has_typed_retype,
         stac_array,
     } = *ctx;
     let (ortho, (explicit_dims, ext_opt)) = (
@@ -549,15 +502,7 @@ where
         && crate::http::format::FormatRequest::is_auto_request(ext_opt, &pq);
     let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
-    check_epochs_intersect_wgs84(
-        engine,
-        &r.items,
-        &r.assets,
-        &r.slot_epochs,
-        &r.referenced_epochs,
-        r.footprint_mode,
-        bbox,
-    )?;
+    check_epochs_intersect_wgs84(engine, &r, bbox)?;
     let style = prepare_render_style(
         engine,
         &mut pq,
@@ -599,7 +544,6 @@ where
             resample: primary_resample(engine, &pq, grid_asset, out_epsg),
             ortho: &ortho,
             out_epsg,
-            stac_has_typed_retype,
             stac_array,
         },
         &style,

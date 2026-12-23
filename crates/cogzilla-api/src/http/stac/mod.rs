@@ -1,6 +1,6 @@
 //! Thin `/stac/*` route family dispatcher, modularized into `metadata`, `render`, `point`, `stats`, and `tiles`.
 
-use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets};
+use crate::http::array_resolve::{array_asked, attach_x_assets};
 use crate::http::parsing::parse_wxh_ext;
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
@@ -107,7 +107,6 @@ where
     #[cfg(not(feature = "pgstac"))]
     let point_inputs = Vec::new();
     let stac_array = array_asked(&pq, sub.last());
-    let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
 
     if method == Method::GET && matches!(sub, ["tiles", _, _, _, _] | ["tiles", _, _, _]) {
         let (tms, zs, xs, ys) = match sub {
@@ -129,7 +128,6 @@ where
                 path,
                 raw_query,
                 if_none_match,
-                stac_has_typed_retype,
             },
             stac_array,
         )
@@ -176,6 +174,12 @@ where
     }
 
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
+    let rctx = render::StacRenderCtx {
+        engine: &engine,
+        stac_source: &stac_source,
+        route_mode,
+        stac_array: stac_array.as_ref(),
+    };
     let res: Result<(Bytes, &'static str), TilerError> = match (method.clone(), sub) {
         (Method::GET, ["assets"]) => metadata::handle_assets(&engine, &stac_source).await,
         (Method::GET, ["bounds"]) => metadata::handle_bounds(&engine, &stac_source, &pq).await,
@@ -254,16 +258,7 @@ where
             )
             .await
         }
-        (Method::GET, ["map"]) => {
-            let rctx = render::StacRenderCtx {
-                engine: &engine,
-                stac_source: &stac_source,
-                route_mode,
-                stac_has_typed_retype,
-                stac_array: stac_array.as_ref(),
-            };
-            render::handle_map(&rctx, pq, &mut geo_meta).await
-        }
+        (Method::GET, ["map"]) => render::handle_map(&rctx, pq, &mut geo_meta).await,
         (Method::GET, [_, "WMTSCapabilities.xml"]) | (Method::GET, ["WMTSCapabilities.xml"]) => {
             metadata::handle_wmts(
                 &engine,
@@ -319,66 +314,24 @@ where
             .await
         }
         (Method::GET, [p]) if *p == "preview" || p.starts_with("preview.") => {
-            let rctx = render::StacRenderCtx {
-                engine: &engine,
-                stac_source: &stac_source,
-                route_mode,
-                stac_has_typed_retype,
-                stac_array: stac_array.as_ref(),
-            };
             render::handle_preview(&rctx, pq, None, p.strip_prefix("preview."), &mut geo_meta).await
         }
         (Method::GET, ["preview", dims_ext]) => match parse_wxh_ext(dims_ext) {
             Ok((w, h, ext_opt)) => {
-                let rctx = render::StacRenderCtx {
-                    engine: &engine,
-                    stac_source: &stac_source,
-                    route_mode,
-                    stac_has_typed_retype,
-                    stac_array: stac_array.as_ref(),
-                };
                 render::handle_preview(&rctx, pq, Some((w, h)), ext_opt, &mut geo_meta).await
             }
             Err(e) => Err(TilerError::BadRequest(e.to_string())),
         },
         (Method::GET, ["bbox", bbox_seg]) => {
-            let rctx = render::StacRenderCtx {
-                engine: &engine,
-                stac_source: &stac_source,
-                route_mode,
-                stac_has_typed_retype,
-                stac_array: stac_array.as_ref(),
-            };
             render::handle_bbox(&rctx, pq, bbox_seg, None, &mut geo_meta).await
         }
         (Method::GET, ["bbox", bbox_seg, dims_ext]) => {
-            let rctx = render::StacRenderCtx {
-                engine: &engine,
-                stac_source: &stac_source,
-                route_mode,
-                stac_has_typed_retype,
-                stac_array: stac_array.as_ref(),
-            };
             render::handle_bbox(&rctx, pq, bbox_seg, Some(dims_ext), &mut geo_meta).await
         }
         (Method::POST, ["feature", dims_ext]) => {
-            let rctx = render::StacRenderCtx {
-                engine: &engine,
-                stac_source: &stac_source,
-                route_mode,
-                stac_has_typed_retype,
-                stac_array: stac_array.as_ref(),
-            };
             render::handle_feature(&rctx, pq, Some(dims_ext), None, req, &mut geo_meta).await
         }
         (Method::POST, [f]) if *f == "feature" || f.starts_with("feature.") => {
-            let rctx = render::StacRenderCtx {
-                engine: &engine,
-                stac_source: &stac_source,
-                route_mode,
-                stac_has_typed_retype,
-                stac_array: stac_array.as_ref(),
-            };
             render::handle_feature(
                 &rctx,
                 pq,
