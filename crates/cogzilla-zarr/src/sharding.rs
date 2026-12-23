@@ -5,11 +5,11 @@
 //! exact inner-chunk byte ranges through [`ZarrStore::get_range`]. Nested and wrapped shards
 //! use the same index parser and bounds checks on a complete in-memory buffer.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use futures_util::stream::{self, StreamExt};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
@@ -621,6 +621,106 @@ impl ShardRevision {
             && self.validator == other.validator
             && !self.same_validator_replaced
             && !other.same_validator_replaced
+    }
+
+    /// Whether separate reads of this version can be matched. A present shard without a validator
+    /// may change unnoticed.
+    fn is_verifiable(&self) -> bool {
+        !self.same_validator_replaced && (self.validator.is_some() || !self.present)
+    }
+}
+
+/// Every shard version that contributed to one cached temporal tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TileShards {
+    /// Identifies the [`ShardSnapshot`] behind the tile. An unverifiable shard is read by one pass
+    /// per snapshot, so tiles sharing this stay usable together even without validators.
+    pub(crate) read: Arc<()>,
+    pub(crate) revisions: Vec<(String, ShardRevision)>,
+}
+
+impl TileShards {
+    pub(crate) fn byte_len(&self) -> usize {
+        self.revisions
+            .iter()
+            .map(|entry| {
+                let (key, revision) = entry;
+                size_of_val(entry) + key.len() + revision.validator.as_ref().map_or(0, String::len)
+            })
+            .sum()
+    }
+}
+
+/// Shard indices and versions seen while reducing one temporal window.
+#[derive(Default)]
+pub(crate) struct ShardSnapshot {
+    pub(crate) indices: ShardIndexCache,
+    pub(crate) revisions: FxHashMap<String, ShardRevision>,
+    pub(crate) read: Arc<()>,
+}
+
+impl ShardSnapshot {
+    /// Choose which `held` tiles the next pass must reduce again, along with new tiles that read
+    /// `pending` shards. Starts a new snapshot if that pass would reread an unverifiable shard.
+    ///
+    /// Two versions in the cache do not show which is current, so a conflict rejects every tile
+    /// that uses the shard, except tiles this snapshot already read. Tiles linked by an
+    /// unverifiable shard are only consistent when one pass reads them all.
+    pub(crate) fn plan_reread(
+        &mut self,
+        held: &[(usize, Arc<TileShards>)],
+        pending: &[String],
+    ) -> BTreeSet<usize> {
+        let mut seen: FxHashMap<&str, (&Arc<()>, &ShardRevision)> = self
+            .revisions
+            .iter()
+            .map(|(key, revision)| (key.as_str(), (&self.read, revision)))
+            .collect();
+        let mut unverifiable: FxHashSet<&str> = FxHashSet::default();
+        let mut conflicts: FxHashSet<&str> = FxHashSet::default();
+        for (_, tile) in held {
+            for (key, revision) in &tile.revisions {
+                let (read, prior) = *seen.entry(key).or_insert((&tile.read, revision));
+                if !prior.is_verifiable() || !revision.is_verifiable() {
+                    unverifiable.insert(key);
+                }
+                if !Arc::ptr_eq(read, &tile.read)
+                    && !(prior.agrees_with(revision) && prior.is_verifiable())
+                {
+                    conflicts.insert(key);
+                }
+            }
+        }
+
+        let mut reread = BTreeSet::new();
+        let mut touched: FxHashSet<&str> = pending.iter().map(String::as_str).collect();
+        loop {
+            let before = reread.len();
+            for (slot, tile) in held {
+                let current = Arc::ptr_eq(&tile.read, &self.read);
+                let mut keys = tile.revisions.iter().map(|(key, _)| key.as_str());
+                if !reread.contains(slot)
+                    && keys.any(|key| {
+                        (!current && conflicts.contains(key))
+                            || (touched.contains(key) && unverifiable.contains(key))
+                    })
+                {
+                    reread.insert(*slot);
+                    touched.extend(tile.revisions.iter().map(|(key, _)| key.as_str()));
+                }
+            }
+            if reread.len() == before {
+                break;
+            }
+        }
+        let rereads_unverifiable = touched.iter().any(|&key| {
+            let revision = self.revisions.get(key);
+            revision.is_some_and(|revision| !revision.is_verifiable())
+        });
+        if rereads_unverifiable {
+            *self = Self::default();
+        }
+        reread
     }
 }
 

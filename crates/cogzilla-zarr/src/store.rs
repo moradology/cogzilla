@@ -51,12 +51,16 @@ pub struct ValidatedChunkEntry {
     // insertion so changing slices or masks never grows an existing LRU entry.
     pub(crate) band: std::sync::Mutex<Option<crate::reader::CachedBand>>,
     pub(crate) band_bytes: usize,
+    /// Shards behind a cached temporal tile, which can span several. `None` for other payloads
+    /// and for unsharded arrays.
+    pub(crate) tile_shards: Option<Arc<crate::sharding::TileShards>>,
 }
 
 impl Clone for ValidatedChunkEntry {
     fn clone(&self) -> Self {
         Self {
             band_bytes: self.band_bytes,
+            tile_shards: self.tile_shards.clone(),
             ..Self::new(self.payload.clone(), self.validator.clone())
         }
     }
@@ -64,7 +68,9 @@ impl Clone for ValidatedChunkEntry {
 
 impl PartialEq for ValidatedChunkEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.payload == other.payload && self.validator == other.validator
+        self.payload == other.payload
+            && self.validator == other.validator
+            && self.tile_shards == other.tile_shards
     }
 }
 
@@ -77,6 +83,7 @@ impl ValidatedChunkEntry {
             validator,
             band: Default::default(),
             band_bytes: 0,
+            tile_shards: None,
         }
     }
 
@@ -89,6 +96,7 @@ impl ValidatedChunkEntry {
         (self.payload.len() as u64)
             .saturating_add(self.band_bytes as u64)
             .saturating_add(self.validator.as_ref().map_or(0, |v| v.len() as u64))
+            .saturating_add(self.tile_shards.as_ref().map_or(0, |s| s.byte_len() as u64))
     }
 }
 
