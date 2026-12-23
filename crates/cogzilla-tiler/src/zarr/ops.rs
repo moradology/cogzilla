@@ -124,28 +124,6 @@ pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderS
     })
 }
 
-/// Validate that a compiled [`ZarrRenderSpec`] is legal for single-point queries.
-pub fn validate_point_query_spec(spec: &ZarrRenderSpec) -> Result<(), ZarrError> {
-    if let Some(ZarrAlg::Vector(name)) = spec.alg {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "algorithm '{name}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)"
-            ),
-        });
-    }
-    if let Some(ref prog) = spec.expr
-        && prog.halo_pixels() > 0
-    {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
-                prog.first_spatial_op_name().unwrap_or("focal")
-            ),
-        });
-    }
-    Ok(())
-}
-
 /// Compile one or more semicolon-separated pointwise expressions for Zarr point/statistics queries.
 ///
 /// Rejects syntax errors, empty expressions, >16 outputs, spatial operators (`halo_pixels() > 0`),

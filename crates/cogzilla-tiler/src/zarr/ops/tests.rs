@@ -174,31 +174,6 @@ fn build_zarr_render_spec_handles_algorithms_expressions_cmap_and_formula() {
 }
 
 #[test]
-fn validate_point_query_spec_rejects_vector_alg_and_spatial_expr() {
-    let plain = build_zarr_render_spec(default_render_spec_params()).unwrap();
-    assert!(validate_point_query_spec(&plain).is_ok());
-
-    let vec_spec = ZarrRenderSpec {
-        expr: None,
-        alg: Some(ZarrAlg::Vector("isobands")),
-        custom_cmap: None,
-        color_formula: None,
-    };
-    let err = validate_point_query_spec(&vec_spec)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("vector outputs"), "unexpected err: {err}");
-
-    let mut p = default_render_spec_params();
-    p.expression = Some("focal_mean(b1, 1)");
-    let spatial_spec = build_zarr_render_spec(p).unwrap();
-    let err = validate_point_query_spec(&spatial_spec)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("2D neighborhood"), "unexpected err: {err}");
-}
-
-#[test]
 fn compile_zarr_pointwise_expressions_and_max_band() {
     assert!(
         compile_zarr_pointwise_expressions("   ;  ", 1)
