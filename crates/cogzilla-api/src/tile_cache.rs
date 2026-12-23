@@ -148,6 +148,68 @@ type SourceVersions = Arc<[CogSourceVersion]>;
 pub(crate) type SourceValidator<'a> =
     dyn Fn(SourceVersions) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> + Sync + 'a;
 
+/// Every URI a tile's bytes can depend on: its manifests as well as its rasters.
+#[derive(Clone, Debug)]
+struct SourceUris {
+    /// COGs that the render may read, and records in the tile's [`SourceVersions`] if it does.
+    /// A tile with versions keeps only the recorded ones.
+    recorded: Arc<[String]>,
+    /// Everything else.
+    other: Arc<[String]>,
+}
+
+impl SourceUris {
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        self.recorded.iter().chain(self.other.iter())
+    }
+}
+
+/// Cache key plus, when the route knows it, the complete list of URIs the tile depends on.
+#[derive(Clone, Debug)]
+pub(crate) struct TileKey {
+    key: Arc<str>,
+    source_uris: Option<SourceUris>,
+}
+
+impl From<String> for TileKey {
+    fn from(key: String) -> Self {
+        Self {
+            key: Arc::from(key),
+            source_uris: None,
+        }
+    }
+}
+
+impl TileKey {
+    /// Scope invalidation of this tile to `uris` (#3480).
+    ///
+    /// They must cover every URI whose change could alter the bytes stored under `key`,
+    /// manifests included, because [`TileCache::evict_uris`] keeps the tile when none of them is
+    /// invalidated. Leave the key unscoped when any of them is unknown. An empty list says
+    /// nothing about the tile, so it counts as unknown.
+    pub(crate) fn scoped<'a>(key: String, uris: impl IntoIterator<Item = &'a String>) -> Self {
+        Self::scoped_with_reads(key, [], uris)
+    }
+
+    /// Like [`Self::scoped`], for a render that records which of the `cogs` it opened. Once it is
+    /// cached with those versions, the `cogs` it skipped no longer affect the tile.
+    pub(crate) fn scoped_with_reads<'a>(
+        key: String,
+        cogs: impl IntoIterator<Item = &'a String>,
+        other: impl IntoIterator<Item = &'a String>,
+    ) -> Self {
+        let uris = SourceUris {
+            recorded: cogs.into_iter().cloned().collect(),
+            other: other.into_iter().cloned().collect(),
+        };
+        let known = uris.iter().next().is_some();
+        Self {
+            key: Arc::from(key),
+            source_uris: known.then_some(uris),
+        }
+    }
+}
+
 type RenderOutput = (Bytes, &'static str, Option<String>, TileHeaders);
 
 /// Rendered tile payload accepted by [`TileCache::get_or_render`] and friends via [`From`].
@@ -196,6 +258,8 @@ impl From<RenderOutput> for RenderedTile {
 struct ReadyEntry {
     tile: CachedTile,
     sources: Option<SourceVersions>,
+    /// See [`InFlightSlot::source_uris`].
+    source_uris: Option<SourceUris>,
     generation: u64,
     byte_len: usize,
     last_used: AtomicU64,
@@ -206,6 +270,9 @@ type InFlightResult = Result<CachedTile, Arc<TilerError>>;
 struct InFlightSlot {
     rx: watch::Receiver<Option<InFlightResult>>,
     stale: AtomicBool,
+    /// Complete source list when the route resolved it before claiming the key. `None` means
+    /// unknown, so outside `/cog/` any invalidated URI affects the tile (#3480).
+    source_uris: Option<SourceUris>,
 }
 
 /// Read-only singleflight follower handle (#3358).
@@ -294,10 +361,12 @@ impl<'a> PublishPermit<'a> {
         } else {
             let has_failed = tile.has_failed_assets();
             let max_bytes = self.cache.budget.max_bytes();
-            if self
-                .cache
-                .insert_ready(Arc::clone(&self.key), tile, sources)
-            {
+            if self.cache.insert_ready(
+                Arc::clone(&self.key),
+                tile,
+                sources,
+                self.slot.source_uris.clone(),
+            ) {
                 PublicationResult::Inserted
             } else if max_bytes > 0 && !has_failed {
                 PublicationResult::Oversize
@@ -581,7 +650,7 @@ impl TileCache {
                 self.record_claim(CacheClaim::Hit);
                 return TileClaim::Hit(tile);
             }
-            match self.elect_slot(key.clone(), use_ready, false, expected_epoch) {
+            match self.elect_slot(key.clone(), use_ready, false, expected_epoch, None) {
                 ElectOutcome::Follow(sub) => {
                     self.record_claim(CacheClaim::Follow);
                     return TileClaim::Follow(sub);
@@ -601,6 +670,7 @@ impl TileCache {
         use_ready: bool,
         has_validator: bool,
         expected_epoch: Option<u64>,
+        source_uris: Option<SourceUris>,
     ) -> ElectOutcome<'_> {
         use dashmap::mapref::entry::Entry;
         match self.inflight.entry(key.clone()) {
@@ -626,6 +696,7 @@ impl TileCache {
                 let slot = Arc::new(InFlightSlot {
                     rx,
                     stale: AtomicBool::new(false),
+                    source_uris,
                 });
                 let _ = vac.insert(Arc::clone(&slot));
                 self.misses.fetch_add(1, Ordering::Relaxed);
@@ -664,15 +735,15 @@ impl TileCache {
         }
     }
 
-    /// Evict cached tiles that may have been derived from any URI in `uris`, leaving unrelated
-    /// single-URI `/cog/` tiles cached (#1224). Also marks and detaches matching in-flight renders
-    /// so post-invalidation callers start fresh renders and stale completions never repopulate
-    /// `ready`.
+    /// Evict cached tiles that may have been derived from any URI in `uris`, leaving `/cog/`
+    /// tiles (#1224) and tiles with a known source list (#3480) cached when unrelated. Also marks
+    /// and detaches matching in-flight renders so post-invalidation callers start fresh renders
+    /// and stale completions never repopulate `ready`.
     pub fn evict_uris(&self, uris: &[&str]) {
         self.evict_matching_uris(uris, true);
     }
 
-    /// Legacy URI checks may report uncertainty for a whole candidate list.
+    /// Evict ready tiles known to depend on any URI in `uris`, whose freshness is unknown.
     /// Entries with recorded versions perform their own checks on lookup.
     pub(crate) fn evict_for_unverified_uris(&self, uris: &[&str]) {
         self.evict_matching_uris(uris, false);
@@ -682,6 +753,18 @@ impl TileCache {
         if uris.is_empty() {
             return;
         }
+        let uri_set: ahash::HashSet<&str> = uris.iter().copied().collect();
+        let names_uri = |key: &str, source_uris: &Option<SourceUris>| {
+            source_uris
+                .iter()
+                .flat_map(|sources| sources.iter())
+                .any(|uri| uri_set.contains(uri.as_str()))
+                || tile_key_url_param_matches(key, uris) == Some(true)
+        };
+        let affected_by_uris = |key: &str, source_uris: &Option<SourceUris>| match source_uris {
+            Some(_) => names_uri(key, source_uris),
+            None => tile_key_affected_by_uris(key, uris),
+        };
         let _publish_guard = self
             .publish_lock
             .write()
@@ -691,7 +774,7 @@ impl TileCache {
         // non-COG flights (e.g. concurrent cold STAC bursts) (#3401).
         if include_versioned {
             self.inflight.retain(|key, slot| {
-                if tile_key_affected_by_uris(key, uris) {
+                if affected_by_uris(key, &slot.source_uris) {
                     slot.stale.store(true, Ordering::Release);
                     false
                 } else {
@@ -706,19 +789,14 @@ impl TileCache {
                     include_versioned
                         && (sources
                             .iter()
-                            .any(|source| uris.contains(&source.uri.as_str()))
-                            || tile_key_url_param_matches(key, uris) == Some(true))
+                            .any(|source| uri_set.contains(source.uri.as_str()))
+                            || names_uri(key, &entry.source_uris))
                 }
-                None => {
-                    if include_versioned {
-                        tile_key_affected_by_uris(key, uris)
-                    } else {
-                        // On cold-URI uncertainty (`evict_for_unverified_uris`), only evict
-                        // unversioned entries whose `url=` directly matches one of `uris`,
-                        // preserving unrelated warm non-COG/STAC tiles (#3401).
-                        tile_key_url_param_matches(key, uris) == Some(true)
-                    }
-                }
+                None if include_versioned => affected_by_uris(key, &entry.source_uris),
+                // On cold-URI uncertainty (`evict_for_unverified_uris`), only evict unversioned
+                // entries whose source list or `url=` names one of `uris`, preserving unrelated
+                // warm non-COG/STAC tiles (#3401).
+                None => names_uri(key, &entry.source_uris),
             };
             if affected {
                 removed = removed.saturating_add(entry.byte_len as u64);
@@ -737,6 +815,7 @@ impl TileCache {
         key: Arc<str>,
         tile: CachedTile,
         sources: Option<SourceVersions>,
+        mut source_uris: Option<SourceUris>,
     ) -> bool {
         if self.budget.max_bytes() == 0 || tile.has_failed_assets() {
             return false;
@@ -752,7 +831,18 @@ impl TileCache {
                 .map(|source| std::mem::size_of::<CogSourceVersion>() + source.uri.capacity())
                 .sum()
         });
-        let byte_len = tile.bytes.len() + key.len() + headers_bytes + source_bytes + 64;
+        if sources.is_some()
+            && let Some(uris) = &mut source_uris
+        {
+            uris.recorded = Arc::from([]);
+        }
+        let source_uri_bytes: usize = source_uris.as_ref().map_or(0, |uris| {
+            uris.iter()
+                .map(|uri| std::mem::size_of::<String>() + uri.capacity())
+                .sum()
+        });
+        let byte_len =
+            tile.bytes.len() + key.len() + headers_bytes + source_bytes + source_uri_bytes + 64;
         if (byte_len as u64) > self.budget.max_bytes() {
             return false;
         }
@@ -766,6 +856,7 @@ impl TileCache {
                 ReadyEntry {
                     tile,
                     sources,
+                    source_uris,
                     generation: stamp,
                     byte_len,
                     last_used: AtomicU64::new(stamp),
@@ -814,7 +905,7 @@ impl TileCache {
             has_failed_assets: false,
             extra_headers: Arc::from([]),
         };
-        self.insert_ready(Arc::from(key), tile, None);
+        self.insert_ready(Arc::from(key), tile, None, None);
     }
 
     /// Execute `render_fn` with request-level singleflight deduplication and optional LRU caching.
@@ -842,7 +933,7 @@ impl TileCache {
     /// the [`CachedTile`] without storing request-specific state inside the cache entry.
     pub(crate) async fn get_or_render_with_disposition<F, Fut, Product>(
         &self,
-        key: String,
+        key: impl Into<TileKey>,
         render_fn: F,
     ) -> Result<(CachedTile, TileCacheDisposition), TilerError>
     where
@@ -859,6 +950,24 @@ impl TileCache {
     pub async fn get_or_render_with_policy<F, Fut, Product>(
         &self,
         key: String,
+        policy: CachePolicy,
+        render_fn: F,
+    ) -> Result<CachedTile, TilerError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Product, TilerError>>,
+        Product: Into<RenderedTile>,
+    {
+        Ok(self
+            .get_or_render_full(key, false, policy, None, render_fn)
+            .await?
+            .0)
+    }
+
+    /// Like [`Self::get_or_render_with_policy`], for a [`TileKey`] that may carry its sources.
+    pub(crate) async fn get_or_render_keyed<F, Fut, Product>(
+        &self,
+        key: TileKey,
         policy: CachePolicy,
         render_fn: F,
     ) -> Result<CachedTile, TilerError>
@@ -914,7 +1023,7 @@ impl TileCache {
     /// [`CachedTile`] and the per-call [`TileCacheDisposition`].
     pub(crate) async fn get_or_render_with_sources_and_disposition<F, Fut>(
         &self,
-        key: String,
+        key: impl Into<TileKey>,
         validate: &SourceValidator<'_>,
         render_fn: F,
     ) -> Result<(CachedTile, TileCacheDisposition), TilerError>
@@ -988,7 +1097,7 @@ impl TileCache {
 
     async fn get_or_render_full<F, Fut, Product>(
         &self,
-        key: String,
+        key: impl Into<TileKey>,
         force_etag: bool,
         policy: CachePolicy,
         validate: Option<&SourceValidator<'_>>,
@@ -1002,7 +1111,7 @@ impl TileCache {
         let use_ready = matches!(policy, CachePolicy::CacheAndCoalesce) && self.max_bytes() > 0;
         let use_coalesce = !matches!(policy, CachePolicy::Bypass);
 
-        let key: Arc<str> = Arc::from(key);
+        let TileKey { key, source_uris } = key.into();
         let mut total_flight_wait = std::time::Duration::ZERO;
 
         // 2. Acquire singleflight ownership (`PublishPermit`) unless the caller explicitly
@@ -1021,7 +1130,13 @@ impl TileCache {
                     ));
                 }
 
-                match self.elect_slot(key.clone(), use_ready, validate.is_some(), None) {
+                match self.elect_slot(
+                    key.clone(),
+                    use_ready,
+                    validate.is_some(),
+                    None,
+                    source_uris.clone(),
+                ) {
                     ElectOutcome::Follow(sub) => {
                         let wait_start = std::time::Instant::now();
                         let res = sub.wait().await;
@@ -1101,12 +1216,8 @@ impl TileCache {
     }
 }
 
-/// Returns `true` if `key` may have been derived from any URI in `uris`.
-///
-/// Single-COG routes (`/cog/...` or `GET:/cog/...`) carry all of their source URIs in `*url=`
-/// query parameters (`url=`, `dem_url=`, etc.), so an unrelated `/cog/` entry is guaranteed
-/// unaffected and stays cached. Multi-asset or registered-name routes (`/stac/`, `/mosaicjson/`,
-/// `/pgstac/`, `/datasets/`, `/tiles/`) are conservatively evicted so stale tiles are never served.
+/// Whether a `*url=` query parameter of `key` names any URI in `uris`, or `None` if `key` has no
+/// such parameter.
 fn tile_key_url_param_matches(key: &str, uris: &[&str]) -> Option<bool> {
     let (_, rest) = key.split_once('?')?;
     let query = rest.split('#').next().unwrap_or(rest);
@@ -1133,6 +1244,12 @@ fn tile_key_url_param_matches(key: &str, uris: &[&str]) -> Option<bool> {
     saw_url_param.then_some(false)
 }
 
+/// Returns `true` if `key`, whose source list is unknown, may derive from any URI in `uris`.
+///
+/// Single-COG routes (`/cog/...` or `GET:/cog/...`) carry all of their source URIs in `*url=`
+/// query parameters (`url=`, `dem_url=`, etc.), so an unrelated `/cog/` entry is guaranteed
+/// unaffected and stays cached. Any other route is conservatively evicted so stale tiles are
+/// never served.
 fn tile_key_affected_by_uris(key: &str, uris: &[&str]) -> bool {
     let path_part = key.split('?').next().unwrap_or(key);
     let is_cog_route = path_part.starts_with("/cog/") || path_part.starts_with("GET:/cog/");

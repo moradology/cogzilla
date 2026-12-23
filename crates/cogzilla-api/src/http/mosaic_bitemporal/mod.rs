@@ -4,6 +4,7 @@
 mod points;
 mod stats;
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -24,22 +25,21 @@ use hyper::Method;
 
 use crate::engine::TileEngine;
 use crate::stats::PolygonMask;
-use crate::tile_cache::TileHeaders;
+use crate::tile_cache::{TileHeaders, TileKey};
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::TilerError;
 
 use super::Resp;
 use crate::http::band_request::resolve_resample;
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, ScientificJxlKind};
-use cogzilla_tiler::output::finalize::{FinalDestination, FinalGrid, StagedInput, finalize_staged};
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_render::MAX_MEDIAN_BUFFER_BYTES;
 use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_pq_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{
-    ensure_sources_fresh_for_cache, read_feature_polygon_mask, read_limited_body,
-    resolve_custom_lut_opt,
+    cached_mosaic_tile_with_disposition, ensure_sources_fresh_for_cache, read_feature_polygon_mask,
+    read_limited_body, resolve_custom_lut_opt,
 };
 use crate::http::responses::{
     MosaicResponseMeta, attach_tile_geo_headers, finish_mosaic_response, to_http_response,
@@ -47,6 +47,7 @@ use crate::http::responses::{
 };
 use crate::http::stac::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{encode_rgba_output, encode_rgba_output_colour};
+use cogzilla_tiler::output::finalize::{FinalDestination, FinalGrid, StagedInput, finalize_staged};
 
 pub(super) async fn resolve_mosaic_catalog_for_url(
     engine: &TileEngine,
@@ -276,12 +277,22 @@ pub(in crate::http) fn encode_temporal_selected_output(
         )
     };
     let input = if fmt == OutputFormat::RawRgba {
-        StagedInput::Rgba8 { bytes: encoded, width: out_w, height: out_h }
+        StagedInput::Rgba8 {
+            bytes: encoded,
+            width: out_w,
+            height: out_h,
+        }
     } else {
-        StagedInput::Final { bytes: encoded, content_type: ct }
+        StagedInput::Final {
+            bytes: encoded,
+            content_type: ct,
+        }
     };
     let dst = if ct == GEOTIFF_CONTENT_TYPE {
-        FinalDestination::GeoTiff { grid: final_grid(), nodata: None }
+        FinalDestination::GeoTiff {
+            grid: final_grid(),
+            nodata: None,
+        }
     } else {
         FinalDestination::Passthrough(ct)
     };
@@ -342,70 +353,80 @@ pub(super) async fn render_temporal_mosaic_tile(
     let _ = ensure_sources_fresh_for_cache(engine, &plan.all_urls, pq.dem_url.as_deref()).await;
 
     let base_key = format!("{path}?{raw_query}");
-    let cache_key = cache_key_for_windows(&base_key, &windows, &plan.window_urls);
+    let cache_key = TileKey::scoped_with_reads(
+        cache_key_for_windows(&base_key, &windows, &plan.window_urls),
+        &plan.all_urls,
+        &pq.dem_url,
+    );
     let auto_fmt = crate::http::format::FormatRequest::is_auto_request(ext, pq);
     let (pq_owned, windows_owned, urls_owned) = (pq.clone(), windows, plan.window_urls.clone());
     let (buf_bbox, dst_crs, dst_epsg, out_dim) =
         (plan.buf_bbox, plan.dst_crs, plan.dst_epsg, plan.out_dim);
 
-    let cached = engine
-        .tile_cache
-        .get_or_render(cache_key, || async move {
-            let mut pq_fmt = pq_owned.clone();
-            pq_fmt.expr_raw = None;
-            let (treq, ct) = build_tile_request(
-                Some(engine),
-                &pq_fmt,
-                &TileRequestParams {
-                    tile: TileCoord::new(z, x, y),
-                    scale_opt: sc,
-                    ext_opt: ext,
-                    default_bands: 1,
-                    sample_type: SampleType::Float32,
-                },
-                false,
-                None,
-            )?;
-            let opts = temporal_raster_opts(&pq_owned)?;
-            let comp = composite_temporal_windows_raster(
-                &engine.tiler,
-                &opts,
-                &windows_owned,
-                &urls_owned,
-                buf_bbox,
-                &dst_crs,
-                out_dim,
-                out_dim,
-                None,
-                || cogzilla_tiler::TilerError::Empty,
-                |cog| resolve_resample(Some(engine), &pq_owned, Some(cog), dst_epsg),
-            )
-            .await?;
-            let used = if comp.used_assets.is_empty() {
-                cogzilla_tiler::mosaic::bitemporal::format_window_asset_labels(&urls_owned)
-            } else {
-                comp.used_assets
-            };
-            let mut extra_headers = TileHeaders::new();
-            extra_headers.push_assets(&used);
-            extra_headers.push_failed_assets(&comp.failed_assets);
-            let fmt = temporal_output_format(treq.format, ct);
-            let (bytes, out_ct) = encode_temporal_selected_output(
-                comp.selected,
-                &TemporalOutputSpec {
-                    out_w: out_dim,
-                    out_h: out_dim,
-                    bbox: buf_bbox,
-                    epsg: dst_epsg,
-                    fmt,
-                    ct,
-                    auto_fmt,
-                },
-                &pq_owned,
-            )?;
-            Ok((bytes, out_ct, extra_headers))
-        })
-        .await;
+    // `first` can fill a window without opening its later scenes, so only the scenes that were
+    // read may decide whether the tile is still fresh (#3480).
+    let cached = cached_mosaic_tile_with_disposition(engine, cache_key, true, || {
+        // Erased: nesting this type any deeper overflows the `Send` check of callers that spawn it.
+        let render: Pin<Box<dyn Future<Output = Result<_, TilerError>> + Send + '_>> =
+            Box::pin(async move {
+                let mut pq_fmt = pq_owned.clone();
+                pq_fmt.expr_raw = None;
+                let (treq, ct) = build_tile_request(
+                    Some(engine),
+                    &pq_fmt,
+                    &TileRequestParams {
+                        tile: TileCoord::new(z, x, y),
+                        scale_opt: sc,
+                        ext_opt: ext,
+                        default_bands: 1,
+                        sample_type: SampleType::Float32,
+                    },
+                    false,
+                    None,
+                )?;
+                let opts = temporal_raster_opts(&pq_owned)?;
+                let comp = composite_temporal_windows_raster(
+                    &engine.tiler,
+                    &opts,
+                    &windows_owned,
+                    &urls_owned,
+                    buf_bbox,
+                    &dst_crs,
+                    out_dim,
+                    out_dim,
+                    None,
+                    || cogzilla_tiler::TilerError::Empty,
+                    |cog| resolve_resample(Some(engine), &pq_owned, Some(cog), dst_epsg),
+                )
+                .await?;
+                let used = if comp.used_assets.is_empty() {
+                    cogzilla_tiler::mosaic::bitemporal::format_window_asset_labels(&urls_owned)
+                } else {
+                    comp.used_assets
+                };
+                let mut extra_headers = TileHeaders::new();
+                extra_headers.push_assets(&used);
+                extra_headers.push_failed_assets(&comp.failed_assets);
+                let fmt = temporal_output_format(treq.format, ct);
+                let (bytes, out_ct) = encode_temporal_selected_output(
+                    comp.selected,
+                    &TemporalOutputSpec {
+                        out_w: out_dim,
+                        out_h: out_dim,
+                        bbox: buf_bbox,
+                        epsg: dst_epsg,
+                        fmt,
+                        ct,
+                        auto_fmt,
+                    },
+                    &pq_owned,
+                )?;
+                Ok((bytes, out_ct, extra_headers))
+            });
+        render
+    })
+    .await
+    .map(|(tile, _)| tile);
 
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
     attach_tile_geo_headers(&mut resp, tms, z, x, y, sc, pq);
@@ -594,15 +615,8 @@ where
             } else {
                 (None, s.strip_prefix("feature."))
             };
-            handle_temporal_feature(
-                &engine,
-                catalog.as_ref(),
-                &pq,
-                dims_and_ext,
-                req,
-                &mut meta,
-            )
-            .await
+            handle_temporal_feature(&engine, catalog.as_ref(), &pq, dims_and_ext, req, &mut meta)
+                .await
         }
         _ => Err(TilerError::NotFound(path.to_string())),
     };

@@ -5,13 +5,16 @@
 
 use crate::common;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use cogzilla_api::TileEngine;
 use cogzilla_io::CogStore;
+use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use common::{GeoTiffBuilder, MockHttpRangeServer, get, parse_u8_npy_band0};
 use hyper::StatusCode;
+use tokio::sync::Semaphore;
 
 fn build_tiled_3857_cog(base_tile: TileCoord, dim: u32, tile_dim: u32, val: u8) -> Vec<u8> {
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(base_tile).to_array();
@@ -346,4 +349,226 @@ async fn scoped_invalidation_datasets_route_first_request_after_local_replace_27
     let etag3 = etag(&r3);
     let r4 = common::get_hdrs(&engine, &uri, &[("if-none-match", &etag3)]).await;
     assert_eq!(r4.status, StatusCode::NOT_MODIFIED);
+}
+
+/// Origin for issue #3480: serves fixed files and can hold the next block read of `/a.tif`.
+struct GatedOrigin {
+    server: MockHttpServer,
+    /// `/a.tif` holds 42 in generation 1 and 99 in generation 2.
+    generation: Arc<AtomicU8>,
+    armed: Arc<AtomicBool>,
+    entered: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+impl GatedOrigin {
+    /// `/a.tif` has a strong ETag; `/b.tif` has no validator, so it expires on every check when
+    /// the TTL is zero; `/item.json` is a STAC item whose only asset is `/a.tif`.
+    async fn start(base: TileCoord) -> Self {
+        let armed = Arc::new(AtomicBool::new(false));
+        let (entered, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let generation = Arc::new(AtomicU8::new(1));
+        let cogs_a = Arc::new([42, 99].map(|val| build_tiled_3857_cog(base, 512, 256, val)));
+        let cog_b = Arc::new(build_tiled_3857_cog(base, 512, 256, 77));
+        let item = serde_json::json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "item",
+            "geometry": null,
+            "bbox": [-180.0, -85.0, 180.0, 85.0],
+            "properties": { "datetime": "2025-01-01T00:00:00Z" },
+            "assets": {
+                "visual": { "href": "./a.tif", "type": "image/tiff; application=geotiff" }
+            }
+        })
+        .to_string();
+        let server = MockHttpServer::spawn_async({
+            let (armed, entered, release) = (armed.clone(), entered.clone(), release.clone());
+            let generation = generation.clone();
+            move |req| {
+                let (armed, entered, release) = (armed.clone(), entered.clone(), release.clone());
+                let (cogs_a, cog_b, item) = (cogs_a.clone(), cog_b.clone(), item.clone());
+                // Read before the gate, so a held response keeps its original bytes.
+                let generation = generation.load(Ordering::SeqCst);
+                async move {
+                    match req.path.as_str() {
+                        "/a.tif" => {
+                            let cog_a = &cogs_a[usize::from(generation) - 1];
+                            let etag = format!("\"a-v{generation}\"");
+                            if req.header("if-none-match") == Some(etag.as_str()) {
+                                return MockResponse::status(304, []).header("ETag", etag);
+                            }
+                            let is_block = req
+                                .range_span(cog_a.len())
+                                .is_some_and(|(start, _)| start > 0);
+                            if is_block && armed.swap(false, Ordering::SeqCst) {
+                                entered.add_permits(1);
+                                release.acquire().await.unwrap().forget();
+                            }
+                            MockResponse::range_bytes(&req, cog_a).header("ETag", etag)
+                        }
+                        "/b.tif" => MockResponse::range_bytes(&req, &cog_b),
+                        "/item.json" => MockResponse::ok(item),
+                        _ => MockResponse::status(404, []),
+                    }
+                }
+            }
+        })
+        .await;
+        Self {
+            server,
+            generation,
+            armed,
+            entered,
+            release,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.server.url())
+    }
+}
+
+fn zero_ttl_engine() -> Arc<TileEngine> {
+    let mut store = CogStore::builder().cache_mb(32).build();
+    store.remote_cache_ttl = Duration::ZERO;
+    Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(store),
+        32 * 1024 * 1024,
+    ))
+}
+
+async fn get_42(engine: &Arc<TileEngine>, tile: &str) {
+    let r = get(engine, tile).await;
+    assert_eq!(r.status, StatusCode::OK, "{tile}");
+    assert!(parse_u8_npy_band0(&r.body).iter().all(|&p| p == 42));
+}
+
+/// Issue #3480: a tile cached by a route other than `/cog/` survives invalidation of a COG it
+/// never read, and is still evicted with its manifest or with any of its assets.
+#[tokio::test]
+async fn scoped_invalidation_keeps_multi_source_tiles_that_never_read_the_uri_3480() {
+    let origin = GatedOrigin::start(TileCoord::new(10, 163, 395)).await;
+    let (url_a, url_b, item) = (
+        origin.url("/a.tif"),
+        origin.url("/b.tif"),
+        origin.url("/item.json"),
+    );
+    let engine = zero_ttl_engine();
+    let hits = || engine.tile_cache.hits.load(Ordering::Relaxed);
+    let zxy = "WebMercatorQuad/11/326/790.npy";
+    let tile_b = format!("/cog/tiles/{zxy}?url={url_b}");
+
+    for (tile, sources) in [
+        (
+            format!("/stac/tiles/{zxy}?url={item}&assets=visual"),
+            vec![&item, &url_a],
+        ),
+        (format!("/mosaic/tiles/{zxy}?url={url_a}"), vec![&url_a]),
+    ] {
+        get_42(&engine, &tile).await;
+
+        // Each request for B finds it expired and, for want of a validator, invalidates it.
+        for _ in 0..2 {
+            assert_eq!(get(&engine, &tile_b).await.status, StatusCode::OK);
+        }
+        let before = hits();
+        get_42(&engine, &tile).await;
+        assert_eq!(hits(), before + 1, "expiry of /b.tif evicted {tile}");
+
+        for source in sources {
+            engine.store.invalidate_uri(source, None);
+            let before = hits();
+            get_42(&engine, &tile).await;
+            assert_eq!(hits(), before, "{tile} outlived its source {source}");
+            get_42(&engine, &tile).await;
+            assert_eq!(hits(), before + 1, "{tile} is cached again");
+        }
+    }
+}
+
+/// Issue #3480: the same scoping applies to a STAC render that is still in flight.
+#[tokio::test]
+async fn scoped_invalidation_only_detaches_stac_renders_that_read_the_uri_3480() {
+    let origin = GatedOrigin::start(TileCoord::new(10, 163, 395)).await;
+    let (url_a, url_b, item) = (
+        origin.url("/a.tif"),
+        origin.url("/b.tif"),
+        origin.url("/item.json"),
+    );
+    let tile = format!("/stac/tiles/WebMercatorQuad/11/326/790.npy?url={item}&assets=visual");
+
+    for (invalidated, retained) in [(&url_b, true), (&item, false), (&url_a, false)] {
+        // One coalesced read caches all of `/a.tif`, so only a cold engine reaches the gate.
+        let engine = zero_ttl_engine();
+        origin.armed.store(true, Ordering::SeqCst);
+        let render = tokio::spawn({
+            let (engine, tile) = (engine.clone(), tile.clone());
+            async move { get_42(&engine, &tile).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), origin.entered.acquire())
+            .await
+            .expect("render reached the origin")
+            .unwrap()
+            .forget();
+
+        engine.store.invalidate_uri(invalidated, None);
+        engine.sync_tile_cache_epoch();
+        origin.release.add_permits(1);
+        render.await.unwrap();
+
+        let before = engine.tile_cache.hits.load(Ordering::Relaxed);
+        get_42(&engine, &tile).await;
+        assert_eq!(
+            engine.tile_cache.hits.load(Ordering::Relaxed) - before,
+            u64::from(retained),
+            "in-flight STAC render after invalidating {invalidated}"
+        );
+    }
+}
+
+/// Issue #3480: a STAC render of generation A that finishes after generation B was cached must
+/// not replace it, nor revive generation A's ETag.
+#[tokio::test]
+async fn scoped_invalidation_late_stac_render_cannot_replace_newer_tile_3480() {
+    let origin = GatedOrigin::start(TileCoord::new(10, 163, 395)).await;
+    let (url_a, item) = (origin.url("/a.tif"), origin.url("/item.json"));
+    let engine = zero_ttl_engine();
+    let tile = format!("/stac/tiles/WebMercatorQuad/11/326/790.npy?url={item}&assets=visual");
+    let holds = |body: &[u8], val| parse_u8_npy_band0(body).iter().all(|&p| p == val);
+
+    origin.armed.store(true, Ordering::SeqCst);
+    let stale = tokio::spawn({
+        let (engine, tile) = (engine.clone(), tile.clone());
+        async move { get(&engine, &tile).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), origin.entered.acquire())
+        .await
+        .expect("render reached the origin")
+        .unwrap()
+        .forget();
+
+    origin.generation.store(2, Ordering::SeqCst);
+    engine.store.invalidate_uri(&url_a, None);
+    let newer = get(&engine, &tile).await;
+    assert_eq!(newer.status, StatusCode::OK);
+    assert!(holds(&newer.body, 99));
+
+    origin.release.add_permits(1);
+    let stale = stale.await.unwrap();
+    assert_eq!(stale.status, StatusCode::OK);
+    assert!(holds(&stale.body, 42), "the held render reads generation A");
+    let (etag_a, etag_b) = (
+        stale.headers["etag"].to_str().unwrap(),
+        newer.headers["etag"].to_str().unwrap(),
+    );
+    assert_ne!(etag_a, etag_b);
+
+    let hits = engine.tile_cache.hits.load(Ordering::Relaxed);
+    let current = common::get_hdrs(&engine, &tile, &[("if-none-match", etag_a)]).await;
+    assert_eq!(current.status, StatusCode::OK);
+    assert!(holds(&current.body, 99));
+    let unchanged = common::get_hdrs(&engine, &tile, &[("if-none-match", etag_b)]).await;
+    assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(engine.tile_cache.hits.load(Ordering::Relaxed), hits + 2);
 }

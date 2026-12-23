@@ -1,5 +1,6 @@
 //! Dual/multi-window temporal mosaic composite differencing (#800).
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::pgstac_http::mosaic_meta::{
@@ -27,9 +28,10 @@ use crate::http::mosaic_bitemporal::{TemporalOutputSpec, encode_temporal_selecte
 use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_pq_ext_format, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::cached_mosaic_tile_with_disposition;
 use crate::http::responses::to_http_response_cached;
 use crate::stats::{PolygonMask, extract_geojson_crs};
-use crate::tile_cache::TileHeaders;
+use crate::tile_cache::{TileHeaders, TileKey};
 use cogzilla_tiler::TilerError;
 
 use super::search::asset_hrefs;
@@ -484,64 +486,71 @@ async fn handle_temporal_tile(
         &pq.negotiation,
         &temporal_tile_sig(&rw.plans, &per_win, &rw.asset_names),
     );
+    let cache_key = TileKey::scoped_with_reads(cache_key, &window_hrefs, &pq.dem_url);
     let auto_fmt =
         crate::http::format::FormatRequest::is_auto_request((!ext.is_empty()).then_some(ext), &pq);
     let dim = (side as f32 + 2.0 * pq.buffer).round() as u32;
     let (pq_c, engine) = (pq.clone(), Arc::clone(ctx.engine));
 
-    let cached = engine
-        .tile_cache
-        .get_or_render(cache_key, || async {
-            let mut pq_fmt = pq_c.clone();
-            pq_fmt.expr_raw = None;
-            let (treq, ct) = build_tile_request(
-                Some(&engine),
-                &pq_fmt,
-                &TileRequestParams {
-                    tile: TileCoord::new(tg.z, tg.x, tg.y),
-                    scale_opt: scale,
-                    ext_opt: (!ext.is_empty()).then_some(ext),
-                    default_bands: 1,
-                    sample_type: SampleType::Float32,
-                },
-                false,
-                None,
-            )?;
-            let comp = composite_pg_windows_raster(
-                &engine,
-                &pq_c,
-                &rw,
-                &per_win,
-                &PgWindowRasterGrid {
-                    bbox: tg.buf_bbox,
-                    dst_crs: &tg.dst_crs,
-                    dst_epsg: u16::try_from(tms_def.epsg).unwrap_or(0),
-                    out_w: dim,
-                    out_h: dim,
-                    poly_mask: None,
-                },
-            )
-            .await?;
-            let mut extra_headers = TileHeaders::new();
-            extra_headers.push_assets(&comp.used_assets);
-            extra_headers.push_failed_assets(&comp.failed_assets);
-            let fmt = crate::http::mosaic_bitemporal::temporal_output_format(treq.format, ct);
-            let (bytes, out_ct) = encode_temporal_selected_output(
-                comp.selected,
-                &TemporalOutputSpec {
-                    out_w: dim,
-                    out_h: dim,
-                    bbox: tg.buf_bbox,
-                    epsg: u16::try_from(tms_def.epsg).unwrap_or(0),
-                    fmt,
-                    ct,
-                    auto_fmt,
-                },
-                &pq_c,
-            )?;
-            Ok((bytes, out_ct, extra_headers))
-        })
-        .await;
+    // `first` can fill a window without opening its later scenes, so only the scenes that were
+    // read may decide whether the tile is still fresh (#3480).
+    let cached = cached_mosaic_tile_with_disposition(&engine, cache_key, true, || {
+        // Erased: nesting this type any deeper overflows the `Send` check of callers that spawn it.
+        let render: Pin<Box<dyn Future<Output = Result<_, TilerError>> + Send + '_>> =
+            Box::pin(async {
+                let mut pq_fmt = pq_c.clone();
+                pq_fmt.expr_raw = None;
+                let (treq, ct) = build_tile_request(
+                    Some(&engine),
+                    &pq_fmt,
+                    &TileRequestParams {
+                        tile: TileCoord::new(tg.z, tg.x, tg.y),
+                        scale_opt: scale,
+                        ext_opt: (!ext.is_empty()).then_some(ext),
+                        default_bands: 1,
+                        sample_type: SampleType::Float32,
+                    },
+                    false,
+                    None,
+                )?;
+                let comp = composite_pg_windows_raster(
+                    &engine,
+                    &pq_c,
+                    &rw,
+                    &per_win,
+                    &PgWindowRasterGrid {
+                        bbox: tg.buf_bbox,
+                        dst_crs: &tg.dst_crs,
+                        dst_epsg: u16::try_from(tms_def.epsg).unwrap_or(0),
+                        out_w: dim,
+                        out_h: dim,
+                        poly_mask: None,
+                    },
+                )
+                .await?;
+                let mut extra_headers = TileHeaders::new();
+                extra_headers.push_assets(&comp.used_assets);
+                extra_headers.push_failed_assets(&comp.failed_assets);
+                let fmt = crate::http::mosaic_bitemporal::temporal_output_format(treq.format, ct);
+                let (bytes, out_ct) = encode_temporal_selected_output(
+                    comp.selected,
+                    &TemporalOutputSpec {
+                        out_w: dim,
+                        out_h: dim,
+                        bbox: tg.buf_bbox,
+                        epsg: u16::try_from(tms_def.epsg).unwrap_or(0),
+                        fmt,
+                        ct,
+                        auto_fmt,
+                    },
+                    &pq_c,
+                )?;
+                Ok((bytes, out_ct, extra_headers))
+            });
+        render
+    })
+    .await
+    .map(|(tile, _)| tile);
 
     let resp = to_http_response_cached(ctx.engine, cached, ctx.if_none_match);
     let (bounds, epsg) = if tms_def.id == "WebMercatorQuad" {

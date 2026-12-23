@@ -52,6 +52,18 @@ enforced_by:
   - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_block_cache_1224
   - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::scoped_invalidation_drops_auto_rescale_sketches_of_the_source
   - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::overwritten_source_evicts_tile_requested_with_escaped_key
+  - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::scoped_invalidation_keeps_multi_source_tiles_that_never_read_the_uri_3480
+  - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::scoped_invalidation_only_detaches_stac_renders_that_read_the_uri_3480
+  - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::scoped_invalidation_late_stac_render_cannot_replace_newer_tile_3480
+  - crates/cogzilla-api/src/tile_cache/tests.rs::evict_uris_scopes_tiles_and_flights_by_their_source_uris_3480
+  - crates/cogzilla-api/src/tile_cache/tests.rs::evict_for_unverified_uris_matches_source_lists_of_ready_tiles_only_3480
+  - crates/cogzilla-api/src/tile_cache/tests.rs::evict_uris_matches_source_lists_of_versioned_tiles_3480
+  - crates/cogzilla-api/src/http/request_helpers/tests.rs::mixed_freshness_check_keeps_tiles_of_fresh_sources_3480
+  - crates/cogzilla-api/src/http/mosaic_bitemporal/tests.rs::temporal_tile_stays_cached_when_first_selection_skips_scenes_3480
+  - crates/cogzilla-io/src/store/tests.rs::raw_cache_invalidation_only_fences_in_flight_blocks_of_that_source_3480
+  - crates/cogzilla-io/src/cache/tests.rs::raw_cache_fences_fetches_per_dataset_without_tracking_retired_ones_3480
+  - crates/cogzilla-io/src/cache/tests.rs::raw_cache_prunes_finished_fetches_without_losing_live_ones_3480
+  - crates/cogzilla-io/src/coalescer/tests.rs::gap_stash_is_fenced_only_by_its_own_source_3480
   - crates/cogzilla-server/tests/pmtiles_api.rs::pmtiles_s3_revalidation_overwrite_same_layout_updates_seen_and_unseen_tiles_and_info
   - crates/cogzilla-server/tests/pmtiles_api.rs::pmtiles_s3_revalidation_overwrite_smaller_root_only_archive
   - crates/cogzilla-server/tests/pmtiles_api.rs::pmtiles_s3_mid_ttl_if_match_412_reopens_and_updates_etag
@@ -70,8 +82,9 @@ For the full cache tier inventory, lookup order, and observability metrics, see 
 2. **Late Gen A completion must never clobber Gen B or break `If-None-Match`:** If an in-flight Gen A read already captured valid `206` bytes before a scoped invalidation and Gen B renders first, releasing Gen A to finish (`200 OK`) must never overwrite Gen B in `TileCache`. Subsequent `If-None-Match: A` must serve `200 OK` (Gen B, warm hit) and `If-None-Match: B` must serve `304 Not Modified` (warm hit).
 3. **Validator-less TTL expiry stays scoped and leak-free (#1224):** Repeated TTL expirations on a validator-less HTTP source (no `ETag`/`Last-Modified`) must never evict unrelated URIs from `TileCache` and must not leak orphaned old-`dataset_id` blocks in `BlockCache`.
 4. **Scoped invalidation clears every derived artifact and URL-escaped key:** Invalidating a URI must evict its cached tiles (including requests made with URL-escaped query keys), handle, CRS model, auto-rescale sketches, GPU slabs, and raw/decoded blocks without flushing unrelated URIs.
-5. **Singleflight epoch gating via `cogzilla_io::EpochGate` and `SourceEpochGate` (#2618, #2965):** Singleflighting caches (`SingleflightLruCache`, Zarr, PMTiles) must share `EpochGate` in [epoch_gate.rs](../../../crates/cogzilla-io/src/budget/epoch_gate.rs) rather than rolling custom epoch locks. Preserve lock order `publish_lock (read/write) -> stripe mutex -> map shard`, keep `publish_*`/`clear_with` closures synchronous with no re-entry, never `.await` under `publish_lock`, and keep warm hits off `publish_lock`. Per-source range caches (`cogzilla-wasm`'s `CompressedRangeCache`) must use `SourceEpochGate` per-source generation handles so capacity eviction drops resident bytes without ever restoring a retired in-flight fetch's authority to publish.
+5. **Singleflight epoch gating via `cogzilla_io::EpochGate` and `SourceEpochGate` (#2618, #2965):** Singleflighting caches (`SingleflightLruCache`, Zarr, PMTiles) must share `EpochGate` in [epoch_gate.rs](../../../crates/cogzilla-io/src/budget/epoch_gate.rs) rather than rolling custom epoch locks. Preserve lock order `publish_lock (read/write) -> stripe mutex -> map shard`, keep `publish_*`/`clear_with` closures synchronous with no re-entry, never `.await` under `publish_lock`, and keep warm hits off `publish_lock`. Per-source range caches (`cogzilla-wasm`'s `CompressedRangeCache` and `RawBlockCache`, keyed by `dataset_id`) must use `SourceEpochGate` per-source generation handles so capacity eviction drops resident bytes without ever restoring a retired in-flight fetch's authority to publish.
 6. **pgSTAC tile keys sign resolved asset hrefs (#2772):** A pgSTAC tile cache key must cover every scene's ordered, resolved asset hrefs, not only item IDs, so an item whose asset moves to another URL (even one already resident and fresh) misses the old composite. Temporal keys (`temporal_window_cache_sig`) length-prefix every field and count every list so no scene, asset, or window boundary can collide.
+7. **Invalidating one source keeps work for the others (#3480):** `RawBlockCache::evict_dataset` retires only that dataset's in-flight fetches; `clear` retires all of them. A tile outside `/cog/` survives `TileCache::evict_uris` only if its `TileKey::scoped` list, held by the in-flight slot and the ready entry, names every URI whose change could alter the bytes under its key (manifest URL, resolved assets, DEM, sidecars) and none was invalidated. An unscoped key means unknown, so any invalidation evicts the tile and detaches its render. Checking several sources evicts by the ones that changed or failed, never by one confirmed fresh. A source whose freshness is unknown evicts only ready tiles that name it and recorded no COG versions, so a route that may skip listed scenes (`first` selection) must record its reads and list them with `TileKey::scoped_with_reads`, or the skipped scenes evict its tile on every request. Once cached, such a tile depends on the COGs it read plus its other listed sources (manifest, DEM). Leave the key unscoped for `/datasets/` and `/tiles/`, for reference or virtual Zarr stores and STAC items that select a Zarr asset, and for `first`-selection catalog mosaics, which can query more scenes mid-render.
 
 ## Persistent ranges and source revisions
 
@@ -128,7 +141,10 @@ Only non-time-ordered searches use the unbounded run.
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-io --test bytestore_middleware --locked disk_
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-pgstac --lib --locked partition_
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-zarr --lib --locked icechunk_manifest_validator
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-io --lib --locked 3480
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-api --lib --locked moved_asset_href
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-api --lib --locked tile_cache
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-api --lib --locked 3480
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-tiler --lib --locked 3472
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-tiler --lib --locked temporal_window_cache_sig
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-server --test http_suite cache_generation_linearizability --locked

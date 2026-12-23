@@ -989,3 +989,118 @@ async fn publication_outcomes_distinguish_epoch_mismatch_stale_slot_oversize_and
     assert_eq!(snap.publications[PublicationResult::Abandoned.index()], 1);
     assert_eq!(snap.publications[PublicationResult::Inserted.index()], 0);
 }
+
+/// Issue #3480: a known source list scopes both ready tiles and in-flight renders; an unknown or
+/// empty one is always affected.
+#[tokio::test]
+async fn evict_uris_scopes_tiles_and_flights_by_their_source_uris_3480() {
+    const ITEM: &str = "https://x.test/item.json?sig=a%2Bb";
+    const ASSET: &str = "https://x.test/a.tif";
+    // The item URL is escaped in the key, as a client would send it.
+    let key = "/stac/tiles/0/0/0.png?url=https%3A%2F%2Fx.test%2Fitem.json%3Fsig%3Da%252Bb";
+    let scoped = |uris: &[&str]| {
+        let uris: Vec<String> = uris.iter().map(|uri| uri.to_string()).collect();
+        TileKey::scoped(key.into(), &uris)
+    };
+
+    for (tile_key, evicted, retained) in [
+        (scoped(&[ITEM, ASSET]), "https://x.test/b.tif", true),
+        (scoped(&[ITEM, ASSET]), ASSET, false),
+        (scoped(&[ITEM, ASSET]), ITEM, false),
+        // The key alone still ties the tile to its `url=`.
+        (scoped(&[ASSET]), ITEM, false),
+        (key.to_string().into(), "https://x.test/b.tif", false),
+        (scoped(&[]), "https://x.test/b.tif", false),
+    ] {
+        let case = format!("{tile_key:?} after evicting {evicted}");
+        for in_flight in [true, false] {
+            let cache = TileCache::new(1024 * 1024);
+            cache
+                .get_or_render_keyed(tile_key.clone(), CachePolicy::CacheAndCoalesce, || async {
+                    if in_flight {
+                        cache.evict_uris(&[evicted]);
+                        assert_eq!(cache.inflight.contains_key(key), retained, "{case}");
+                    }
+                    Ok((Bytes::from_static(b"PNG"), "image/png"))
+                })
+                .await
+                .unwrap();
+            if !in_flight {
+                assert!(cache.get(key).is_some(), "{case}");
+                cache.evict_uris(&[evicted]);
+            }
+            assert_eq!(cache.get(key).is_some(), retained, "{case}");
+            assert_eq!(cache.current_bytes() > 0, retained, "{case}");
+        }
+    }
+}
+
+/// Issue #3480: an unverified URI evicts the ready tiles whose source list names it, but neither
+/// unrelated tiles nor live flights (#3401).
+#[tokio::test]
+async fn evict_for_unverified_uris_matches_source_lists_of_ready_tiles_only_3480() {
+    const ASSET: &str = "https://x.test/a.tif";
+    let cache = TileCache::new(1024 * 1024);
+    let scoped = |item: &str, asset: &str| {
+        let uris = [format!("https://x.test/{item}.json"), asset.to_string()];
+        TileKey::scoped(format!("/stac/tiles/0/0/0.png?url={}", uris[0]), &uris)
+    };
+    let (reads_asset, unrelated) = (scoped("a", ASSET), scoped("b", "https://x.test/b.tif"));
+    let render = || async { Ok((Bytes::from_static(b"PNG"), "image/png")) };
+    for key in [&reads_asset, &unrelated] {
+        cache
+            .get_or_render_keyed(key.clone(), CachePolicy::CacheAndCoalesce, render)
+            .await
+            .unwrap();
+    }
+
+    let live = scoped("live", ASSET);
+    cache
+        .get_or_render_keyed(live.clone(), CachePolicy::CacheAndCoalesce, || async {
+            cache.evict_for_unverified_uris(&[ASSET]);
+            assert!(cache.inflight.contains_key(&live.key));
+            render().await
+        })
+        .await
+        .unwrap();
+
+    assert!(cache.get(&reads_asset.key).is_none());
+    assert!(cache.get(&unrelated.key).is_some());
+    assert!(cache.get(&live.key).is_some(), "the live flight publishes");
+}
+
+/// Issue #3480: a tile with recorded COG versions still depends on the rest of its source list.
+/// Only an observed invalidation evicts it; it checks its own COGs on lookup.
+#[tokio::test]
+async fn evict_uris_matches_source_lists_of_versioned_tiles_3480() {
+    const MANIFEST: &str = "https://x.test/mosaic.json";
+    const ASSET: &str = "https://x.test/a.tif";
+    let cache = TileCache::new(1024 * 1024);
+    let key = "/collections/first/tiles/0/0/0.png";
+    let uris = [MANIFEST.to_string(), ASSET.to_string()];
+    let fresh: &SourceValidator<'_> = &|_| Box::pin(async { true });
+    cache
+        .get_or_render_with_sources_and_disposition(
+            TileKey::scoped(key.into(), &uris),
+            fresh,
+            || async {
+                let sources = vec![CogSourceVersion {
+                    uri: ASSET.into(),
+                    source_id: 1,
+                }];
+                Ok((
+                    (Bytes::from_static(b"PNG"), "image/png").into(),
+                    Some(sources),
+                ))
+            },
+        )
+        .await
+        .unwrap();
+
+    cache.evict_uris(&["https://x.test/other.tif"]);
+    cache.evict_for_unverified_uris(&[MANIFEST, ASSET]);
+    assert!(cache.ready.contains_key(key));
+    cache.evict_uris(&[MANIFEST]);
+    assert!(!cache.ready.contains_key(key));
+    assert_eq!(cache.current_bytes(), 0);
+}

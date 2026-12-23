@@ -162,7 +162,7 @@ fn accessors_and_stash_gap_blocks_behavior() {
     let phys_index = PhysicalBlockIndex::build(&tile_offsets, &tile_byte_counts);
     let gs = GapStashContext {
         raw_cache: &raw_cache,
-        raw_cache_epoch: raw_cache.epoch(),
+        raw_fetch: &raw_cache.begin_fetch(7),
         dataset_id: 7,
         ifd_idx: 0,
         decoded_block_bytes: 256,
@@ -1420,4 +1420,49 @@ fn builder_coalescing_sets_both_window_limits_and_last_setter_wins() {
         windows(builder.range_coalescing_ms(7).range_coalescing(false)),
         (0, 0)
     );
+}
+
+/// Issue #3480: blocks stashed from the gaps of a coalesced read obey the fence of their source.
+#[test]
+fn gap_stash_is_fenced_only_by_its_own_source_3480() {
+    let (offsets, byte_counts) = ([0u64, 50, 100], [50u32; 3]);
+    let phys_index = PhysicalBlockIndex::build(&offsets, &byte_counts);
+    let span = crate::backend::CoalescedSpan {
+        start: 0,
+        end: 150,
+        items: vec![
+            TileByteReq {
+                slot: 0,
+                offset: 0,
+                len: 50,
+            },
+            TileByteReq {
+                slot: 1,
+                offset: 100,
+                len: 50,
+            },
+        ],
+    };
+    for (evicted, stashed) in [(8, true), (7, false)] {
+        let raw_cache = Arc::new(RawBlockCache::new(64 * 1024));
+        let raw_fetch = raw_cache.begin_fetch(7);
+        raw_cache.evict_dataset(evicted);
+        let gs = GapStashContext {
+            raw_cache: &raw_cache,
+            raw_fetch: &raw_fetch,
+            dataset_id: 7,
+            ifd_idx: 0,
+            decoded_block_bytes: 256,
+            tile_offsets: &offsets,
+            tile_byte_counts: &byte_counts,
+            phys_index: &phys_index,
+        };
+        stash_gap_blocks_indexed(&gs, &span, &Bytes::from(vec![7; 150]));
+        let gap = crate::BlockKey {
+            dataset_id: 7,
+            ifd_idx: 0,
+            tile_idx: 1,
+        };
+        assert_eq!(raw_cache.get(&gap).is_some(), stashed, "evicted {evicted}");
+    }
 }

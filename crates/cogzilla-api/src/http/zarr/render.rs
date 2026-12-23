@@ -25,6 +25,7 @@ use http_body_util::Full;
 use hyper::{Response, header::HeaderValue};
 
 use crate::engine::TileEngine;
+use crate::tile_cache::TileKey;
 use cogzilla_tiler::TilerError;
 
 use super::ServerZarrReader;
@@ -402,6 +403,13 @@ pub(super) async fn handle_tile(
     let cache_ready = !revision.is_local_mutable();
     let rev_key = revision.cache_scope_key();
     let cache_key = format!("{path}?{raw_query}#{rev_key}");
+    // Only an ordinary store holds all of its chunks. Reference and virtual stores, which have
+    // no data generation, read files this route cannot name.
+    let cache_key = if revision.data_generation().is_some() {
+        TileKey::scoped(cache_key, q.common.urls.last())
+    } else {
+        cache_key.into()
+    };
 
     if let Some(vfmt) = vector_fmt {
         let spec = zarr_contour_spec(q)?;
@@ -438,7 +446,7 @@ pub(super) async fn handle_tile(
         let cache_policy = crate::tile_cache::CachePolicy::from_cache_ready(cache_ready);
         let rendered = engine
             .tile_cache
-            .get_or_render_with_policy(cache_key, cache_policy, || async {
+            .get_or_render_keyed(cache_key, cache_policy, || async {
                 let vals = reader
                     .render_scalar_values(
                         &dst_crs,
@@ -475,7 +483,7 @@ pub(super) async fn handle_tile(
     let cache_policy = crate::tile_cache::CachePolicy::from_cache_ready(cache_ready);
     let rendered = engine
         .tile_cache
-        .get_or_render_with_policy(cache_key, cache_policy, || async {
+        .get_or_render_keyed(cache_key, cache_policy, || async {
             let (opts, auto_etag) =
                 resolve_zarr_auto_rescale(engine, &reader, q, &render_spec).await?;
             let bytes = if let Some(inv) = q.common.custom_algorithm_invocation() {

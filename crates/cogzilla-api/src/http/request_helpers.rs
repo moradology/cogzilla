@@ -2,7 +2,7 @@ use crate::engine::{TileEngine, local_file_stamp};
 use crate::http::query::ParsedQuery;
 use crate::http::{Resp, RespBody};
 use crate::stats::PolygonMask;
-use crate::tile_cache::{CachedTile, RenderedTile, SourceValidator};
+use crate::tile_cache::{CachedTile, RenderedTile, SourceValidator, TileKey};
 use bytes::Bytes;
 use cogzilla_tiler::CustomColormapLookup;
 use cogzilla_tiler::MosaicJsonCatalog;
@@ -854,7 +854,7 @@ pub(super) async fn prepare_grids(engine: &TileEngine, cogs: &[Arc<cogzilla_tile
 /// both the [`CachedTile`] and its request-local [`crate::tile_cache::TileCacheDisposition`].
 pub(super) async fn cached_mosaic_tile_with_disposition<F, Fut, Product>(
     engine: &TileEngine,
-    key: String,
+    key: impl Into<TileKey>,
     track_reads: bool,
     render: F,
 ) -> Result<(CachedTile, crate::tile_cache::TileCacheDisposition), TilerError>
@@ -892,47 +892,42 @@ where
 /// Validate freshness of cached source URIs plus any optional `?dem_url=` before a
 /// `tile_cache` lookup, and synchronize the tile-cache invalidation epoch.
 ///
-/// Checks `dem_url` even if an earlier URI returned an error so callers that tolerate
-/// individual missing assets (e.g. dynamic mosaics) still invalidate a changed DEM.
-/// Always calls `engine.sync_tile_cache_epoch()` so stale cached tiles are flushed.
+/// Checks every URI even if an earlier one returned an error, so callers that tolerate
+/// individual missing assets (e.g. dynamic mosaics) still invalidate a changed asset or DEM.
+/// Returns the first error. Always calls `engine.sync_tile_cache_epoch()` so stale cached tiles
+/// are flushed, and never evicts tiles on account of a URI confirmed fresh (#3480).
 pub(crate) async fn ensure_sources_fresh_for_cache(
     engine: &TileEngine,
     uris: &[String],
     dem_url: Option<&str>,
 ) -> Result<(), cogzilla_tiler::IoError> {
     use cogzilla_tiler::UriFreshness;
-    let distinct_dem = dem_url.filter(|dem| !uris.iter().any(|uri| uri == dem));
-    let dem = distinct_dem.map(str::to_owned);
-    let mut any_changed = false;
-    let mut any_unknown = false;
+    let dem = dem_url.map(str::to_owned);
+    let mut seen = ahash::HashSet::default();
+    let mut changed_or_errored: Vec<&str> = Vec::new();
+    let mut unknown: Vec<&str> = Vec::new();
     let mut first_err: Option<cogzilla_tiler::IoError> = None;
-    for group in [uris, dem.as_slice()] {
-        if !group.is_empty() {
-            match engine.store.ensure_uris_fresh(group).await {
-                Ok(UriFreshness::Fresh) => {}
-                Ok(UriFreshness::Changed) => any_changed = true,
-                Ok(UriFreshness::Unknown) => any_unknown = true,
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
+    for uri in uris.iter().chain(&dem) {
+        if !seen.insert(uri.as_str()) {
+            continue;
+        }
+        match engine
+            .store
+            .ensure_uris_fresh(std::slice::from_ref(uri))
+            .await
+        {
+            Ok(UriFreshness::Fresh) => {}
+            Ok(UriFreshness::Changed) => changed_or_errored.push(uri),
+            Ok(UriFreshness::Unknown) => unknown.push(uri),
+            Err(e) => {
+                changed_or_errored.push(uri);
+                first_err.get_or_insert(e);
             }
         }
     }
     engine.sync_tile_cache_epoch();
-    if any_changed || first_err.is_some() || any_unknown {
-        let all: Vec<&str> = uris
-            .iter()
-            .map(String::as_str)
-            .chain(distinct_dem)
-            .collect();
-        if any_changed || first_err.is_some() {
-            engine.tile_cache.evict_uris(&all);
-        } else {
-            engine.tile_cache.evict_for_unverified_uris(&all);
-        }
-    }
+    engine.tile_cache.evict_uris(&changed_or_errored);
+    engine.tile_cache.evict_for_unverified_uris(&unknown);
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),

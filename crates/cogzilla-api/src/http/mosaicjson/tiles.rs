@@ -32,7 +32,7 @@ use crate::http::request_helpers::{
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::http::statistics::FailedAssetSink;
 use crate::stats::{PolygonMask, encode_auto_image};
-use crate::tile_cache::TileHeaders;
+use crate::tile_cache::{TileHeaders, TileKey};
 use bytes::Bytes;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiler::TileCoord;
@@ -352,10 +352,26 @@ pub(super) async fn render_mosaic_endpoint_tile(
     }
 
     // Empty tiles depend only on the catalog revision already in the key.
-    let empty = match &plan {
-        MosaicTilePlan::WebMercator { scenes, .. } | MosaicTilePlan::OtherTms { scenes, .. } => {
-            scenes.is_empty()
-        }
+    let (MosaicTilePlan::WebMercator { scenes, .. } | MosaicTilePlan::OtherTms { scenes, .. }) =
+        &plan;
+    let empty = scenes.is_empty();
+    // `Selection::First` over a catalog can query again without coverage pruning, and then read
+    // scenes this plan does not name.
+    let may_requery = !empty
+        && matches!(plan, MosaicTilePlan::WebMercator { .. })
+        && !matches!(mosaic, ResolvedMosaic::MosaicJson(_))
+        && pq.pixel_selection == Selection::First;
+    let cache_key = if may_requery {
+        cache_key.into()
+    } else {
+        let mosaic_url = match endpoint {
+            MosaicEndpoint::MosaicJson { url } => url.as_ref(),
+            MosaicEndpoint::StatelessGeoParquet { url } => Some(url),
+            // No URL to name; the catalog's revision is in the key.
+            MosaicEndpoint::NamedCatalog { .. } => None,
+        };
+        let other = mosaic_url.into_iter().chain(&pq.dem_url);
+        TileKey::scoped_with_reads(cache_key, scenes.iter().flatten(), other)
     };
     let cached = cached_mosaic_tile_with_disposition(engine, cache_key, !empty, || {
         Box::pin(async {

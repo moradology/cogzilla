@@ -719,3 +719,56 @@ fn source_eviction_removes_ready_and_pending_view_blocks() {
     assert!(cache.try_get_fast(&key_for_dataset(8, 0)).is_some());
     assert_eq!(cache.current_bytes(), BLOCK_BYTES);
 }
+
+/// Issue #3480: raw-cache fences are per dataset, and tracking them costs nothing once the
+/// fetches are gone.
+#[test]
+fn raw_cache_fences_fetches_per_dataset_without_tracking_retired_ones_3480() {
+    let rc = RawBlockCache::new(1024 * 1024);
+    let publishes = |fetch: &SourceFetchHandle<u64>, dataset_id| {
+        let key = key_for_dataset(dataset_id, 0);
+        rc.put_if_current(fetch, key, Bytes::from_static(&[7; 16]), 1024);
+        rc.get(&key).is_some()
+    };
+
+    let (a, b) = (rc.begin_fetch(1), rc.begin_fetch(2));
+    rc.evict_dataset(2);
+    assert!(publishes(&a, 1), "evicting B must not fence A");
+    assert!(!publishes(&b, 2), "evicting B must fence B");
+    assert!(!publishes(&a, 2), "a fetch of A must not publish for B");
+    assert!(
+        publishes(&rc.begin_fetch(2), 2),
+        "a later fetch of B publishes"
+    );
+
+    // `clear` fences every dataset, and later evictions or churn never lift that.
+    rc.clear();
+    rc.evict_dataset(1);
+    for id in 3..5_000 {
+        drop(rc.begin_fetch(id));
+        rc.evict_dataset(id);
+    }
+    assert!(!publishes(&a, 1), "clear must fence A for good");
+    drop((a, b));
+    let gate = rc.generations.read().unwrap();
+    assert_eq!(gate.active_sources(), 0);
+}
+
+/// Issue #3480: fetches of sources that are never evicted do not accumulate, and pruning them
+/// keeps the fence of a fetch that is still live.
+#[test]
+fn raw_cache_prunes_finished_fetches_without_losing_live_ones_3480() {
+    let rc = RawBlockCache::new(1024 * 1024);
+    let live = rc.begin_fetch(0);
+    for id in 1..5_000 {
+        drop(rc.begin_fetch(id));
+        assert!(rc.generations.read().unwrap().tracked_sources() <= 64);
+    }
+
+    let key = key_for_dataset(0, 0);
+    rc.put_if_current(&live, key, Bytes::from_static(&[7; 16]), 1024);
+    assert!(rc.get(&key).is_some());
+    rc.evict_dataset(0);
+    rc.put_if_current(&live, key, Bytes::from_static(&[7; 16]), 1024);
+    assert!(rc.get(&key).is_none());
+}

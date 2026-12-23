@@ -615,3 +615,101 @@ async fn failed_freshness_check_still_evicts_tiles_3481() {
     );
     assert_eq!(engine.tile_cache.current_bytes(), 0);
 }
+
+/// Issue #3480: checking several sources evicts only the tiles of those that expired or failed,
+/// and a failed check does not hide a later change.
+#[tokio::test]
+async fn mixed_freshness_check_keeps_tiles_of_fresh_sources_3480() {
+    use crate::tile_cache::{CachePolicy, TileKey};
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let cog = crate::http::test_support::TempTestFile::write_geotiff(
+        "mixed_freshness_3480",
+        4326,
+        [-10.0, -10.0, 10.0, 10.0],
+        1,
+        cogzilla_tiler::SampleType::Float32,
+        &[1.0; 4],
+        2,
+        2,
+    );
+    let bytes = std::fs::read(&cog.path).unwrap();
+    let failing = Arc::new(AtomicBool::new(false));
+    let server = MockHttpServer::spawn({
+        let failing = Arc::clone(&failing);
+        move |req| match req.path.as_str() {
+            // No validator, so with a zero TTL every check finds it expired.
+            "/expires.tif" => MockResponse::range_bytes(&req, &bytes),
+            "/fails.tif" if failing.load(Ordering::SeqCst) => MockResponse::status(403, []),
+            _ if req.header("if-none-match") == Some("\"v1\"") => {
+                MockResponse::status(304, []).header("ETag", "\"v1\"")
+            }
+            _ => MockResponse::range_bytes(&req, &bytes).header("ETag", "\"v1\""),
+        }
+    })
+    .await;
+    let url = |name: &str| format!("{}/{name}.tif", server.url());
+    let (fresh, expires, fails) = (url("fresh"), url("expires"), url("fails"));
+    let unopened = url("unopened");
+
+    for check_fails in [false, true] {
+        failing.store(false, Ordering::SeqCst);
+        let mut store = cogzilla_tiler::CogStore::new(1024 * 1024);
+        store.remote_cache_ttl = std::time::Duration::ZERO;
+        let engine = TileEngine::with_store_and_tile_cache(Arc::new(store), 64 * 1024);
+        for uri in [&fresh, &expires, &fails] {
+            engine.store.open_uri(uri).await.unwrap();
+        }
+        let key = |name: &str| format!("/stac/tiles/0/0/0.png?url=https://x.test/{name}.json");
+        let render = || async { Ok((Bytes::from_static(b"PNG"), "image/png")) };
+        for (name, uri) in [
+            ("fresh", &fresh),
+            ("expires", &expires),
+            ("fails", &fails),
+            ("unopened", &unopened),
+        ] {
+            engine
+                .tile_cache
+                .get_or_render_keyed(
+                    TileKey::scoped(key(name), [uri]),
+                    CachePolicy::CacheAndCoalesce,
+                    render,
+                )
+                .await
+                .unwrap();
+        }
+        failing.store(check_fails, Ordering::SeqCst);
+
+        // The check runs while a render that reads only the fresh source is in flight.
+        engine
+            .tile_cache
+            .get_or_render_keyed(
+                TileKey::scoped(key("in-flight"), [&fresh]),
+                CachePolicy::CacheAndCoalesce,
+                || async {
+                    let uris = [fails.clone(), fresh.clone(), unopened.clone()];
+                    let checked =
+                        ensure_sources_fresh_for_cache(&engine, &uris, Some(&expires)).await;
+                    assert_eq!(checked.is_err(), check_fails);
+                    render().await
+                },
+            )
+            .await
+            .unwrap();
+
+        for (name, kept) in [
+            ("fresh", true),
+            ("in-flight", true),
+            ("expires", false),
+            ("unopened", false),
+            ("fails", !check_fails),
+        ] {
+            assert_eq!(
+                engine.tile_cache.get(&key(name)).is_some(),
+                kept,
+                "{name} with check_fails={check_fails}"
+            );
+        }
+    }
+}

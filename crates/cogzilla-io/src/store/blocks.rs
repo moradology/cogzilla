@@ -801,7 +801,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
         let mut req_targets: Vec<BatchRangeTarget> = Vec::new();
         let mut sidecars = SidecarBatch::new(owned.len());
 
-        let raw_epoch = raw_cache.map(|rc| rc.epoch());
+        let raw_fetch = raw_cache.map(|rc| rc.begin_fetch(cog.source_id));
         let mut from_raw_cache = vec![false; owned.len()];
         for (oi, &(slot, _, offset, count)) in owned.iter().enumerate() {
             let tile_idx = tile_indices[slot];
@@ -890,14 +890,14 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
 
             let arc = finish_block_guard(guard, decoded_res)?;
             if !from_raw_cache[oi]
-                && let Some(rc) = raw_cache
+                && let (Some(rc), Some(fetch)) = (raw_cache, &raw_fetch)
             {
                 let bkey = BlockKey {
                     dataset_id: cog.source_id,
                     ifd_idx,
                     tile_idx,
                 };
-                rc.put_if_epoch(raw_epoch.unwrap_or(0), bkey, raw, decoded_block_bytes);
+                rc.put_if_current(fetch, bkey, raw, decoded_block_bytes);
             }
             results[slot] = Some(arc);
         }

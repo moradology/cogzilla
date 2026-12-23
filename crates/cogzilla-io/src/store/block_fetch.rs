@@ -233,7 +233,7 @@ impl CogStore {
                 ifd,
                 ifd_idx,
                 tile_indices,
-                self.raw_cache.epoch(),
+                self.raw_cache.begin_fetch(cog.source_id),
             );
             if cog_source.is_local() {
                 self.fetch_local_owned_blocks::<APPLY_MASK>(&ctx, &mut owned, &mut results)
@@ -697,11 +697,11 @@ impl CogStore {
         tile_idx: u32,
         compressed: bytes::Bytes,
         decoded: &DecodedTile,
-        raw_cache_epoch: u64,
+        raw_fetch: &crate::budget::SourceFetchHandle<u64>,
     ) {
         let decoded_bytes: usize = decoded.bands.iter().map(|b| b.data.byte_len()).sum();
-        self.raw_cache.put_if_epoch(
-            raw_cache_epoch,
+        self.raw_cache.put_if_current(
+            raw_fetch,
             BlockKey {
                 dataset_id: cog.source_id,
                 ifd_idx,
@@ -736,7 +736,7 @@ impl CogStore {
             ctx.cog.physical_index_for_ifd(ctx.ifd_idx).map(|phys_idx| {
                 crate::coalescer::GapStashTarget {
                     raw_cache: self.raw_cache.clone(),
-                    raw_cache_epoch: ctx.raw_cache_epoch,
+                    raw_fetch: ctx.raw_fetch.clone(),
                     dataset_id: ctx.cog.source_id,
                     ifd_idx: ctx.ifd_idx,
                     decoded_block_bytes: decoded_block_bytes(ctx.ifd),
@@ -841,7 +841,7 @@ impl CogStore {
                         tidx,
                         slice,
                         decoded,
-                        ctx.raw_cache_epoch,
+                        &ctx.raw_fetch,
                     );
                 }
                 match finish_block_guard(item.guard, decode_res) {
@@ -1291,7 +1291,7 @@ impl CogStore {
                     {
                         let stash_ctx = GapStashContext {
                             raw_cache: &self.raw_cache,
-                            raw_cache_epoch: ctx.raw_cache_epoch,
+                            raw_fetch: &ctx.raw_fetch,
                             dataset_id: ctx.cog.source_id,
                             ifd_idx: ctx.ifd_idx,
                             decoded_block_bytes: decoded_block_bytes(ctx.ifd),
@@ -1367,7 +1367,7 @@ impl CogStore {
         let raw_put = tidx.map(|tidx| {
             (
                 self.raw_cache.clone(),
-                ctx.raw_cache_epoch,
+                ctx.raw_fetch.clone(),
                 BlockKey {
                     dataset_id: ctx.cog.source_id,
                     ifd_idx: ctx.ifd_idx,
@@ -1399,9 +1399,9 @@ impl CogStore {
             // Persist to L2 compressed RAM & tier-2 disk cache only AFTER decode succeeds
             // so corrupt upstream payloads never poison caches.
             if let (Ok(decoded), Some(raw_bytes)) = (&decode_res, raw_for_cache) {
-                if let Some((rc, raw_epoch, bkey)) = raw_put {
+                if let Some((rc, raw_fetch, bkey)) = raw_put {
                     let db: usize = decoded.bands.iter().map(|b| b.data.byte_len()).sum();
-                    rc.put_if_epoch(raw_epoch, bkey, raw_bytes.clone(), db);
+                    rc.put_if_current(&raw_fetch, bkey, raw_bytes.clone(), db);
                 }
                 if let Some((dc, dc_uri, ifd_idx, tidx)) = disk_put {
                     dc.put_async(&dc_uri, ifd_idx, tidx, raw_bytes);
@@ -1486,7 +1486,7 @@ impl CogStore {
                             *tidx,
                             tight_slice(&data, range.start, range.end),
                             &decoded,
-                            ctx.raw_cache_epoch,
+                            &ctx.raw_fetch,
                         );
                     }
                     let arc = Arc::new(decoded);
@@ -1728,7 +1728,7 @@ struct BlockFetchContext<'a> {
     trivial_block: bool,
     alpha_plane: Option<usize>,
     no_sidecar_mask: bool,
-    raw_cache_epoch: u64,
+    raw_fetch: crate::budget::SourceFetchHandle<u64>,
 }
 
 impl<'a> BlockFetchContext<'a> {
@@ -1767,7 +1767,7 @@ impl<'a> BlockFetchContext<'a> {
         ifd: &'a IfdMeta,
         ifd_idx: usize,
         tile_indices: &'a [Option<u32>],
-        raw_cache_epoch: u64,
+        raw_fetch: crate::budget::SourceFetchHandle<u64>,
     ) -> Self {
         let bands_per_block = match ifd.planar_config {
             PlanarConfig::Chunky => ifd.samples_per_pixel as usize,
@@ -1803,7 +1803,7 @@ impl<'a> BlockFetchContext<'a> {
             trivial_block,
             alpha_plane,
             no_sidecar_mask,
-            raw_cache_epoch,
+            raw_fetch,
         }
     }
 

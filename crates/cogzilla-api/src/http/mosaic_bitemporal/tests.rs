@@ -5,14 +5,15 @@ use cogzilla_tiler::Selection;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
 
-struct EmptyCatalog;
-impl SceneCatalog for EmptyCatalog {
+/// Returns the same scenes for every query.
+struct FixedCatalog(Vec<String>);
+impl SceneCatalog for FixedCatalog {
     fn query_bbox_3857(&self, _min_x: f64, _min_y: f64, _max_x: f64, _max_y: f64) -> Vec<String> {
-        Vec::new()
+        self.0.clone()
     }
 
     fn len(&self) -> usize {
-        0
+        self.0.len()
     }
 
     fn query_bbox_3857_in_datetime_async<'a>(
@@ -30,7 +31,7 @@ impl SceneCatalog for EmptyCatalog {
                 + 'a,
         >,
     > {
-        Box::pin(async move { Ok(Vec::new()) })
+        Box::pin(async move { Ok(self.0.clone()) })
     }
 }
 
@@ -212,7 +213,7 @@ fn encode_temporal_selected_output_handles_raw_geotiff_npy_visual_and_invalid_ba
 #[tokio::test]
 async fn render_temporal_mosaic_tile_returns_bad_request_and_no_content_for_empty_catalog() {
     let engine = TileEngine::new(1024 * 1024);
-    let catalog: Arc<dyn SceneCatalog> = Arc::new(EmptyCatalog);
+    let catalog: Arc<dyn SceneCatalog> = Arc::new(FixedCatalog(Vec::new()));
 
     // Missing expression -> 400 Bad Request.
     let pq_bad = parse_query(Some(
@@ -263,7 +264,7 @@ async fn render_temporal_mosaic_tile_returns_bad_request_and_no_content_for_empt
 #[tokio::test]
 async fn handle_catalog_subroute_rejects_unknown_route_bad_bbox_and_invalid_feature_geojson() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
-    let catalog: Arc<dyn SceneCatalog> = Arc::new(EmptyCatalog);
+    let catalog: Arc<dyn SceneCatalog> = Arc::new(FixedCatalog(Vec::new()));
 
     // Unknown subroute -> 404 Not Found.
     let resp_404 = handle_catalog_subroute(
@@ -456,4 +457,75 @@ fn encode_temporal_selected_output_applies_inline_custom_colormap() {
             255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255,
         ]
     );
+}
+
+/// Issue #3480: `first` stops at the scene that fills the tile. The scenes it never opened evict
+/// the tile neither on every request, as unverified sources, nor when they are invalidated.
+#[tokio::test]
+async fn temporal_tile_stays_cached_when_first_selection_skips_scenes_3480() {
+    let scene = |name| {
+        crate::http::test_support::TempTestFile::write_geotiff(
+            name,
+            3857,
+            [-20_037_508.0, -20_037_508.0, 20_037_508.0, 20_037_508.0],
+            1,
+            cogzilla_tiler::SampleType::Float32,
+            &[1.0; 4],
+            2,
+            2,
+        )
+    };
+    let files = [scene("temporal_read_3480"), scene("temporal_skipped_3480")];
+    let uris: Vec<String> = files
+        .iter()
+        .map(|file| file.path.to_str().unwrap().to_owned())
+        .collect();
+    let catalog: Arc<dyn SceneCatalog> = Arc::new(FixedCatalog(uris.clone()));
+    let engine = TileEngine::with_store_and_tile_cache(
+        Arc::new(cogzilla_tiler::CogStore::new(1024 * 1024)),
+        4 * 1024 * 1024,
+    );
+    let raw_query =
+        "datetime_a=2024-01-01/2024-01-31&datetime_b=2024-06-01/2024-06-30&expression=t2_b1-t1_b1";
+    let pq = parse_query(Some(raw_query));
+    let hits = || {
+        engine
+            .tile_cache
+            .hits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    for expected_hits in [0, 1, 2] {
+        let resp = render_temporal_mosaic_tile(
+            &engine,
+            Arc::clone(&catalog),
+            &TemporalTileReq {
+                tms: "WebMercatorQuad",
+                z: 2,
+                x: 1,
+                y: 1,
+                sc: None,
+                ext: Some("npy"),
+                path: "/mosaic/tiles/WebMercatorQuad/2/1/1.npy",
+                raw_query,
+                if_none_match: None,
+            },
+            &pq,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits(), expected_hits);
+    }
+    assert_eq!(
+        engine.store.ensure_uris_fresh(&uris[1..]).await.unwrap(),
+        cogzilla_tiler::UriFreshness::Unknown,
+        "the second scene was never opened"
+    );
+
+    engine.store.invalidate_uri(&uris[1], None);
+    engine.sync_tile_cache_epoch();
+    assert!(engine.tile_cache.current_bytes() > 0);
+    // The scene that was read still evicts the tile.
+    engine.store.invalidate_uri(&uris[0], None);
+    engine.sync_tile_cache_epoch();
+    assert_eq!(engine.tile_cache.current_bytes(), 0);
 }

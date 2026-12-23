@@ -313,6 +313,12 @@ impl<K: Eq + Hash + Clone> SourceEpochGate<K> {
             .fetch_max(handle.fetch_epoch, Ordering::AcqRel);
     }
 
+    /// Number of tracked sources, including finished ones that are not pruned yet.
+    #[cfg(test)]
+    pub(crate) fn tracked_sources(&self) -> usize {
+        self.sources.len()
+    }
+
     /// Number of sources with at least one live in-flight [`SourceFetchHandle`].
     pub fn active_sources(&self) -> usize {
         self.sources
