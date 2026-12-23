@@ -372,27 +372,6 @@ pub fn parse_datetime_param(dt: &str) -> Result<(Option<i128>, Option<i128>), Ca
     Ok(range.as_tuple())
 }
 
-#[inline]
-pub fn datetime_interval_intersects(
-    query: (Option<i128>, Option<i128>),
-    range: (i128, i128),
-) -> bool {
-    DatetimeRange {
-        start_ns: query.0,
-        end_ns: query.1,
-    }
-    .intersects(range)
-}
-
-#[inline]
-pub fn datetime_contains_instant(query: (Option<i128>, Option<i128>), ns: i128) -> bool {
-    DatetimeRange {
-        start_ns: query.0,
-        end_ns: query.1,
-    }
-    .contains_instant(ns)
-}
-
 #[derive(Debug, Clone)]
 enum Literal {
     Null,

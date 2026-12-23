@@ -360,13 +360,16 @@ fn edge_cases_small_hits_spill_and_large_uri_pool_and_zoomed_out_order() {
     let single = SceneUris::from_vec(vec![Arc::from("s3://a.tif")]).unwrap();
     assert!(matches!(single, SceneUris::Single(_)));
     assert_eq!(single.len(), 1);
-    assert_eq!(single.to_strings(), vec!["s3://a.tif"]);
+    assert_eq!(single.as_slice(), [Arc::from("s3://a.tif")]);
 
     let multi =
         SceneUris::from_vec(vec![Arc::from("s3://a.tif"), Arc::from("s3://b.tif")]).unwrap();
     assert!(matches!(multi, SceneUris::Multi(_)));
     assert_eq!(multi.len(), 2);
-    assert_eq!(multi.to_strings(), vec!["s3://a.tif", "s3://b.tif"]);
+    assert_eq!(
+        multi.as_slice(),
+        [Arc::from("s3://a.tif"), Arc::from("s3://b.tif")]
+    );
     assert!(SceneUris::from_vec(Vec::new()).is_none());
 }
 

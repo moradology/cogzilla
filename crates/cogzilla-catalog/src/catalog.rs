@@ -565,15 +565,6 @@ impl SceneUris {
     pub fn first_str(&self) -> Option<&str> {
         self.as_slice().first().map(Arc::as_ref)
     }
-
-    /// Convert to owned `Vec<String>` copies (for APIs that require `Vec<String>`).
-    #[inline]
-    pub fn to_strings(&self) -> Vec<String> {
-        self.as_slice()
-            .iter()
-            .map(|u| u.as_ref().to_owned())
-            .collect()
-    }
 }
 
 impl std::ops::Deref for SceneUris {
@@ -1618,17 +1609,6 @@ impl InMemoryCatalog {
         Err(crate::CatalogError::InvalidJson(
             "expected JSON array or STAC FeatureCollection with 'features'".into(),
         ))
-    }
-
-    /// Read and index a local scene catalog document.
-    pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, crate::CatalogError> {
-        let raw = std::fs::read_to_string(path.as_ref()).map_err(|e| {
-            crate::CatalogError::Io(cogzilla_io::IoError::Fs(std::io::Error::new(
-                e.kind(),
-                format!("failed to read catalog {}: {e}", path.as_ref().display()),
-            )))
-        })?;
-        Self::from_json_str(&raw)
     }
 
     /// Validate that every primary scene URI in this catalog is allowed when loaded from
