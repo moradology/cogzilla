@@ -114,6 +114,16 @@ pub(super) struct BandStatAcc<T> {
 }
 
 impl<T: Copy + PartialOrd> BandStatAcc<T> {
+    /// Empty accumulator whose running `min`/`max` start at `init_min`/`init_max`.
+    pub(super) const fn new(init_min: T, init_max: T) -> Self {
+        Self {
+            any_valid: false,
+            any_nodata: false,
+            min: init_min,
+            max: init_max,
+        }
+    }
+
     #[inline(always)]
     pub(super) fn record(&mut self, v: T, is_nd: bool) {
         if is_nd {
@@ -130,76 +140,9 @@ impl<T: Copy + PartialOrd> BandStatAcc<T> {
     }
 }
 
-/// Sample whose range is taken over an integer key, since only integer extrema vectorize.
-pub(crate) trait Sample: Copy + Default + PartialOrd {
-    type Key: Copy + Ord + From<bool> + std::ops::BitOrAssign;
-    const MIN: Self;
-    const MAX: Self;
-    /// Order-preserving for every value but `NaN`; `-0.0` sorts below `0.0`.
-    fn key(self) -> Self::Key;
-    fn from_key(key: Self::Key) -> Self;
-}
-
-macro_rules! int_sample {
-    ($($t:ty => $key:ty),*) => {$(
-        impl Sample for $t {
-            type Key = $key;
-            const MIN: $t = <$t>::MIN;
-            const MAX: $t = <$t>::MAX;
-            #[inline(always)]
-            fn key(self) -> $key {
-                self as $key
-            }
-            #[inline(always)]
-            fn from_key(key: $key) -> $t {
-                key as $t
-            }
-        }
-    )*};
-}
-int_sample!(i64 => i64, u64 => u64);
-// WebAssembly has no narrow registers and would mask every comparison. Elsewhere the narrow key gives
-// a vector more lanes.
-#[cfg(target_arch = "wasm32")]
-int_sample!(u8 => u32, u16 => u32);
-#[cfg(not(target_arch = "wasm32"))]
-int_sample!(u8 => u8, u16 => u16);
-
-impl<T: Sample> BandStatAcc<T> {
-    /// Record `samples` in a single scalar loop.
-    #[inline(always)]
-    pub(super) fn record_each(&mut self, samples: impl Iterator<Item = T>, nodata: Option<T>) {
-        let mut s = BandStatAcc {
-            any_valid: self.any_valid,
-            any_nodata: self.any_nodata,
-            min: self.min.key(),
-            max: self.max.key(),
-        };
-        for v in samples {
-            s.record(v.key(), nodata == Some(v));
-        }
-        *self = Self {
-            any_valid: s.any_valid,
-            any_nodata: s.any_nodata,
-            min: T::from_key(s.min),
-            max: T::from_key(s.max),
-        };
-    }
-
-    /// [`Self::record_row`] for integers, whose only nodata is `nodata` itself.
-    #[inline(always)]
-    pub(super) fn record_ints(&mut self, row: &[T], nodata: Option<T>) {
-        if single_pass::<T>() {
-            return self.record_each(row.iter().copied(), nodata);
-        }
-        match nodata {
-            Some(nd) => self.record_row(row, |v| v == nd),
-            None => self.record_row(row, |_| false),
-        };
-    }
-}
-
 impl<F: FloatSample> BandStatAcc<F> {
+    pub(super) const EMPTY: Self = Self::new(F::INFINITY, F::NEG_INFINITY);
+
     /// Fill `dst` with `samples` in a single pass, with a loop of its own when there is no nodata.
     #[inline(always)]
     pub(super) fn fill_row(
@@ -238,8 +181,16 @@ impl<F: FloatSample> BandStatAcc<F> {
 }
 
 /// Decoded output in one float width: its slab, nodata rules and band variants.
-pub(crate) trait FloatSample: Sample {
+pub(crate) trait FloatSample: Copy + Default + PartialOrd {
+    /// Integer whose order the range is taken over, since only integer extrema vectorize.
+    type Key: Copy + Ord + From<bool> + std::ops::BitOrAssign;
     type Slab: std::ops::DerefMut<Target = [Self]>;
+    const INFINITY: Self;
+    const NEG_INFINITY: Self;
+
+    /// Order-preserving for every value but `NaN`; `-0.0` sorts below `0.0`.
+    fn key(self) -> Self::Key;
+    fn from_key(key: Self::Key) -> Self;
 
     /// The value as a [`BlockStats`] extremum.
     fn to_stat(self) -> f32;
@@ -262,7 +213,7 @@ macro_rules! float_sample {
      |$d:ident| $band:expr, |$re:ident, $im:ident| $complex_band:expr) => {
         #[inline(always)]
         pub(super) fn $check_val(v: $f, finite_nodata: Option<$f>) -> ($f, bool) {
-            let is_nd = if single_pass::<$f>() {
+            let is_nd = if SINGLE_PASS {
                 v.is_nan() || finite_nodata.is_some_and(|nd| v == nd)
             } else {
                 // Without branches, for loops to vectorize. `NaN` equals nothing, so means "none".
@@ -302,10 +253,12 @@ macro_rules! float_sample {
             }
         }
 
-        impl Sample for $f {
+        impl FloatSample for $f {
             type Key = $key;
-            const MIN: $f = $f::NEG_INFINITY;
-            const MAX: $f = $f::INFINITY;
+            type Slab = $slab;
+            const INFINITY: Self = $f::INFINITY;
+            const NEG_INFINITY: Self = $f::NEG_INFINITY;
+
             #[inline(always)]
             fn key(self) -> $key {
                 let bits = self.to_bits() as $key;
@@ -315,10 +268,6 @@ macro_rules! float_sample {
             fn from_key(key: $key) -> $f {
                 $f::from_bits((key ^ ((key >> ($key::BITS - 1)) & $key::MAX)) as _)
             }
-        }
-
-        impl FloatSample for $f {
-            type Slab = $slab;
 
             #[inline(always)]
             fn to_stat(self) -> f32 {
@@ -492,7 +441,7 @@ fn reconstruct_words<const N: usize, T: Copy + Default, F: FloatSample>(
                     sample
                 })
             };
-            if single_pass::<F>() {
+            if SINGLE_PASS {
                 // Each loop has the form that runs faster on WebAssembly.
                 if finite_nodata.is_some() {
                     let pixels = row.chunks_exact(bands_in_tile);
@@ -643,23 +592,10 @@ impl<F: FloatSample> ComplexBands<F> {
     }
 }
 
-/// Statistics of a band of small samples from the set of values it contains. Marking a value takes one
-/// store per sample, cheaper than any comparison. `sample(i)` gives value `i` and whether it is nodata.
-fn stats_of_seen(seen: &[bool], sample: impl Fn(usize) -> (f32, bool)) -> BlockStats {
-    let mut stat = BandStatAcc::<f32>::EMPTY;
-    for (i, _) in seen.iter().enumerate().filter(|(_, seen)| **seen) {
-        let (v, is_nd) = sample(i);
-        stat.record(v, is_nd);
-    }
-    stat.finalize()
-}
-
-/// Whether samples of type `T` are decoded, checked and measured in one scalar loop, rather than in
-/// separate loops that vectorize. WebAssembly is linked for size, which leaves separate loops scalar
-/// too, and baseline x86-64 has vector extrema for the narrow integers only.
-const fn single_pass<T>() -> bool {
-    cfg!(target_arch = "wasm32") || (cfg!(not(target_arch = "aarch64")) && size_of::<T>() > 2)
-}
+/// Whether float samples are decoded, checked and measured in one scalar loop, rather than in separate
+/// loops that vectorize. WebAssembly is linked for size, which leaves separate loops scalar too, and
+/// baseline x86-64 has vector extrema for narrow integers only.
+const SINGLE_PASS: bool = cfg!(not(target_arch = "aarch64"));
 
 /// Samples decoded at a time, few enough for a serial prefix sum to overlap the vector loops that
 /// normalize and measure its output.
@@ -688,18 +624,11 @@ fn fill_row<F: FloatSample>(
     }
 }
 
-impl<T: Sample> BandStatAcc<T> {
-    pub(super) const EMPTY: Self = Self {
-        any_valid: false,
-        any_nodata: false,
-        min: T::MAX,
-        max: T::MIN,
-    };
-
+impl<F: FloatSample> BandStatAcc<F> {
     /// Record samples and return whether `is_nd` marks any of them as nodata. Nodata counts in the
     /// range as a sample known to be valid, which leaves a loop without branches that vectorizes.
     #[inline(always)]
-    pub(super) fn record_row(&mut self, row: &[T], is_nd: impl Fn(T) -> bool) -> bool {
+    pub(super) fn record_row(&mut self, row: &[F], is_nd: impl Fn(F) -> bool) -> bool {
         let valid = if self.any_valid {
             self.min.key()
         } else if let Some(v) = row.iter().find(|v| !is_nd(**v)) {
@@ -710,18 +639,18 @@ impl<T: Sample> BandStatAcc<T> {
         };
         let (mut min, mut max) = (self.min.key(), self.max.key());
         // As wide as the key, so the flag needs no conversion between lane widths.
-        let mut any_nodata = T::Key::from(false);
+        let mut any_nodata = F::Key::from(false);
         for &v in row {
             let nd = is_nd(v);
             let key = if nd { valid } else { v.key() };
             min = min.min(key);
             max = max.max(key);
-            any_nodata |= T::Key::from(nd);
+            any_nodata |= F::Key::from(nd);
         }
-        self.min = T::from_key(min);
-        self.max = T::from_key(max);
+        self.min = F::from_key(min);
+        self.max = F::from_key(max);
         self.any_valid = true;
-        let any_nodata = any_nodata != T::Key::from(false);
+        let any_nodata = any_nodata != F::Key::from(false);
         self.any_nodata |= any_nodata;
         any_nodata
     }

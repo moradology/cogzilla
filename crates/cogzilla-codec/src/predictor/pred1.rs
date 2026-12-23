@@ -3,8 +3,8 @@
 use crate::ByteOrder;
 
 use super::{
-    ReconstructTileSpec, finalize_deltiff_stats, map_deltiff_err, per_byte_order, read_word,
-    reconstruct_words, stats_of_seen, validate_tile_buf,
+    BandStatAcc, ReconstructTileSpec, finalize_deltiff_stats, map_deltiff_err, per_byte_order,
+    read_word, reconstruct_words, validate_tile_buf,
 };
 #[cfg(test)]
 use super::{check_val, check_val_f64, finalize_stats};
@@ -51,14 +51,11 @@ pub fn reconstruct_predictor1(
     ))
 }
 
-/// Distinct values of a packed sample, at most 12 bits wide.
-const PACKED_VALUES: usize = 1 << 12;
-
 /// Unpack packed unsigned samples (`unpack(row, sample_index)`) from rows of `row_bytes` bytes
 /// into compact per-band buffers with per-band stats.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn reconstruct_packed_uint<T: Copy + Default + Into<u16>>(
+fn reconstruct_packed_uint<T: Copy + Default + PartialEq + Into<f32>>(
     raw: &[u8],
     tile_w: u32,
     tile_h: u32,
@@ -87,28 +84,30 @@ fn reconstruct_packed_uint<T: Copy + Default + Into<u16>>(
     let mut bufs: Vec<Vec<T>> = (0..bands_in_tile)
         .map(|_| vec![T::default(); pixels])
         .collect();
-    let mut seen = vec![[false; PACKED_VALUES]; bands_in_tile];
+    let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
 
     for y in 0..h {
         let row = &raw[y * row_bytes..(y + 1) * row_bytes];
-        for (b, (slab, seen)) in bufs.iter_mut().zip(seen.iter_mut()).enumerate() {
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for (b, (slab, stat)) in bufs.iter_mut().zip(stats.iter_mut()).enumerate() {
             let dst = &mut slab[y * w..(y + 1) * w];
+            let mut s = *stat;
             for (x, out) in dst.iter_mut().enumerate() {
                 let v = unpack(row, x * bands_in_tile + b);
                 *out = v;
-                seen[usize::from(v.into()) % PACKED_VALUES] = true;
+                s.record(v.into(), nd == Some(v));
             }
+            *stat = s;
         }
     }
-    let nd_value = nd.map(Into::into);
     Ok(bufs
         .into_iter()
-        .zip(&seen)
-        .map(|(data, seen)| DecodedBand {
+        .enumerate()
+        .map(|(b, data)| DecodedBand {
             data: into_band(data.into_boxed_slice(), nd),
             width: tile_w,
             height: tile_h,
-            stats: stats_of_seen(seen, |v| (v as f32, nd_value == Some(v as u16))),
+            stats: stats[b].finalize(),
         })
         .collect())
 }

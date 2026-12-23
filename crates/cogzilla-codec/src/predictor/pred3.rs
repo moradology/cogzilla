@@ -5,9 +5,10 @@ use crate::ByteOrder;
 
 use super::pred1::{f16_to_f32, quantize_f16_nodata, reconstruct_f16_words, reconstruct_f64_words};
 use super::{
-    BandStatAcc, ComplexBands, FloatSample, ReconstructTileSpec, deltiff_prefix_sum_row, fill_row,
-    finalize_deltiff_stats, float_bands, map_deltiff_err, map_deltiff_err_at, per_byte_order,
-    read_complex_word, read_word, reconstruct_complex_words, single_pass, validate_tile_buf,
+    BandStatAcc, ComplexBands, FloatSample, ReconstructTileSpec, SINGLE_PASS,
+    deltiff_prefix_sum_row, fill_row, finalize_deltiff_stats, float_bands, map_deltiff_err,
+    map_deltiff_err_at, per_byte_order, read_complex_word, read_word, reconstruct_complex_words,
+    validate_tile_buf,
 };
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
@@ -120,7 +121,7 @@ fn reconstruct_float_planes<const N: usize, F: FloatSample>(
         for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
             let dst = &mut slab[y * w..(y + 1) * w];
             let sample = |x| from_planes(planes, x * bands_in_tile + b);
-            if single_pass::<F>() {
+            if SINGLE_PASS {
                 stat.fill_row(dst, (0..w).map(sample), finite_nodata);
                 continue;
             }
