@@ -12,6 +12,8 @@ use cogzilla_raster::Affine2D;
 #[cfg(feature = "zarr")]
 use cogzilla_zarr::{MultiscaleLevel, MultiscalePyramid, ZarrGeo, ZarrHierarchy};
 
+use crate::block_store::CogBlockStore;
+use crate::cog::TilerContext;
 use crate::error::TilerError;
 
 use super::point_batch::normalize_batch_coords;
@@ -686,6 +688,23 @@ pub fn select_cog_profile_ifd(cog: &OpenedCog, crs: &CrsModel, ds_m: f64) -> usi
     let (rx0, ry0) = ifd0.pixel_resolution();
     cog.index
         .select_ifd(rx0 * req_downsample, ry0 * req_downsample)
+}
+
+/// Overview IFD to sample `cog` at for a requested `ds_m` ground resolution: full resolution
+/// unless `ds_m` is positive.
+pub fn profile_ifd<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    cog: &OpenedCog,
+    ds_m: Option<f64>,
+) -> Result<usize, TilerError> {
+    match ds_m {
+        Some(d) if d > 0.0 => Ok(select_cog_profile_ifd(
+            cog,
+            &tiler.get_or_build_crs(cog)?,
+            d,
+        )),
+        _ => Ok(0),
+    }
 }
 
 /// Inputs for [`select_zarr_profile_level`].

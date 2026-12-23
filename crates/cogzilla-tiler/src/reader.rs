@@ -1535,6 +1535,18 @@ fn numeric_histogram_from_json(
     }
 }
 
+/// Typed [`DatasetStatistics`] from a JSON object of per-band statistics.
+#[cfg(feature = "zonal")]
+pub(crate) fn json_to_dataset_stats(v: &serde_json::Value) -> DatasetStatistics {
+    let bands = v
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), json_to_band_stats(v)))
+        .collect();
+    DatasetStatistics { bands }
+}
+
 /// Convert a TiTiler-compatible per-band JSON statistics object into a typed [`BandStats`],
 /// preserving categorical `categories`, categorical `histogram` payloads, and sorted percentiles.
 #[cfg(feature = "zonal")]

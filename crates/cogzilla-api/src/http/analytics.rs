@@ -18,7 +18,7 @@ use cogzilla_tiler::point_batch::{
 use cogzilla_tiler::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileParams, ProfileSampling,
     discretize_geodesic_profile, discretize_native_profile_zarr, normalize_profile_parts,
-    select_cog_profile_ifd,
+    profile_ifd,
 };
 use cogzilla_tiler::{ArrayMeta, ZarrGeo, ZarrStore};
 
@@ -204,12 +204,7 @@ async fn sample_multi_epoch_stac_matrix(
         );
         let unscale = pq.unscale;
         set.spawn(async move {
-            let ifd_idx = match ds_m {
-                Some(d) if d > 0.0 => {
-                    select_cog_profile_ifd(&cog_c, &eng.get_or_build_crs(&cog_c)?, d)
-                }
-                _ => 0,
-            };
+            let ifd_idx = profile_ifd(&eng.tiler, &cog_c, ds_m)?;
             let mat = sample_cog_points_at_ifd(
                 &eng.tiler,
                 &cog_c,

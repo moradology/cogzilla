@@ -1,8 +1,6 @@
 //! `CogReader<S>` implementing [`DatasetReader`] with zero-copy contiguous `(C, H, W)`
 //! `read(&GeoBox, &ReadOpts)` and zero-decode passthrough / fused SIMD+GPU `render(&GeoBox, &RenderPlan)`.
 
-#[cfg(feature = "zonal")]
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -34,7 +32,7 @@ use crate::vector::sample_cog_scalar_values_with_ortho;
 #[cfg(feature = "zonal")]
 use crate::{
     plan::{DatasetStatistics, DatasetStatsOpts},
-    reader::json_to_band_stats,
+    reader::json_to_dataset_stats,
 };
 
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
@@ -1064,13 +1062,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 &opts.ortho,
             )
             .await?;
-            let mut bands = BTreeMap::new();
-            if let Some(obj) = json.as_object() {
-                for (k, v) in obj {
-                    bands.insert(k.clone(), json_to_band_stats(v));
-                }
-            }
-            Ok(DatasetStatistics { bands })
+            Ok(json_to_dataset_stats(&json))
         }
     }
 }
