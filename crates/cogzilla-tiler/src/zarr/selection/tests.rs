@@ -512,6 +512,30 @@ mod async_tests {
     // resolve_non_spatial_slices_parts
     // -------------------------------------------------------------------
 
+    async fn pinned_slices<Z: ZarrStore>(
+        store: &Z,
+        hierarchy: &ZarrHierarchy,
+        group: &GroupView<'_>,
+        sv: &SelectedVariable<'_>,
+        sel: &[&str],
+        bidx_0based: Option<u64>,
+        decode_times: bool,
+    ) -> Result<Vec<(usize, u64)>, ZarrError> {
+        let sel_params: Vec<String> = sel.iter().map(ToString::to_string).collect();
+        resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
+            store,
+            hierarchy,
+            group,
+            var_name: &sv.name,
+            rank: sv.meta.rank(),
+            dims: &sv.dims,
+            sel_params: &sel_params,
+            bidx_0based,
+            decode_times,
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn resolve_non_spatial_slices_2d_and_errors() {
         let store = make_2d_store();
@@ -519,51 +543,21 @@ mod async_tests {
         let g = h.group(None).unwrap();
         let sv = select_variable(&h, None, Some("temp")).unwrap();
 
-        let pinned = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            var_name: &sv.name,
-            rank: sv.meta.rank(),
-            dims: &sv.dims,
-            sel_params: &[],
-            bidx_0based: None,
-            decode_times: true,
-        })
-        .await
-        .unwrap();
+        let pinned = pinned_slices(&store, &h, &g, &sv, &[], None, true)
+            .await
+            .unwrap();
         assert!(pinned.is_empty());
 
         // Spatial dim in sel is rejected.
-        let err = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            var_name: &sv.name,
-            rank: sv.meta.rank(),
-            dims: &sv.dims,
-            sel_params: &["x=0.5".to_string()],
-            bidx_0based: None,
-            decode_times: true,
-        })
-        .await
-        .unwrap_err();
+        let err = pinned_slices(&store, &h, &g, &sv, &["x=0.5"], None, true)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("unknown or spatial dimension"));
 
         // Range syntax without temporal_op is rejected.
-        let err = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            var_name: &sv.name,
-            rank: sv.meta.rank(),
-            dims: &sv.dims,
-            sel_params: &["time=0..2".to_string()],
-            bidx_0based: None,
-            decode_times: true,
-        })
-        .await
-        .unwrap_err();
+        let err = pinned_slices(&store, &h, &g, &sv, &["time=0..2"], None, true)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("requires 'temporal_op'"));
     }
 
@@ -575,66 +569,26 @@ mod async_tests {
         let sv = select_variable(&h, None, Some("temp")).unwrap();
 
         // Default 3D slice without sel -> bidx_0based.unwrap_or(0).
-        let pinned_default = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            var_name: &sv.name,
-            rank: sv.meta.rank(),
-            dims: &sv.dims,
-            sel_params: &[],
-            bidx_0based: None,
-            decode_times: true,
-        })
-        .await
-        .unwrap();
+        let pinned_default = pinned_slices(&store, &h, &g, &sv, &[], None, true)
+            .await
+            .unwrap();
         assert_eq!(pinned_default, vec![(0, 0)]);
 
-        let pinned_bidx = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            var_name: &sv.name,
-            rank: sv.meta.rank(),
-            dims: &sv.dims,
-            sel_params: &[],
-            bidx_0based: Some(2),
-            decode_times: true,
-        })
-        .await
-        .unwrap();
+        let pinned_bidx = pinned_slices(&store, &h, &g, &sv, &[], Some(2), true)
+            .await
+            .unwrap();
         assert_eq!(pinned_bidx, vec![(0, 2)]);
 
         // CF ISO date selection resolves to index 2 ("2024-01-03").
-        let pinned_iso = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            var_name: &sv.name,
-            rank: sv.meta.rank(),
-            dims: &sv.dims,
-            sel_params: &["time=2024-01-03".to_string()],
-            bidx_0based: None,
-            decode_times: true,
-        })
-        .await
-        .unwrap();
+        let pinned_iso = pinned_slices(&store, &h, &g, &sv, &["time=2024-01-03"], None, true)
+            .await
+            .unwrap();
         assert_eq!(pinned_iso, vec![(0, 2)]);
 
         // Multi-value sel (repeated dim params) rejected for single-band raster op.
-        let err = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            var_name: &sv.name,
-            rank: sv.meta.rank(),
-            dims: &sv.dims,
-            sel_params: &["time=0".to_string(), "time=2".to_string()],
-            bidx_0based: None,
-            decode_times: false,
-        })
-        .await
-        .unwrap_err();
+        let err = pinned_slices(&store, &h, &g, &sv, &["time=0", "time=2"], None, false)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("requires a single pinned value"));
     }
 
@@ -646,35 +600,15 @@ mod async_tests {
         let g = h.group(None).unwrap();
         let sv = select_variable(&h, None, Some("temp")).unwrap();
 
-        let pinned = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            var_name: &sv.name,
-            rank: sv.meta.rank(),
-            dims: &sv.dims,
-            sel_params: &["time=10".to_string(), "level=200".to_string()],
-            bidx_0based: None,
-            decode_times: false,
-        })
-        .await
-        .unwrap();
+        let pinned = pinned_slices(&store, &h, &g, &sv, &["time=10", "level=200"], None, false)
+            .await
+            .unwrap();
         assert_eq!(pinned, vec![(0, 1), (1, 1)]);
 
         // Missing level reports range hint in error.
-        let err = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            var_name: &sv.name,
-            rank: sv.meta.rank(),
-            dims: &sv.dims,
-            sel_params: &["time=10".to_string()],
-            bidx_0based: None,
-            decode_times: false,
-        })
-        .await
-        .unwrap_err();
+        let err = pinned_slices(&store, &h, &g, &sv, &["time=10"], None, false)
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("requires 'sel' pinning"), "got: {msg}");
         assert!(msg.contains("level [100..200] (len=2)"), "got: {msg}");
@@ -684,19 +618,9 @@ mod async_tests {
         let h1 = ZarrHierarchy::open(&store1).await.unwrap();
         let g1 = h1.group(None).unwrap();
         let sv1 = select_variable(&h1, None, Some("temp")).unwrap();
-        let pinned1 = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &store1,
-            hierarchy: &h1,
-            group: &g1,
-            var_name: &sv1.name,
-            rank: sv1.meta.rank(),
-            dims: &sv1.dims,
-            sel_params: &["time=20".to_string()],
-            bidx_0based: None,
-            decode_times: false,
-        })
-        .await
-        .unwrap();
+        let pinned1 = pinned_slices(&store1, &h1, &g1, &sv1, &["time=20"], None, false)
+            .await
+            .unwrap();
         assert_eq!(pinned1, vec![(0, 2), (1, 0)]);
     }
 
@@ -1186,8 +1110,7 @@ mod async_tests {
         let g = h.group(None).unwrap();
         let sv = select_variable(&h, None, Some("temp")).unwrap();
 
-        // trend_unit without temporal_op -> error.
-        let err = resolve_zarr_selection(&ZarrSelectionParams {
+        let base = ZarrSelectionParams {
             store: &store,
             hierarchy: &h,
             group: &g,
@@ -1196,8 +1119,14 @@ mod async_tests {
             bidx_0based: None,
             decode_times: true,
             temporal_op: None,
-            trend_unit: Some("days"),
+            trend_unit: None,
             threshold_explicit: None,
+        };
+
+        // trend_unit without temporal_op -> error.
+        let err = resolve_zarr_selection(&ZarrSelectionParams {
+            trend_unit: Some("days"),
+            ..base
         })
         .await
         .unwrap_err();
@@ -1205,16 +1134,8 @@ mod async_tests {
 
         // Single selection.
         let single = resolve_zarr_selection(&ZarrSelectionParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            sel_var: &sv,
-            sel_params: &[],
             bidx_0based: Some(1),
-            decode_times: true,
-            temporal_op: None,
-            trend_unit: None,
-            threshold_explicit: None,
+            ..base
         })
         .await
         .unwrap();
@@ -1223,16 +1144,8 @@ mod async_tests {
 
         // Temporal mean.
         let mean = resolve_zarr_selection(&ZarrSelectionParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            sel_var: &sv,
-            sel_params: &[],
-            bidx_0based: None,
-            decode_times: true,
             temporal_op: Some("mean"),
-            trend_unit: None,
-            threshold_explicit: None,
+            ..base
         })
         .await
         .unwrap();
@@ -1248,16 +1161,9 @@ mod async_tests {
 
         // Harmonic op populates finite positive harmonic_omega when CF time is decoded.
         let harm = resolve_zarr_selection(&ZarrSelectionParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            sel_var: &sv,
-            sel_params: &[],
-            bidx_0based: None,
-            decode_times: true,
             temporal_op: Some("harmonic_amp"),
             trend_unit: Some("days"),
-            threshold_explicit: None,
+            ..base
         })
         .await
         .unwrap();
@@ -1272,32 +1178,17 @@ mod async_tests {
 
         // count_above without explicit threshold fails validation; with threshold succeeds.
         let err = resolve_zarr_selection(&ZarrSelectionParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            sel_var: &sv,
-            sel_params: &[],
-            bidx_0based: None,
-            decode_times: true,
             temporal_op: Some("count_above"),
-            trend_unit: None,
-            threshold_explicit: None,
+            ..base
         })
         .await
         .unwrap_err();
         assert!(err.to_string().contains("threshold"));
 
         let count_ok = resolve_zarr_selection(&ZarrSelectionParams {
-            store: &store,
-            hierarchy: &h,
-            group: &g,
-            sel_var: &sv,
-            sel_params: &[],
-            bidx_0based: None,
-            decode_times: true,
             temporal_op: Some("count_above"),
-            trend_unit: None,
             threshold_explicit: Some(25.0),
+            ..base
         })
         .await
         .unwrap();
