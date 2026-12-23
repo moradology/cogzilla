@@ -23,7 +23,7 @@ use crate::bbox::{BboxRenderRequest, BboxStatsRequest, render_bbox_with_request}
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
-use crate::geo::native_bbox_dims_in_crs;
+use crate::geo::native_bbox_dims_in_crs_f64;
 use crate::plan::RenderStyle;
 use crate::work::{acquire_lease_checked, exact_grid_stats_bytes, ifd_decoded_blocks_bytes};
 
@@ -344,13 +344,13 @@ async fn compute_on_grid<S: CogBlockStore>(
             let (rx0, ry0) = resolved.model.nominal_deg_per_px();
             let dx = (wgs_bbox[2] - wgs_bbox[0]).abs();
             let dy = (wgs_bbox[3] - wgs_bbox[1]).abs();
-            (
-                (dx / rx0.max(1e-12)).round().clamp(1.0, 4096.0) as u32,
-                (dy / ry0.max(1e-12)).round().clamp(1.0, 4096.0) as u32,
-            )
+            (dx / rx0.max(1e-12), dy / ry0.max(1e-12))
         } else {
-            native_bbox_dims_in_crs(full, &crs, dst, wgs_bbox, eff_bbox)
+            native_bbox_dims_in_crs_f64(full, &crs, dst, wgs_bbox, eff_bbox)
         };
+        // Round the native window once; the output limit applies to that, not to a 4096 grid.
+        let nat_w = nat_w.round_ties_even().max(1.0) as u32;
+        let nat_h = nat_h.round_ties_even().max(1.0) as u32;
         let (out_w, out_h) = match (opts.width, opts.height) {
             (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
             (Some(w), None) => {
