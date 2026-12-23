@@ -175,12 +175,9 @@ pub fn write_geoparquet_raw_meta(
     geo: &GeoParquetSpec,
     mut options: ParquetWriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
-    let raw_json = geo.to_json_string().ok_or_else(|| {
-        ParquetError::InvalidInput("write_geoparquet_raw_meta requires v1.1 geo metadata".into())
-    })?;
     options
         .key_value_metadata
-        .insert("geo".to_string(), raw_json);
+        .insert("geo".to_string(), geo.to_json_string());
     write_parquet(columns, &options)
 }
 
@@ -233,12 +230,7 @@ pub fn write_geoparquet_with_raw_crs(
     crs: Option<serde_json::Value>,
     mut options: ParquetWriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
-    let raw_json = geo.to_json_string().ok_or_else(|| {
-        ParquetError::InvalidInput(
-            "write_geoparquet_with_raw_crs requires v1.1 geo metadata".into(),
-        )
-    })?;
-    let mut json: serde_json::Value = serde_json::from_str(&raw_json)
+    let mut json: serde_json::Value = serde_json::from_str(&geo.to_json_string())
         .map_err(|e| ParquetError::InvalidInput(format!("geo metadata JSON: {e}")))?;
     if let Some(col) = json
         .get_mut("columns")

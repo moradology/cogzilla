@@ -22,7 +22,7 @@ pub mod writer;
 pub use fixture::*;
 pub use pages::{
     encode_bit_packed_bits, encode_rle_bits, encode_uleb128, encode_v1_def_levels,
-    encode_zigzag_i64, wrap_data_page_v1, wrap_data_page_v2, wrap_dict_page, wrap_footer,
+    wrap_data_page_v1, wrap_data_page_v2, wrap_dict_page, wrap_footer,
 };
 pub use stac::*;
 

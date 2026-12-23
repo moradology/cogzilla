@@ -103,11 +103,6 @@ pub fn encode_uleb128(mut v: u64, out: &mut Vec<u8>) {
     out.push(v as u8);
 }
 
-/// Zigzag LEB128.
-pub fn encode_zigzag_i64(v: i64, out: &mut Vec<u8>) {
-    encode_uleb128(((v << 1) ^ (v >> 63)) as u64, out);
-}
-
 /// 1-bit RLE/bit-packed hybrid runs for presence flags (no length prefix).
 pub fn encode_rle_bits(present: &[bool]) -> Vec<u8> {
     let mut out = Vec::new();
