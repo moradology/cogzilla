@@ -166,76 +166,78 @@ fn resolve_stack_slot_empty_cogs_returns_err() {
 }
 
 #[cfg(feature = "expr-vm")]
-#[test]
-fn sample_channel_from_preloaded_empty_cogs_and_oob_preloaded_return_err() {
-    let band_ch = AutoChannel::Band {
-        stack_band_1based: 1,
+fn band_channel(band: u16) -> AutoChannel {
+    AutoChannel::Band {
+        stack_band_1based: band,
         fallback: (0.0, 255.0),
-        cache_tag: "b1".into(),
-    };
-    // Empty cogs
-    assert!(matches!(
-        sample_channel_from_preloaded(&band_ch, &[], None, &[], false),
-        Err(TilerError::BadRequest(_))
-    ));
+        cache_tag: format!("b{band}"),
+    }
+}
 
-    // 1 COG, empty preloaded
-    let c1 = synthetic_cog(1, 1);
-    assert!(matches!(
-        sample_channel_from_preloaded(&band_ch, &[Arc::clone(&c1)], None, &[], false),
-        Err(TilerError::BadRequest(_))
-    ));
-
-    // 2 COGs, slot 1 out of bounds in preloaded (len 1)
-    let c2 = synthetic_cog(2, 1);
-    let band2_ch = AutoChannel::Band {
-        stack_band_1based: 2,
-        fallback: (0.0, 255.0),
-        cache_tag: "b2".into(),
-    };
-    assert!(matches!(
-        sample_channel_from_preloaded(
-            &band2_ch,
-            &[Arc::clone(&c1), Arc::clone(&c2)],
-            None,
-            &[empty_preloaded(0)],
-            false,
-        ),
-        Err(TilerError::BadRequest(_))
-    ));
-
-    // Multi-band spectral channel with OOB preloaded
-    let sp_ch = AutoChannel::Spectral2 {
+#[cfg(feature = "expr-vm")]
+fn spectral_channel() -> AutoChannel {
+    AutoChannel::Spectral2 {
         expr: SpectralExpr::NormalizedDiff,
         bands: [1, 2],
         fallback: (-1.0, 1.0),
-    };
+    }
+}
+
+/// A constant expression, which uses no bands.
+#[cfg(feature = "expr-vm")]
+fn constant_channel() -> AutoChannel {
+    AutoChannel::Expr {
+        raw: "42".into(),
+        prog: ExprProgram::compile("42").unwrap(),
+        fallback: (0.0, 100.0),
+    }
+}
+
+#[cfg(feature = "expr-vm")]
+#[track_caller]
+fn assert_bad_request(
+    channel: &AutoChannel,
+    cogs: &[Arc<OpenedCog>],
+    preloaded: &[CoarseBlockSample],
+) {
     assert!(matches!(
-        sample_channel_from_preloaded(
-            &sp_ch,
-            &[Arc::clone(&c1), Arc::clone(&c2)],
-            None,
-            &[empty_preloaded(0)],
-            false,
-        ),
+        sample_channel_from_preloaded(channel, cogs, None, preloaded, false),
         Err(TilerError::BadRequest(_))
     ));
+}
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn sample_channel_from_preloaded_empty_cogs_and_oob_preloaded_return_err() {
+    let band_ch = band_channel(1);
+    // Empty cogs
+    assert_bad_request(&band_ch, &[], &[]);
+
+    // 1 COG, empty preloaded
+    let c1 = synthetic_cog(1, 1);
+    assert_bad_request(&band_ch, &[Arc::clone(&c1)], &[]);
+
+    // 2 COGs, slot 1 out of bounds in preloaded (len 1)
+    let c2 = synthetic_cog(2, 1);
+    let band2_ch = band_channel(2);
+    assert_bad_request(
+        &band2_ch,
+        &[Arc::clone(&c1), Arc::clone(&c2)],
+        &[empty_preloaded(0)],
+    );
+
+    // Multi-band spectral channel with OOB preloaded
+    let sp_ch = spectral_channel();
+    assert_bad_request(
+        &sp_ch,
+        &[Arc::clone(&c1), Arc::clone(&c2)],
+        &[empty_preloaded(0)],
+    );
 
     // Constant expression (empty used_bands) with empty cogs and with empty preloaded
-    let const_prog = ExprProgram::compile("42").unwrap();
-    let const_ch = AutoChannel::Expr {
-        raw: "42".into(),
-        prog: const_prog,
-        fallback: (0.0, 100.0),
-    };
-    assert!(matches!(
-        sample_channel_from_preloaded(&const_ch, &[], None, &[], false),
-        Err(TilerError::BadRequest(_))
-    ));
-    assert!(matches!(
-        sample_channel_from_preloaded(&const_ch, &[Arc::clone(&c1)], None, &[], false),
-        Err(TilerError::BadRequest(_))
-    ));
+    let const_ch = constant_channel();
+    assert_bad_request(&const_ch, &[], &[]);
+    assert_bad_request(&const_ch, &[Arc::clone(&c1)], &[]);
 }
 
 #[cfg(feature = "expr-vm")]
@@ -255,54 +257,14 @@ fn empty_ifd_cog_and_oob_sample_ifd_idx_return_err() {
     ));
 
     // Out-of-bounds sample.ifd_idx (1 on a 1-IFD COG) across Band, Spectral2, and constant Expr
-    let band_ch = AutoChannel::Band {
-        stack_band_1based: 1,
-        fallback: (0.0, 255.0),
-        cache_tag: "b1".into(),
-    };
-    assert!(matches!(
-        sample_channel_from_preloaded(
-            &band_ch,
-            &[Arc::clone(&c1)],
-            None,
-            &[empty_preloaded(1)],
-            false,
-        ),
-        Err(TilerError::BadRequest(_))
-    ));
+    let band_ch = band_channel(1);
+    assert_bad_request(&band_ch, &[Arc::clone(&c1)], &[empty_preloaded(1)]);
 
-    let sp_ch = AutoChannel::Spectral2 {
-        expr: SpectralExpr::NormalizedDiff,
-        bands: [1, 2],
-        fallback: (-1.0, 1.0),
-    };
-    assert!(matches!(
-        sample_channel_from_preloaded(
-            &sp_ch,
-            &[Arc::clone(&c1)],
-            None,
-            &[empty_preloaded(1)],
-            false,
-        ),
-        Err(TilerError::BadRequest(_))
-    ));
+    let sp_ch = spectral_channel();
+    assert_bad_request(&sp_ch, &[Arc::clone(&c1)], &[empty_preloaded(1)]);
 
-    let const_prog = ExprProgram::compile("42").unwrap();
-    let const_ch = AutoChannel::Expr {
-        raw: "42".into(),
-        prog: const_prog,
-        fallback: (0.0, 100.0),
-    };
-    assert!(matches!(
-        sample_channel_from_preloaded(
-            &const_ch,
-            &[Arc::clone(&c1)],
-            None,
-            &[empty_preloaded(1)],
-            false,
-        ),
-        Err(TilerError::BadRequest(_))
-    ));
+    let const_ch = constant_channel();
+    assert_bad_request(&const_ch, &[Arc::clone(&c1)], &[empty_preloaded(1)]);
 }
 
 #[test]
