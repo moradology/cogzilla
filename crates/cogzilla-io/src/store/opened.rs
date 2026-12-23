@@ -135,7 +135,8 @@ impl CoarseBlockSample {
         } else if planar {
             let mut p: Vec<u16> = bands_1based
                 .iter()
-                .filter_map(|&b| (b >= 1 && b <= ifd.samples_per_pixel).then(|| b - 1))
+                .filter(|&&b| b >= 1 && b <= ifd.samples_per_pixel)
+                .map(|&b| b - 1)
                 .collect();
             p.sort_unstable();
             p.dedup();

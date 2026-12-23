@@ -212,6 +212,8 @@ fn in_memory_catalog_hot_query_allocations_and_interning() {
         allocs_bbox, 1,
         "InMemoryCatalog::query_bbox_3857_uris should do exactly 1 allocation, got {allocs_bbox}"
     );
+    let owned = catalog.query_bbox_3857(hot_bbox[0], hot_bbox[1], hot_bbox[2], hot_bbox[3]);
+    assert!(bbox_res.iter().map(|u| &**u).eq(owned.iter().map(String::as_str)));
 
     // 4. Compare against legacy query_scenes_3857_async + resolve_hrefs (for regression tracking).
     let (_, legacy_allocs, _) = measure_allocs(|| {

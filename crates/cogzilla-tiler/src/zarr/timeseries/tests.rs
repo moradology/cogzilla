@@ -248,9 +248,6 @@ async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_o
     let outside_err = prepare(outside, false, &mut active_map, &mut active_chunks);
     assert!(matches!(outside_err, Err(TilerError::OutOfBounds(_))));
 
-    // Invalid GeoJSON never becomes a mask.
-    assert!(PolygonMask::from_geojson_in_crs(&json!({"type": "NotAGeometry"}), None).is_err());
-
     // Evaluate stats against a synthetic slab with missing chunk (None) vs populated chunk
     let mut acc = StreamingZonalAcc::new(cogzilla_zonal::GeomKind::Polygon);
     let empty_slab = TimeseriesTzSlab {
@@ -490,12 +487,16 @@ async fn prepared_zones_timeseries_handles_single_feature_and_feature_collection
         (Some(json!(99)), json!({"name": "outside"}))
     );
 
-    // FeatureCollection missing 'features' -> BadRequest
-    let bad_fc = json!({"type": "FeatureCollection"});
-    assert!(matches!(
-        PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &bad_fc, None, false, None),
-        Err(TilerError::BadRequest(_))
-    ));
+    // FeatureCollection missing 'features', and an unknown geometry type -> BadRequest
+    for bad in [
+        json!({"type": "FeatureCollection"}),
+        json!({"type": "NotAGeometry"}),
+    ] {
+        assert!(matches!(
+            PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &bad, None, false, None),
+            Err(TilerError::BadRequest(_))
+        ));
+    }
 }
 
 #[cfg(feature = "zonal")]
