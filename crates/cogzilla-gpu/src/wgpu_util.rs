@@ -545,16 +545,14 @@ struct PollerState {
 ///
 /// ## Deferred Optimization Note (Future PR 2 — Multi-Slot GPU Ring Scheduler)
 ///
-/// We intentionally keep non-coalesced renderers (`GpuTileBatcher`, `GpuMosaicRenderer`,
-/// `GpuJpegEncoder`, `GpuWeightedStatsReducer`, `GpuStatsReducer`) at depth 1 for now.
+/// We intentionally keep non-coalesced renderers (`GpuMosaicRenderer`, `GpuJpegEncoder`,
+/// `GpuWeightedStatsReducer`, `GpuStatsReducer`) at depth 1 for now.
 /// If end-to-end tile-server benchmarks later prove that depth-1 submission actually starves
 /// the GPU (after network I/O, decompression, and PNG/WebP encoding), implement pipelining
 /// with these constraints (learned from PR #1591 review + hardware profiling):
-/// 1. **Start with `GpuTileBatcher` only** — leave mosaic, JPEG, and weighted stats at depth 1
-///    until each earns its device/staging memory (depth 3 across all 4 pools costs ≥72 MiB before
-///    growth). Keep standalone statistics on `GpuStatsReducer::reduce_f32(&[f32], …)` directly
-///    (do NOT route standalone stats through `GpuCoalescer`, which adds a 4–16 MiB copy and
-///    grows tile staging buffers).
+/// 1. **Add depth one renderer at a time**, once it earns its device/staging memory. Keep
+///    standalone statistics on `GpuStatsReducer::reduce_f32(&[f32], …)` directly (do NOT route
+///    them through `GpuCoalescer`, which adds a 4–16 MiB copy and grows tile staging buffers).
 /// 2. **Share compiled pipelines and allocate extra batch slots lazily under contention**,
 ///    selecting an already-sized free slot (avoid blind free-list rotation that grows every slot)
 ///    and charging retained capacity against a per-device scratch budget.

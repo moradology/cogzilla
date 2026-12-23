@@ -35,7 +35,7 @@ Owns dataset reading, tile rendering, orthorectification, vector extraction, zon
 
 - `DatasetReader` (`src/reader.rs`) — RPITIT trait; `read` returns a typed `(C,H,W)` buffer, `render` returns encoded output
 - `CogReader`, `MultiCogReader`, `ZarrReader`, `StacReader`, `MosaicReader` — concrete readers, feature-gated
-- `TilerContext` (`src/context.rs`) — stores, caches, and runtime config; `render_tile_with_ortho`, `render_tiles_batch`
+- `TilerContext` (`src/context.rs`) — stores, caches, and runtime config; `render_tile_with_ortho`
 - `RenderPlan`, `RenderStyle`, `TileRequest` — render inputs
 - `EncodedOutput`, `encode::encode_rgba_output` — encoded result
 - `GpuBackend` — opt-in `gpu` acceleration

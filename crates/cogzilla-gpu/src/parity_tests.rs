@@ -14,42 +14,6 @@ fn sample(bytes: &[u8], i: usize) -> f32 {
 }
 
 #[test]
-fn batched_scales_and_topo_palette() {
-    let Some(ctx) = context::test_gpu_context("batched_scales_and_topo_palette") else {
-        return;
-    };
-    let mut batcher = GpuTileBatcher::new(&ctx);
-    let row = [0., 0., 200., 0., 128., 0., 0., 0., 0.];
-    let slab = GpuSlab::upload(&ctx.device, &row.repeat(4), 9, 4, 9).unwrap();
-    let tiles = [
-        TileCoordSlice {
-            u_coords: &[2., 3., 4., 5.],
-            v_coords: &[0., 1., 2., 3.],
-        },
-        TileCoordSlice {
-            u_coords: &[2., 4., 6., 8.],
-            v_coords: &[0., 1., 2., 3.],
-        },
-    ];
-    let topo = cogzilla_kernel::parse_catalog_name("topo").unwrap().lut();
-    let opts = BatchRenderOptions {
-        mode: GpuColormapMode::Bilinear,
-        rescale_min: 0.,
-        rescale_max: 255.,
-        lut_rgba_u32: topo.rgba_u32(),
-        output: GpuPixelOutput::IndexedU8,
-    };
-    let bytes = batcher.render_batch(&slab, &tiles, opts).unwrap();
-    assert_eq!([bytes[0], bytes[16]], [200, 101]);
-    assert_eq!(bytes[2], 129);
-    let offset = usize::from(bytes[2]) * 3;
-    assert_eq!(
-        topo.nodata_palette().plte()[offset..offset + 3],
-        [13, 37, 19]
-    );
-}
-
-#[test]
 fn weighted_groups_and_fractional_coverage() {
     let Some(ctx) = context::test_gpu_context("weighted_groups_and_fractional_coverage") else {
         return;

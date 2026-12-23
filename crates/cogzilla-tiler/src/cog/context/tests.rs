@@ -3,6 +3,7 @@ use crate::test_support::{make_const_band, rgb_style};
 
 use cogzilla_codec::DecodedTile;
 use cogzilla_io::MemoryByteStore;
+use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::TileCoord;
 
 #[allow(clippy::too_many_arguments)]
@@ -289,31 +290,6 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
         .expect("in-bounds rgba ok");
     assert_eq!(rgba_out.len(), px_count * 4);
     assert_eq!(&rgba_out[0..4], &[200, 100, 50, 128]);
-
-    // render_tiles_batch: empty slice returns empty vec; 2-tile batch returns ordered results
-    assert!(ctx.render_tiles_batch(&cog, &[]).await.is_empty());
-    let batch_reqs = vec![
-        TileRequest {
-            tile,
-            tile_size: 256,
-            bands: rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]),
-            resample: ResampleMode::Nearest,
-            format: OutputFormat::RawRgba,
-            unscale: false,
-        },
-        TileRequest {
-            tile: oob_tile,
-            tile_size: 256,
-            bands: rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]),
-            resample: ResampleMode::Nearest,
-            format: OutputFormat::RawRgba,
-            unscale: false,
-        },
-    ];
-    let batch_out = ctx.render_tiles_batch(&cog, &batch_reqs).await;
-    assert_eq!(batch_out.len(), 2);
-    assert_eq!(&batch_out[0].as_ref().unwrap()[0..4], &[200, 100, 50, 128]);
-    assert_eq!(&batch_out[1].as_ref().unwrap()[0..4], &[0, 0, 0, 0]);
 }
 
 #[tokio::test]

@@ -1,8 +1,7 @@
-//! Fixed-size XYZ tile and micro-batch GPU rendering entrypoints.
+//! Fixed-size XYZ tile GPU rendering entrypoints.
 
 use crate::ExprProgram;
 use bytes::Bytes;
-use cogzilla_gpu::{BatchRenderOptions, GpuPixelOutput, TileCoordSlice, pack_rgb_lut};
 use cogzilla_kernel::{
     BandSource, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
 };
@@ -383,137 +382,6 @@ impl GpuBackend {
         )?;
         self.submit_rgba_async(job, dst_w, dst_h, format, true)
             .await
-    }
-
-    /// Attempt 3D micro-batched GPU single-band rendering of `K >= 2` separable tiles sharing the
-    /// same source slab in ONE GPU dispatch and ONE readback, amortizing the dispatch floor
-    /// (~1.5 ms Metal / ~50–240 µs Vulkan) across the entire viewport batch.
-    pub fn try_render_single_band_batch(
-        &self,
-        source_id: CogBandSourceId,
-        tile_size: usize,
-        tile_uvs: &[(&[f32], &[f32], cogzilla_proj::PlanOrigin)],
-        src: &BandSource<'_>,
-        style: &SingleBandStyle,
-    ) -> Option<Vec<Bytes>> {
-        let batch_size = tile_uvs.len();
-        if batch_size < 2 || tile_size == 0 || !tile_size.is_multiple_of(4) {
-            return None;
-        }
-        // Every tile in the batch must stay within the GPU widened-scale limit.
-        let mut gpu_mode = None;
-        for &(u, v, _) in tile_uvs {
-            let coords = BboxCoordSource::Separable { u, v };
-            gpu_mode = Some(
-                self.resolve_eligible(GpuEligibility::resample_widened(style.resample, &coords))?,
-            );
-        }
-        let gpu_mode = gpu_mode?;
-        let out_kind = styled_pixel_output_for_lut(
-            style.format,
-            true,
-            false,
-            style.colormap.lut().rgb_table(),
-        )?;
-
-        let key = Self::cog_slab_key(
-            source_id.cog_id,
-            source_id.ifd_idx,
-            DecodeMask::Apply,
-            source_id.band0,
-            src,
-        );
-        let warm_slab = key.and_then(|k| self.slab_cache.get(&k.raw));
-        let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src);
-        let per_tile_bytes = tile_size * tile_size * bytes_per_pixel(out_kind);
-        if !self.decide_for_next_arrival(GateRequest {
-            op: gpu_mode.to_policy_op(),
-            dst_pixels: tile_size * tile_size,
-            upload_bytes,
-            readback_bytes: per_tile_bytes.saturating_mul(batch_size),
-            batch_size,
-        }) {
-            return None;
-        }
-        let _ticket = self.admit()?;
-
-        self.require(GpuEligibility::sources(
-            std::slice::from_ref(src),
-            gpu_mode.to_policy_op(),
-        ))?;
-        let (slab, base_col, base_row) = self.resolve_source_slab(key, warm_slab, src)?;
-
-        let mut local_u: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
-        let mut local_v: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
-        for &(u, v, origin) in tile_uvs {
-            let bc = super::local_base(base_col, origin.col);
-            let br = super::local_base(base_row, origin.row);
-            if u.len() != tile_size || v.len() != tile_size {
-                return None;
-            }
-            local_u.push(u.iter().map(|&x| x - bc).collect());
-            local_v.push(v.iter().map(|&y| y - br).collect());
-        }
-        let slices: Vec<TileCoordSlice<'_>> = local_u
-            .iter()
-            .zip(local_v.iter())
-            .map(|(u, v)| TileCoordSlice {
-                u_coords: u.as_slice(),
-                v_coords: v.as_slice(),
-            })
-            .collect();
-
-        let lut = style.colormap.lut();
-        let lut_u32 = pack_rgb_lut(lut.rgb_table());
-        let raw = self.map_gpu_result(self.lock_or_fallback(&self.batcher)?.render_batch(
-            &slab,
-            &slices,
-            BatchRenderOptions {
-                mode: gpu_mode,
-                rescale_min: style.rescale_min,
-                rescale_max: style.rescale_max,
-                lut_rgba_u32: &lut_u32,
-                output: out_kind,
-            },
-        ))?;
-
-        if raw.len() != per_tile_bytes * batch_size {
-            return None;
-        }
-
-        let mut out = Vec::with_capacity(batch_size);
-        match out_kind {
-            GpuPixelOutput::IndexedU8 => {
-                for i in 0..batch_size {
-                    let chunk = &raw[i * per_tile_bytes..(i + 1) * per_tile_bytes];
-                    out.push(encode_indexed_u8_png(
-                        chunk,
-                        tile_size as u32,
-                        tile_size as u32,
-                        lut.rgb_table(),
-                    ));
-                }
-            }
-            GpuPixelOutput::Rgba8 => {
-                if style.format == OutputFormat::RawRgba {
-                    let shared = Bytes::from(raw);
-                    for i in 0..batch_size {
-                        out.push(shared.slice(i * per_tile_bytes..(i + 1) * per_tile_bytes));
-                    }
-                } else {
-                    for i in 0..batch_size {
-                        let chunk = &raw[i * per_tile_bytes..(i + 1) * per_tile_bytes];
-                        out.push(encode_rgba_tile(
-                            chunk,
-                            tile_size as u32,
-                            false,
-                            style.format,
-                        ));
-                    }
-                }
-            }
-        }
-        Some(out)
     }
 
     /// Attempt GPU-accelerated 2-band Dual-Pol SAR False-Color RGB (`[VV_dB, VH_dB, VV_dB - VH_dB]`)

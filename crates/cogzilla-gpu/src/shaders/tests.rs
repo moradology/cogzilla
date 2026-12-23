@@ -4,7 +4,6 @@ use super::*;
 fn sample_extent_bound_lives_only_in_common_extent() {
     for (name, wgsl) in [
         ("COLORMAP_WGSL", COLORMAP_WGSL),
-        ("BATCH_TILE_WGSL", BATCH_TILE_WGSL),
         ("TERRAIN_WGSL", TERRAIN_WGSL),
         ("EXPR_WGSL", EXPR_WGSL.as_str()),
         ("SPECKLE_WGSL", SPECKLE_WGSL),
@@ -39,7 +38,6 @@ fn srgb_transfer_is_shared_and_dead_inv_range_254_removed() {
     );
     for (name, wgsl) in [
         ("colormap.wgsl", COLORMAP_WGSL),
-        ("batch_tile.wgsl", BATCH_TILE_WGSL),
         ("mosaic.wgsl", MOSAIC_WGSL),
         ("expr.wgsl", EXPR_WGSL.as_str()),
         ("speckle.wgsl", SPECKLE_WGSL),

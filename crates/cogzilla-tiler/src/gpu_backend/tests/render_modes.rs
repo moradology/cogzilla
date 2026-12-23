@@ -450,101 +450,6 @@ fn lupton_rgb_matches_cpu() {
 }
 
 #[test]
-fn batched_single_band_tiles_match_single_render() {
-    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
-        eprintln!("skipping GPU batch test (no adapter)");
-        return;
-    };
-
-    let w = 512u32;
-    let h = 512u32;
-    let b0 = u16_band(w, h, 0.0, 2000.0, |x, y| {
-        (800.0 + 500.0 * (x as f32 * 0.02).sin() + 350.0 * (y as f32 * 0.03).cos()) as u16
-    });
-    let blocks = [Some(&b0)];
-    let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &blocks);
-
-    // 16 tiles (4x4 grid of 256x256 tiles) sampling sub-windows of the 512x512 slab
-    let n = 256usize;
-    let mut u_vecs = Vec::with_capacity(16);
-    let mut v_vecs = Vec::with_capacity(16);
-    for ty in 0..4 {
-        for tx in 0..4 {
-            let u0 = 8.0 + (tx as f32) * 120.0;
-            let v0 = 8.0 + (ty as f32) * 120.0;
-            u_vecs.push(
-                (0..n)
-                    .map(|i| u0 + (i as f32) * (116.0 / n as f32))
-                    .collect::<Vec<_>>(),
-            );
-            v_vecs.push(
-                (0..n)
-                    .map(|i| v0 + (i as f32) * (116.0 / n as f32))
-                    .collect::<Vec<_>>(),
-            );
-        }
-    }
-    let local: Vec<_> = u_vecs
-        .iter()
-        .zip(&v_vecs)
-        .enumerate()
-        .map(|(i, (u, v))| {
-            let origin = cogzilla_proj::PlanOrigin {
-                col: (i % 4) as i32 * 116,
-                row: (i / 4) as i32 * 116,
-            };
-            (
-                u.iter().map(|x| x - origin.col as f32).collect::<Vec<_>>(),
-                v.iter().map(|y| y - origin.row as f32).collect::<Vec<_>>(),
-                origin,
-            )
-        })
-        .collect();
-    let uvs: Vec<_> = local
-        .iter()
-        .map(|(u, v, o)| (u.as_slice(), v.as_slice(), *o))
-        .collect();
-
-    let style = SingleBandStyle {
-        rescale_min: 0.0,
-        rescale_max: 2000.0,
-        colormap: ColormapName::Viridis,
-        resample: ResampleMode::Lanczos,
-        format: OutputFormat::RawRgba,
-    };
-    if let Some(batch) = gpu.try_render_single_band_batch(
-        CogBandSourceId {
-            cog_id: 4242,
-            ifd_idx: 0,
-            band0: 0,
-        },
-        n,
-        &uvs,
-        &src,
-        &style,
-    ) {
-        assert_eq!(batch.len(), 16);
-        // Every tile in the 3D batch must match single-tile GPU render bit-identically
-        for idx in [0usize, 5, 10, 15] {
-            let single = gpu
-                .render_bbox(
-                    separable(&u_vecs[idx], &v_vecs[idx]),
-                    &single_band(
-                        GpuBackend::cog_slab_key(4242, 0, DecodeMask::Apply, 0, &src),
-                        &src,
-                    ),
-                    &styled_lut(&style, style.colormap.lut().rgb_table()),
-                )
-                .expect("warm single tile should render on GPU");
-            assert_eq!(
-                batch[idx], single,
-                "batched tile {idx} differed from single render"
-            );
-        }
-    }
-}
-
-#[test]
 fn sar_rgb_and_color_formula_match_cpu() {
     let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU SAR RGB test (no adapter)");
@@ -1047,7 +952,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
 }
 
 #[tokio::test]
-async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
+async fn gpu_widened_downsampling_tile_and_f32_paths_match_cpu() {
     let Some(gpu) = GpuBackend::try_init_always_async(64 * 1024 * 1024).await else {
         eprintln!("skipping GPU widened tile/batch/f32 parity test (no adapter)");
         return;
@@ -1087,10 +992,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
     let eff_scale = cogzilla_kernel::render::gdal_kernel_scale(scale);
     let u0: Vec<f32> = (0..N).map(|i| 8.0 + i as f32 * scale).collect();
     let v0: Vec<f32> = (0..N).map(|i| 8.0 + i as f32 * scale).collect();
-    let u1: Vec<f32> = (0..N).map(|i| 96.0 + i as f32 * scale).collect();
-    let v1: Vec<f32> = (0..N).map(|i| 96.0 + i as f32 * scale).collect();
     let coords = separable(&u0, &v0);
-    let lut = ColormapName::Viridis.lut();
     let expr_prog = ExprProgram::compile("b1 - b2").unwrap();
     let lupton_params = LuptonParams {
         minimum: [0.0; 3],
@@ -1103,59 +1005,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
         ResampleMode::Cubic,
         ResampleMode::Lanczos,
     ] {
-        // 1. tile.rs `try_render_single_band_batch` at scale=2.0 (widened batch_tile.wgsl)
-        let batch_style = SingleBandStyle {
-            rescale_min: 0.0,
-            rescale_max: 1000.0,
-            colormap: ColormapName::Viridis,
-            resample: mode,
-            format: OutputFormat::RawRgba,
-        };
-        let batch = gpu
-            .try_render_single_band_batch(
-                CogBandSourceId {
-                    cog_id: 9200,
-                    ifd_idx: 0,
-                    band0: 0,
-                },
-                N,
-                &[
-                    (&u0, &v0, Default::default()),
-                    (&u1, &v1, Default::default()),
-                ],
-                s0,
-                &batch_style,
-            )
-            .unwrap_or_else(|| panic!("expected GPU widened batch tile at mode={mode:?}"));
-        assert_eq!(batch.len(), 2);
-        let single0 = gpu
-            .render_bbox(
-                coords,
-                &single_band(
-                    GpuBackend::cog_slab_key(9200, 0, DecodeMask::Apply, 0, s0),
-                    s0,
-                ),
-                &styled_lut(&batch_style, lut.rgb_table()),
-            )
-            .expect("single-band widened render must succeed");
-        assert_eq!(
-            batch[0], single0,
-            "widened batch tile 0 must match single-band widened render bit-identically ({mode:?})"
-        );
-        let batch_max_diff = max_lut_diff(
-            &batch[1],
-            N,
-            lut.rgb_table(),
-            0.0,
-            &format!("batch tile 1 mode={mode:?}"),
-            |px, py| cpu_sample(s0, u1[px], v1[py], eff_scale, mode),
-        );
-        assert!(
-            batch_max_diff <= 4,
-            "widened batch tile 1 CPU parity failed ({mode:?}): max_diff={batch_max_diff}"
-        );
-
-        // 2. tile.rs `try_render_rgb` (plain RGB CoordPlan path) at scale=2.0
+        // 1. tile.rs `try_render_rgb` (plain RGB CoordPlan path) at scale=2.0
         let plan = cogzilla_proj::CoordPlan::<N>::Separable1D {
             origin: Default::default(),
             u: Box::new(std::array::from_fn(|i| u0[i])),
@@ -1188,7 +1038,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
             "widened tile RGB parity failed ({mode:?}): max_diff={rgb_max_diff}"
         );
 
-        // 3. bbox.rs single-band f32 at scale=2.0
+        // 2. bbox.rs single-band f32 at scale=2.0
         let f32_single = gpu
             .render_bbox(
                 coords,
@@ -1218,7 +1068,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
             "widened single-band f32 parity failed ({mode:?}): max_err={f32_max_err}"
         );
 
-        // 4. expr_translate.rs expression f32 at scale=2.0
+        // 3. expr_translate.rs expression f32 at scale=2.0
         let f32_expr = gpu
             .render_bbox(
                 coords,
@@ -1260,7 +1110,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
             "widened expr f32 parity failed ({mode:?}): max_err={expr_max_err}"
         );
 
-        // 5. speckle_rgb.rs Lupton f32 at scale=2.0
+        // 4. speckle_rgb.rs Lupton f32 at scale=2.0
         let f32_lupton = gpu
             .render_bbox(
                 coords,
@@ -1282,33 +1132,4 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
             .unwrap_or_else(|| panic!("expected GPU widened lupton f32 at mode={mode:?}"));
         assert_eq!(f32_lupton.len(), N * N * 3 * 4);
     }
-
-    // Scale > MAX_GPU_WIDEN_SCALE (4.0) must still return None for batch tiles.
-    let u_over: Vec<f32> = (0..32).map(|i| 8.0 + i as f32 * 5.0).collect();
-    let v_over: Vec<f32> = (0..32).map(|i| 8.0 + i as f32 * 5.0).collect();
-    let over_style = SingleBandStyle {
-        rescale_min: 0.0,
-        rescale_max: 1000.0,
-        colormap: ColormapName::Viridis,
-        resample: ResampleMode::Lanczos,
-        format: OutputFormat::RawRgba,
-    };
-    assert!(
-        gpu.try_render_single_band_batch(
-            CogBandSourceId {
-                cog_id: 9205,
-                ifd_idx: 0,
-                band0: 0,
-            },
-            32,
-            &[
-                (&u_over, &v_over, Default::default()),
-                (&u_over, &v_over, Default::default())
-            ],
-            s0,
-            &over_style,
-        )
-        .is_none(),
-        "batch scale > 4.0 must return None to fall back to CPU"
-    );
 }
