@@ -3,6 +3,7 @@ use crate::test_support::{make_const_band, rgb_style};
 
 use cogzilla_codec::DecodedTile;
 use cogzilla_io::MemoryByteStore;
+use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::TileCoord;
 
 #[allow(clippy::too_many_arguments)]
