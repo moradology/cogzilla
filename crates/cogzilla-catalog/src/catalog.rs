@@ -639,47 +639,6 @@ pub trait SceneCatalog: Send + Sync {
     /// (in EPSG:3857 meters), ordered front-to-back (descending priority).
     fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String>;
 
-    /// Return interned [`Arc<str>`] scene URIs whose bounding box intersects
-    /// `[min_x, min_y, max_x, max_y]` (in EPSG:3857 meters), ordered front-to-back.
-    ///
-    /// In-memory catalogs ([`InMemoryCatalog`], [`MosaicJsonCatalog`]) override this to clone
-    /// interned [`Arc<str>`] handles instead of allocating fresh `String` copies per query.
-    fn query_bbox_3857_uris(
-        &self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-    ) -> Vec<Arc<str>> {
-        self.query_bbox_3857(min_x, min_y, max_x, max_y)
-            .into_iter()
-            .map(Arc::from)
-            .collect()
-    }
-
-    /// Zero-box async spatial query returning interned [`Arc<str>`] scene URIs.
-    ///
-    /// Synchronous catalogs override this to return [`CatalogLookup::ok`] without boxing a
-    /// future or cloning URI `String`s; asynchronous catalogs inherit the default delegation to
-    /// [`Self::query_bbox_3857_async`].
-    fn lookup_bbox_3857<'a>(
-        &'a self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-        grid: Option<crate::coverage::SampleGrid>,
-    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
-        CatalogLookup::pending(Box::pin(async move {
-            Ok(self
-                .query_bbox_3857_async(min_x, min_y, max_x, max_y, grid)
-                .await?
-                .into_iter()
-                .map(Arc::from)
-                .collect())
-        }))
-    }
-
     /// Zero-box async datetime-filtered spatial query returning interned [`Arc<str>`] URIs.
     fn lookup_bbox_3857_in_datetime<'a>(
         &'a self,
@@ -1693,6 +1652,25 @@ impl InMemoryCatalog {
             });
         }
     }
+
+    /// Interned [`Arc<str>`] scene URIs whose bounding box intersects
+    /// `[min_x, min_y, max_x, max_y]` (in EPSG:3857 meters), ordered front-to-back. Clones the
+    /// interned handles instead of allocating a `String` per hit.
+    pub fn query_bbox_3857_uris(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Vec<Arc<str>> {
+        let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
+        let slice = hits.finish();
+        let mut out = Vec::with_capacity(slice.len());
+        for &idx in slice {
+            out.push(Arc::clone(&self.uris[idx as usize]));
+        }
+        out
+    }
 }
 
 impl SceneCatalog for InMemoryCatalog {
@@ -1708,33 +1686,6 @@ impl SceneCatalog for InMemoryCatalog {
             out.push(self.uris[idx as usize].as_ref().to_owned());
         }
         out
-    }
-
-    fn query_bbox_3857_uris(
-        &self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-    ) -> Vec<Arc<str>> {
-        let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
-        let slice = hits.finish();
-        let mut out = Vec::with_capacity(slice.len());
-        for &idx in slice {
-            out.push(Arc::clone(&self.uris[idx as usize]));
-        }
-        out
-    }
-
-    fn lookup_bbox_3857<'a>(
-        &'a self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-        _grid: Option<crate::coverage::SampleGrid>,
-    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
-        CatalogLookup::ok(self.query_bbox_3857_uris(min_x, min_y, max_x, max_y))
     }
 
     fn lookup_bbox_3857_in_datetime<'a>(
@@ -2513,27 +2464,6 @@ impl SceneCatalog for MosaicJsonCatalog {
         self.query_uris_into(min_x, min_y, max_x, max_y, usize::MAX, |u| {
             u.as_ref().to_owned()
         })
-    }
-
-    fn query_bbox_3857_uris(
-        &self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-    ) -> Vec<Arc<str>> {
-        self.query_uris_into(min_x, min_y, max_x, max_y, usize::MAX, Arc::clone)
-    }
-
-    fn lookup_bbox_3857<'a>(
-        &'a self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-        _grid: Option<crate::coverage::SampleGrid>,
-    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
-        CatalogLookup::ok(self.query_bbox_3857_uris(min_x, min_y, max_x, max_y))
     }
 
     fn lookup_bbox_3857_in_datetime<'a>(

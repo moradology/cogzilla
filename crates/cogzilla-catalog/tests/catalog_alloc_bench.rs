@@ -203,21 +203,14 @@ fn in_memory_catalog_hot_query_allocations_and_interning() {
         "InMemoryCatalog miss query should do 0 allocations, got {allocs_miss}"
     );
 
-    // 3. lookup_bbox_3857: exactly 1 allocation (the output Vec<Arc<str>>).
+    // 3. query_bbox_3857_uris: exactly 1 allocation (the output Vec<Arc<str>>).
     let (bbox_res, allocs_bbox, _) = measure_allocs(|| {
-        poll_once(dyn_cat.lookup_bbox_3857(
-            hot_bbox[0],
-            hot_bbox[1],
-            hot_bbox[2],
-            hot_bbox[3],
-            None,
-        ))
-        .unwrap()
+        catalog.query_bbox_3857_uris(hot_bbox[0], hot_bbox[1], hot_bbox[2], hot_bbox[3])
     });
     assert_eq!(bbox_res.len(), first.len());
     assert_eq!(
         allocs_bbox, 1,
-        "InMemoryCatalog::lookup_bbox_3857 should do exactly 1 allocation, got {allocs_bbox}"
+        "InMemoryCatalog::query_bbox_3857_uris should do exactly 1 allocation, got {allocs_bbox}"
     );
 
     // 4. Compare against legacy query_scenes_3857_async + resolve_hrefs (for regression tracking).
