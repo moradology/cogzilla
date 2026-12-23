@@ -932,27 +932,9 @@ async fn execute_get_conditional_and_revalidate_handle_edge_cases() {
 async fn revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666() {
     use super::execute_revalidate_with_retry;
     use crate::backend::RemoteValidator;
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use crate::test_http::{assert_stalled_revalidation_holds_permit, spawn_stalled_206};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let headers_sent = Arc::new(tokio::sync::Notify::new());
-    let headers_sent_srv = headers_sent.clone();
-    let srv = tokio::spawn(async move {
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await;
-            let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
-            let _ = sock.write_all(hdr.as_bytes()).await;
-            let _ = sock.flush().await;
-            headers_sent_srv.notify_one();
-            // Intentionally withhold the 1-byte body to stall the drain.
-            std::future::pending::<()>().await;
-        }
-    });
-
+    let (addr, headers_sent, srv) = spawn_stalled_206().await;
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/trickle.tif");
     let limiter = Arc::new(AimdLimiter::new(1, 1));
@@ -962,37 +944,14 @@ async fn revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666() {
         last_modified: None,
     };
 
-    let mut reval_fut = Box::pin(execute_revalidate_with_retry(
+    let revalidation = Box::pin(execute_revalidate_with_retry(
         || Ok((client.get(&url).header("Range", "bytes=0-0"), url.clone())),
         &validator,
         0,
         &limiter,
         &metrics,
     ));
-
-    // Drive reval_fut until headers are sent and the 1-byte body drain is stalled.
-    tokio::select! {
-        _ = &mut reval_fut => panic!("revalidation should remain stalled on 1-byte body"),
-        _ = headers_sent.notified() => {}
-    }
-    // Give reqwest a tick to receive headers and enter `resp.bytes().await`.
-    tokio::select! {
-        _ = &mut reval_fut => panic!("revalidation should remain stalled on 1-byte body"),
-        _ = tokio::time::sleep(Duration::from_millis(30)) => {}
-    }
-    assert_eq!(
-        limiter.in_flight(),
-        1,
-        "origin AimdPermit must stay held while 206 body drain is stalled"
-    );
-
-    // Dropping the cancelled future must release the permit immediately.
-    drop(reval_fut);
-    assert_eq!(
-        limiter.in_flight(),
-        0,
-        "dropping stalled revalidation must release origin AimdPermit immediately"
-    );
+    assert_stalled_revalidation_holds_permit("HTTP", revalidation, &headers_sent, &limiter).await;
 
     srv.abort();
 }

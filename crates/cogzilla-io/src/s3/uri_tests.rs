@@ -467,30 +467,10 @@ async fn s3_revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666()
     use crate::IoMetrics;
     use crate::error::RemoteValidator;
     use crate::limiter::AimdLimiter;
+    use crate::test_http::{assert_stalled_revalidation_holds_permit, spawn_stalled_206};
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let headers_sent = Arc::new(tokio::sync::Notify::new());
-    let headers_sent_srv = Arc::clone(&headers_sent);
-    let srv = tokio::spawn(async move {
-        let _keep_listener = &listener;
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
-            let _ = sock.write_all(hdr.as_bytes()).await;
-            let _ = sock.flush().await;
-            headers_sent_srv.notify_one();
-            // Intentionally withhold the 1-byte body to stall the drain while keeping the
-            // listener and socket alive until the test aborts this task.
-            std::future::pending::<()>().await;
-        }
-        let _ = _keep_listener;
-    });
-
+    let (addr, headers_sent, srv) = spawn_stalled_206().await;
     let client = reqwest::Client::new();
     let cfg = mock_endpoint_cfg(format!("http://{addr}"), 0);
     let limiter = Arc::new(AimdLimiter::new(1, 1));
@@ -507,33 +487,13 @@ async fn s3_revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666()
         metrics: Some(&metrics),
     };
 
-    let mut reval_fut = Box::pin(revalidate_s3_object(
+    let revalidation = Box::pin(revalidate_s3_object(
         &ctx,
         "test-bucket",
         "trickle.tif",
         &validator,
     ));
-
-    tokio::select! {
-        _ = &mut reval_fut => panic!("S3 revalidation should remain stalled on 1-byte body"),
-        _ = headers_sent.notified() => {}
-    }
-    tokio::select! {
-        _ = &mut reval_fut => panic!("S3 revalidation should remain stalled on 1-byte body"),
-        _ = tokio::time::sleep(Duration::from_millis(30)) => {}
-    }
-    assert_eq!(
-        limiter.in_flight(),
-        1,
-        "origin AimdPermit must stay held while S3 206 body drain is stalled"
-    );
-
-    drop(reval_fut);
-    assert_eq!(
-        limiter.in_flight(),
-        0,
-        "dropping stalled S3 revalidation must release origin AimdPermit immediately"
-    );
+    assert_stalled_revalidation_holds_permit("S3", revalidation, &headers_sent, &limiter).await;
 
     srv.abort();
 }
@@ -544,24 +504,8 @@ async fn s3_revalidate_206_drain_respects_overall_deadline_and_releases_permit_1
     use crate::error::RemoteValidator;
     use crate::limiter::AimdLimiter;
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move {
-        let _keep_listener = &listener;
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
-            let _ = sock.write_all(hdr.as_bytes()).await;
-            let _ = sock.flush().await;
-            std::future::pending::<()>().await;
-        }
-        let _ = _keep_listener;
-    });
-
+    let (addr, _, srv) = crate::test_http::spawn_stalled_206().await;
     let client = reqwest::Client::new();
     let cfg = mock_endpoint_cfg(format!("http://{addr}"), 0);
     let limiter = Arc::new(AimdLimiter::new(1, 1).with_fetch_deadline(Duration::from_millis(120)));
