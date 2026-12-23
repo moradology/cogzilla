@@ -283,43 +283,6 @@ impl PolygonMask {
         }
     }
 
-    /// The engine mask.
-    #[inline]
-    pub fn as_core(&self) -> &exactcover::PolygonMask {
-        &self.inner
-    }
-
-    /// Wrap an engine mask (coordinates in WGS84 degrees).
-    pub fn from_core(inner: exactcover::PolygonMask) -> Self {
-        Self::wrap(inner, None).0
-    }
-
-    /// Build a mask from polygons, polylines and points in WGS84 `(lon, lat)` degrees.
-    pub fn from_parts(
-        polygons: Vec<exactcover::Polygon>,
-        lines: Vec<exactcover::Ring>,
-        points: Vec<[f64; 2]>,
-    ) -> Result<Self, ZonalError> {
-        let mut parts = Vec::new();
-        if !polygons.is_empty() {
-            parts.push(ZoneGeometry::MultiPolygon(polygons));
-        }
-        if !lines.is_empty() {
-            parts.push(ZoneGeometry::MultiLineString(lines));
-        }
-        if !points.is_empty() {
-            parts.push(ZoneGeometry::MultiPoint(points));
-        }
-        let geom = match parts.len() {
-            0 => return Ok(Self::empty()),
-            1 => parts.remove(0),
-            _ => ZoneGeometry::GeometryCollection(parts),
-        };
-        Ok(Self::from_core(
-            exactcover::PolygonMask::from_lonlat_geometry(&geom)?,
-        ))
-    }
-
     /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` in WGS84 degrees. Returns
     /// the mask and its bbox.
     pub fn from_geojson(val: &serde_json::Value) -> Result<(Self, [f64; 4]), ZonalError> {
@@ -370,24 +333,6 @@ impl PolygonMask {
     /// The dominant geometry kind (polygon > line > point); `Point` for an empty mask.
     pub fn geom_kind(&self) -> GeomKind {
         self.inner.kind().unwrap_or(GeomKind::Point)
-    }
-
-    /// Rasterize onto a `w × h` north-up grid covering `bbox` (in the mask's coordinates) with
-    /// GDAL `ALL_TOUCHED=TRUE` semantics; antimeridian-aware when `geographic`.
-    pub fn rasterize_all_touched_bbox(
-        &self,
-        w: usize,
-        h: usize,
-        bbox: [f64; 4],
-        geographic: bool,
-    ) -> Vec<bool> {
-        rasterize_on_bbox(w, h, bbox, geographic, |grid| {
-            if let Some((src, mask)) = self.source_geometry.as_deref() {
-                mask.rasterize_all_touched_with(grid, transform_between(src, &WGS84))
-            } else {
-                self.inner.rasterize_all_touched(grid)
-            }
-        })
     }
 }
 
@@ -632,20 +577,6 @@ pub fn covered_areas_for_with(
     }
 }
 
-/// Covered ground areas of a projected polygon mask: closed-form clipping for geographic and
-/// equal-area cells, otherwise measured through `to_lonlat` (grid coordinates to degrees).
-pub fn covered_areas_with(
-    projected: &ProjectedMask,
-    cells: &CellAreas,
-    to_lonlat: impl Fn(f64, f64) -> (f64, f64),
-) -> Result<CoveredAreas, ZonalError> {
-    match projected.integrate_area(cells) {
-        Ok(areas) => Ok(areas),
-        Err(ZonalError::InvalidInput(_)) => projected.integrate_area_with(cells, to_lonlat),
-        Err(e) => Err(e),
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Mask projection and prepared zonal geometry
 // ---------------------------------------------------------------------------------------------
@@ -829,12 +760,6 @@ impl ZonalGeom {
     #[inline]
     pub fn kind(&self) -> GeomKind {
         self.projected.kind().unwrap_or(GeomKind::Point)
-    }
-
-    /// Covered ground areas (polygon zones).
-    #[inline]
-    pub fn covered_areas(&self) -> Option<&CoveredAreas> {
-        self.covered.as_ref()
     }
 
     /// Full-cell ground areas of a polygon zone whose covered areas are exactly

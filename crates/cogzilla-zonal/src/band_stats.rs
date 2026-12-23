@@ -326,12 +326,6 @@ pub const SCALAR_STAT_NAMES: &[&str] = &[
 ];
 
 impl BandStats {
-    /// Fraction of valid pixels normalized to `[0.0, 1.0]` (`valid_percent / 100.0`, clamped).
-    #[inline]
-    pub fn valid_fraction(&self) -> f64 {
-        (self.valid_percent / 100.0).clamp(0.0, 1.0)
-    }
-
     /// Construct an empty (all-masked / zero-valid-pixel) band statistics struct.
     pub fn empty(
         masked_pixels: StatCount,

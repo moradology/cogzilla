@@ -31,35 +31,6 @@ impl ZoneFeature {
             srid: None,
         }
     }
-
-    /// Builder: set the feature id.
-    #[must_use]
-    pub fn with_id(mut self, id: ZoneValue) -> Self {
-        self.id = Some(id);
-        self
-    }
-
-    /// Builder: set the per-row SRID.
-    #[must_use]
-    pub fn with_srid(mut self, srid: u32) -> Self {
-        self.srid = Some(srid);
-        self
-    }
-
-    /// Builder: add a property.
-    #[must_use]
-    pub fn with_property(mut self, key: impl Into<String>, value: ZoneValue) -> Self {
-        self.properties.insert(key.into(), value);
-        self
-    }
-
-    /// The engine feature (dropping the SRID).
-    pub fn into_core(self) -> exactcover::ZoneFeature {
-        let mut f = exactcover::ZoneFeature::new(self.geometry);
-        f.id = self.id;
-        f.properties = self.properties;
-        f
-    }
 }
 
 impl From<exactcover::ZoneFeature> for ZoneFeature {
