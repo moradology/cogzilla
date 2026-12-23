@@ -232,19 +232,6 @@ impl ParquetFixtureBuilder {
         }
     }
 
-    /// Wrap an already-assembled data prefix (starting with `PAR1`) so only the footer is emitted.
-    #[must_use]
-    pub fn from_prefix(buf: Vec<u8>) -> Self {
-        Self {
-            buf,
-            schema: Vec::new(),
-            row_groups: Vec::new(),
-            rg_spans: Vec::new(),
-            kv_meta: Vec::new(),
-            column_orders: FixtureColumnOrders::Omit,
-        }
-    }
-
     /// Append `n` zero padding bytes to the data buffer (e.g. to separate row groups for range tests).
     pub fn pad(&mut self, n: usize) {
         self.buf.resize(self.buf.len() + n, 0u8);
