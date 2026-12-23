@@ -36,20 +36,31 @@ use cogzilla_tiler::{
 use parqour::ParquetFile;
 use parqour::geoparquet::parse_geo_metadata;
 
-/// Build a synthetic 2-band F32 tiled COG in EPSG:32610 (San Francisco UTM 10N, 64x64 @ 10m).
-fn build_synthetic_utm_cog(width: u32, height: u32, origin_x: f64, origin_y: f64) -> Vec<u8> {
-    let pixels = (width as usize) * (height as usize);
-    let mut chw = vec![0.0f32; 2 * pixels];
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let idx = y * (width as usize) + x;
-            // Band 1: smooth ramp 100.0 + x + 2*y
-            chw[idx] = 100.0 + (x as f32) + 2.0 * (y as f32);
-            // Band 2: constant 42.0 for exact analytical mean=42.0, std=0.0
-            chw[pixels + idx] = 42.0;
-        }
+fn modality(name: &str, kind: ModalityKind, uri: &str) -> ModalitySpec {
+    ModalitySpec {
+        name: name.into(),
+        kind,
+        uri: uri.into(),
+        bands: vec![],
+        assets: vec![],
+        variable: None,
+        expression: None,
+        sar_filter: None,
+        resample: "nearest".into(),
+        nodata: None,
+        unscale: false,
     }
-    let raw = f32_slice_to_le_bytes(&chw);
+}
+
+fn write_synthetic_cog(
+    chw: &[f32],
+    width: u32,
+    height: u32,
+    origin_x: f64,
+    origin_y: f64,
+    overviews: bool,
+) -> Vec<u8> {
+    let raw = f32_slice_to_le_bytes(chw);
     let bbox = [
         origin_x,
         origin_y - f64::from(height) * 10.0,
@@ -59,7 +70,7 @@ fn build_synthetic_utm_cog(width: u32, height: u32, origin_x: f64, origin_y: f64
     let opts = GeoTiffWriteOptions {
         compression: cogzilla_tiler::Compression::Deflate,
         tile_size: Some(32),
-        overviews: true,
+        overviews,
         ..Default::default()
     };
     write_geotiff_typed_f32_chw_with_options(
@@ -80,6 +91,22 @@ fn build_synthetic_utm_cog(width: u32, height: u32, origin_x: f64, origin_y: f64
     .to_vec()
 }
 
+/// Build a synthetic 2-band F32 tiled COG in EPSG:32610 (San Francisco UTM 10N, 64x64 @ 10m).
+fn build_synthetic_utm_cog(width: u32, height: u32, origin_x: f64, origin_y: f64) -> Vec<u8> {
+    let pixels = (width as usize) * (height as usize);
+    let mut chw = vec![0.0f32; 2 * pixels];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let idx = y * (width as usize) + x;
+            // Band 1: smooth ramp 100.0 + x + 2*y
+            chw[idx] = 100.0 + (x as f32) + 2.0 * (y as f32);
+            // Band 2: constant 42.0 for exact analytical mean=42.0, std=0.0
+            chw[pixels + idx] = 42.0;
+        }
+    }
+    write_synthetic_cog(&chw, width, height, origin_x, origin_y, true)
+}
+
 /// Build a synthetic 1-band DEM COG aligned over the same footprint.
 fn build_synthetic_dem_cog(width: u32, height: u32, origin_x: f64, origin_y: f64) -> Vec<u8> {
     let pixels = (width as usize) * (height as usize);
@@ -89,35 +116,7 @@ fn build_synthetic_dem_cog(width: u32, height: u32, origin_x: f64, origin_y: f64
             vals[y * (width as usize) + x] = 500.0 + 0.5 * (x as f32) + 0.25 * (y as f32);
         }
     }
-    let raw = f32_slice_to_le_bytes(&vals);
-    let bbox = [
-        origin_x,
-        origin_y - f64::from(height) * 10.0,
-        origin_x + f64::from(width) * 10.0,
-        origin_y,
-    ];
-    let opts = GeoTiffWriteOptions {
-        compression: cogzilla_tiler::Compression::Deflate,
-        tile_size: Some(32),
-        overviews: false,
-        ..Default::default()
-    };
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width,
-            height,
-            bbox,
-            epsg: 32610,
-            return_mask: false,
-            options: opts,
-        },
-    )
-    .to_vec()
+    write_synthetic_cog(&vals, width, height, origin_x, origin_y, false)
 }
 
 /// Build a GeoParquet v1.1 building-footprint label dataset in WGS84 covering the center of the COG.
@@ -500,17 +499,8 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
         recipe: DatasetRecipe {
             version: Some(1),
             modalities: vec![ModalitySpec {
-                name: "image".into(),
-                kind: ModalityKind::Cog,
-                uri: "mem://rgb.tif".into(),
-                bands: vec![],
-                assets: vec![],
-                variable: None,
-                expression: None,
-                sar_filter: None,
                 resample: "bilinear".into(),
-                nodata: None,
-                unscale: false,
+                ..modality("image", ModalityKind::Cog, "mem://rgb.tif")
             }],
             labels: None,
         },
@@ -724,30 +714,13 @@ async fn stac_recipe_routes_through_stac_reader() {
         version: Some(1),
         modalities: vec![
             ModalitySpec {
-                name: "s2_stack".into(),
-                kind: ModalityKind::Stac,
-                uri: "mem://s2/item.json".into(),
-                bands: vec![],
                 assets: vec!["B08".into(), "B04".into()],
-                variable: None,
-                expression: None,
-                sar_filter: None,
-                resample: "nearest".into(),
-                nodata: None,
-                unscale: false,
+                ..modality("s2_stack", ModalityKind::Stac, "mem://s2/item.json")
             },
             ModalitySpec {
-                name: "s2_ndvi".into(),
-                kind: ModalityKind::Stac,
-                uri: String::new(),
-                bands: vec![],
                 assets: vec!["B08".into(), "B04".into()],
-                variable: None,
                 expression: Some("(B08 - B04) / (B08 + B04)".into()),
-                sar_filter: None,
-                resample: "nearest".into(),
-                nodata: None,
-                unscale: false,
+                ..modality("s2_ndvi", ModalityKind::Stac, "")
             },
         ],
         labels: None,
@@ -881,32 +854,12 @@ async fn mosaic_recipe_composites_multiple_scenes_via_mosaic_reader() {
     let recipe = DatasetRecipe {
         version: Some(1),
         modalities: vec![
-            ModalitySpec {
-                name: "mosaic_from_patch_scenes".into(),
-                kind: ModalityKind::Mosaic,
-                uri: String::new(),
-                bands: vec![],
-                assets: vec![],
-                variable: None,
-                expression: None,
-                sar_filter: None,
-                resample: "nearest".into(),
-                nodata: None,
-                unscale: false,
-            },
-            ModalitySpec {
-                name: "mosaic_from_catalog".into(),
-                kind: ModalityKind::Mosaic,
-                uri: "mem://m/catalog.json".into(),
-                bands: vec![],
-                assets: vec![],
-                variable: None,
-                expression: None,
-                sar_filter: None,
-                resample: "nearest".into(),
-                nodata: None,
-                unscale: false,
-            },
+            modality("mosaic_from_patch_scenes", ModalityKind::Mosaic, ""),
+            modality(
+                "mosaic_from_catalog",
+                ModalityKind::Mosaic,
+                "mem://m/catalog.json",
+            ),
         ],
         labels: None,
     };
@@ -1047,17 +1000,8 @@ async fn patch_error_includes_patch_id_and_modality_and_continue_on_error_record
     let recipe = DatasetRecipe {
         version: Some(1),
         modalities: vec![ModalitySpec {
-            name: "optical_stac".into(),
-            kind: ModalityKind::Stac,
-            uri: String::new(),
-            bands: vec![],
             assets: vec!["visual".into()],
-            variable: None,
-            expression: None,
-            sar_filter: None,
-            resample: "nearest".into(),
-            nodata: None,
-            unscale: false,
+            ..modality("optical_stac", ModalityKind::Stac, "")
         }],
         labels: None,
     };
@@ -1143,19 +1087,7 @@ async fn resume_detects_changed_recipe_or_shard_size_and_allows_legacy_dir_witho
 
     let make_recipe = |uri: &str| DatasetRecipe {
         version: Some(1),
-        modalities: vec![ModalitySpec {
-            name: "img".into(),
-            kind: ModalityKind::Cog,
-            uri: uri.into(),
-            bands: vec![],
-            assets: vec![],
-            variable: None,
-            expression: None,
-            sar_filter: None,
-            resample: "nearest".into(),
-            nodata: None,
-            unscale: false,
-        }],
+        modalities: vec![modality("img", ModalityKind::Cog, uri)],
         labels: None,
     };
 
@@ -1256,32 +1188,8 @@ async fn geotiff_dir_writes_all_modalities_and_labels_and_rejects_traversal_patc
     let recipe = DatasetRecipe {
         version: Some(1),
         modalities: vec![
-            ModalitySpec {
-                name: "s2".into(),
-                kind: ModalityKind::Cog,
-                uri: "mem://s2.tif".into(),
-                bands: vec![],
-                assets: vec![],
-                variable: None,
-                expression: None,
-                sar_filter: None,
-                resample: "nearest".into(),
-                nodata: None,
-                unscale: false,
-            },
-            ModalitySpec {
-                name: "dem".into(),
-                kind: ModalityKind::Cog,
-                uri: "mem://dem.tif".into(),
-                bands: vec![],
-                assets: vec![],
-                variable: None,
-                expression: None,
-                sar_filter: None,
-                resample: "nearest".into(),
-                nodata: None,
-                unscale: false,
-            },
+            modality("s2", ModalityKind::Cog, "mem://s2.tif"),
+            modality("dem", ModalityKind::Cog, "mem://dem.tif"),
         ],
         labels: Some(cogzilla_ml::recipe::LabelSpec {
             uri: "mem://labels.parquet".into(),
@@ -1404,17 +1312,8 @@ async fn tar_resume_retries_failed_patch_in_partial_shard_and_distinguishes_min_
     let stac_recipe = DatasetRecipe {
         version: Some(1),
         modalities: vec![ModalitySpec {
-            name: "image".into(),
-            kind: ModalityKind::Stac,
-            uri: String::new(),
-            bands: vec![],
             assets: vec!["B04".into()],
-            variable: None,
-            expression: None,
-            sar_filter: None,
-            resample: "nearest".into(),
-            nodata: None,
-            unscale: false,
+            ..modality("image", ModalityKind::Stac, "")
         }],
         labels: None,
     };
