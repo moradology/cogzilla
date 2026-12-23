@@ -95,6 +95,25 @@ def qe(s: str) -> str:
     return quote(s, safe="")
 
 
+def write_tif(
+    path: Path, arr: np.ndarray, dtype, transform: Affine | None = None, *,
+    crs="EPSG:4326", block: int | None = 64, compress: str | None = "deflate", **opts,
+) -> None:
+    """Write a (rows, cols) or (bands, rows, cols) array as a GeoTIFF with `block`-sized square tiles.
+
+    `None` leaves the option out of the rasterio call; `opts` are passed through and win over `block`.
+    """
+    bands = arr if arr.ndim == 3 else arr[None]
+    count, height, width = bands.shape
+    if block is not None:
+        opts = {"tiled": True, "blockxsize": block, "blockysize": block, **opts}
+    for name, value in (("crs", crs), ("transform", transform), ("compress", compress)):
+        if value is not None:
+            opts[name] = value
+    with rasterio.open(path, "w", driver="GTiff", width=width, height=height, count=count, dtype=dtype, **opts) as ds:
+        ds.write(bands)
+
+
 def center_lonlat_and_tile(path: Path, z: int | None = None) -> tuple[float, float, int, int, int, tuple[float, float, float, float]]:
     with rasterio.open(path) as ds:
         wgs = transform_bounds(ds.crs, "EPSG:4326", *ds.bounds, densify_pts=21)
@@ -117,22 +136,19 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p = synth_dir / "rotated_15deg_3857.tif"
     yy, xx = np.mgrid[0:256, 0:256].astype(np.float32)
     base = Affine.translation(-13630000.0, 4560000.0) * Affine.scale(100.0, -100.0) * Affine.rotation(15.0)
-    with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", crs="EPSG:3857", transform=base, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=-9999.0) as ds:
-        ds.write((xx * 2.0 + yy * 3.0 + 10.0)[None, ...])
+    write_tif(p, xx * 2.0 + yy * 3.0 + 10.0, "float32", base, crs="EPSG:3857", block=256, nodata=-9999.0)
     out["rotated"] = p
 
     # South-up (positive e) GeoTIFF
     p = synth_dir / "south_up_4326.tif"
     tf_su = Affine(0.01, 0.0, -123.0, 0.0, 0.01, 37.0)
-    with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", crs="EPSG:4326", transform=tf_su, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=-9999.0) as ds:
-        ds.write((xx + yy * 2.0 + 5.0)[None, ...])
+    write_tif(p, xx + yy * 2.0 + 5.0, "float32", tf_su, block=256, nodata=-9999.0)
     out["south_up"] = p
 
     # Ungeoreferenced RGB u8
     p = synth_dir / "ungeoref_rgb_u8.tif"
     yy8, xx8 = np.mgrid[0:128, 0:128]
-    with rasterio.open(p, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8", tiled=True, blockxsize=128, blockysize=128, compress="deflate") as ds:
-        ds.write(np.stack([(xx8 * 2).astype(np.uint8), (yy8 * 2).astype(np.uint8), ((xx8 + yy8) % 256).astype(np.uint8)], axis=0))
+    write_tif(p, np.stack([(xx8 * 2).astype(np.uint8), (yy8 * 2).astype(np.uint8), ((xx8 + yy8) % 256).astype(np.uint8)], axis=0), "uint8", crs=None, block=128)
     out["ungeoref"] = p
 
     # High-precision int32 (> 2^24)
@@ -140,8 +156,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     yy32, xx32 = np.mgrid[0:256, 0:256].astype(np.int32)
     arr32 = np.int32(100_000_000) + xx32 + yy32 * np.int32(256)
     arr32[0:32, 0:32] = -2147483648
-    with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype="int32", crs="EPSG:3857", transform=tf_sf, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=-2147483648) as ds:
-        ds.write(arr32[None, ...])
+    write_tif(p, arr32, "int32", tf_sf, crs="EPSG:3857", block=256, nodata=-2147483648)
     out["highprec_i32"] = p
 
     # Per-band distinct scale & offset (3-band uint16)
@@ -165,8 +180,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p = synth_dir / "categorical_u8.tif"
     classes = np.array([0, 1, 2, 3, 5, 10], dtype=np.uint8)
     yy_c, xx_c = np.mgrid[0:256, 0:256]
-    with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype="uint8", crs="EPSG:3857", transform=tf_sf, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=0) as ds:
-        ds.write(classes[((xx_c // 32) + (yy_c // 32)) % len(classes)][None, ...])
+    write_tif(p, classes[((xx_c // 32) + (yy_c // 32)) % len(classes)], "uint8", tf_sf, crs="EPSG:3857", block=256, nodata=0)
     out["cat_u8"] = p
 
     # Negative float32 with FLT_MIN nodata
@@ -174,14 +188,12 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     nd_fmin = float(np.finfo(np.float32).min)
     arr_nf = ((xx - 128.0) * 0.5 + (yy - 128.0) * 0.25).astype(np.float32)
     arr_nf[0:64, 0:64] = nd_fmin
-    with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", crs="EPSG:3857", transform=tf_sf, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=nd_fmin) as ds:
-        ds.write(arr_nf[None, ...])
+    write_tif(p, arr_nf, "float32", tf_sf, crs="EPSG:3857", block=256, nodata=nd_fmin)
     out["neg_f32"] = p
 
     # Tiny 1x1 & 3x3
     p = synth_dir / "tiny_1x1.tif"
-    with rasterio.open(p, "w", driver="GTiff", width=1, height=1, count=1, dtype="float32", crs="EPSG:3857", transform=from_bounds(-13630000.0, 4530000.0, -13600000.0, 4560000.0, 1, 1), nodata=-9999.0) as ds:
-        ds.write(np.array([[[123.5]]], dtype=np.float32))
+    write_tif(p, np.array([[[123.5]]], dtype=np.float32), "float32", from_bounds(-13630000.0, 4530000.0, -13600000.0, 4560000.0, 1, 1), crs="EPSG:3857", block=None, compress=None, nodata=-9999.0)
     out["tiny_1x1"] = p
 
     p = synth_dir / "tiny_3x3.tif"
@@ -191,13 +203,11 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
 
     # Constant 42.0 & All-nodata
     p = synth_dir / "constant_42.tif"
-    with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", crs="EPSG:3857", transform=tf_sf, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=-9999.0) as ds:
-        ds.write(np.full((1, 256, 256), 42.0, dtype=np.float32))
+    write_tif(p, np.full((1, 256, 256), 42.0, dtype=np.float32), "float32", tf_sf, crs="EPSG:3857", block=256, nodata=-9999.0)
     out["constant"] = p
 
     p = synth_dir / "all_nodata.tif"
-    with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", crs="EPSG:3857", transform=tf_sf, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=-9999.0) as ds:
-        ds.write(np.full((1, 256, 256), -9999.0, dtype=np.float32))
+    write_tif(p, np.full((1, 256, 256), -9999.0, dtype=np.float32), "float32", tf_sf, crs="EPSG:3857", block=256, nodata=-9999.0)
     out["all_nodata"] = p
 
     # Sentinel boundary nodata: int16(-32768), uint8(255), uint16(65535)
@@ -209,8 +219,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         p = synth_dir / f"{tag}.tif"
         arr = (lo + ((xx_c + yy_c) * (hi - lo)) // 510).astype(dt)
         arr[0:64, 0:64] = nd
-        with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype=dt, crs="EPSG:3857", transform=tf_sf, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=nd) as ds:
-            ds.write(arr[None, ...])
+        write_tif(p, arr, dt, tf_sf, crs="EPSG:3857", block=256, nodata=nd)
         out[tag] = p
 
     # Float32 with +inf / -inf / NaN
@@ -219,8 +228,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     arr_inf[0:16, 0:16] = np.inf
     arr_inf[16:32, 0:16] = -np.inf
     arr_inf[32:48, 0:16] = np.nan
-    with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", crs="EPSG:3857", transform=tf_sf, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=float("nan")) as ds:
-        ds.write(arr_inf[None, ...])
+    write_tif(p, arr_inf, "float32", tf_sf, crs="EPSG:3857", block=256, nodata=float("nan"))
     out["f32_infs"] = p
 
     # Planar RGB + internal 1-bit mask & Planar RGBA
@@ -243,8 +251,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
 
     # Antimeridian-crossing EPSG:4326 COG (179..181)
     p = synth_dir / "antimeridian_4326.tif"
-    with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", crs="EPSG:4326", transform=from_bounds(179.0, -18.0, 181.0, -16.0, 256, 256), tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=-9999.0) as ds:
-        ds.write((xx + yy * 2.0)[None, ...])
+    write_tif(p, xx + yy * 2.0, "float32", from_bounds(179.0, -18.0, 181.0, -16.0, 256, 256), block=256, nodata=-9999.0)
     out["antimeridian"] = p
 
     # Mixed-dtype / mixed-nodata STAC item
@@ -285,8 +292,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         p_crs = synth_dir / f"{name}.tif"
         arr_c = (xx * 1.5 + yy * 2.5 + 10.0).astype(np.float32)
         arr_c[0:24, 0:24] = -9999.0
-        with rasterio.open(p_crs, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", crs=crs, transform=from_bounds(*bounds, 256, 256), tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=-9999.0) as ds:
-            ds.write(arr_c[None, ...])
+        write_tif(p_crs, arr_c, "float32", from_bounds(*bounds, 256, 256), crs=crs, block=256, nodata=-9999.0)
         out[name] = p_crs
 
     # GCP-only affine GeoTIFF (no geotransform)
@@ -297,8 +303,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         GroundControlPoint(row=256, col=0, x=-123.0, y=37.0, id="3"),
         GroundControlPoint(row=256, col=256, x=-122.0, y=37.0, id="4"),
     ]
-    with rasterio.open(p_gcp, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", gcps=gcps, crs="EPSG:4326", tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=-9999.0) as ds:
-        ds.write((xx + yy * 2.0 + 10.0)[None, ...])
+    write_tif(p_gcp, xx + yy * 2.0 + 10.0, "float32", block=256, gcps=gcps, nodata=-9999.0)
     out["gcp_affine"] = p_gcp
 
     # Multi-overview + unscale + nodata COG
@@ -317,15 +322,13 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_f64p3 = synth_dir / "stripped_f64_p3.tif"
     arr_f64 = (xx.astype(np.float64) * 1.234567890123 + yy.astype(np.float64) * 9.876543210987 + 1e9)
     arr_f64[0:32, 0:32] = -9999.0
-    with rasterio.open(p_f64p3, "w", driver="GTiff", width=256, height=256, count=1, dtype="float64", crs="EPSG:3857", transform=tf_sf, tiled=False, compress="deflate", predictor=3, nodata=-9999.0) as ds:
-        ds.write(arr_f64[None, ...])
+    write_tif(p_f64p3, arr_f64, "float64", tf_sf, crs="EPSG:3857", block=None, tiled=False, predictor=3, nodata=-9999.0)
     out["stripped_f64_p3"] = p_f64p3
 
     p_big = synth_dir / "bigtiff_i32_p2_zstd.tif"
     arr_big = (xx.astype(np.int32) * 100000 - yy.astype(np.int32) * 50000 + 50000000)
     arr_big[0:32, 0:32] = -2147483648
-    with rasterio.open(p_big, "w", driver="GTiff", width=256, height=256, count=1, dtype="int32", crs="EPSG:3857", transform=tf_sf, tiled=True, blockxsize=256, blockysize=256, compress="zstd", predictor=2, nodata=-2147483648, BIGTIFF="YES") as ds:
-        ds.write(arr_big[None, ...])
+    write_tif(p_big, arr_big, "int32", tf_sf, crs="EPSG:3857", block=256, compress="zstd", predictor=2, nodata=-2147483648, BIGTIFF="YES")
     out["bigtiff_i32"] = p_big
 
     p_i8 = synth_dir / "int8_nd128_unscale.tif"
@@ -385,8 +388,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         ("w11_utm56s_32756", "EPSG:32756", from_bounds(300000.0, 6220000.0, 350000.0, 6270000.0, 128, 128)),
     ]:
         p = synth_dir / f"{name}.tif"
-        with rasterio.open(p, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs=crs_s, transform=tf_m, tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999.0) as ds:
-            ds.write(arr_w11[None])
+        write_tif(p, arr_w11, "float32", tf_m, crs=crs_s, nodata=-9999.0)
         out[name] = p
 
     # Local self-contained STAC item with two 1-band assets (like Landsat/Sentinel STAC items)
@@ -394,10 +396,8 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_stac_a = synth_dir / "w11_stac_a.tif"
     p_stac_b = synth_dir / "w11_stac_b.tif"
     tf_stac = from_bounds(-122.75, 37.65, -122.45, 37.95, 128, 128)
-    with rasterio.open(p_stac_a, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=tf_stac, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write((100.0 + xx9.astype(np.float32) * 1.5)[None])
-    with rasterio.open(p_stac_b, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=tf_stac, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write((200.0 + yy9.astype(np.float32) * 2.0)[None])
+    write_tif(p_stac_a, 100.0 + xx9.astype(np.float32) * 1.5, "float32", tf_stac)
+    write_tif(p_stac_b, 200.0 + yy9.astype(np.float32) * 2.0, "float32", tf_stac)
     p_stac_local.write_text(json.dumps({
         "type": "Feature",
         "stac_version": "1.0.0",
@@ -467,8 +467,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_6b = synth_dir / "w14_multispec_6b.tif"
     b6 = np.stack([((bi + 1) * 500 + xx9 * (bi + 2) + yy9 * (7 - bi)).astype(np.uint16) for bi in range(6)], axis=0)
     b6[:, 80:96, 64:80] = 0
-    with rasterio.open(p_6b, "w", driver="GTiff", width=128, height=128, count=6, dtype="uint16", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0) as ds:
-        ds.write(b6)
+    write_tif(p_6b, b6, "uint16", tf_w9, nodata=0)
     out["w14_6b"] = p_6b
 
     p_ga = synth_dir / "w14_gray_alpha.tif"
@@ -484,31 +483,26 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     out["w14_rgba_u16"] = p_rgba16
 
     p_const = synth_dir / "w14_const_42.tif"
-    with rasterio.open(p_const, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999.0) as ds:
-        ds.write(np.full((1, 128, 128), 42.0, dtype=np.float32))
+    write_tif(p_const, np.full((1, 128, 128), 42.0, dtype=np.float32), "float32", tf_w9, nodata=-9999.0)
     out["w14_const"] = p_const
 
     p_allnd = synth_dir / "w14_all_nodata.tif"
-    with rasterio.open(p_allnd, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999.0) as ds:
-        ds.write(np.full((1, 128, 128), -9999.0, dtype=np.float32))
+    write_tif(p_allnd, np.full((1, 128, 128), -9999.0, dtype=np.float32), "float32", tf_w9, nodata=-9999.0)
     out["w14_allnd"] = p_allnd
 
     p_inf = synth_dir / "w14_f32_inf.tif"
     arr_inf = (100.0 + xx9.astype(np.float32) + yy9.astype(np.float32))
     arr_inf[80:96, 64:80] = np.inf
     arr_inf[96:112, 64:80] = -np.inf
-    with rasterio.open(p_inf, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(arr_inf[None])
+    write_tif(p_inf, arr_inf, "float32", tf_w9)
     out["w14_inf"] = p_inf
 
     p_sp = synth_dir / "w14_south_pole_3031.tif"
-    with rasterio.open(p_sp, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:3031", transform=from_bounds(-500000.0, -500000.0, 500000.0, 500000.0, 128, 128), tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write((1000.0 + xx9.astype(np.float32) * 5.0 + yy9.astype(np.float32) * 3.0)[None])
+    write_tif(p_sp, 1000.0 + xx9.astype(np.float32) * 5.0 + yy9.astype(np.float32) * 3.0, "float32", from_bounds(-500000.0, -500000.0, 500000.0, 500000.0, 128, 128), crs="EPSG:3031")
     out["w14_south_pole"] = p_sp
 
     p_am = synth_dir / "w14_antimeridian_170_190.tif"
-    with rasterio.open(p_am, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=from_bounds(170.0, -10.0, 190.0, 10.0, 128, 128), tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write((100.0 + xx9.astype(np.float32) * 2.0 + yy9.astype(np.float32))[None])
+    write_tif(p_am, 100.0 + xx9.astype(np.float32) * 2.0 + yy9.astype(np.float32), "float32", from_bounds(170.0, -10.0, 190.0, 10.0, 128, 128))
     out["w14_antimeridian"] = p_am
 
     # Wave 16: Photometric=MinIsWhite (uint8 & 1-bit), partial final strips (CONTIG & SEPARATE RGBA), Palette
@@ -527,14 +521,12 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         raise RuntimeError(f"tag {tag_id} not found in {path}")
 
     p_miw8 = synth_dir / "w16_miniswhite_u8.tif"
-    with rasterio.open(p_miw8, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(((xx9 * 2 + yy9) % 256).astype(np.uint8), 1)
+    write_tif(p_miw8, ((xx9 * 2 + yy9) % 256).astype(np.uint8), "uint8", tf_w9)
     _patch_short_tag(p_miw8, 262, 0)  # Photometric = MinIsWhite
     out["w16_miniswhite_u8"] = p_miw8
 
     p_miw1 = synth_dir / "w16_miniswhite_1bit.tif"
-    with rasterio.open(p_miw1, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8", nbits=1, crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write((((xx9 // 4) + (yy9 // 8)) % 2).astype(np.uint8), 1)
+    write_tif(p_miw1, (((xx9 // 4) + (yy9 // 8)) % 2).astype(np.uint8), "uint8", tf_w9, nbits=1)
     _patch_short_tag(p_miw1, 262, 0)  # Photometric = MinIsWhite
     out["w16_miniswhite_1bit"] = p_miw1
 
@@ -567,8 +559,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         GroundControlPoint(row=128, col=0, x=-122.5, y=37.5, id="3"),
         GroundControlPoint(row=128, col=128, x=-122.0, y=37.5, id="4"),
     ]
-    with rasterio.open(p_gcp_aff, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", gcps=gcps_aff, crs="EPSG:4326", tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(grad18[None])
+    write_tif(p_gcp_aff, grad18, "float32", gcps=gcps_aff)
     out["w18_gcp_aff"] = p_gcp_aff
 
     p_gcp_rot = synth_dir / "w18_gcp_rotated.tif"
@@ -580,8 +571,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
             v = (64 - r) / 128.0 * 0.5
             gcps_rot.append(GroundControlPoint(row=r, col=c_i, x=-122.25 + u * 0.985 - v * 0.174, y=37.75 + u * 0.174 + v * 0.985, id=str(gid)))
             gid += 1
-    with rasterio.open(p_gcp_rot, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", gcps=gcps_rot, crs="EPSG:4326", tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(grad18[None])
+    write_tif(p_gcp_rot, grad18, "float32", gcps=gcps_rot)
     out["w18_gcp_rot"] = p_gcp_rot
 
     p_cog18 = synth_dir / "w18_cog3b.tif"
@@ -599,63 +589,53 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
 
     # Wave 19: Custom JSON colormaps (discrete/hex/transparent/interval/linear/negative int16) & built-in algorithms
     p_cat19 = synth_dir / "w19_cat_u8.tif"
-    with rasterio.open(p_cat19, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write((((xx9 // 16) + (yy9 // 16)) % 4).astype(np.uint8), 1)
+    write_tif(p_cat19, (((xx9 // 16) + (yy9 // 16)) % 4).astype(np.uint8), "uint8", tf_w9)
     out["w19_cat_u8"] = p_cat19
 
     p_i16_19 = synth_dir / "w19_neg_i16.tif"
     vals_i16_19 = np.where((xx9 // 32) % 3 == 0, -10, np.where((xx9 // 32) % 3 == 1, 0, 10)).astype(np.int16)
-    with rasterio.open(p_i16_19, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(vals_i16_19, 1)
+    write_tif(p_i16_19, vals_i16_19, "int16", tf_w9)
     out["w19_neg_i16"] = p_i16_19
 
     p_dem19 = synth_dir / "w19_dem_f32.tif"
-    with rasterio.open(p_dem19, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write((-160.5 + xx9.astype(np.float32) * 2.0 + yy9.astype(np.float32) * 0.5), 1)
+    write_tif(p_dem19, -160.5 + xx9.astype(np.float32) * 2.0 + yy9.astype(np.float32) * 0.5, "float32", tf_w9)
     out["w19_dem_f32"] = p_dem19
 
     p_rgb19 = synth_dir / "w19_rgb_u8.tif"
-    with rasterio.open(p_rgb19, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(np.stack([((xx9 * 4) % 256).astype(np.uint8), ((yy9 * 4) % 256).astype(np.uint8), (((xx9 + yy9) * 3) % 256).astype(np.uint8)]))
+    write_tif(p_rgb19, np.stack([((xx9 * 4) % 256).astype(np.uint8), ((yy9 * 4) % 256).astype(np.uint8), (((xx9 + yy9) * 3) % 256).astype(np.uint8)]), "uint8", tf_w9)
     out["w19_rgb_u8"] = p_rgb19
 
     p_2b19 = synth_dir / "w19_nir_red.tif"
-    with rasterio.open(p_2b19, "w", driver="GTiff", width=128, height=128, count=2, dtype="float32", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(np.stack([50.0 + xx9.astype(np.float32) * 2.0, 20.0 + yy9.astype(np.float32) * 1.5]))
+    write_tif(p_2b19, np.stack([50.0 + xx9.astype(np.float32) * 2.0, 20.0 + yy9.astype(np.float32) * 1.5]), "float32", tf_w9)
     out["w19_nir_red"] = p_2b19
 
     # Wave 20: BigTIFF (LE & BE, Predictor=3), PackBits, non-square tiles (128x32), 4:1 anisotropic pixels, multi-overview nodata override + unscale
     grad20 = 50.0 + xx9.astype(np.float32) * 1.75 + yy9.astype(np.float32) * 1.25
     p_bt_le = synth_dir / "w20_bigtiff_le.tif"
-    with rasterio.open(p_bt_le, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate", predictor=3, BIGTIFF="YES") as ds:
-        ds.write(grad20[None])
+    write_tif(p_bt_le, grad20, "float32", tf_w9, predictor=3, BIGTIFF="YES")
     out["w20_bigtiff_le"] = p_bt_le
 
     p_bt_be = synth_dir / "w20_bigtiff_be.tif"
-    with rasterio.open(p_bt_be, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate", predictor=3, BIGTIFF="YES", endianness="BIG") as ds:
-        ds.write(grad20[None])
+    write_tif(p_bt_be, grad20, "float32", tf_w9, predictor=3, BIGTIFF="YES", endianness="BIG")
     assert p_bt_be.read_bytes()[:4] == b"MM\x00+", "expected Big-Endian BigTIFF header"
     out["w20_bigtiff_be"] = p_bt_be
 
     p_pb20 = synth_dir / "w20_packbits_rgb.tif"
     pb_rgb = np.stack([((xx9 // 8) * 15 % 256).astype(np.uint8), ((yy9 * 3) % 256).astype(np.uint8), (((xx9 + yy9) * 2) % 256).astype(np.uint8)])
     pb_rgb[:, 80:112, 64:96] = 128  # constant patch inside tile 10/164/396 so PackBits emits genuine RLE repeat runs
-    with rasterio.open(p_pb20, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="packbits") as ds:
-        ds.write(pb_rgb)
+    write_tif(p_pb20, pb_rgb, "uint8", tf_w9, compress="packbits")
     out["w20_packbits_rgb"] = p_pb20
 
     p_ns20 = synth_dir / "w20_nonsq_128x32.tif"
     tf_ns20 = from_bounds(-122.5, 37.5, -122.0, 38.0, 256, 96)
     yy_ns20, xx_ns20 = np.mgrid[0:96, 0:256].astype(np.float32)
-    with rasterio.open(p_ns20, "w", driver="GTiff", width=256, height=96, count=1, dtype="float32", crs="EPSG:4326", transform=tf_ns20, tiled=True, blockxsize=128, blockysize=32, compress="deflate") as ds:
-        ds.write((10.0 + xx_ns20 * 0.5 + yy_ns20 * 3.0)[None])
+    write_tif(p_ns20, 10.0 + xx_ns20 * 0.5 + yy_ns20 * 3.0, "float32", tf_ns20, blockxsize=128, blockysize=32)
     out["w20_nonsq"] = p_ns20
 
     p_an20 = synth_dir / "w20_aniso_4to1.tif"
     tf_an20 = from_bounds(-122.5, 37.5, -122.0, 38.0, 256, 64)
     yy_an20, xx_an20 = np.mgrid[0:64, 0:256].astype(np.float32)
-    with rasterio.open(p_an20, "w", driver="GTiff", width=256, height=64, count=1, dtype="float32", crs="EPSG:4326", transform=tf_an20, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write((20.0 + xx_an20 * 0.75 + yy_an20 * 4.0)[None])
+    write_tif(p_an20, 20.0 + xx_an20 * 0.75 + yy_an20 * 4.0, "float32", tf_an20)
     out["w20_aniso"] = p_an20
 
     p_ov20 = synth_dir / "w20_multi_ov_unscale.tif"
@@ -675,16 +655,14 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w21_red = synth_dir / "w21_red_4326_u16.tif"
     red21 = (500 + xx9 * 10 + yy9 * 5).astype(np.uint16)
     red21[85:100, 70:85] = 0  # nodata hole inside tile 10/164/396
-    with rasterio.open(p_w21_red, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint16", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0) as ds:
-        ds.write(red21, 1)
+    write_tif(p_w21_red, red21, "uint16", tf_w9, nodata=0)
 
     t_utm21 = Transformer.from_crs("EPSG:4326", "EPSG:32610", always_xy=True)
     ux0, uy0 = t_utm21.transform(-122.55, 37.45)
     ux1, uy1 = t_utm21.transform(-121.95, 38.05)
     yy256, xx256 = np.mgrid[0:256, 0:256]
     p_w21_nir = synth_dir / "w21_nir_32610_f32.tif"
-    with rasterio.open(p_w21_nir, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", crs="EPSG:32610", transform=from_bounds(ux0, uy0, ux1, uy1, 256, 256), tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999.0) as ds:
-        ds.write((1200.0 + xx256.astype(np.float32) * 8.0 + yy256.astype(np.float32) * 4.0), 1)
+    write_tif(p_w21_nir, 1200.0 + xx256.astype(np.float32) * 8.0 + yy256.astype(np.float32) * 4.0, "float32", from_bounds(ux0, uy0, ux1, uy1, 256, 256), crs="EPSG:32610", nodata=-9999.0)
 
     p_w21_stac = synth_dir / "w21_hetero_item.json"
     p_w21_stac.write_text(json.dumps({
@@ -704,23 +682,20 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
 
     # Wave 22: 2-band float32 straddling 0 inside tile 10/164/396 (b1 in [-20, 23.5], b2 in [-9, 18.5]) for trig, nested where & domain-error checks
     p_w22_2b = synth_dir / "w22_f32_2b.tif"
-    with rasterio.open(p_w22_2b, "w", driver="GTiff", width=128, height=128, count=2, dtype="float32", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(np.stack([(-40.0 + xx9.astype(np.float32) * 0.5), (-45.0 + yy9.astype(np.float32) * 0.5)]))
+    write_tif(p_w22_2b, np.stack([(-40.0 + xx9.astype(np.float32) * 0.5), (-45.0 + yy9.astype(np.float32) * 0.5)]), "float32", tf_w9)
     out["w22_f32_2b"] = p_w22_2b
 
     # Wave 23: Categorical uint8 (with nodata=255), negative int16 (with nodata=-9999), and 3-band float32 for stats params & per-band rescale
     p_w23_cat = synth_dir / "w23_cat_u8.tif"
     cat23 = (((xx9 // 16) + (yy9 // 16)) % 4).astype(np.uint8)
     cat23[0:16, 0:16] = 255
-    with rasterio.open(p_w23_cat, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=255) as ds:
-        ds.write(cat23, 1)
+    write_tif(p_w23_cat, cat23, "uint8", tf_w9, nodata=255)
     out["w23_cat_u8"] = p_w23_cat
 
     p_w23_neg = synth_dir / "w23_cat_i16.tif"
     neg23 = np.where((xx9 // 32) % 3 == 0, -10, np.where((xx9 // 32) % 3 == 1, 0, 10)).astype(np.int16)
     neg23[0:16, 0:16] = -9999
-    with rasterio.open(p_w23_neg, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16", crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999) as ds:
-        ds.write(neg23, 1)
+    write_tif(p_w23_neg, neg23, "int16", tf_w9, nodata=-9999)
     out["w23_cat_i16"] = p_w23_neg
 
     p_w23_3b = synth_dir / "w23_f32_3b.tif"
@@ -742,8 +717,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         ("w24_ca", (-100.0, 50.0, -94.0, 56.0)),
     ):
         p_reg = synth_dir / f"{key}.tif"
-        with rasterio.open(p_reg, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=from_bounds(*bounds, 128, 128), tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-            ds.write(grad24[None])
+        write_tif(p_reg, grad24, "float32", from_bounds(*bounds, 128, 128))
         out[key] = p_reg
 
     # Wave 25: High-latitude 84°N (EPSG:3413 -> WebMercatorQuad) & Global (-180..180, -85..85) zoom-0 COGs
@@ -751,82 +725,53 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     px0, py0 = t_3413_25.transform(10.0, 82.5)
     px1, py1 = t_3413_25.transform(25.0, 84.5)
     p_w25_hi = synth_dir / "w25_highlat_84n_3413.tif"
-    with rasterio.open(
-        p_w25_hi, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:3413", transform=from_bounds(min(px0, px1) - 100000, min(py0, py1) - 100000, max(px0, px1) + 100000, max(py0, py1) + 100000, 128, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(grad24[None])
+    write_tif(
+        p_w25_hi, grad24, "float32",
+        from_bounds(min(px0, px1) - 100000, min(py0, py1) - 100000, max(px0, px1) + 100000, max(py0, py1) + 100000, 128, 128),
+        crs="EPSG:3413",
+    )
     out["w25_highlat_84n"] = p_w25_hi
 
     p_w25_glob = synth_dir / "w25_global_4326.tif"
     yy64, xx128g = np.mgrid[0:64, 0:128].astype(np.float32)
-    with rasterio.open(
-        p_w25_glob, "w", driver="GTiff", width=128, height=64, count=1, dtype="float32",
-        crs="EPSG:4326", transform=from_bounds(-180.0, -85.0, 180.0, 85.0, 128, 64),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write((50.0 + xx128g * 1.5 + yy64 * 2.0)[None])
+    write_tif(
+        p_w25_glob, 50.0 + xx128g * 1.5 + yy64 * 2.0, "float32",
+        from_bounds(-180.0, -85.0, 180.0, 85.0, 128, 64),
+    )
     out["w25_global"] = p_w25_glob
 
     # Wave 27: 100%-opaque RGB COG covering all of tile 10/164/396 for auto-format (opaque -> JPEG) & @2x Retina checks
     p_w27_op = synth_dir / "w27_opaque_rgb.tif"
-    with rasterio.open(
-        p_w27_op, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
-        crs="EPSG:4326", transform=from_bounds(-122.5, 37.3, -121.9, 37.8, 128, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(np.stack([((xx9 * 2) % 256).astype(np.uint8), ((yy9 * 2) % 256).astype(np.uint8), ((xx9 + yy9) % 256).astype(np.uint8)]))
+    write_tif(
+        p_w27_op,
+        np.stack([((xx9 * 2) % 256).astype(np.uint8), ((yy9 * 2) % 256).astype(np.uint8), ((xx9 + yy9) % 256).astype(np.uint8)]),
+        "uint8", from_bounds(-122.5, 37.3, -121.9, 37.8, 128, 128),
+    )
     out["w27_opaque_rgb"] = p_w27_op
 
     # Wave 29: Unprobed TIFF codecs/predictors (Grayscale JPEG, LZW P2 u16/i16, LZW P3 f32, ZSTD P2 u16, YCbCr JPEG + internal mask) & STAC asset_as_band=true
     p_w29_gj = synth_dir / "w29_gray_jpeg.tif"
-    with rasterio.open(
-        p_w29_gj, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="JPEG", jpeg_quality=90,
-    ) as ds:
-        ds.write(((xx9 * 2 + yy9) % 256).astype(np.uint8), 1)
+    write_tif(p_w29_gj, ((xx9 * 2 + yy9) % 256).astype(np.uint8), "uint8", tf_w9, compress="JPEG", jpeg_quality=90)
     out["w29_gray_jpeg"] = p_w29_gj
 
     p_w29_lzw_u16 = synth_dir / "w29_lzw_p2_u16.tif"
     u16_w29 = (xx9.astype(np.uint32) * 300 + yy9.astype(np.uint32) * 150 + 500).astype(np.uint16)
-    with rasterio.open(
-        p_w29_lzw_u16, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="LZW", predictor=2,
-    ) as ds:
-        ds.write(u16_w29, 1)
+    write_tif(p_w29_lzw_u16, u16_w29, "uint16", tf_w9, compress="LZW", predictor=2)
     out["w29_lzw_p2_u16"] = p_w29_lzw_u16
 
     p_w29_lzw_i16 = synth_dir / "w29_lzw_p2_i16.tif"
     i16_w29 = ((xx9.astype(np.int32) - 64) * 200 + (yy9.astype(np.int32) - 64) * 100).astype(np.int16)
     i16_w29[80:110, 60:100] = -32768  # interior nodata hole inside tile 10/164/396
-    with rasterio.open(
-        p_w29_lzw_i16, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="LZW", predictor=2, nodata=-32768,
-    ) as ds:
-        ds.write(i16_w29, 1)
+    write_tif(p_w29_lzw_i16, i16_w29, "int16", tf_w9, compress="LZW", predictor=2, nodata=-32768)
     out["w29_lzw_p2_i16"] = p_w29_lzw_i16
 
     p_w29_lzw_f32 = synth_dir / "w29_lzw_p3_f32.tif"
     f32_w29 = ((xx9 - 64) * 1.375 + (yy9 - 64) * 0.625).astype(np.float32)
-    with rasterio.open(
-        p_w29_lzw_f32, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="LZW", predictor=3,
-    ) as ds:
-        ds.write(f32_w29, 1)
+    write_tif(p_w29_lzw_f32, f32_w29, "float32", tf_w9, compress="LZW", predictor=3)
     out["w29_lzw_p3_f32"] = p_w29_lzw_f32
 
     p_w29_zstd_u16 = synth_dir / "w29_zstd_p2_u16.tif"
-    with rasterio.open(
-        p_w29_zstd_u16, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="ZSTD", predictor=2,
-    ) as ds:
-        ds.write(u16_w29, 1)
+    write_tif(p_w29_zstd_u16, u16_w29, "uint16", tf_w9, compress="ZSTD", predictor=2)
     out["w29_zstd_p2_u16"] = p_w29_zstd_u16
 
     p_w29_jmsk = synth_dir / "w29_ycbcr_jpeg_mask.tif"
@@ -844,16 +789,8 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
 
     p_w29_red = synth_dir / "w29_stac_red.tif"
     p_w29_nir = synth_dir / "w29_stac_nir.tif"
-    with rasterio.open(
-        p_w29_red, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write((xx9.astype(np.float32) + 10.0), 1)
-    with rasterio.open(
-        p_w29_nir, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write((yy9.astype(np.float32) * 2.0 + 20.0), 1)
+    write_tif(p_w29_red, xx9.astype(np.float32) + 10.0, "float32", tf_w9)
+    write_tif(p_w29_nir, yy9.astype(np.float32) * 2.0 + 20.0, "float32", tf_w9)
     p_w29_stac = synth_dir / "w29_stac_ab.json"
     p_w29_stac.write_text(json.dumps({
         "type": "Feature", "stac_version": "1.0.0", "id": "w29-ab",
@@ -867,12 +804,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w31_f32 = synth_dir / "w31_f32_neg_pos.tif"
     f32_w31 = ((xx9.astype(np.float32) - 64.0) * 3.0 + (yy9.astype(np.float32) - 64.0) * 1.5)
     f32_w31[80:100, 60:90] = -9999.0  # interior nodata hole inside tile 10/164/396
-    with rasterio.open(
-        p_w31_f32, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write(f32_w31, 1)
+    write_tif(p_w31_f32, f32_w31, "float32", tf_w9, nodata=-9999.0)
     out["w31_f32"] = p_w31_f32
 
     p_w31_rgb = synth_dir / "w31_rgb_asym.tif"
@@ -882,22 +814,13 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         np.maximum((((127 - xx9) * 2) % 255).astype(np.uint8), 1),
     ], axis=0)
     rgb_w31[:, 80:100, 60:90] = 0
-    with rasterio.open(
-        p_w31_rgb, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=0,
-    ) as ds:
-        ds.write(rgb_w31)
+    write_tif(p_w31_rgb, rgb_w31, "uint8", tf_w9, nodata=0)
     out["w31_rgb"] = p_w31_rgb
 
     # Wave 32: DEM + STAC fixtures for non-256 tilesize (128/512) cubic/hillshade and STAC OGC (/stac/map, tilejson, WMTS)
     p_w32_dem = synth_dir / "w32_dem.tif"
     dem_w32 = (100.0 + xx9.astype(np.float32) * 4.0 + yy9.astype(np.float32) * 2.5 + 30.0 * np.sin(xx9 / 10.0)).astype(np.float32)
-    with rasterio.open(
-        p_w32_dem, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(dem_w32, 1)
+    write_tif(p_w32_dem, dem_w32, "float32", tf_w9)
     out["w32_dem"] = p_w32_dem
 
     p_w32_stac = synth_dir / "w32_stac.json"
@@ -921,52 +844,33 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     ]:
         p_c = synth_dir / f"{cname}.tif"
         bb_c = transform_bounds("EPSG:4326", crs_str, *wgs_bb, densify_pts=21)
-        with rasterio.open(
-            p_c, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-            crs=crs_str, transform=from_bounds(*bb_c, 128, 128),
-            tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-        ) as ds:
-            ds.write(grad_w33, 1)
+        write_tif(p_c, grad_w33, "float32", from_bounds(*bb_c, 128, 128), crs=crs_str)
         out[cname] = p_c
 
     p_w33_sep = synth_dir / "w33_planar_f32_zstd_p3.tif"
-    with rasterio.open(
-        p_w33_sep, "w", driver="GTiff", width=128, height=128, count=3, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
+    write_tif(
+        p_w33_sep, np.stack([grad_w33, grad_w33 * 0.5 + 10.0, grad_w33 * 0.25 - 5.0]), "float32", tf_w9,
         compress="ZSTD", predictor=3, interleave="BAND",
-    ) as ds:
-        ds.write(np.stack([grad_w33, grad_w33 * 0.5 + 10.0, grad_w33 * 0.25 - 5.0]))
+    )
     out["w33_planar_f32_zstd_p3"] = p_w33_sep
 
     # Wave 34: int64 & uint64 BigTIFF COGs + multi-band STAC asset for inline pipe syntax & dst_crs/coord_crs bbox
     p_w34_i64 = synth_dir / "w34_i64.tif"
     i64_w34 = ((xx9.astype(np.int64) - 64) * 100000 + (yy9.astype(np.int64) - 64) * 50000)
-    with rasterio.open(
-        p_w34_i64, "w", driver="GTiff", width=128, height=128, count=1, dtype="int64",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(i64_w34, 1)
+    write_tif(p_w34_i64, i64_w34, "int64", tf_w9)
     out["w34_i64"] = p_w34_i64
 
     p_w34_u64 = synth_dir / "w34_u64.tif"
     u64_w34 = (xx9.astype(np.uint64) * 100000 + yy9.astype(np.uint64) * 50000 + 1000)
-    with rasterio.open(
-        p_w34_u64, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint64",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(u64_w34, 1)
+    write_tif(p_w34_u64, u64_w34, "uint64", tf_w9)
     out["w34_u64"] = p_w34_u64
 
     p_w34_mb = synth_dir / "w34_multi3b.tif"
-    with rasterio.open(
-        p_w34_mb, "w", driver="GTiff", width=128, height=128, count=3, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(np.stack([
-            (xx9.astype(np.float32) + 10.0),
-            (yy9.astype(np.float32) * 2.0 + 20.0),
-            ((xx9 + yy9).astype(np.float32) + 5.0),
-        ]))
+    write_tif(
+        p_w34_mb,
+        np.stack([ (xx9.astype(np.float32) + 10.0), (yy9.astype(np.float32) * 2.0 + 20.0), ((xx9 + yy9).astype(np.float32) + 5.0), ]),
+        "float32", tf_w9,
+    )
     out["w34_multi3b"] = p_w34_mb
 
     p_w34_stac = synth_dir / "w34_stac_pipe.json"
@@ -1009,11 +913,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w35_nan = synth_dir / "w35_f32_nan_notag.tif"
     f32_nan_w35 = (10.0 + xx9.astype(np.float32) * 2.0 + yy9.astype(np.float32)).astype(np.float32)
     f32_nan_w35[80:100, 60:90] = np.nan
-    with rasterio.open(
-        p_w35_nan, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(f32_nan_w35, 1)
+    write_tif(p_w35_nan, f32_nan_w35, "float32", tf_w9)
     out["w35_f32_nan_notag"] = p_w35_nan
 
     # Wave 36: 5-band multispectral COG (B, G, R, NIR, SWIR), DEM for /bbox & /feature algorithms, and STAC item
@@ -1025,20 +925,12 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         (80.0 + yy9 * 1.2 + xx9 * 0.3).astype(np.float32),
         (50.0 + (xx9 + yy9) * 0.4).astype(np.float32),
     ])
-    with rasterio.open(
-        p_w36_5b, "w", driver="GTiff", width=128, height=128, count=5, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(b5_w36)
+    write_tif(p_w36_5b, b5_w36, "float32", tf_w9)
     out["w36_5band"] = p_w36_5b
 
     p_w36_dem = synth_dir / "w36_dem.tif"
     dem_w36 = (200.0 + xx9 * 5.0 + yy9 * 3.0 + 40.0 * np.sin(xx9 / 8.0)).astype(np.float32)
-    with rasterio.open(
-        p_w36_dem, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(dem_w36, 1)
+    write_tif(p_w36_dem, dem_w36, "float32", tf_w9)
     out["w36_dem"] = p_w36_dem
 
     p_w36_stac = synth_dir / "w36_stac5b.json"
@@ -1053,56 +945,33 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     # Wave 37: float32 COG for projected GeoJSON coord_crs (EPSG:3857, EPSG:32610), US-feet /point (EPSG:2227), /cog/bounds?crs=, /cog/info?crs=, /cog/stac
     p_w37_cog = synth_dir / "w37_cog.tif"
     arr_w37 = (10.0 + xx9.astype(np.float32) * 2.5 + yy9.astype(np.float32) * 1.5).astype(np.float32)
-    with rasterio.open(
-        p_w37_cog, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(arr_w37, 1)
+    write_tif(p_w37_cog, arr_w37, "float32", tf_w9)
     out["w37_cog"] = p_w37_cog
 
     # Wave 38: High-precision uint32 (> 2^24) & signed int32 (< -2^24 + INT32_MIN nodata hole) to catch any f32 truncation
     p_w38_u32 = synth_dir / "w38_u32_hi.tif"
     u32_w38 = (np.uint32(2_000_000_000) + xx9.astype(np.uint32) + yy9.astype(np.uint32) * np.uint32(3))
-    with rasterio.open(
-        p_w38_u32, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(u32_w38, 1)
+    write_tif(p_w38_u32, u32_w38, "uint32", tf_w9)
     out["w38_u32_hi"] = p_w38_u32
 
     p_w38_i32 = synth_dir / "w38_i32_hi.tif"
     i32_w38 = (np.int32(-2_000_000_000) + xx9.astype(np.int32) + yy9.astype(np.int32) * np.int32(3))
     i32_w38[80:100, 60:90] = -2147483648
-    with rasterio.open(
-        p_w38_i32, "w", driver="GTiff", width=128, height=128, count=1, dtype="int32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-2147483648,
-    ) as ds:
-        ds.write(i32_w38, 1)
+    write_tif(p_w38_i32, i32_w38, "int32", tf_w9, nodata=-2147483648)
     out["w38_i32_hi"] = p_w38_i32
 
     # Wave 39: High-precision float64 (> 1e9, where f32 ULP=64 wipes out 0.001/0.003 ramps) + nodata hole
     p_w39_f64 = synth_dir / "w39_f64_hi.tif"
     f64_w39 = (1_000_000_000.0 + xx9.astype(np.float64) * 0.001 + yy9.astype(np.float64) * 0.003)
     f64_w39[80:100, 60:90] = -9999.0
-    with rasterio.open(
-        p_w39_f64, "w", driver="GTiff", width=128, height=128, count=1, dtype="float64",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", predictor=3, nodata=-9999.0,
-    ) as ds:
-        ds.write(f64_w39, 1)
+    write_tif(p_w39_f64, f64_w39, "float64", tf_w9, predictor=3, nodata=-9999.0)
     out["w39_f64_hi"] = p_w39_f64
 
     # Wave 40: 2:1 non-square 256x128 DEM for unsized /preview, /bbox, /feature (max_size/width/height) & algorithm=aspect
     p_w40_rect = synth_dir / "w40_rect_dem.tif"
     yy40, xx40 = np.mgrid[0:128, 0:256]
     dem_w40 = (200.0 + xx40.astype(np.float32) * 3.0 + yy40.astype(np.float32) * 4.0 + 50.0 * np.sin(xx40 / 15.0) * np.cos(yy40 / 12.0)).astype(np.float32)
-    with rasterio.open(
-        p_w40_rect, "w", driver="GTiff", width=256, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=from_bounds(-122.5, 37.5, -121.5, 38.0, 256, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(dem_w40, 1)
+    write_tif(p_w40_rect, dem_w40, "float32", from_bounds(-122.5, 37.5, -121.5, 38.0, 256, 128))
     out["w40_rect_dem"] = p_w40_rect
 
     # Wave 41: 4-band float32 (even band count for median/std/var/min/max/mean/sum) & 3-band high-value uint16 (sum > 65535 -> uint64)
@@ -1113,11 +982,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         (20.0 + (xx9 + yy9) * 0.4).astype(np.float32),
         (120.0 - xx9 * 0.3 + yy9 * 0.2).astype(np.float32),
     ])
-    with rasterio.open(
-        p_w41_4b, "w", driver="GTiff", width=128, height=128, count=4, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(b4_w41)
+    write_tif(p_w41_4b, b4_w41, "float32", tf_w9)
     out["w41_f32_4b"] = p_w41_4b
 
     p_w41_u16 = synth_dir / "w41_u16_3b_hi.tif"
@@ -1126,32 +991,18 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         (35000 + yy9.astype(np.uint32) * 100).astype(np.uint16),
         (40000 + (xx9 + yy9).astype(np.uint32) * 50).astype(np.uint16),
     ])
-    with rasterio.open(
-        p_w41_u16, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(b3_w41)
+    write_tif(p_w41_u16, b3_w41, "uint16", tf_w9)
     out["w41_u16_3b_hi"] = p_w41_u16
 
     # Wave 42: IEEE-754 float16 (NBITS=16, SampleFormat=3) COGs — Predictor=1 and Predictor=3 (2-plane byte shuffle)
     f16_arr = (-10.0 + xx9 * 0.25 + yy9 * 0.125).astype(np.float32)
     f16_arr[80:110, 60:90] = -1024.0
     p_w42_f16 = synth_dir / "w42_f16.tif"
-    with rasterio.open(
-        p_w42_f16, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", predictor=1, nbits=16, nodata=-1024.0,
-    ) as ds:
-        ds.write(f16_arr, 1)
+    write_tif(p_w42_f16, f16_arr, "float32", tf_w9, predictor=1, nbits=16, nodata=-1024.0)
     out["w42_f16"] = p_w42_f16
 
     p_w42_f16_p3 = synth_dir / "w42_f16_p3.tif"
-    with rasterio.open(
-        p_w42_f16_p3, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", predictor=3, nbits=16, nodata=-1024.0,
-    ) as ds:
-        ds.write(f16_arr, 1)
+    write_tif(p_w42_f16_p3, f16_arr, "float32", tf_w9, predictor=3, nbits=16, nodata=-1024.0)
     out["w42_f16_p3"] = p_w42_f16_p3
 
     # Wave 43: 3-band RGB ?nodata=0 (pure [0,0,0] hole + partial [0,120,200] valid region),
@@ -1171,11 +1022,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     b43[200:240, 150:200] = 200
 
     p_w43_rgb = synth_dir / "w43_rgb_nodata.tif"
-    with rasterio.open(
-        p_w43_rgb, "w", driver="GTiff", width=256, height=256, count=3, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w43, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(np.stack([r43, g43, b43]))
+    write_tif(p_w43_rgb, np.stack([r43, g43, b43]), "uint8", tf_w43)
     out["w43_rgb_nodata"] = p_w43_rgb
 
     p_w43_ovr = synth_dir / "w43_multi_ovr.tif"
@@ -1202,30 +1049,18 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w45_u16 = synth_dir / "w45_u16.tif"
     u16_45 = (1000 + xx9.astype(np.uint32) * 300 + yy9.astype(np.uint32) * 200).astype(np.uint16)
     u16_45[80:110, 60:90] = 0
-    with rasterio.open(
-        p_w45_u16, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0,
-    ) as ds:
-        ds.write(u16_45, 1)
+    write_tif(p_w45_u16, u16_45, "uint16", tf_w9, nodata=0)
     out["w45_u16"] = p_w45_u16
 
     p_w45_cat = synth_dir / "w45_cat.tif"
     cat_45 = np.where(xx9 < 64, 1, np.where(yy9 < 96, 2, 3)).astype(np.uint8)
     cat_45[80:100, 60:80] = 0
-    with rasterio.open(
-        p_w45_cat, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0,
-    ) as ds:
-        ds.write(cat_45, 1)
+    write_tif(p_w45_cat, cat_45, "uint8", tf_w9, nodata=0)
     out["w45_cat"] = p_w45_cat
 
     p_w45_dem = synth_dir / "w45_dem.tif"
     dem_45 = (100.25 + xx9 * 3.7 + yy9 * 2.3).astype(np.float32)
-    with rasterio.open(
-        p_w45_dem, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(dem_45, 1)
+    write_tif(p_w45_dem, dem_45, "float32", tf_w9)
     out["w45_dem"] = p_w45_dem
 
     # Wave 46: LERC / LERC_DEFLATE (int16) / LERC_ZSTD (lossy float32) COGs + 6 projected CRS families
@@ -1234,32 +1069,17 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     a46_hole = a46.copy()
     a46_hole[80:110, 60:90] = -9999.0
     p_w46_lerc = synth_dir / "w46_lerc_f32.tif"
-    with rasterio.open(
-        p_w46_lerc, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="lerc", max_z_error=0.0, nodata=-9999.0,
-    ) as ds:
-        ds.write(a46_hole, 1)
+    write_tif(p_w46_lerc, a46_hole, "float32", tf_w9, compress="lerc", max_z_error=0.0, nodata=-9999.0)
     out["w46_lerc_f32"] = p_w46_lerc
 
     i16_46 = (-500 + xx9.astype(np.int32) * 20 + yy9.astype(np.int32) * 15).astype(np.int16)
     i16_46[80:110, 60:90] = -32768
     p_w46_lerc_def = synth_dir / "w46_lerc_deflate_i16.tif"
-    with rasterio.open(
-        p_w46_lerc_def, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="lerc_deflate", nodata=-32768,
-    ) as ds:
-        ds.write(i16_46, 1)
+    write_tif(p_w46_lerc_def, i16_46, "int16", tf_w9, compress="lerc_deflate", nodata=-32768)
     out["w46_lerc_deflate_i16"] = p_w46_lerc_def
 
     p_w46_lerc_zstd = synth_dir / "w46_lerc_zstd_lossy.tif"
-    with rasterio.open(
-        p_w46_lerc_zstd, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="lerc_zstd", max_z_error=0.5, nodata=-9999.0,
-    ) as ds:
-        ds.write(a46_hole, 1)
+    write_tif(p_w46_lerc_zstd, a46_hole, "float32", tf_w9, compress="lerc_zstd", max_z_error=0.5, nodata=-9999.0)
     out["w46_lerc_zstd_lossy"] = p_w46_lerc_zstd
 
     for tag, epsg, (bw, bs, be, bn) in [
@@ -1272,23 +1092,13 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     ]:
         l_, b_, r_, t_ = transform_bounds("EPSG:4326", epsg, bw, bs, be, bn)
         p_crs = synth_dir / f"w46_crs_{tag}.tif"
-        with rasterio.open(
-            p_crs, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-            crs=epsg, transform=from_bounds(l_, b_, r_, t_, 128, 128),
-            tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-        ) as ds:
-            ds.write(a46, 1)
+        write_tif(p_crs, a46, "float32", from_bounds(l_, b_, r_, t_, 128, 128), crs=epsg)
         out[f"w46_crs_{tag}"] = p_crs
 
     # Wave 47: Antimeridian-crossing COG (179E..181E) + 6 exotic CRS families
     # (Equal Earth 8857, NSIDC Polar Stereo N 3413, Australian Albers 3577, Dutch RD New 28992, Swiss LV95 2056, NAD83 4269)
     p_w47_anti = synth_dir / "w47_antimeridian.tif"
-    with rasterio.open(
-        p_w47_anti, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=from_bounds(179.0, -18.0, 181.0, -16.0, 128, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(a46, 1)
+    write_tif(p_w47_anti, a46, "float32", from_bounds(179.0, -18.0, 181.0, -16.0, 128, 128))
     out["w47_antimeridian"] = p_w47_anti
 
     for tag, epsg, (bw, bs, be, bn) in [
@@ -1301,12 +1111,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     ]:
         l_, b_, r_, t_ = transform_bounds("EPSG:4326", epsg, bw, bs, be, bn)
         p_crs = synth_dir / f"w47_crs_{tag}.tif"
-        with rasterio.open(
-            p_crs, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-            crs=epsg, transform=from_bounds(l_, b_, r_, t_, 128, 128),
-            tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-        ) as ds:
-            ds.write(a46, 1)
+        write_tif(p_crs, a46, "float32", from_bounds(l_, b_, r_, t_, 128, 128), crs=epsg)
         out[f"w47_crs_{tag}"] = p_crs
 
     # Wave 48: 3-band float32 COG for deep Expression VM math/conditionals/div-by-zero checks
@@ -1314,11 +1119,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     b1_48 = (10.0 + xx9 * 1.5).astype(np.float32)
     b2_48 = (20.0 + yy9 * 1.2).astype(np.float32)
     b3_48 = (5.0 + (xx9 + yy9) * 0.5).astype(np.float32)
-    with rasterio.open(
-        p_w48_3b, "w", driver="GTiff", width=128, height=128, count=3, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(np.stack([b1_48, b2_48, b3_48]))
+    write_tif(p_w48_3b, np.stack([b1_48, b2_48, b3_48]), "float32", tf_w9)
     out["w48_expr3b"] = p_w48_3b
 
     # Wave 49: 3-band RGB ?nodata=255 (pure [255,255,255] hole + partial [255,120,200] valid) & 2-band Gray+Alpha (ExtraSamples=2)
@@ -1332,11 +1133,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     r49[100:120, 75:100] = 255
     g49[100:120, 75:100] = 120
     b49[100:120, 75:100] = 200
-    with rasterio.open(
-        p_w49_rgb255, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(np.stack([r49, g49, b49]))
+    write_tif(p_w49_rgb255, np.stack([r49, g49, b49]), "uint8", tf_w9)
     out["w49_rgb_nd255"] = p_w49_rgb255
 
     p_w49_ga = synth_dir / "w49_gray_alpha.tif"
@@ -1357,35 +1154,21 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w50_donut = synth_dir / "w50_donut.tif"
     arr50 = (10.0 + xx9 * 0.5 + yy9 * 0.5).astype(np.float32)
     arr50[48:80, 48:80] = 5000.0
-    with rasterio.open(
-        p_w50_donut, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(arr50, 1)
+    write_tif(p_w50_donut, arr50, "float32", tf_w9)
     out["w50_donut"] = p_w50_donut
 
     # Wave 51: Big-Endian (MM) int16 Predictor=2 & float32 Predictor=3 COGs (with interior nodata holes)
     p_w51_be_i16 = synth_dir / "w51_be_i16_p2.tif"
     i16_51 = (-1000 + xx9.astype(np.int32) * 30 + yy9.astype(np.int32) * 20).astype(np.int16)
     i16_51[80:110, 60:90] = -32768
-    with rasterio.open(
-        p_w51_be_i16, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", predictor=2, nodata=-32768, endianness="BIG",
-    ) as ds:
-        ds.write(i16_51, 1)
+    write_tif(p_w51_be_i16, i16_51, "int16", tf_w9, predictor=2, nodata=-32768, endianness="BIG")
     assert p_w51_be_i16.read_bytes()[:2] == b"MM", "w51_be_i16_p2 must be Big-Endian MM"
     out["w51_be_i16_p2"] = p_w51_be_i16
 
     p_w51_be_f32 = synth_dir / "w51_be_f32_p3.tif"
     f32_51 = (100.5 + xx9 * 2.5 + yy9 * 1.25).astype(np.float32)
     f32_51[80:110, 60:90] = -9999.0
-    with rasterio.open(
-        p_w51_be_f32, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", predictor=3, nodata=-9999.0, endianness="BIG",
-    ) as ds:
-        ds.write(f32_51, 1)
+    write_tif(p_w51_be_f32, f32_51, "float32", tf_w9, predictor=3, nodata=-9999.0, endianness="BIG")
     assert p_w51_be_f32.read_bytes()[:2] == b"MM", "w51_be_f32_p3 must be Big-Endian MM"
     out["w51_be_f32_p3"] = p_w51_be_f32
 
@@ -1397,12 +1180,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     r52[80:100, 60:80] = 0
     g52[80:100, 60:80] = 0
     b52[80:100, 60:80] = 0
-    with rasterio.open(
-        p_w52_u16_rgb, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", photometric="rgb", nodata=0,
-    ) as ds:
-        ds.write(np.stack([r52, g52, b52]))
+    write_tif(p_w52_u16_rgb, np.stack([r52, g52, b52]), "uint16", tf_w9, photometric="rgb", nodata=0)
     out["w52_u16_rgb"] = p_w52_u16_rgb
 
     # Wave 53: Negative scale (scale=-0.01, offset=100.0) uint16, WebP lossless 3-band RGB, ZSTD float64 Predictor=3 (>1e9)
@@ -1424,23 +1202,13 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         np.clip(40 + yy9 * 1.5, 1, 250).astype(np.uint8),
         np.clip(60 + (xx9 + yy9) * 0.7, 1, 250).astype(np.uint8),
     ])
-    with rasterio.open(
-        p_w53_webp, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="webp", webp_lossless=True,
-    ) as ds:
-        ds.write(rgb53)
+    write_tif(p_w53_webp, rgb53, "uint8", tf_w9, compress="webp", webp_lossless=True)
     out["w53_webp_lossless"] = p_w53_webp
 
     p_w53_f64 = synth_dir / "w53_zstd_f64_p3.tif"
     f64_53 = (1_000_000_000.0 + xx9.astype(np.float64) * 0.002 + yy9.astype(np.float64) * 0.005)
     f64_53[80:110, 60:90] = -9999.0
-    with rasterio.open(
-        p_w53_f64, "w", driver="GTiff", width=128, height=128, count=1, dtype="float64",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="zstd", predictor=3, nodata=-9999.0,
-    ) as ds:
-        ds.write(f64_53, 1)
+    write_tif(p_w53_f64, f64_53, "float64", tf_w9, compress="zstd", predictor=3, nodata=-9999.0)
     out["w53_zstd_f64_p3"] = p_w53_f64
 
     # Wave 54: WebMercator-aligned (1:1 tile 10/164/396, 256x256) JPEG-in-TIFF PHOTOMETRIC=RGB & YCBCR
@@ -1466,22 +1234,18 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         return False
 
     p_w54_rgb_jt = synth_dir / "w54_rgb_jpeg_tables.tif"
-    with rasterio.open(
-        p_w54_rgb_jt, "w", driver="GTiff", width=256, height=256, count=3, dtype="uint8",
-        crs="EPSG:3857", transform=tf_w54, tiled=True, blockxsize=256, blockysize=256,
-        compress="JPEG", photometric="RGB", jpeg_quality=92, JPEGTABLESMODE=1,
-    ) as ds:
-        ds.write(rgb54)
+    write_tif(
+        p_w54_rgb_jt, rgb54, "uint8", tf_w54, crs="EPSG:3857", block=256, compress="JPEG", photometric="RGB",
+        jpeg_quality=92, JPEGTABLESMODE=1,
+    )
     assert _has_tiff_tag(p_w54_rgb_jt, 347), "w54_rgb_jpeg_tables IFD must contain tag 347 JPEGTables"
     out["w54_rgb_jpeg_tables"] = p_w54_rgb_jt
 
     p_w54_ycbcr_jt = synth_dir / "w54_ycbcr_jpeg_tables.tif"
-    with rasterio.open(
-        p_w54_ycbcr_jt, "w", driver="GTiff", width=256, height=256, count=3, dtype="uint8",
-        crs="EPSG:3857", transform=tf_w54, tiled=True, blockxsize=256, blockysize=256,
-        compress="JPEG", photometric="YCBCR", jpeg_quality=92, JPEGTABLESMODE=1,
-    ) as ds:
-        ds.write(rgb54)
+    write_tif(
+        p_w54_ycbcr_jt, rgb54, "uint8", tf_w54, crs="EPSG:3857", block=256, compress="JPEG",
+        photometric="YCBCR", jpeg_quality=92, JPEGTABLESMODE=1,
+    )
     assert _has_tiff_tag(p_w54_ycbcr_jt, 347), "w54_ycbcr_jpeg_tables IFD must contain tag 347 JPEGTables"
     out["w54_ycbcr_jpeg_tables"] = p_w54_ycbcr_jt
 
@@ -1505,12 +1269,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     f32_ns = (50.0 + xx55 * 3.0 + yy55 * 0.75).astype(np.float32)
     f32_ns[160:220, 30:45] = -9999.0
     tf_w55_ns = from_bounds(-122.5, 37.5, -122.0, 38.0, 64, 256)
-    with rasterio.open(
-        p_w55_ns, "w", driver="GTiff", width=64, height=256, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w55_ns, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write(f32_ns, 1)
+    write_tif(p_w55_ns, f32_ns, "float32", tf_w55_ns, nodata=-9999.0)
     out["w55_nonsquare_4to1"] = p_w55_ns
 
     p_w55_ovr = synth_dir / "w55_multi_ovr_unscale.tif"
@@ -1549,23 +1308,16 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w56_pi16 = synth_dir / "w56_prime_i16_p2.tif"
     i16_56 = (-500 + xx56.astype(np.int32) * 25 + yy56.astype(np.int32) * 15).astype(np.int16)
     i16_56[70:100, 65:135] = -32768  # crosses right partial edge tile (cols 128..137)
-    with rasterio.open(
-        p_w56_pi16, "w", driver="GTiff", width=137, height=113, count=1, dtype="int16",
-        crs="EPSG:4326", transform=tf_w56_p, tiled=True, blockxsize=128, blockysize=32,
-        compress="zstd", predictor=2, nodata=-32768,
-    ) as ds:
-        ds.write(i16_56, 1)
+    write_tif(
+        p_w56_pi16, i16_56, "int16", tf_w56_p, blockxsize=128, blockysize=32, compress="zstd", predictor=2,
+        nodata=-32768,
+    )
     out["w56_prime_i16_p2"] = p_w56_pi16
 
     p_w56_pf32 = synth_dir / "w56_prime_f32_p3.tif"
     f32_56 = (10.25 + xx56 * 1.75 + yy56 * 0.625).astype(np.float32)
     f32_56[70:112, 65:135] = -9999.0  # crosses both right (128..137) & bottom (96..113) partial edge tiles
-    with rasterio.open(
-        p_w56_pf32, "w", driver="GTiff", width=137, height=113, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w56_p, tiled=True, blockxsize=128, blockysize=32,
-        compress="deflate", predictor=3, nodata=-9999.0,
-    ) as ds:
-        ds.write(f32_56, 1)
+    write_tif(p_w56_pf32, f32_56, "float32", tf_w56_p, blockxsize=128, blockysize=32, predictor=3, nodata=-9999.0)
     out["w56_prime_f32_p3"] = p_w56_pf32
 
     # Wave 57: Sparse GeoTIFFs (SPARSE_OK=TRUE, TileByteCounts==0 omitted tiles) with & without nodata,
@@ -1660,56 +1412,35 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     f32_58 = (10.0 + xx9 * 1.2 + yy9 * 0.8).astype(np.float32)
     f32_58[75:95, 55:75] = np.float32(-0.0)
     f32_58[95:115, 75:95] = np.float32(0.0)
-    with rasterio.open(
-        p_w58_neg0, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=0.0,
-    ) as ds:
-        ds.write(f32_58, 1)
+    write_tif(p_w58_neg0, f32_58, "float32", tf_w9, nodata=0.0)
     out["w58_neg_zero_f32"] = p_w58_neg0
 
     # Wave 59: Cubic/Lanczos step-edge ringing clamping (uint8 0/255, int8 -127/127 w/ nodata=-128),
     # single-row strips (ROWS_PER_STRIP=1) & prime strips (ROWS_PER_STRIP=13), and BigTIFF f64 P=3 w/ overviews
     p_w59_u8 = synth_dir / "w59_step_u8.tif"
     u8_59 = np.where(((xx9 // 16) + (yy9 // 16)) % 2 == 0, 0, 255).astype(np.uint8)
-    with rasterio.open(
-        p_w59_u8, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(u8_59, 1)
+    write_tif(p_w59_u8, u8_59, "uint8", tf_w9)
     out["w59_step_u8"] = p_w59_u8
 
     p_w59_i8 = synth_dir / "w59_step_i8.tif"
     i8_59 = np.where(((xx9 // 16) + (yy9 // 16)) % 2 == 0, -127, 127).astype(np.int8)
     i8_59[80:100, 60:80] = -128
-    with rasterio.open(
-        p_w59_i8, "w", driver="GTiff", width=128, height=128, count=1, dtype="int8",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-128,
-    ) as ds:
-        ds.write(i8_59, 1)
+    write_tif(p_w59_i8, i8_59, "int8", tf_w9, nodata=-128)
     out["w59_step_i8"] = p_w59_i8
 
     p_w59_s1 = synth_dir / "w59_strip1_i16_p2.tif"
     i16_59 = (-800 + xx9.astype(np.int32) * 20 + yy9.astype(np.int32) * 15).astype(np.int16)
     i16_59[80:105, 60:90] = -32768
-    with rasterio.open(
-        p_w59_s1, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16",
-        crs="EPSG:4326", transform=tf_w9, tiled=False, blockysize=1,
-        compress="deflate", predictor=2, nodata=-32768,
-    ) as ds:
-        ds.write(i16_59, 1)
+    write_tif(p_w59_s1, i16_59, "int16", tf_w9, block=None, tiled=False, blockysize=1, predictor=2, nodata=-32768)
     out["w59_strip1_i16_p2"] = p_w59_s1
 
     p_w59_s13 = synth_dir / "w59_strip13_f32_p3.tif"
     f32_59 = (25.5 + xx9 * 1.4 + yy9 * 0.9).astype(np.float32)
     f32_59[85:125, 60:95] = -9999.0  # crosses into final partial 11-row strip (rows 117..128)
-    with rasterio.open(
-        p_w59_s13, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=False, blockysize=13,
-        compress="zstd", predictor=3, nodata=-9999.0,
-    ) as ds:
-        ds.write(f32_59, 1)
+    write_tif(
+        p_w59_s13, f32_59, "float32", tf_w9, block=None, tiled=False, blockysize=13, compress="zstd",
+        predictor=3, nodata=-9999.0,
+    )
     out["w59_strip13_f32_p3"] = p_w59_s13
 
     p_w59_bt = synth_dir / "w59_bigtiff_f64_ovr.tif"
@@ -1733,24 +1464,14 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     f32_60 = (20.0 + xx60 * 0.8 + yy60 * 2.5).astype(np.float32)
     f32_60[20:44, 100:150] = -9999.0
     tf_w60 = from_bounds(-122.5, 37.5, -122.0, 38.0, 256, 64)
-    with rasterio.open(
-        p_w60_wide, "w", driver="GTiff", width=256, height=64, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w60, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write(f32_60, 1)
+    write_tif(p_w60_wide, f32_60, "float32", tf_w60, nodata=-9999.0)
     out["w60_wide_4to1"] = p_w60_wide
 
     # Wave 65: Float32 COG whose bottom half (rows 64..128, covering all of tile 10/164/396) is 100% nodata
     p_w65_and = synth_dir / "w65_all_nodata_tile.tif"
     f32_65 = np.full((128, 128), -9999.0, dtype=np.float32)
     f32_65[:64, :64] = (20.0 + xx9[:64, :64] * 1.5 + yy9[:64, :64] * 0.8).astype(np.float32)
-    with rasterio.open(
-        p_w65_and, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write(f32_65, 1)
+    write_tif(p_w65_and, f32_65, "float32", tf_w9, nodata=-9999.0)
     out["w65_all_nodata_tile"] = p_w65_and
 
     # Wave 66: Constant-value (zero-variance) float32 COG + nodata hole, and STAC item with
@@ -1758,42 +1479,25 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w66_const = synth_dir / "w66_const_f32.tif"
     f32_66 = np.full((128, 128), 42.0, dtype=np.float32)
     f32_66[80:105, 60:85] = -9999.0
-    with rasterio.open(
-        p_w66_const, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w9, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write(f32_66, 1)
+    write_tif(p_w66_const, f32_66, "float32", tf_w9, nodata=-9999.0)
     out["w66_const_f32"] = p_w66_const
 
     p_w66_flat = synth_dir / "w66_const_flat.tif"
-    with rasterio.open(
-        p_w66_flat, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=from_bounds(-122.6, 37.4, -121.9, 38.1, 128, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(np.full((128, 128), 42.0, dtype=np.float32), 1)
+    write_tif(
+        p_w66_flat, np.full((128, 128), 42.0, dtype=np.float32), "float32",
+        from_bounds(-122.6, 37.4, -121.9, 38.1, 128, 128),
+    )
     out["w66_const_flat"] = p_w66_flat
 
     p_w66_red = synth_dir / "w66_red_utm_u16.tif"
     b66_utm = rasterio.warp.transform_bounds("EPSG:4326", "EPSG:32610", -122.6, 37.4, -121.9, 38.1)
     tf_w66_utm = from_bounds(*b66_utm, 128, 128)
     u16_66 = (100 + xx9.astype(np.uint32) * 3 + yy9.astype(np.uint32) * 2).astype(np.uint16)
-    with rasterio.open(
-        p_w66_red, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint16",
-        crs="EPSG:32610", transform=tf_w66_utm, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=0,
-    ) as ds:
-        ds.write(u16_66, 1)
+    write_tif(p_w66_red, u16_66, "uint16", tf_w66_utm, crs="EPSG:32610", nodata=0)
 
     p_w66_nir = synth_dir / "w66_nir_4326_f32.tif"
     f32_66_nir = (200.0 + xx9 * 2.5 + yy9 * 1.5).astype(np.float32)
-    with rasterio.open(
-        p_w66_nir, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=from_bounds(-122.6, 37.4, -121.9, 38.1, 128, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write(f32_66_nir, 1)
+    write_tif(p_w66_nir, f32_66_nir, "float32", from_bounds(-122.6, 37.4, -121.9, 38.1, 128, 128), nodata=-9999.0)
 
     p_w66_stac = synth_dir / "w66_stac_hetero.json"
     p_w66_stac.write_text(json.dumps({
@@ -1886,12 +1590,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w67_nb4 = synth_dir / "w67_nbits4_nodata.tif"
     u8_nb4 = ((xx9 // 10 + yy9 // 20) % 15).astype(np.uint8)
     u8_nb4[75:95, 60:80] = 15
-    with rasterio.open(
-        p_w67_nb4, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nbits=4, nodata=15,
-    ) as ds:
-        ds.write(u8_nb4, 1)
+    write_tif(p_w67_nb4, u8_nb4, "uint8", tf_w67, nbits=4, nodata=15)
     out["w67_nbits4_nodata"] = p_w67_nb4
 
     # Wave 68: Odd prime-dimension (137x113) YCbCr 4:2:0 JPEG-in-TIFF (tiled partial MCU edge + striped)
@@ -1903,21 +1602,14 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     ])
     tf_w68 = from_bounds(-122.6, 37.4, -121.9, 38.1, 137, 113)
     p_w68_yt = synth_dir / "w68_ycbcr_odd_tiled.tif"
-    with rasterio.open(
-        p_w68_yt, "w", driver="GTiff", width=137, height=113, count=3, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w68, tiled=True, blockxsize=64, blockysize=64,
-        compress="JPEG", photometric="YCBCR", jpeg_quality=92,
-    ) as ds:
-        ds.write(rgb_w68)
+    write_tif(p_w68_yt, rgb_w68, "uint8", tf_w68, compress="JPEG", photometric="YCBCR", jpeg_quality=92)
     out["w68_ycbcr_odd_tiled"] = p_w68_yt
 
     p_w68_ys = synth_dir / "w68_ycbcr_odd_strip.tif"
-    with rasterio.open(
-        p_w68_ys, "w", driver="GTiff", width=137, height=113, count=3, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w68, tiled=False, blockysize=16,
-        compress="JPEG", photometric="YCBCR", jpeg_quality=92,
-    ) as ds:
-        ds.write(rgb_w68)
+    write_tif(
+        p_w68_ys, rgb_w68, "uint8", tf_w68, block=None, tiled=False, blockysize=16, compress="JPEG",
+        photometric="YCBCR", jpeg_quality=92,
+    )
     out["w68_ycbcr_odd_strip"] = p_w68_ys
 
     # Wave 69: Pure 90-deg rotated (a=0,e=0), East-to-West mirrored (a<0), South-up DEM (e>0) & negative-key discrete int16 colormap
@@ -1926,45 +1618,25 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w69_rot90 = synth_dir / "w69_rot90_4326.tif"
     f32_rot90 = (100.0 + xx9 * 2.0 + yy9 * 1.5).astype(np.float32)
     f32_rot90[60:80, 75:95] = -9999.0
-    with rasterio.open(
-        p_w69_rot90, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=_Affine(0.0, step69, -122.6, -step69, 0.0, 38.1),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write(f32_rot90, 1)
+    write_tif(p_w69_rot90, f32_rot90, "float32", _Affine(0.0, step69, -122.6, -step69, 0.0, 38.1), nodata=-9999.0)
     out["w69_rot90_4326"] = p_w69_rot90
 
     p_w69_mirror = synth_dir / "w69_mirror_x_4326.tif"
     f32_mirror = (50.0 + xx9 * 3.0 + yy9 * 1.2).astype(np.float32)
     f32_mirror[75:95, 48:68] = -9999.0
-    with rasterio.open(
-        p_w69_mirror, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=_Affine(-step69, 0.0, -121.9, 0.0, -step69, 38.1),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write(f32_mirror, 1)
+    write_tif(p_w69_mirror, f32_mirror, "float32", _Affine(-step69, 0.0, -121.9, 0.0, -step69, 38.1), nodata=-9999.0)
     out["w69_mirror_x_4326"] = p_w69_mirror
 
     p_w69_su = synth_dir / "w69_southup_dem.tif"
     f32_su = (100.0 + xx9 * 4.0 + yy9 * 6.0).astype(np.float32)
-    with rasterio.open(
-        p_w69_su, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=_Affine(step69, 0.0, -122.6, 0.0, step69, 37.4),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-    ) as ds:
-        ds.write(f32_su, 1)
+    write_tif(p_w69_su, f32_su, "float32", _Affine(step69, 0.0, -122.6, 0.0, step69, 37.4))
     out["w69_southup_dem"] = p_w69_su
 
     p_w69_negcat = synth_dir / "w69_neg_cat_i16.tif"
     cats69 = np.array([-10, 0, 10, 20], dtype=np.int16)
     i16_cat = cats69[(xx9 // 32 + yy9 // 32) % 4]
     i16_cat[75:95, 60:80] = -9999
-    with rasterio.open(
-        p_w69_negcat, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-9999,
-    ) as ds:
-        ds.write(i16_cat, 1)
+    write_tif(p_w69_negcat, i16_cat, "int16", tf_w67, nodata=-9999)
     out["w69_neg_cat_i16"] = p_w69_negcat
 
     # Wave 74: Multi-overview ([2, 4]) COGs with per-overview 1-bit internal masks (NewSubfileType=5)
@@ -2023,29 +1695,20 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     # Wave 76: Regressions for #653 (partial-valid multi-band nodata), #654 (GPU histogram inner-edge ties), #655 (aspect default buffer=3)
     p_w76_edges = synth_dir / "w76_bin_edges_f32.tif"
     f32_edges = (((xx9 + yy9) % 11) * 10.0).astype(np.float32)  # exact bin edges 0,10,20,...,100 for histogram_bins=10
-    with rasterio.open(
-        p_w76_edges, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate",
-    ) as ds:
-        ds.write(f32_edges, 1)
+    write_tif(p_w76_edges, f32_edges, "float32", tf_w67)
     out["w76_bin_edges_f32"] = p_w76_edges
 
     p_w76_left = synth_dir / "w76_partial_left_f32.tif"
-    with rasterio.open(
-        p_w76_left, "w", driver="GTiff", width=64, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=from_bounds(-122.6, 37.4, -122.15, 38.1, 64, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write((100.0 + xx9[:, :64] * 2.0 + yy9[:, :64]).astype(np.float32), 1)
+    write_tif(
+        p_w76_left, (100.0 + xx9[:, :64] * 2.0 + yy9[:, :64]).astype(np.float32), "float32",
+        from_bounds(-122.6, 37.4, -122.15, 38.1, 64, 128), nodata=-9999.0,
+    )
 
     p_w76_right = synth_dir / "w76_partial_right_f32.tif"
-    with rasterio.open(
-        p_w76_right, "w", driver="GTiff", width=64, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=from_bounds(-122.25, 37.4, -121.9, 38.1, 64, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write((300.0 + xx9[:, :64] * 1.5 + yy9[:, :64]).astype(np.float32), 1)
+    write_tif(
+        p_w76_right, (300.0 + xx9[:, :64] * 1.5 + yy9[:, :64]).astype(np.float32), "float32",
+        from_bounds(-122.25, 37.4, -121.9, 38.1, 64, 128), nodata=-9999.0,
+    )
 
     p_w76_stac = synth_dir / "w76_stac_partial.json"
     p_w76_stac.write_text(json.dumps({
@@ -2317,12 +1980,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     f64_b = (1_000_000_000.375 + yy9.astype(np.float64) * 0.001).astype(np.float64)
     f64_b[85:105, 70:90] = -9999.0
     for pp, arr in ((p_w82_f64_a, f64_a), (p_w82_f64_b, f64_b)):
-        with rasterio.open(
-            pp, "w", driver="GTiff", width=128, height=128, count=1, dtype="float64",
-            crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-            compress="deflate", nodata=-9999.0,
-        ) as ds:
-            ds.write(arr, 1)
+        write_tif(pp, arr, "float64", tf_w67, nodata=-9999.0)
     out["w82_f64_a"] = p_w82_f64_a
     out["w82_f64_b"] = p_w82_f64_b
 
@@ -2369,18 +2027,8 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     u16_w83[75:95, 60:80] = 0
     i16_w83 = (-20000 + yy9.astype(np.int32) * 200).astype(np.int16)
     i16_w83[75:95, 60:80] = -32768
-    with rasterio.open(
-        p_w83_u16, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=0,
-    ) as ds:
-        ds.write(u16_w83, 1)
-    with rasterio.open(
-        p_w83_i16, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-32768,
-    ) as ds:
-        ds.write(i16_w83, 1)
+    write_tif(p_w83_u16, u16_w83, "uint16", tf_w67, nodata=0)
+    write_tif(p_w83_i16, i16_w83, "int16", tf_w67, nodata=-32768)
     out["w83_u16"] = p_w83_u16
     out["w83_i16"] = p_w83_i16
 
@@ -2408,12 +2056,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         (10.0 + (xx9 + yy9) * 0.9).astype(np.float32),
     ])
     lerc3_f32[:, 75:95, 60:80] = -9999.0
-    with rasterio.open(
-        p_w84_lerc3_f32, "w", driver="GTiff", width=128, height=128, count=3, dtype="float32",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="lerc", max_z_error=0.0, nodata=-9999.0,
-    ) as ds:
-        ds.write(lerc3_f32)
+    write_tif(p_w84_lerc3_f32, lerc3_f32, "float32", tf_w67, compress="lerc", max_z_error=0.0, nodata=-9999.0)
     out["w84_lerc_3b_f32"] = p_w84_lerc3_f32
 
     p_w84_lerc3_u16 = synth_dir / "w84_lerc_zstd_3b_u16.tif"
@@ -2423,21 +2066,11 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         (300 + (xx9 + yy9) * 20).astype(np.uint16),
     ])
     lerc3_u16[:, 75:95, 60:80] = 0
-    with rasterio.open(
-        p_w84_lerc3_u16, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="lerc_zstd", max_z_error=0.0, nodata=0,
-    ) as ds:
-        ds.write(lerc3_u16)
+    write_tif(p_w84_lerc3_u16, lerc3_u16, "uint16", tf_w67, compress="lerc_zstd", max_z_error=0.0, nodata=0)
     out["w84_lerc_zstd_3b_u16"] = p_w84_lerc3_u16
 
     p_w84_lerc_f64 = synth_dir / "w84_lerc_f64.tif"
-    with rasterio.open(
-        p_w84_lerc_f64, "w", driver="GTiff", width=128, height=128, count=1, dtype="float64",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="lerc_deflate", max_z_error=0.0, nodata=-9999.0,
-    ) as ds:
-        ds.write(f64_a, 1)
+    write_tif(p_w84_lerc_f64, f64_a, "float64", tf_w67, compress="lerc_deflate", max_z_error=0.0, nodata=-9999.0)
     out["w84_lerc_f64"] = p_w84_lerc_f64
 
     p_w84_webp_rgba = synth_dir / "w84_webp_rgba_lossless.tif"
@@ -2475,12 +2108,10 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     out["w84_webp_rgba_lossy"] = p_w84_webp_rgba_lossy
 
     p_w84_lerc_planar = synth_dir / "w84_lerc_planar_3b_u16.tif"
-    with rasterio.open(
-        p_w84_lerc_planar, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        interleave="band", compress="lerc", max_z_error=0.0, nodata=0,
-    ) as ds:
-        ds.write(lerc3_u16)
+    write_tif(
+        p_w84_lerc_planar, lerc3_u16, "uint16", tf_w67, compress="lerc", interleave="band", max_z_error=0.0,
+        nodata=0,
+    )
     with rasterio.open(p_w84_lerc_planar) as ds:
         assert ds.interleaving == rasterio.enums.Interleaving.band, f"expected planar band interleave, got {ds.interleaving}"
     out["w84_lerc_planar_3b_u16"] = p_w84_lerc_planar
@@ -2490,12 +2121,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w85_be_u16 = synth_dir / "w85_be_u16_lzw_p2.tif"
     u16_w85 = (500 + xx9 * 35 + yy9 * 8).astype(np.uint16)
     u16_w85[75:95, 60:80] = 0
-    with rasterio.open(
-        p_w85_be_u16, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="lzw", predictor=2, nodata=0, endianness="BIG",
-    ) as ds:
-        ds.write(u16_w85, 1)
+    write_tif(p_w85_be_u16, u16_w85, "uint16", tf_w67, compress="lzw", predictor=2, nodata=0, endianness="BIG")
     assert p_w85_be_u16.read_bytes()[:2] == b"MM", "expected Big-Endian MM TIFF header"
     out["w85_be_u16_lzw_p2"] = p_w85_be_u16
 
@@ -2514,12 +2140,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     out["w85_be_i16_unscale"] = p_w85_be_i16
 
     p_w85_be_f64 = synth_dir / "w85_be_f64_p3.tif"
-    with rasterio.open(
-        p_w85_be_f64, "w", driver="GTiff", width=128, height=128, count=1, dtype="float64",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", predictor=3, nodata=-9999.0, endianness="BIG",
-    ) as ds:
-        ds.write(f64_a, 1)
+    write_tif(p_w85_be_f64, f64_a, "float64", tf_w67, predictor=3, nodata=-9999.0, endianness="BIG")
     assert p_w85_be_f64.read_bytes()[:2] == b"MM", "expected Big-Endian MM TIFF header"
     out["w85_be_f64_p3"] = p_w85_be_f64
 
@@ -2542,12 +2163,10 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     out["w85_be_rgba_u16"] = p_w85_be_rgba16
 
     p_w85_be_pb = synth_dir / "w85_be_planar_striped7_pb.tif"
-    with rasterio.open(
-        p_w85_be_pb, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w67, tiled=False, blockysize=7,
-        interleave="band", compress="packbits", nodata=0, endianness="BIG",
-    ) as ds:
-        ds.write(lerc3_u16)
+    write_tif(
+        p_w85_be_pb, lerc3_u16, "uint16", tf_w67, block=None, tiled=False, blockysize=7, compress="packbits",
+        interleave="band", nodata=0, endianness="BIG",
+    )
     assert p_w85_be_pb.read_bytes()[:2] == b"MM", "expected Big-Endian MM TIFF header"
     with rasterio.open(p_w85_be_pb) as ds:
         assert ds.interleaving == rasterio.enums.Interleaving.band, f"expected planar band interleave, got {ds.interleaving}"
@@ -2685,12 +2304,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     assoc_w91[2, :, 60:] = 25
     assoc_w91[3, :, 60:] = 128
     assoc_w91[:, 75:95, 60:80] = 0
-    with rasterio.open(
-        p_w91_assoc, "w", driver="GTiff", width=128, height=128, count=4, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", photometric="RGB", alpha="PREMULTIPLIED",
-    ) as ds:
-        ds.write(assoc_w91)
+    write_tif(p_w91_assoc, assoc_w91, "uint8", tf_w67, photometric="RGB", alpha="PREMULTIPLIED")
     with rasterio.open(p_w91_assoc) as ds:
         assert ds.colorinterp[3] == rasterio.enums.ColorInterp.alpha, f"expected alpha band 4, got {ds.colorinterp}"
     out["w91_assoc_alpha_u8"] = p_w91_assoc
@@ -2719,12 +2333,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     tf_w92 = from_bounds(0.0, 40.0, 20.0, 60.0, 128, 128)
     lat_centers = (60.0 - (np.arange(128, dtype=np.float32) + 0.5) * (20.0 / 128.0))[:, None]
     lat_grid = np.broadcast_to(lat_centers, (128, 128)).copy()
-    with rasterio.open(
-        p_w92_lat, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-        crs="EPSG:4326", transform=tf_w92, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-9999.0,
-    ) as ds:
-        ds.write(lat_grid, 1)
+    write_tif(p_w92_lat, lat_grid, "float32", tf_w92, nodata=-9999.0)
     out["w92_lat_ramp_40_60"] = p_w92_lat
 
     # Wave 94: 4-level multi-overview (512x512 + [2, 4, 8]) scaled int16 COG & continuous-alpha uint16 RGBA COG
@@ -2786,21 +2395,11 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         (300 + (xx9 + yy9) * 14).astype(np.uint16),
     ])
     nb12_rgb[:, 75:95, 60:80] = 4095
-    with rasterio.open(
-        p_w95_nb12_c, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nbits=12, nodata=4095, interleave="pixel",
-    ) as ds:
-        ds.write(nb12_rgb)
+    write_tif(p_w95_nb12_c, nb12_rgb, "uint16", tf_w67, nbits=12, nodata=4095, interleave="pixel")
     out["w95_nbits12_rgb_chunky"] = p_w95_nb12_c
 
     p_w95_nb12_p = synth_dir / "w95_nbits12_rgb_planar.tif"
-    with rasterio.open(
-        p_w95_nb12_p, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="lzw", nbits=12, nodata=4095, interleave="band",
-    ) as ds:
-        ds.write(nb12_rgb)
+    write_tif(p_w95_nb12_p, nb12_rgb, "uint16", tf_w67, compress="lzw", nbits=12, nodata=4095, interleave="band")
     with rasterio.open(p_w95_nb12_p) as ds:
         assert ds.interleaving == rasterio.enums.Interleaving.band
     out["w95_nbits12_rgb_planar"] = p_w95_nb12_p
@@ -2813,12 +2412,10 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         (300 + (xx95o + yy95o) * 14).astype(np.uint16),
     ])
     p_w95_nb12_odd = synth_dir / "w95_nbits12_odd_strip.tif"
-    with rasterio.open(
-        p_w95_nb12_odd, "w", driver="GTiff", width=129, height=127, count=3, dtype="uint16",
-        crs="EPSG:4326", transform=tf_w95_odd, tiled=False, blockysize=7,
-        compress="deflate", nbits=12, interleave="pixel",
-    ) as ds:
-        ds.write(nb12_odd)
+    write_tif(
+        p_w95_nb12_odd, nb12_odd, "uint16", tf_w95_odd, block=None, tiled=False, blockysize=7, nbits=12,
+        interleave="pixel",
+    )
     out["w95_nbits12_odd_strip"] = p_w95_nb12_odd
 
     p_w95_nb4_c = synth_dir / "w95_nbits4_rgb_chunky.tif"
@@ -2828,12 +2425,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         (((xx9 + yy9) // 18) % 15).astype(np.uint8),
     ])
     nb4_rgb[:, 75:95, 60:80] = 15
-    with rasterio.open(
-        p_w95_nb4_c, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nbits=4, nodata=15, interleave="pixel",
-    ) as ds:
-        ds.write(nb4_rgb)
+    write_tif(p_w95_nb4_c, nb4_rgb, "uint8", tf_w67, nbits=4, nodata=15, interleave="pixel")
     out["w95_nbits4_rgb_chunky"] = p_w95_nb4_c
 
     p_w95_nb4_odd = synth_dir / "w95_nbits4_odd_strip.tif"
@@ -2842,22 +2434,15 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         ((yy95o // 9) % 15).astype(np.uint8),
         (((xx95o + yy95o) // 18) % 15).astype(np.uint8),
     ])
-    with rasterio.open(
-        p_w95_nb4_odd, "w", driver="GTiff", width=129, height=127, count=3, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w95_odd, tiled=False, blockysize=7,
-        compress="deflate", nbits=4, interleave="pixel",
-    ) as ds:
-        ds.write(nb4_odd)
+    write_tif(
+        p_w95_nb4_odd, nb4_odd, "uint8", tf_w95_odd, block=None, tiled=False, blockysize=7, nbits=4,
+        interleave="pixel",
+    )
     out["w95_nbits4_odd_strip"] = p_w95_nb4_odd
 
     p_w95_miw4 = synth_dir / "w95_miniswhite_nbits4.tif"
     miw4 = (((xx9 // 8) + (yy9 // 16)) % 16).astype(np.uint8)
-    with rasterio.open(
-        p_w95_miw4, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nbits=4, photometric="MINISWHITE",
-    ) as ds:
-        ds.write(miw4, 1)
+    write_tif(p_w95_miw4, miw4, "uint8", tf_w67, nbits=4, photometric="MINISWHITE")
     out["w95_miniswhite_nbits4"] = p_w95_miw4
 
     # Wave 96: Big-Endian BigTIFF (MM\x00+) with [2,4] overviews + internal 1-bit mask,
@@ -2918,12 +2503,7 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         (50 + yy9 * 1.4).clip(0, 255).astype(np.uint8),
         (20 + (xx9 + yy9) * 0.8).clip(0, 255).astype(np.uint8),
     ])
-    with rasterio.open(
-        p_w96_gcp_quad, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
-        gcps=gcps_w96, crs="EPSG:4326", tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate",
-    ) as ds:
-        ds.write(rgb96_gcp)
+    write_tif(p_w96_gcp_quad, rgb96_gcp, "uint8", gcps=gcps_w96)
     out["w96_gcp_quad_rgb"] = p_w96_gcp_quad
 
     # Wave 99: 3-band float16 (NBITS=16) with Predictor=3 (chunky 6 byte-planes & planar ZSTD) + int64 > 2^32 (exact 53-bit)
@@ -2934,21 +2514,14 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     ])
     f16_3b[:, 75:95, 60:80] = -9999.0
     p_w99_f16_c = synth_dir / "w99_f16_3b_p3_chunky.tif"
-    with rasterio.open(
-        p_w99_f16_c, "w", driver="GTiff", width=128, height=128, count=3, dtype="float32",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", predictor=3, nbits=16, nodata=-9999.0, interleave="pixel",
-    ) as ds:
-        ds.write(f16_3b)
+    write_tif(p_w99_f16_c, f16_3b, "float32", tf_w67, predictor=3, nbits=16, nodata=-9999.0, interleave="pixel")
     out["w99_f16_3b_p3_chunky"] = p_w99_f16_c
 
     p_w99_f16_p = synth_dir / "w99_f16_3b_p3_planar.tif"
-    with rasterio.open(
-        p_w99_f16_p, "w", driver="GTiff", width=128, height=128, count=3, dtype="float32",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="zstd", predictor=3, nbits=16, nodata=-9999.0, interleave="band",
-    ) as ds:
-        ds.write(f16_3b)
+    write_tif(
+        p_w99_f16_p, f16_3b, "float32", tf_w67, compress="zstd", predictor=3, nbits=16, nodata=-9999.0,
+        interleave="band",
+    )
     with rasterio.open(p_w99_f16_p) as ds:
         assert ds.interleaving == rasterio.enums.Interleaving.band
     out["w99_f16_3b_p3_planar"] = p_w99_f16_p
@@ -2956,24 +2529,14 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     p_w99_i64_hi = synth_dir / "w99_i64_hi.tif"
     i64_hi = (np.int64(-5_000_000_000) + xx9.astype(np.int64) * np.int64(100_000_001) + yy9.astype(np.int64) * np.int64(1_000_003))
     i64_hi[75:95, 60:80] = np.int64(-9_000_000_000)
-    with rasterio.open(
-        p_w99_i64_hi, "w", driver="GTiff", width=128, height=128, count=1, dtype="int64",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=-9_000_000_000, BIGTIFF="YES",
-    ) as ds:
-        ds.write(i64_hi, 1)
+    write_tif(p_w99_i64_hi, i64_hi, "int64", tf_w67, nodata=-9_000_000_000, BIGTIFF="YES")
     out["w99_i64_hi"] = p_w99_i64_hi
 
     # Wave 100: uint64 > 2^32 BigTIFF (exact 53-bit integer precision)
     p_w100_u64_hi = synth_dir / "w100_u64_hi.tif"
     u64_hi = (np.uint64(5_000_000_000) + xx9.astype(np.uint64) * np.uint64(100_000_001) + yy9.astype(np.uint64) * np.uint64(1_000_003))
     u64_hi[75:95, 60:80] = np.uint64(0)
-    with rasterio.open(
-        p_w100_u64_hi, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint64",
-        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=0, BIGTIFF="YES",
-    ) as ds:
-        ds.write(u64_hi, 1)
+    write_tif(p_w100_u64_hi, u64_hi, "uint64", tf_w67, nodata=0, BIGTIFF="YES")
     out["w100_u64_hi"] = p_w100_u64_hi
 
     # Wave 103: Real-world datum-shifted CRSs (NAD27 EPSG:4267, NAD27 UTM 10N EPSG:26710, OSGB36 EPSG:4277)
@@ -2984,31 +2547,19 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         np.maximum(((xx9 + yy9 + 30) % 255).astype(np.uint8), 1),
     ], axis=0)
     d103[:, 50:70, 50:70] = 0
-    with rasterio.open(
-        p_w103_nad27, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
-        crs="EPSG:4267", transform=from_bounds(-122.5, 37.4, -121.9, 38.0, 128, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0,
-    ) as ds:
-        ds.write(d103)
+    write_tif(
+        p_w103_nad27, d103, "uint8", from_bounds(-122.5, 37.4, -121.9, 38.0, 128, 128), crs="EPSG:4267",
+        nodata=0,
+    )
     out["w103_nad27_4267"] = p_w103_nad27
 
     p_w103_nad27_utm = synth_dir / "w103_nad27_utm26710.tif"
     b_26710 = rasterio.warp.transform_bounds("EPSG:4326", "EPSG:26710", -122.5, 37.4, -121.9, 38.0)
-    with rasterio.open(
-        p_w103_nad27_utm, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
-        crs="EPSG:26710", transform=from_bounds(*b_26710, 128, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0,
-    ) as ds:
-        ds.write(d103)
+    write_tif(p_w103_nad27_utm, d103, "uint8", from_bounds(*b_26710, 128, 128), crs="EPSG:26710", nodata=0)
     out["w103_nad27_utm26710"] = p_w103_nad27_utm
 
     p_w103_osgb36 = synth_dir / "w103_osgb36_4277.tif"
-    with rasterio.open(
-        p_w103_osgb36, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
-        crs="EPSG:4277", transform=from_bounds(-0.5, 51.2, 0.0, 51.7, 128, 128),
-        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0,
-    ) as ds:
-        ds.write(d103)
+    write_tif(p_w103_osgb36, d103, "uint8", from_bounds(-0.5, 51.2, 0.0, 51.7, 128, 128), crs="EPSG:4277", nodata=0)
     out["w103_osgb36_4277"] = p_w103_osgb36
 
     return out
@@ -3176,8 +2727,7 @@ def build_mosaic_fixtures(d: Path) -> dict:
     paths_1b = []
     for idx, arr in enumerate((s1, s2, s3), 1):
         p = d / f"scene_{idx}_1b.tif"
-        with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=1, dtype="float32", crs="EPSG:3857", transform=tf, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=-9999.0) as ds:
-            ds.write(arr[None, ...])
+        write_tif(p, arr, "float32", tf, crs="EPSG:3857", block=256, nodata=-9999.0)
         paths_1b.append(str(p.resolve()))
 
     scores = [30.0, 10.0, 20.0]
@@ -3187,8 +2737,7 @@ def build_mosaic_fixtures(d: Path) -> dict:
         b1 = np.where(mask_src == -9999.0, -9999.0, val + xx * 0.01).astype(np.float32)
         b2 = np.where(mask_src == -9999.0, -9999.0, sc + yy * 0.01).astype(np.float32)
         p = d / f"scene_{idx}_2b.tif"
-        with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=2, dtype="float32", crs="EPSG:3857", transform=tf, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=-9999.0) as ds:
-            ds.write(np.stack([b1, b2], axis=0))
+        write_tif(p, np.stack([b1, b2], axis=0), "float32", tf, crs="EPSG:3857", block=256, nodata=-9999.0)
         paths_2b.append(str(p.resolve()))
         s2b_data.append(np.where(b1 == -9999.0, np.nan, b1))
         s2b_score.append(np.where(b2 == -9999.0, np.nan, b2))
@@ -3201,8 +2750,7 @@ def build_mosaic_fixtures(d: Path) -> dict:
         bl = np.where(mask_src == -9999.0, 0, np.clip(b0 + ((xx + yy) // 16).astype(np.int32), 1, 255)).astype(np.uint8)
         arr3 = np.stack([r, g, bl], axis=0)
         p = d / f"scene_{idx}_rgb.tif"
-        with rasterio.open(p, "w", driver="GTiff", width=256, height=256, count=3, dtype="uint8", crs="EPSG:3857", transform=tf, tiled=True, blockxsize=256, blockysize=256, compress="deflate", nodata=0) as ds:
-            ds.write(arr3)
+        write_tif(p, arr3, "uint8", tf, crs="EPSG:3857", block=256, nodata=0)
         paths_rgb.append(str(p.resolve()))
         rgb_scenes.append(np.where(arr3 == 0, np.nan, arr3.astype(np.float64)))
 
@@ -4080,13 +3628,11 @@ def run_wave14_fault_checks(
     lb_mut = "W14 MUTABLE local COG overwrite invalidates cache"
     if wants(lb_mut):
         p_mut = d / "mut_local.tif"
-        with rasterio.open(p_mut, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=tf, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-            ds.write(np.full((1, 128, 128), 111.0, dtype=np.float32))
+        write_tif(p_mut, np.full((1, 128, 128), 111.0, dtype=np.float32), "float32", tf)
         path = f"/cog/point/-122.25,37.75?url={q(p_mut)}"
         r1 = client.get(cw_base + path)
         v1 = r1.json().get("values", [None])[0] if r1.status_code == 200 else None
-        with rasterio.open(p_mut, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32", crs="EPSG:4326", transform=tf, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-            ds.write(np.full((1, 128, 128), 222.0, dtype=np.float32))
+        write_tif(p_mut, np.full((1, 128, 128), 222.0, dtype=np.float32), "float32", tf)
         st = os.stat(p_mut)
         os.utime(p_mut, (st.st_atime, st.st_mtime + 2))
         r2 = client.get(cw_base + path)
@@ -4248,23 +3794,16 @@ def run_wave15_resilience_checks(
     tf = from_bounds(-122.5, 37.5, -122.0, 38.0, 128, 128)
 
     for ver, val in (("v1", 100.0), ("v2", 250.0)):
-        with rasterio.open(
-            w15_dir / f"{ver}.tif", "w", driver="GTiff", width=128, height=128, count=1,
-            dtype="float32", crs="EPSG:4326", transform=tf,
-            tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-        ) as ds:
-            ds.write(np.full((1, 128, 128), val, dtype=np.float32))
+        write_tif(w15_dir / f"{ver}.tif", np.full((1, 128, 128), val, dtype=np.float32), "float32", tf)
     v1_bytes = (w15_dir / "v1.tif").read_bytes()
     v2_bytes = (w15_dir / "v2.tif").read_bytes()
 
     # > 64 KB uncompressed tiled COG so opening + tile fetch genuinely requires a second HTTP Range GET
     tf_big = from_bounds(-122.5, 37.5, -122.0, 38.0, 512, 512)
-    with rasterio.open(
-        w15_dir / "big_norange.tif", "w", driver="GTiff", width=512, height=512, count=1,
-        dtype="float32", crs="EPSG:4326", transform=tf_big,
-        tiled=True, blockxsize=64, blockysize=64,
-    ) as ds:
-        ds.write(np.full((1, 512, 512), 42.0, dtype=np.float32))
+    write_tif(
+        w15_dir / "big_norange.tif", np.full((1, 512, 512), 42.0, dtype=np.float32), "float32", tf_big,
+        compress=None,
+    )
     big_bytes = (w15_dir / "big_norange.tif").read_bytes()
 
     # Hostile / corrupt TIFF fixtures
@@ -4921,8 +4460,7 @@ def run_wave26_security_checks(
     w26_dir.mkdir(parents=True, exist_ok=True)
     tf = from_bounds(-122.5, 37.5, -122.0, 38.0, 64, 64)
     p_ok = w26_dir / "ok.tif"
-    with rasterio.open(p_ok, "w", driver="GTiff", width=64, height=64, count=1, dtype="float32", crs="EPSG:4326", transform=tf, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(np.full((1, 64, 64), 42.0, dtype=np.float32))
+    write_tif(p_ok, np.full((1, 64, 64), 42.0, dtype=np.float32), "float32", tf)
     ok_bytes = p_ok.read_bytes()
 
     srv_port = pick_free_port()
@@ -5130,12 +4668,7 @@ def run_wave28_wms_and_mosaic_checks(
     ], axis=0)
     arr[:, 48:80, 48:80] = 0  # interior nodata hole
     cog_p = w28_dir / "wms_hole.tif"
-    with rasterio.open(
-        cog_p, "w", driver="GTiff", width=w, height=h, count=3, dtype="uint8",
-        crs="EPSG:4326", transform=tf, tiled=True, blockxsize=64, blockysize=64,
-        compress="deflate", nodata=0,
-    ) as ds:
-        ds.write(arr)
+    write_tif(cog_p, arr, "uint8", tf, nodata=0)
     gt_rgba = np.zeros((h, w, 4), dtype=np.uint8)
     gt_rgba[:, :, :3] = np.transpose(arr, (1, 2, 0))
     gt_rgba[:, :, 3] = np.where((arr[0] == 0) & (arr[1] == 0) & (arr[2] == 0), 0, 255).astype(np.uint8)
@@ -5436,11 +4969,7 @@ def run_wave28_wms_and_mosaic_checks(
         wms_dem = w28_dir / "w90_wms_dem.tif"
         yy_d, xx_d = np.mgrid[0:128, 0:128].astype(np.float32)
         dem_arr = (500.0 + 300.0 * np.sin(xx_d / 12.0) * np.cos(yy_d / 12.0)).astype(np.float32)
-        with rasterio.open(
-            wms_dem, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-            crs="EPSG:4326", transform=tf, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
-        ) as ds:
-            ds.write(dem_arr, 1)
+        write_tif(wms_dem, dem_arr, "float32", tf)
         p = (
             f"/cog/wms?url={q(wms_dem)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=CRS:84&BBOX=-122.5,37.5,-122.0,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/png&algorithm=hillshade"
@@ -5724,32 +5253,17 @@ def run_wave28_wms_and_mosaic_checks(
         s1_p = w102_dir / "s1_utm32610_u16.tif"
         a1 = np.full((1, 128, 128), 100, dtype=np.uint16)
         a1[:, 28:92, 28:92] = 0
-        with rasterio.open(
-            s1_p, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint16",
-            crs="EPSG:32610", transform=from_bounds(*utm_b, 128, 128),
-            tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0,
-        ) as ds:
-            ds.write(a1)
+        write_tif(s1_p, a1, "uint16", from_bounds(*utm_b, 128, 128), crs="EPSG:32610", nodata=0)
         # Scene 2: EPSG:4326 (WGS84), int16, value=200, shifted nodata=-9999 hole
         s2_p = w102_dir / "s2_wgs4326_i16.tif"
         a2 = np.full((1, 128, 128), 200, dtype=np.int16)
         a2[:, 52:112, 52:112] = -9999
-        with rasterio.open(
-            s2_p, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16",
-            crs="EPSG:4326", transform=from_bounds(-122.55, 37.40, -121.95, 38.05, 128, 128),
-            tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999,
-        ) as ds:
-            ds.write(a2)
+        write_tif(s2_p, a2, "int16", from_bounds(-122.55, 37.40, -121.95, 38.05, 128, 128), nodata=-9999)
         # Scene 3: EPSG:3857 (WebMercator), float32, value=300.5, full coverage
         m3857_b = _tb102("EPSG:4326", "EPSG:3857", -122.55, 37.40, -121.95, 38.05)
         s3_p = w102_dir / "s3_merc3857_f32.tif"
         a3 = np.full((1, 128, 128), 300.5, dtype=np.float32)
-        with rasterio.open(
-            s3_p, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-            crs="EPSG:3857", transform=from_bounds(*m3857_b, 128, 128),
-            tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=np.nan,
-        ) as ds:
-            ds.write(a3)
+        write_tif(s3_p, a3, "float32", from_bounds(*m3857_b, 128, 128), crs="EPSG:3857", nodata=np.nan)
         qks102 = sorted({
             mercantile.quadkey(mercantile.tile(lo, la, 10))
             for lo in (-122.5, -122.25, -122.0)
@@ -6019,12 +5533,7 @@ def run_wave28_wms_and_mosaic_checks(
 
         dem_p = w102_dir / "dem_ramp.tif"
         dem_arr = (500.0 + xx102.astype(np.float32) * 12.0 + yy102.astype(np.float32) * 8.0)[None, :, :]
-        with rasterio.open(
-            dem_p, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
-            crs="EPSG:4326", transform=from_bounds(-122.55, 37.45, -121.95, 38.05, 128, 128),
-            tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=np.nan,
-        ) as ds:
-            ds.write(dem_arr)
+        write_tif(dem_p, dem_arr, "float32", from_bounds(-122.55, 37.45, -121.95, 38.05, 128, 128), nodata=np.nan)
         mj_dem = w102_dir / "dem_mosaic.json"
         mj_dem.write_text(json.dumps({
             "mosaicjson": "0.0.3", "minzoom": 7, "maxzoom": 14, "quadkey_zoom": 10,
@@ -6474,24 +5983,20 @@ def run_wave29_http_protocol_checks(
         # Build >64KB uncompressed tiled uint16 COGs v1 (111) and v2 (222) so Range GETs are genuinely exercised
         v1_p, v2_p = w103_dir / "mut_v1.tif", w103_dir / "mut_v2.tif"
         for p_out, val in [(v1_p, 111), (v2_p, 222)]:
-            with rasterio.open(
-                p_out, "w", driver="GTiff", width=256, height=256, count=1, dtype="uint16",
-                crs="EPSG:4326", transform=from_bounds(-122.5, 37.4, -121.9, 38.0, 256, 256),
-                tiled=True, blockxsize=128, blockysize=128, compress="NONE",
-            ) as ds:
-                ds.write(np.full((1, 256, 256), val, dtype=np.uint16))
+            write_tif(
+                p_out, np.full((1, 256, 256), val, dtype=np.uint16), "uint16",
+                from_bounds(-122.5, 37.4, -121.9, 38.0, 256, 256), block=128, compress="NONE",
+            )
         v1_bytes, v2_bytes = v1_p.read_bytes(), v2_p.read_bytes()
 
         # Build remote messy non-COG striped TIFF (no overviews, 16-row strips, interior nodata=0 hole)
         strip_p = w103_dir / "remote_striped.tif"
         st_arr = np.full((3, 128, 128), 180, dtype=np.uint8)
         st_arr[:, 40:88, 40:88] = 0
-        with rasterio.open(
-            strip_p, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
-            crs="EPSG:4326", transform=from_bounds(-122.5, 37.4, -121.9, 38.0, 128, 128),
-            tiled=False, blockysize=16, compress="deflate", nodata=0,
-        ) as ds:
-            ds.write(st_arr)
+        write_tif(
+            strip_p, st_arr, "uint8", from_bounds(-122.5, 37.4, -121.9, 38.0, 128, 128), block=None,
+            tiled=False, blockysize=16, nodata=0,
+        )
         strip_bytes = strip_p.read_bytes()
 
         srv_state = {
@@ -7094,10 +6599,8 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
     p2 = w30_dir / "b2.tif"
     b1_arr = (xx.astype(np.float32) + 10.0)
     b2_arr = (yy.astype(np.float32) * 2.0 + 20.0)
-    with rasterio.open(p1, "w", driver="GTiff", width=64, height=64, count=1, dtype="float32", crs="EPSG:4326", transform=tf, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(b1_arr, 1)
-    with rasterio.open(p2, "w", driver="GTiff", width=64, height=64, count=1, dtype="float32", crs="EPSG:4326", transform=tf, tiled=True, blockxsize=64, blockysize=64, compress="deflate") as ds:
-        ds.write(b2_arr, 1)
+    write_tif(p1, b1_arr, "float32", tf)
+    write_tif(p2, b2_arr, "float32", tf)
 
     lb = "W30 MULTI-URL /cog/point 2-band stack"
     if wanted(lb):
@@ -7138,8 +6641,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
 
     # Ungeoreferenced & RPC-only TIFF diagnostics
     p_nogeo = w30_dir / "nogeo.tif"
-    with rasterio.open(p_nogeo, "w", driver="GTiff", width=64, height=64, count=1, dtype="uint8", tiled=True, blockxsize=64, blockysize=64) as ds:
-        ds.write((xx % 256).astype(np.uint8), 1)
+    write_tif(p_nogeo, (xx % 256).astype(np.uint8), "uint8", crs=None, compress=None)
     p_rpc = w30_dir / "rpc_only.tif"
     with rasterio.open(p_rpc, "w", driver="GTiff", width=64, height=64, count=1, dtype="uint8", tiled=True, blockxsize=64, blockysize=64) as ds:
         ds.write((xx % 256).astype(np.uint8), 1)
@@ -9068,12 +8570,10 @@ def run_wave110_live_xarray_mosaic_diff_checks(
                 (c2, 160, (-122.35, 37.5, -122.0, 38.0)),
                 (c3, 240, (-122.4, 37.55, -122.1, 37.95)),
             ]:
-                with rasterio.open(
-                    cp, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
-                    crs="EPSG:4326", transform=from_bounds(*bnd, 64, 64),
-                    tiled=True, blockxsize=64, blockysize=64,
-                ) as dst:
-                    dst.write(np.full((64, 64), val, dtype=np.uint8), 1)
+                write_tif(
+                    cp, np.full((64, 64), val, dtype=np.uint8), "uint8", from_bounds(*bnd, 64, 64),
+                    compress=None,
+                )
             mj = MosaicJSON.from_urls([str(c1), str(c2), str(c3)], minzoom=8, maxzoom=12)
             mpath = w110_dir / "w110.mosaicjson"
             mpath.write_text(mj.model_dump_json())
@@ -9180,12 +8680,10 @@ def run_wave111_blind_spot_checks(
     if any(wanted(l) for l in labels[:2]):
         crs_custom = rasterio.crs.CRS.from_proj4("+proj=tmerc +lat_0=37.5 +lon_0=-122.25 +k=0.9996 +x_0=500000 +y_0=0 +datum=WGS84 +units=m +no_defs")
         p_tmerc = w111_dir / "w111_custom_tmerc.tif"
-        with rasterio.open(
-            p_tmerc, "w", driver="GTiff", height=128, width=128, count=1, dtype="uint8",
-            crs=crs_custom, transform=from_bounds(480000.0, 0.0, 520000.0, 40000.0, 128, 128),
-            tiled=True, blockxsize=128, blockysize=128,
-        ) as dst:
-            dst.write(arr, 1)
+        write_tif(
+            p_tmerc, arr, "uint8", from_bounds(480000.0, 0.0, 520000.0, 40000.0, 128, 128), crs=crs_custom,
+            block=128, compress=None,
+        )
 
         lb = labels[0]
         if wanted(lb):
@@ -9212,12 +8710,10 @@ def run_wave111_blind_spot_checks(
     if any(wanted(l) for l in labels[2:4]):
         crs_comp = rasterio.crs.CRS.from_string("EPSG:32610+5703")
         p_comp = w111_dir / "w111_compound_32610_5703.tif"
-        with rasterio.open(
-            p_comp, "w", driver="GTiff", height=128, width=128, count=1, dtype="uint8",
-            crs=crs_comp, transform=from_bounds(540000.0, 4150000.0, 580000.0, 4190000.0, 128, 128),
-            tiled=True, blockxsize=128, blockysize=128,
-        ) as dst:
-            dst.write(arr, 1)
+        write_tif(
+            p_comp, arr, "uint8", from_bounds(540000.0, 4150000.0, 580000.0, 4190000.0, 128, 128), crs=crs_comp,
+            block=128, compress=None,
+        )
 
         lb = labels[2]
         if wanted(lb):
@@ -9397,12 +8893,7 @@ def run_wave111_blind_spot_checks(
             (c_cat1, 77, (-122.5, 37.5, -122.15, 38.0)),
             (c_cat2, 188, (-122.3, 37.5, -122.0, 38.0)),
         ]:
-            with rasterio.open(
-                cp, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
-                crs="EPSG:4326", transform=from_bounds(*bnd, 64, 64),
-                tiled=True, blockxsize=64, blockysize=64,
-            ) as dst:
-                dst.write(np.full((64, 64), val, dtype=np.uint8), 1)
+            write_tif(cp, np.full((64, 64), val, dtype=np.uint8), "uint8", from_bounds(*bnd, 64, 64), compress=None)
         cat_json = w111_dir / "demo_catalog.json"
         cat_json.write_text(json.dumps({
             "type": "FeatureCollection",
@@ -9613,25 +9104,19 @@ def run_wave112_deep_diff_and_resilience_checks(
         m_utm = w112_dir / "m_utm.tif"
         m_geo = w112_dir / "m_geo.tif"
         m_3857 = w112_dir / "m_3857.tif"
-        with rasterio.open(
-            m_utm, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
-            crs="EPSG:32610", transform=from_bounds(540000.0, 4150000.0, 575000.0, 4190000.0, 64, 64),
-            tiled=True, blockxsize=64, blockysize=64,
-        ) as dst:
-            dst.write(ramp_u8, 1)
-        with rasterio.open(
-            m_geo, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
-            crs="EPSG:4326", transform=from_bounds(-122.45, 37.45, -122.05, 37.95, 64, 64),
-            tiled=True, blockxsize=64, blockysize=64,
-        ) as dst:
-            dst.write((ramp_u8 // 2).astype(np.uint8), 1)
+        write_tif(
+            m_utm, ramp_u8, "uint8", from_bounds(540000.0, 4150000.0, 575000.0, 4190000.0, 64, 64),
+            crs="EPSG:32610", compress=None,
+        )
+        write_tif(
+            m_geo, (ramp_u8 // 2).astype(np.uint8), "uint8",
+            from_bounds(-122.45, 37.45, -122.05, 37.95, 64, 64), compress=None,
+        )
         (w3857, s3857), (e3857, n3857) = mercantile.xy(-122.35, 37.50), mercantile.xy(-122.00, 37.90)
-        with rasterio.open(
-            m_3857, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
-            crs="EPSG:3857", transform=from_bounds(w3857, s3857, e3857, n3857, 64, 64),
-            tiled=True, blockxsize=64, blockysize=64,
-        ) as dst:
-            dst.write(np.full((64, 64), 190, dtype=np.uint8), 1)
+        write_tif(
+            m_3857, np.full((64, 64), 190, dtype=np.uint8), "uint8",
+            from_bounds(w3857, s3857, e3857, n3857, 64, 64), crs="EPSG:3857", compress=None,
+        )
         mj_het = MosaicJSON.from_urls([str(m_utm), str(m_geo), str(m_3857)], minzoom=8, maxzoom=12)
         p_mj = w112_dir / "w112_het.mosaicjson"
         p_mj.write_text(mj_het.model_dump_json())
@@ -9692,11 +9177,7 @@ def run_wave112_deep_diff_and_resilience_checks(
         yy, xx = np.mgrid[0:128, 0:128]
         rot_arr = ((xx * 2 + yy) % 256).astype(np.uint8)
         tf = Affine.translation(-122.45, 37.95) * Affine.rotation(-20.0) * Affine.scale(0.003, -0.003)
-        with rasterio.open(
-            p_rot, "w", driver="GTiff", height=128, width=128, count=1, dtype="uint8",
-            crs="EPSG:4326", transform=tf, tiled=True, blockxsize=128, blockysize=128,
-        ) as dst:
-            dst.write(rot_arr, 1)
+        write_tif(p_rot, rot_arr, "uint8", tf, block=128, compress=None)
         p = f"/cog/tiles/WorldCRS84Quad/8/82/74.png?url={q(p_rot)}"
         rc, rt = client.get(cw_base + p), client.get(tt_base + p)
         if rc.status_code == 200 and rt.status_code == 200:
@@ -9712,12 +9193,10 @@ def run_wave112_deep_diff_and_resilience_checks(
         import threading
 
         cog_bytes_path = w112_dir / "w112_remote.tif"
-        with rasterio.open(
-            cog_bytes_path, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
-            crs="EPSG:4326", transform=from_bounds(-122.5, 37.5, -122.0, 38.0, 64, 64),
-            tiled=True, blockxsize=64, blockysize=64,
-        ) as dst:
-            dst.write(np.full((64, 64), 144, dtype=np.uint8), 1)
+        write_tif(
+            cog_bytes_path, np.full((64, 64), 144, dtype=np.uint8), "uint8",
+            from_bounds(-122.5, 37.5, -122.0, 38.0, 64, 64), compress=None,
+        )
         cog_data = cog_bytes_path.read_bytes()
         state_503 = {"remaining": 1, "lock": threading.Lock()}
 
@@ -10049,12 +9528,10 @@ def run_wave113_deep_oracle_hardening(
         from cogeo_mosaic.mosaic import MosaicJSON
 
         good_tif = w113_dir / "w113_good.tif"
-        with rasterio.open(
-            good_tif, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
-            crs="EPSG:4326", transform=from_bounds(-122.5, 37.5, -122.0, 38.0, 64, 64),
-            tiled=True, blockxsize=64, blockysize=64,
-        ) as dst:
-            dst.write(np.full((64, 64), 173, dtype=np.uint8), 1)
+        write_tif(
+            good_tif, np.full((64, 64), 173, dtype=np.uint8), "uint8",
+            from_bounds(-122.5, 37.5, -122.0, 38.0, 64, 64), compress=None,
+        )
         good_bytes = good_tif.read_bytes()
         st429 = {"remaining": 1, "lock": threading.Lock()}
 
@@ -10165,12 +9642,7 @@ def run_wave113_deep_oracle_hardening(
             (c1, 55, (-122.5, 37.5, -122.1, 38.0)),
             (c2, 211, (-122.4, 37.5, -122.0, 38.0)),
         ]:
-            with rasterio.open(
-                cp, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
-                crs="EPSG:4326", transform=from_bounds(*bnd, 64, 64),
-                tiled=True, blockxsize=64, blockysize=64,
-            ) as dst:
-                dst.write(np.full((64, 64), val, dtype=np.uint8), 1)
+            write_tif(cp, np.full((64, 64), val, dtype=np.uint8), "uint8", from_bounds(*bnd, 64, 64), compress=None)
         cat_json = w113_dir / "w113_catalog.json"
         cat_json.write_text(json.dumps({
             "type": "FeatureCollection",
@@ -10224,12 +9696,10 @@ def run_wave113_deep_oracle_hardening(
         # Planar ramp: constant slope -> TRI > 0, Roughness > 0, TPI == 0 in interior!
         ramp_dem = (100.0 + xx.astype(np.float32) * 10.0 + yy.astype(np.float32) * 5.0)
         p_dem = w113_dir / "w113_dem_ramp.tif"
-        with rasterio.open(
-            p_dem, "w", driver="GTiff", height=128, width=128, count=1, dtype="float32",
-            crs="EPSG:4326", transform=from_bounds(-122.5, 37.5, -122.0, 38.0, 128, 128),
-            tiled=True, blockxsize=128, blockysize=128,
-        ) as dst:
-            dst.write(ramp_dem, 1)
+        write_tif(
+            p_dem, ramp_dem, "float32", from_bounds(-122.5, 37.5, -122.0, 38.0, 128, 128), block=128,
+            compress=None,
+        )
 
         lb = labels[20]
         if wanted(lb):
@@ -10296,12 +9766,10 @@ def main() -> int:
         if not (EXTRA / "geo_0_360.tif").exists():
             yy_g, xx_g = np.mgrid[0:512, 0:512]
             g360_data = (10.0 + (xx_g + yy_g) * 0.25).astype(np.float32)
-            with rasterio.open(
-                EXTRA / "geo_0_360.tif", "w", driver="GTiff", height=512, width=512, count=1,
-                dtype="float32", crs="EPSG:4326", transform=from_bounds(237.0, 37.0, 238.0, 38.0, 512, 512),
-                tiled=True, blockxsize=256, blockysize=256,
-            ) as dst:
-                dst.write(g360_data, 1)
+            write_tif(
+                EXTRA / "geo_0_360.tif", g360_data, "float32", from_bounds(237.0, 37.0, 238.0, 38.0, 512, 512),
+                block=256, compress=None,
+            )
         ensure_dtype_fixtures(DTYPES)
         s = build_synthetic_fixtures(tmp_dir / "synth")
         tt_app = tmp_dir / "_tt_app.py"
