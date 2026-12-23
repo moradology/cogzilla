@@ -21,7 +21,7 @@ Cogzilla's AIMD overload protection sheds excess load with HTTP `429` when local
 
 ## Invariants
 
-1. **Feedback signal is wall-clock minus upstream wait:** `local_work = rtt - upstream_wait_extra - tracker.finish()`. Any route performing remote origin I/O must wire into `UpstreamWaitTracker` (`track_upstream_waits` / `record_upstream_wait`); otherwise slow origins look like local saturation, shrink the limit, and shed `429`s while CPUs sit idle.
+1. **Feedback signal is wall-clock minus upstream wait:** `local_work = rtt - tracker.finish()`. Any route performing remote origin I/O must wire into `UpstreamWaitTracker` (`track_upstream_waits`); otherwise slow origins look like local saturation, shrink the limit, and shed `429`s while CPUs sit idle.
 2. **Origin-waiting requests yield active slots up to a bounded room:** Tile and Metadata requests waiting solely on remote I/O may exceed the active class limit up to `EXTRA_WAITING_PER_IDLE_SLOT` per idle slot, shrinking as active local work fills the window. Keep this bounded—never turn it into an unbounded queue.
 3. **Three isolated `WorkloadClass` windows (`Metadata`, `Tile`, `Heavy`):** Every new route must be classified explicitly in `classify_path`. Misclassifying a heavy analytics route into `Tile` lets analytics bursts collapse tile concurrency.
 4. **Core-count defaults and test serialization:** Concurrency defaults scale with CPU cores (and GPU presence); changing them requires re-checking the cold 16-tile viewport tests. Keep `VIEWPORT_TEST_LOCK` in [aimd_origin_latency_1212.rs](../../../crates/cogzilla-server/tests/aimd_origin_latency_1212.rs) so concurrent tests do not create real CPU saturation on 2-vCPU CI runners.

@@ -1,16 +1,17 @@
 use super::*;
 use crate::http::pgstac::collections::{WmtsSource, collection_search, wmts};
-use crate::http::pgstac::items::{grid_extent, item_picture_by_asset, without_search_options};
+use crate::http::pgstac::items::grid_extent;
 use crate::http::pgstac::point::point_asset_math;
 use crate::http::pgstac::search::{split_register_body, tile_polygon};
 use crate::http::pgstac::stats::stats_options;
 use crate::http::pgstac::validation::{
     check_mosaic_query, normalized_index_as_band_math, parse_assets, parse_limits, parse_zxy,
-    part_grid, part_size_from_query, planes_read_all, point_coords, renderer_assets,
-    tileset_format_error, wants_planes,
+    part_size_from_query, planes_read_all, point_coords, renderer_assets, tileset_format_error,
+    wants_planes,
 };
 use crate::http::query::QueryDialect;
-use crate::pgstac_http::query_params::request_expression;
+use crate::pgstac_http::item_meta::is_item_picture_by_asset;
+use crate::pgstac_http::query_params::{request_expression, sample_grid_for_part};
 use crate::pgstac_http::search_meta::{encoded_query, quote_plus};
 use bytes::Bytes;
 use cogzilla_proj::lonlat_deg_to_mercator;
@@ -1257,7 +1258,7 @@ fn part_sizes_follow_rio_tiler() {
         (PartSize::Exact(5000, 10), bbox, None),
         (PartSize::Exact(64, 48), [0.0, 0.0, 0.0, 1.0], None),
     ] {
-        assert_eq!(part_grid(sz, b), want);
+        assert_eq!(sample_grid_for_part(sz, b), want);
     }
     assert!(grid(64, 48).is_some());
     assert_eq!(
@@ -1810,21 +1811,11 @@ fn item_pictures_with_options_on_assets_go_to_the_search_routes() {
         ),
     ];
     for &(r, q) in yes {
-        assert!(item_picture_by_asset(r, &query_pairs(q)), "{r:?} {q}");
+        assert!(is_item_picture_by_asset(r, &query_pairs(q)), "{r:?} {q}");
     }
     for &(r, q) in no {
-        assert!(!item_picture_by_asset(r, &query_pairs(q)), "{r:?} {q}");
+        assert!(!is_item_picture_by_asset(r, &query_pairs(q)), "{r:?} {q}");
     }
-    assert_eq!(
-        without_search_options(
-            "assets=red%7Cexpression=b1*2&pixel_selection=count&items_limit=many&rescale=0,9&scan_limit=-1&algorithm_params={}"
-        ),
-        "assets=red%7Cexpression=b1*2&rescale=0,9"
-    );
-    assert_eq!(
-        without_search_options("algorithm=hillshade&algorithm_params={}"),
-        "algorithm=hillshade&algorithm_params={}"
-    );
 }
 #[test]
 fn an_array_asked_for_as_a_geotiff_is_one() {
@@ -3391,24 +3382,25 @@ fn temporal_output_encoder_colour_and_band_parity() {
 
     let pq = crate::http::query::parse_query(Some("rescale=0,255"));
 
-    use crate::http::mosaic_bitemporal::TemporalOutputSpec;
-    // 1-band greyscale PNG encodes as PNG greyscale-alpha (color type 4) or greyscale (0).
-    let sel1 = Selected {
-        bands: 1,
-        values: vec![10.0, 20.0, 30.0, 40.0],
-    };
-    let (png1, ct1) = crate::http::mosaic_bitemporal::encode_temporal_selected_output(
-        sel1,
-        &TemporalOutputSpec {
+    use crate::http::mosaic_bitemporal::{TemporalOutputSpec, encode_temporal_selected_output};
+    let encode = |bands, values, fmt, ct| {
+        let spec = TemporalOutputSpec {
             out_w: 2,
             out_h: 2,
             bbox: [0.0, 0.0, 1.0, 1.0],
             epsg: 4326,
-            fmt: OutputFormat::Png,
-            ct: "image/png",
+            fmt,
+            ct,
             auto_fmt: false,
-        },
-        &pq,
+        };
+        encode_temporal_selected_output(Selected { bands, values }, &spec, &pq)
+    };
+    // 1-band greyscale PNG encodes as PNG greyscale-alpha (color type 4) or greyscale (0).
+    let (png1, ct1) = encode(
+        1,
+        vec![10.0, 20.0, 30.0, 40.0],
+        OutputFormat::Png,
+        "image/png",
     )
     .unwrap();
     assert_eq!(ct1, "image/png");
@@ -3421,24 +3413,7 @@ fn temporal_output_encoder_colour_and_band_parity() {
     );
 
     // 3-band PNG with identical RGB values still encodes as colour RGB/RGBA (color type 2 or 6).
-    let sel3 = Selected {
-        bands: 3,
-        values: vec![100.0; 12],
-    };
-    let (png3, ct3) = crate::http::mosaic_bitemporal::encode_temporal_selected_output(
-        sel3,
-        &TemporalOutputSpec {
-            out_w: 2,
-            out_h: 2,
-            bbox: [0.0, 0.0, 1.0, 1.0],
-            epsg: 4326,
-            fmt: OutputFormat::Png,
-            ct: "image/png",
-            auto_fmt: false,
-        },
-        &pq,
-    )
-    .unwrap();
+    let (png3, ct3) = encode(3, vec![100.0; 12], OutputFormat::Png, "image/png").unwrap();
     assert_eq!(ct3, "image/png");
     assert!(
         matches!(png3[25], 2 | 6),
@@ -3447,44 +3422,14 @@ fn temporal_output_encoder_colour_and_band_parity() {
     );
 
     // 2-band visual output is rejected consistently.
-    let sel2 = Selected {
-        bands: 2,
-        values: vec![1.0; 8],
-    };
-    assert!(
-        crate::http::mosaic_bitemporal::encode_temporal_selected_output(
-            sel2,
-            &TemporalOutputSpec {
-                out_w: 2,
-                out_h: 2,
-                bbox: [0.0, 0.0, 1.0, 1.0],
-                epsg: 4326,
-                fmt: OutputFormat::Png,
-                ct: "image/png",
-                auto_fmt: false
-            },
-            &pq,
-        )
-        .is_err()
-    );
+    assert!(encode(2, vec![1.0; 8], OutputFormat::Png, "image/png").is_err());
 
     // NPY output produces a valid NPY header.
-    let sel_npy = Selected {
-        bands: 1,
-        values: vec![1.5, 2.5, 3.5, 4.5],
-    };
-    let (npy, ct_npy) = crate::http::mosaic_bitemporal::encode_temporal_selected_output(
-        sel_npy,
-        &TemporalOutputSpec {
-            out_w: 2,
-            out_h: 2,
-            bbox: [0.0, 0.0, 1.0, 1.0],
-            epsg: 4326,
-            fmt: OutputFormat::Npy,
-            ct: "application/x-binary",
-            auto_fmt: false,
-        },
-        &pq,
+    let (npy, ct_npy) = encode(
+        1,
+        vec![1.5, 2.5, 3.5, 4.5],
+        OutputFormat::Npy,
+        "application/x-binary",
     )
     .unwrap();
     assert_eq!(ct_npy, "application/x-binary");

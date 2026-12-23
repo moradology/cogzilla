@@ -302,10 +302,6 @@ impl ClassWindow {
         }
     }
 
-    /// Whether one more request fits. At most `limit` requests may run here at once. Requests
-    /// waiting on an origin use no CPU now but will when their data arrives, so they get room
-    /// beyond `limit` only while little is running: that room is gone once running requests reach
-    /// half the limit, and then every request counts, waiting or not.
     fn set_profile(&self, new_initial: usize, new_min: usize) {
         let min_limit = new_min.max(1).min(self.max_limit);
         let init = new_initial.clamp(min_limit, self.max_limit);
@@ -317,6 +313,10 @@ impl ClassWindow {
             .store(cur.clamp(min_limit, init), Ordering::Release);
     }
 
+    /// Whether one more request fits. At most `limit` requests may run here at once. Requests
+    /// waiting on an origin use no CPU now but will when their data arrives, so they get room
+    /// beyond `limit` only while little is running: that room is gone once running requests reach
+    /// half the limit, and then every request counts, waiting or not.
     #[inline]
     fn admits(&self, slots: Slots, limit: usize) -> bool {
         let idle = limit
@@ -570,7 +570,6 @@ struct PermitCore {
     class: WorkloadClass,
     started: Instant,
     tracker: Option<Arc<UpstreamWaitTracker>>,
-    extra: Duration,
     feedback: Feedback,
 }
 
@@ -580,7 +579,6 @@ impl PermitCore {
             class,
             started: Instant::now(),
             tracker: None,
-            extra: Duration::ZERO,
             feedback,
         }
     }
@@ -588,7 +586,7 @@ impl PermitCore {
     fn settle(self, limiter: &AimdLimiter) {
         let rtt = self.started.elapsed();
         let tracked = self.tracker.as_ref().map_or(Duration::ZERO, |t| t.finish());
-        let local_work = rtt.saturating_sub(self.extra).saturating_sub(tracked);
+        let local_work = rtt.saturating_sub(tracked);
         let record_rtt = matches!(self.feedback, Feedback::Rtt | Feedback::RttIfEof(true));
         limiter.release(self.class, local_work, record_rtt);
     }
@@ -673,13 +671,6 @@ impl<'a> AimdPermit<'a> {
             core.tracker = Some(Arc::clone(&tracker));
         }
         tracker
-    }
-
-    /// Record an explicit upstream origin wait duration to exclude from local server work time.
-    pub fn record_upstream_wait(&mut self, wait: Duration) {
-        if let Some(core) = &mut self.core {
-            core.extra = core.extra.saturating_add(wait);
-        }
     }
 
     pub(crate) fn into_owned(mut self, engine: Arc<crate::engine::TileEngine>) -> OwnedAimdPermit {

@@ -200,9 +200,10 @@ fn aimd_high_upstream_wait_with_low_cpu_work_does_not_shrink_limit() {
         let mut p1 = lim.try_acquire_class(class).unwrap();
         let mut p2 = lim.try_acquire_class(class).unwrap();
         // Simulate 40 ms of upstream origin wait with ~0 ms of local CPU work.
+        let trackers = [p1.track_upstream_waits(), p2.track_upstream_waits()];
+        trackers.iter().for_each(|t| t.enter());
         std::thread::sleep(Duration::from_millis(40));
-        p1.record_upstream_wait(Duration::from_millis(40));
-        p2.record_upstream_wait(Duration::from_millis(40));
+        trackers.iter().for_each(|t| t.exit());
         drop((p1, p2));
         assert!(
             lim.current_limit_for(class) >= initial,
@@ -218,9 +219,11 @@ fn aimd_high_local_cpu_work_shrinks_limit_even_with_upstream_wait() {
     let mut p1 = lim.try_acquire().unwrap();
     let mut p2 = lim.try_acquire().unwrap();
     // Total RTT ~50 ms, of which only 10 ms was upstream wait -> ~40 ms local work > 15 ms target.
-    std::thread::sleep(Duration::from_millis(50));
-    p1.record_upstream_wait(Duration::from_millis(10));
-    p2.record_upstream_wait(Duration::from_millis(10));
+    let trackers = [p1.track_upstream_waits(), p2.track_upstream_waits()];
+    trackers.iter().for_each(|t| t.enter());
+    std::thread::sleep(Duration::from_millis(10));
+    trackers.iter().for_each(|t| t.exit());
+    std::thread::sleep(Duration::from_millis(40));
     drop((p1, p2));
     assert!(
         lim.current_limit() < 16,
@@ -284,229 +287,78 @@ fn aimd_default_limits_for_cpu_and_gpu() {
 
 #[test]
 fn workload_class_path_classification() {
+    use WorkloadClass::{Heavy, Metadata, Tile};
     // Named dataset routes take the op from the 3rd segment; coverage is heavy.
     for (path, want) in [
-        ("/datasets/foo/statistics", WorkloadClass::Heavy),
-        ("/datasets/foo/bbox/0,0,1,1/64x64.png", WorkloadClass::Heavy),
-        ("/datasets/foo/preview.png", WorkloadClass::Heavy),
-        ("/cog/coverage", WorkloadClass::Heavy),
-        ("/datasets", WorkloadClass::Metadata),
-        ("/datasets/foo", WorkloadClass::Metadata),
-        ("/datasets/foo/info", WorkloadClass::Metadata),
+        ("/datasets/foo/statistics", Heavy),
+        ("/datasets/foo/bbox/0,0,1,1/64x64.png", Heavy),
+        ("/datasets/foo/preview.png", Heavy),
+        ("/cog/coverage", Heavy),
+        ("/datasets", Metadata),
+        ("/datasets/foo", Metadata),
+        ("/datasets/foo/info", Metadata),
+        // Control plane / catalog / metadata
+        ("/", Metadata),
+        ("/healthz", Metadata),
+        ("/metrics", Metadata),
+        ("/openapi.json", Metadata),
+        ("/colorMaps/viridis", Metadata),
+        ("/tileMatrixSets/WebMercatorQuad", Metadata),
+        ("/algorithms/hillshade", Metadata),
+        ("/cog/info", Metadata),
+        ("/cog/bounds", Metadata),
+        ("/cog/tilejson.json", Metadata),
+        ("/cog/WebMercatorQuad/map.html", Metadata),
+        ("/cog/WebMercatorQuad/WMTSCapabilities.xml", Metadata),
+        ("/stac/assets", Metadata),
+        ("/stac/renders/rgb", Metadata),
+        ("/zarr/dataset/coordinates/time", Metadata),
+        ("/pmtiles/info", Metadata),
+        ("/mosaicjson/", Metadata),
+        ("/mosaic/register", Metadata),
+        ("/mosaic/mycat/info", Metadata),
+        ("/mosaic/mycat/bbox/0,0,1,1/assets", Metadata),
+        ("/searches/abc123/info", Metadata),
+        ("/collections/c1/items/i1/info", Metadata),
+        // Tile / point renders
+        ("/cog/tiles/WebMercatorQuad/10/512/341.png", Tile),
+        ("/cog/point/-122.4,37.8", Tile),
+        ("/tiles/statistics/3/1/2.png", Tile),
+        ("/zarr/tiles/WebMercatorQuad/5/10/12.png", Tile),
+        ("/pmtiles/tiles/WebMercatorQuad/5/10/12.mvt", Tile),
+        ("/stac/tiles/WebMercatorQuad/5/10/12.png", Tile),
+        ("/mosaic/mycat/tiles/WebMercatorQuad/5/10/12.png", Tile),
+        (
+            "/collections/c1/items/i1/tiles/WebMercatorQuad/5/10/12.png",
+            Tile,
+        ),
+        // Heavy analytics / extraction / arbitrary-size renders
+        ("/cog/statistics", Heavy),
+        ("/cog/preview.png", Heavy),
+        ("/cog/preview/512x512.png", Heavy),
+        ("/cog/wms", Heavy),
+        ("/cog/map", Heavy),
+        ("/stac/map", Heavy),
+        ("/cog/bbox/-122,37,-121,38.png", Heavy),
+        ("/cog/feature", Heavy),
+        ("/cog/points", Heavy),
+        ("/cog/profile", Heavy),
+        ("/cog/contours", Heavy),
+        ("/stac/asset_statistics", Heavy),
+        ("/zarr/timeseries/-122,37", Heavy),
+        ("/mosaic/mycat/statistics", Heavy),
+        ("/mosaic/mycat/bbox/-122,37,-121,38.png", Heavy),
+        ("/searches/abc123/statistics", Heavy),
+        ("/collections/c1/items/i1/bbox/-122,37,-121,38.png", Heavy),
+        // Custom dataset/search/mosaic named `list` or `register` running a heavy op (#3355).
+        ("/datasets/list", Metadata),
+        ("/datasets/list/statistics", Heavy),
+        ("/datasets/register/bbox/0,0,1,1.png", Heavy),
+        ("/searches/list/statistics", Heavy),
+        ("/mosaic/register/statistics", Heavy),
     ] {
         assert_eq!(WorkloadClass::classify_path(path), want, "{path}");
     }
-    // Control plane / catalog / metadata
-    assert_eq!(WorkloadClass::classify_path("/"), WorkloadClass::Metadata);
-    assert_eq!(
-        WorkloadClass::classify_path("/healthz"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/metrics"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/openapi.json"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/colorMaps/viridis"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/tileMatrixSets/WebMercatorQuad"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/algorithms/hillshade"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/info"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/bounds"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/tilejson.json"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/WebMercatorQuad/map.html"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/WebMercatorQuad/WMTSCapabilities.xml"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/stac/assets"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/stac/renders/rgb"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/zarr/dataset/coordinates/time"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/pmtiles/info"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaicjson/"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/register"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/mycat/info"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/mycat/bbox/0,0,1,1/assets"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/searches/abc123/info"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/collections/c1/items/i1/info"),
-        WorkloadClass::Metadata
-    );
-
-    // Tile / point renders
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/tiles/WebMercatorQuad/10/512/341.png"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/point/-122.4,37.8"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/tiles/statistics/3/1/2.png"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/zarr/tiles/WebMercatorQuad/5/10/12.png"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/pmtiles/tiles/WebMercatorQuad/5/10/12.mvt"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/stac/tiles/WebMercatorQuad/5/10/12.png"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/mycat/tiles/WebMercatorQuad/5/10/12.png"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/collections/c1/items/i1/tiles/WebMercatorQuad/5/10/12.png"),
-        WorkloadClass::Tile
-    );
-
-    // Heavy analytics / extraction / arbitrary-size renders
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/preview.png"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/preview/512x512.png"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/wms"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/map"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/stac/map"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/bbox/-122,37,-121,38.png"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/feature"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/points"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/profile"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/contours"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/stac/asset_statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/zarr/timeseries/-122,37"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/mycat/statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/mycat/bbox/-122,37,-121,38.png"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/searches/abc123/statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/collections/c1/items/i1/bbox/-122,37,-121,38.png"),
-        WorkloadClass::Heavy
-    );
-    // Custom dataset/search/mosaic named `list` or `register` running a heavy op (#3355).
-    assert_eq!(
-        WorkloadClass::classify_path("/datasets/list"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/datasets/list/statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/datasets/register/bbox/0,0,1,1.png"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/searches/list/statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/register/statistics"),
-        WorkloadClass::Heavy
-    );
 }
 
 #[test]
@@ -589,38 +441,34 @@ fn heavy_class_rejection_never_transiently_sheds_concurrent_tile() {
 }
 
 #[test]
-fn aimd_permit_drop_saturates_max_upstream_wait_without_panicking_1666() {
+fn aimd_permit_drop_saturates_upstream_wait_longer_than_rtt_1666() {
     let engine = Arc::new(crate::engine::TileEngine::with_store(Arc::new(
         cogzilla_tiler::CogStore::new(1024 * 1024),
     )));
-    let track_positive_wait = |p: &mut AimdPermit<'_>| {
-        let tracker = p.track_upstream_waits();
-        tracker.enter();
-        std::thread::sleep(Duration::from_millis(1));
-        tracker.exit();
-        assert!(tracker.elapsed() > Duration::ZERO);
-    };
+    // The tracker ran before either permit existed, so its wait is longer than their RTT.
+    let tracker = Arc::new(UpstreamWaitTracker::new());
+    tracker.enter();
+    std::thread::sleep(Duration::from_millis(1));
+    tracker.exit();
+    assert!(tracker.elapsed() > Duration::ZERO);
 
-    // 1. Borrowed AimdPermit with Duration::MAX + positive tracker must not panic on drop.
+    // 1. A borrowed AimdPermit must not panic on drop.
     {
         let mut p = engine
             .aimd
             .try_acquire_class(WorkloadClass::Tile)
             .expect("acquire Tile permit");
-        track_positive_wait(&mut p);
-        p.record_upstream_wait(Duration::MAX);
-        p.record_upstream_wait(Duration::from_secs(10));
+        p.core.as_mut().unwrap().tracker = Some(Arc::clone(&tracker));
     }
     assert_eq!(engine.aimd.snapshot().in_flight, 0);
 
-    // 2. OwnedAimdPermit with Duration::MAX + positive tracker must not panic on drop.
+    // 2. An OwnedAimdPermit must not panic on drop.
     {
         let mut p = engine
             .aimd
             .try_acquire_class(WorkloadClass::Tile)
             .expect("re-acquire Tile permit");
-        track_positive_wait(&mut p);
-        p.record_upstream_wait(Duration::MAX);
+        p.core.as_mut().unwrap().tracker = Some(Arc::clone(&tracker));
         let _owned = p.into_owned(Arc::clone(&engine));
     }
     assert_eq!(engine.aimd.snapshot().in_flight, 0);
@@ -760,7 +608,6 @@ fn aimd_permit_linear_settlement_and_feedback_sequences() {
         assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).waiting, 1);
         tracker.exit();
         assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).waiting, 0);
-        p.record_upstream_wait(Duration::from_millis(5));
         let owned = p.into_owned(Arc::clone(&engine));
         // Transfer must NOT release the slot prematurely.
         assert_eq!(engine.aimd.snapshot().in_flight, 1);

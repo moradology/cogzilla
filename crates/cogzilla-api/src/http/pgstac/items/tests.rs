@@ -477,44 +477,23 @@ fn item_preview_by_query_handles_zero_dims_and_rejects_nonzero_or_oversized() {
 }
 
 #[test]
-fn without_search_options_and_item_picture_by_asset_behave_as_expected() {
-    // Strips mosaic search options and orphan algorithm_params when algorithm is absent.
-    let stripped = without_search_options(
-        "assets=red&pixel_selection=first&items_limit=10&scan_limit=50&time_limit=5&exitwhenfull=false&skipcovered=false&algorithm_params=%7B%7D&rescale=0,255",
-    );
-    assert!(stripped.contains("assets=red"));
-    assert!(stripped.contains("rescale=0,255"));
-    assert!(!stripped.contains("pixel_selection="));
-    assert!(!stripped.contains("items_limit="));
-    assert!(!stripped.contains("scan_limit="));
-    assert!(!stripped.contains("time_limit="));
-    assert!(!stripped.contains("exitwhenfull="));
-    assert!(!stripped.contains("skipcovered="));
-    assert!(!stripped.contains("algorithm_params="));
-
-    // Keeps algorithm_params when algorithm= is present.
-    let with_algo =
-        without_search_options("algorithm=hillshade&algorithm_params=%7B%7D&scan_limit=10");
-    assert!(with_algo.contains("algorithm=hillshade"));
-    assert!(with_algo.contains("algorithm_params="));
-    assert!(!with_algo.contains("scan_limit="));
-
-    // Picture route with .tif/.npy format or multi-asset per-asset bidx triggers item_picture_by_asset.
+fn is_item_picture_by_asset_on_picture_and_info_routes() {
+    // Picture route with .tif/.npy format or multi-asset per-asset bidx triggers is_item_picture_by_asset.
     let pairs_multi = query_pairs("assets=red|bidx=1&assets=green");
-    assert!(item_picture_by_asset(
+    assert!(is_item_picture_by_asset(
         &["tiles", "WebMercatorQuad", "0", "0", "0.png"],
         &pairs_multi
     ));
-    assert!(item_picture_by_asset(
+    assert!(is_item_picture_by_asset(
         &["tiles", "WebMercatorQuad", "0", "0", "0.tif"],
         &[]
     ));
-    assert!(item_picture_by_asset(&["bbox", "0,0,1,1.npy"], &[]));
-    assert!(!item_picture_by_asset(
+    assert!(is_item_picture_by_asset(&["bbox", "0,0,1,1.npy"], &[]));
+    assert!(!is_item_picture_by_asset(
         &["tiles", "WebMercatorQuad", "0", "0", "0.png"],
         &query_pairs("assets=red")
     ));
-    assert!(!item_picture_by_asset(&["info"], &pairs_multi));
+    assert!(!is_item_picture_by_asset(&["info"], &pairs_multi));
 }
 
 #[tokio::test]

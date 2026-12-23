@@ -48,25 +48,6 @@ pub(super) fn tile_grid(scale: Option<u32>, pq: &ParsedQuery) -> Option<SampleGr
     SampleGrid::for_image(side, side, true)
 }
 
-pub(super) fn part_grid(size: PartSize, bbox: [f64; 4]) -> Option<SampleGrid> {
-    match size {
-        PartSize::Exact(w, h) => crate::pgstac_http::query_params::sample_grid_for_part(
-            Some((w, h)),
-            None,
-            None,
-            None,
-            bbox,
-        ),
-        PartSize::Query {
-            max_size,
-            width,
-            height,
-        } => crate::pgstac_http::query_params::sample_grid_for_part(
-            None, width, height, max_size, bbox,
-        ),
-    }
-}
-
 pub(super) fn check_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<(), Resp> {
     match pq.coord_crs_epsg {
         None | Some(4326) => Ok(()),
@@ -114,18 +95,7 @@ pub(super) fn check_tms(tms: &str) -> Result<(), Resp> {
 }
 
 pub(super) fn parse_assets(pairs: &[(String, String)]) -> Result<Vec<AssetSpec>, Resp> {
-    crate::pgstac_http::query_params::parse_assets_raw(pairs)
-        .map(|items| {
-            items
-                .into_iter()
-                .map(|(name, indexes, expression)| AssetSpec {
-                    name,
-                    indexes,
-                    expression,
-                })
-                .collect()
-        })
-        .map_err(param_error)
+    crate::pgstac_http::query_params::parse_assets_raw(pairs).map_err(param_error)
 }
 
 /// Raster mosaics share one index vector across scenes. Refuse inconsistent
@@ -250,11 +220,6 @@ fn check_mosaic_query_inner(
             max_assets_per_item: MAX_ASSETS_PER_ITEM,
         },
         pairs,
-        |n| {
-            QueryDialect::StrictTiTilerPgStac
-                .parse_colormap_name(n)
-                .is_some()
-        },
     )
     .map_err(param_error)?;
     let selection = match temporal_windows {
@@ -309,15 +274,7 @@ fn check_mosaic_query_inner(
             Lookup::Reference
         },
         named_bands,
-        assets: raw
-            .assets
-            .into_iter()
-            .map(|(name, indexes, expression)| AssetSpec {
-                name,
-                indexes,
-                expression,
-            })
-            .collect(),
+        assets: raw.assets,
         asset_as_band: raw.asset_as_band,
         limits: raw.limits,
         selection,
@@ -406,20 +363,7 @@ pub(super) fn path_size<'a>(
     dims: &'a str,
     pairs: &[(String, String)],
 ) -> Result<(PartSize, Option<&'a str>), Resp> {
-    let ((max_size, width, height, exact), ext) =
-        crate::pgstac_http::query_params::parse_path_size(dims, pairs).map_err(param_error)?;
-    Ok((
-        if exact {
-            PartSize::Exact(width.unwrap_or(0), height.unwrap_or(0))
-        } else {
-            PartSize::Query {
-                max_size,
-                width,
-                height,
-            }
-        },
-        ext,
-    ))
+    crate::pgstac_http::query_params::parse_path_size(dims, pairs).map_err(param_error)
 }
 
 pub(super) fn format_error(ext: Option<&str>) -> Option<Resp> {
@@ -427,13 +371,7 @@ pub(super) fn format_error(ext: Option<&str>) -> Option<Resp> {
 }
 
 pub(super) fn part_size_from_query(pairs: &[(String, String)]) -> Result<PartSize, Resp> {
-    let (max_size, width, height) =
-        crate::pgstac_http::query_params::parse_part_size_from_query(pairs).map_err(param_error)?;
-    Ok(PartSize::Query {
-        max_size,
-        width,
-        height,
-    })
+    crate::pgstac_http::query_params::parse_part_size_from_query(pairs).map_err(param_error)
 }
 
 pub(super) fn drawn_in_mercator(pairs: &[(String, String)], unset: bool) -> Result<bool, Resp> {

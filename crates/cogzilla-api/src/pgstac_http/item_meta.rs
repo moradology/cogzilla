@@ -3,7 +3,9 @@
 use serde_json::{Value, json};
 
 use super::search_meta::{merge_asset_pipe_options, py_str, py_truthy, quote_plus, value_as_list};
+use crate::api::parsing::{parse_bbox4, parse_wxh_ext, query_key};
 use cogzilla_pgstac::jsonb_key_order;
+use cogzilla_tiler::pgstac_ops::PartSize;
 
 /// The asset media types rio-tiler reads by default. An asset with no type is taken too.
 pub const READABLE_ASSET_TYPES: [&str; 12] = [
@@ -682,17 +684,17 @@ pub fn item_route_needs_assets(rest: &[&str]) -> bool {
 }
 
 /// Strip search-only query parameters (`pixel_selection`, `items_limit`, etc.) from an item query.
-pub fn without_search_options(raw_query: &str, key_norm: impl Fn(&str) -> String) -> String {
+pub fn without_search_options(raw_query: &str) -> String {
     let algorithm = raw_query.split('&').any(|part| {
         part.split_once('=')
-            .is_some_and(|(k, _)| key_norm(k) == "algorithm")
+            .is_some_and(|(k, _)| query_key(k) == "algorithm")
     });
     raw_query
         .split('&')
         .filter(|part| {
-            let name = key_norm(part.split('=').next().unwrap_or(part));
+            let name = query_key(part.split('=').next().unwrap_or(part));
             !matches!(
-                name.as_str(),
+                name.as_ref(),
                 "pixel_selection"
                     | "items_limit"
                     | "scan_limit"
@@ -824,18 +826,13 @@ pub fn validate_item_readable_assets(
 }
 
 /// Strip search-only options and parameters this item route ignores before delegating to mosaic routes.
-pub fn filter_item_search_query(
-    raw_query: &str,
-    is_post: bool,
-    rest: &[&str],
-    key_norm: impl Fn(&str) -> String,
-) -> String {
-    let query = without_search_options(raw_query, &key_norm);
+pub fn filter_item_search_query(raw_query: &str, is_post: bool, rest: &[&str]) -> String {
+    let query = without_search_options(raw_query);
     query
         .split('&')
         .filter(|part| {
-            let name = key_norm(part.split('=').next().unwrap_or(part));
-            let name = name.as_str();
+            let name = query_key(part.split('=').next().unwrap_or(part));
+            let name = name.as_ref();
             !CHECKED_PARAMS.contains(&name) || item_route_reads(is_post, rest, name)
         })
         .collect::<Vec<_>>()
@@ -893,17 +890,18 @@ pub fn check_item_asset_options(
     }
     let mut specs = parse_assets_only_raw(pairs)?;
     let mut dropped = false;
-    if let Some((name, _, _)) = specs.iter().find(|(_, _, expr)| expr.is_some()) {
+    if let Some(spec) = specs.iter().find(|s| s.expression.is_some()) {
         if !matches!(rest, ["point", _]) {
             return Err(ParamError::BadRequest(format!(
-                "assets={name}|expression= is not supported on this item route yet; use `expression`"
+                "assets={}|expression= is not supported on this item route yet; use `expression`",
+                spec.name
             )));
         }
-        for (_, indexes, _expr) in specs.iter_mut().filter(|(_, _, expr)| expr.is_some()) {
-            dropped |= indexes.take().is_some();
+        for spec in specs.iter_mut().filter(|s| s.expression.is_some()) {
+            dropped |= spec.indexes.take().is_some();
         }
     }
-    if !dropped && specs.iter().all(|(_, indexes, _)| indexes.is_none()) {
+    if !dropped && specs.iter().all(|s| s.indexes.is_none()) {
         return Ok(None);
     }
     let by_asset = matches!(
@@ -924,7 +922,7 @@ pub fn check_item_asset_options(
     Ok(Some((
         specs
             .into_iter()
-            .filter_map(|(name, indexes, _)| indexes.map(|i| (name, i)))
+            .filter_map(|s| s.indexes.map(|i| (s.name, i)))
             .collect(),
         own,
     )))
@@ -1010,24 +1008,19 @@ pub fn fixup_item_json_doc<E>(
 
 /// Check whether an item request should be delegated to the search mosaic routes (array output,
 /// asset math, or per-asset band selection across multiple assets).
-pub fn is_item_picture_by_asset(
-    rest: &[&str],
-    pairs: &[(String, String)],
-    has_bbox_ext: impl Fn(&str) -> bool,
-    has_wxh_ext: impl Fn(&str) -> bool,
-) -> bool {
+pub fn is_item_picture_by_asset(rest: &[&str], pairs: &[(String, String)]) -> bool {
     let picture = match rest {
         ["tiles", "WebMercatorQuad", _, _, _] => true,
-        ["bbox", seg] => has_bbox_ext(seg),
+        ["bbox", seg] => matches!(parse_bbox4(seg), Some((_, Some(_)))),
         ["bbox", _, dims]
             if matches!(
                 super::query_params::parse_path_size(dims, pairs),
-                Ok(((_, _, _, false), Some(_)))
+                Ok((PartSize::Query { .. }, Some(_)))
             ) =>
         {
             return true;
         }
-        ["bbox", _, dims] => has_wxh_ext(dims),
+        ["bbox", _, dims] => matches!(parse_wxh_ext(dims), Ok((_, _, Some(_)))),
         _ => false,
     };
     if !picture {
@@ -1048,8 +1041,8 @@ pub fn is_item_picture_by_asset(
     let Ok(specs) = super::query_params::parse_assets_only_raw(pairs) else {
         return false;
     };
-    specs.iter().any(|(_, _, expr)| expr.is_some())
-        || (specs.len() > 1 && specs.iter().any(|(_, idx, _)| idx.is_some()))
+    specs.iter().any(|s| s.expression.is_some())
+        || (specs.len() > 1 && specs.iter().any(|s| s.indexes.is_some()))
 }
 
 #[cfg(test)]

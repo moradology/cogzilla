@@ -4,15 +4,13 @@
 //!
 //! Zero `unsafe` code.
 
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    ByteStore, CoarseBlockSample, CogBlockStore, CogStore, DecodedTile, IoError, MaybeSend,
-    MemoryByteStore, OpenedCog, RangeResponse, RawBlockCache, RemoteValidator,
-    SingleflightBlockCache, TileByteReq,
+    ByteStore, CoarseBlockSample, CogBlockStore, CogStore, DecodedTile, IoError, MemoryByteStore,
+    OpenedCog, RangeResponse, RawBlockCache, RemoteValidator, SingleflightBlockCache, TileByteReq,
 };
 
 /// Concrete `ByteStore` + `CogBlockStore` for PyO3 classes.
@@ -61,140 +59,94 @@ impl ByteStore for PyByteStore {
         dispatch_store!(self, s => s.decode_working_memory())
     }
 
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(this, s => s.get_range(&uri, offset, len).await) }
+    async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
+        dispatch_store!(self, s => s.get_range(uri, offset, len).await)
     }
 
-    fn get_byte_range(
+    async fn get_byte_range(
         &self,
         uri: &str,
         range: cogzilla_tiler::ByteRange,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(this, s => s.get_byte_range(&uri, range).await) }
+    ) -> Result<RangeResponse, IoError> {
+        dispatch_store!(self, s => s.get_byte_range(uri, range).await)
     }
 
-    fn get_range_validated(
+    async fn get_range_validated(
         &self,
         uri: &str,
         offset: u64,
         len: u64,
         validator: Option<&RemoteValidator>,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let (this, uri, val) = (self.clone(), uri.to_string(), validator.cloned());
-        async move {
-            dispatch_store!(this, s => s.get_range_validated(&uri, offset, len, val.as_ref()).await)
-        }
+    ) -> Result<RangeResponse, IoError> {
+        dispatch_store!(self, s => s.get_range_validated(uri, offset, len, validator).await)
     }
 
-    fn get_byte_range_validated(
+    async fn get_byte_range_validated(
         &self,
         uri: &str,
         range: cogzilla_tiler::ByteRange,
         validator: Option<&RemoteValidator>,
-    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let (this, uri, val) = (self.clone(), uri.to_string(), validator.cloned());
-        async move {
-            dispatch_store!(this, s => s.get_byte_range_validated(&uri, range, val.as_ref()).await)
-        }
+    ) -> Result<RangeResponse, IoError> {
+        dispatch_store!(self, s => s.get_byte_range_validated(uri, range, validator).await)
     }
 
-    fn get_suffix(
+    async fn get_suffix(
         &self,
         uri: &str,
         suffix_len: u64,
-    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(this, s => s.get_suffix(&uri, suffix_len).await) }
+    ) -> Result<Option<RangeResponse>, IoError> {
+        dispatch_store!(self, s => s.get_suffix(uri, suffix_len).await)
     }
 
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(this, s => s.get_size(&uri).await) }
+    async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
+        dispatch_store!(self, s => s.get_size(uri).await)
     }
 
-    fn get_ranges(
+    async fn get_ranges(
         &self,
         uri: &str,
         reqs: &[TileByteReq],
         max_concurrency: usize,
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        let (this, uri, reqs) = (self.clone(), uri.to_string(), reqs.to_vec());
-        async move { dispatch_store!(this, s => s.get_ranges(&uri, &reqs, max_concurrency).await) }
+    ) -> Result<Vec<Bytes>, IoError> {
+        dispatch_store!(self, s => s.get_ranges(uri, reqs, max_concurrency).await)
     }
 
-    fn get_ranges_validated(
+    async fn get_ranges_validated(
         &self,
         uri: &str,
         reqs: &[TileByteReq],
         max_concurrency: usize,
         validator: Option<&RemoteValidator>,
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        let (this, uri, reqs, val) = (
-            self.clone(),
-            uri.to_string(),
-            reqs.to_vec(),
-            validator.cloned(),
-        );
-        async move {
-            dispatch_store!(
-                this,
-                s => s.get_ranges_validated(&uri, &reqs, max_concurrency, val.as_ref()).await
-            )
-        }
+    ) -> Result<Vec<Bytes>, IoError> {
+        dispatch_store!(
+            self,
+            s => s.get_ranges_validated(uri, reqs, max_concurrency, validator).await
+        )
     }
 
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(this, s => s.get_bytes_capped(&uri, max_bytes).await) }
+    async fn get_bytes_capped(&self, uri: &str, max_bytes: usize) -> Result<Bytes, IoError> {
+        dispatch_store!(self, s => s.get_bytes_capped(uri, max_bytes).await)
     }
 
-    fn list_prefix(
-        &self,
-        uri_prefix: &str,
-        max_keys: usize,
-    ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
-        let (this, prefix) = (self.clone(), uri_prefix.to_string());
-        async move { dispatch_store!(this, s => s.list_prefix(&prefix, max_keys).await) }
+    async fn list_prefix(&self, uri_prefix: &str, max_keys: usize) -> Result<Vec<String>, IoError> {
+        dispatch_store!(self, s => s.list_prefix(uri_prefix, max_keys).await)
     }
 
-    fn head_validator(&self, uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(this, s => s.head_validator(&uri).await) }
+    async fn head_validator(&self, uri: &str) -> Option<String> {
+        dispatch_store!(self, s => s.head_validator(uri).await)
     }
 
-    fn get_object_conditional(
+    async fn get_object_conditional(
         &self,
         uri: &str,
         max_bytes: usize,
         validator: Option<&RemoteValidator>,
-    ) -> impl Future<Output = Result<cogzilla_tiler::ConditionalBytes, IoError>> + MaybeSend {
-        let (this, uri, val) = (self.clone(), uri.to_string(), validator.cloned());
-        async move {
-            dispatch_store!(this, s => s.get_object_conditional(&uri, max_bytes, val.as_ref()).await)
-        }
+    ) -> Result<cogzilla_tiler::ConditionalBytes, IoError> {
+        dispatch_store!(self, s => s.get_object_conditional(uri, max_bytes, validator).await)
     }
 
-    fn is_unchanged(
-        &self,
-        uri: &str,
-        validator: &RemoteValidator,
-    ) -> impl Future<Output = bool> + MaybeSend {
-        let (this, uri, val) = (self.clone(), uri.to_string(), validator.clone());
-        async move { dispatch_store!(this, s => s.is_unchanged(&uri, &val).await) }
+    async fn is_unchanged(&self, uri: &str, validator: &RemoteValidator) -> bool {
+        dispatch_store!(self, s => s.is_unchanged(uri, validator).await)
     }
 
     fn remote_cache_ttl(&self) -> Duration {
@@ -225,12 +177,8 @@ impl ByteStore for PyByteStore {
         dispatch_store!(self, s => s.store_id())
     }
 
-    fn head_validator_probe(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<cogzilla_tiler::HeadProbe, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(this, s => s.head_validator_probe(&uri).await) }
+    async fn head_validator_probe(&self, uri: &str) -> Result<cogzilla_tiler::HeadProbe, IoError> {
+        dispatch_store!(self, s => s.head_validator_probe(uri).await)
     }
 
     fn provider_mount_id(&self, uri: &str) -> Option<u64> {
@@ -264,30 +212,16 @@ impl CogBlockStore for PyByteStore {
         dispatch_store!(cog_block self, s => caches_opened_cogs())
     }
 
-    fn cached_cog_is_current(
-        &self,
-        cog: &OpenedCog,
-    ) -> impl Future<Output = Result<bool, IoError>> + MaybeSend {
-        let this = self.clone();
-        async move { dispatch_store!(cog_block_async this, s => cached_cog_is_current(cog)) }
+    async fn cached_cog_is_current(&self, cog: &OpenedCog) -> Result<bool, IoError> {
+        dispatch_store!(cog_block_async self, s => cached_cog_is_current(cog))
     }
 
-    fn reopen_stale_cog(
-        &self,
-        uri: &str,
-        id: u64,
-    ) -> impl Future<Output = Result<Arc<OpenedCog>, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(cog_block_async this, s => reopen_stale_cog(&uri, id)) }
+    async fn reopen_stale_cog(&self, uri: &str, id: u64) -> Result<Arc<OpenedCog>, IoError> {
+        dispatch_store!(cog_block_async self, s => reopen_stale_cog(uri, id))
     }
 
-    fn open_cog(
-        &self,
-        uri: &str,
-        id: u64,
-    ) -> impl Future<Output = Result<Arc<OpenedCog>, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(cog_block_async this, s => open_cog(&uri, id)) }
+    async fn open_cog(&self, uri: &str, id: u64) -> Result<Arc<OpenedCog>, IoError> {
+        dispatch_store!(cog_block_async self, s => open_cog(uri, id))
     }
 
     async fn get_blocks(
@@ -361,34 +295,28 @@ impl CogBlockStore for PyByteStore {
         dispatch_store!(cog_block self, s => with_rpc(cog, rpc))
     }
 
-    fn ensure_uris_fresh(
+    async fn ensure_uris_fresh(
         &self,
         uris: &[String],
-    ) -> impl Future<Output = Result<cogzilla_tiler::UriFreshness, IoError>> + MaybeSend {
-        let this = self.clone();
-        let owned = uris.to_vec();
-        async move { dispatch_store!(cog_block_async this, s => ensure_uris_fresh(&owned)) }
+    ) -> Result<cogzilla_tiler::UriFreshness, IoError> {
+        dispatch_store!(cog_block_async self, s => ensure_uris_fresh(uris))
     }
 
-    fn post_json_capped(
+    async fn post_json_capped(
         &self,
         url: &str,
         body: &str,
         max_bytes: usize,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        let (this, url, body) = (self.clone(), url.to_string(), body.to_string());
-        async move {
-            dispatch_store!(cog_block_async this, s => post_json_capped(&url, &body, max_bytes))
-        }
+    ) -> Result<Bytes, IoError> {
+        dispatch_store!(cog_block_async self, s => post_json_capped(url, body, max_bytes))
     }
 
-    fn run_heavy_cpu<F, R>(&self, f: F) -> impl Future<Output = Result<R, IoError>> + MaybeSend
+    async fn run_heavy_cpu<F, R>(&self, f: F) -> Result<R, IoError>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let this = self.clone();
-        async move { dispatch_store!(cog_block_async this, s => run_heavy_cpu(f)) }
+        dispatch_store!(cog_block_async self, s => run_heavy_cpu(f))
     }
 }
 

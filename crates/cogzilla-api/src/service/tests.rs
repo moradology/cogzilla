@@ -3,18 +3,22 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 
+fn req(method: Method, uri: &str) -> Request<Full<Bytes>> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Full::new(Bytes::new()))
+        .unwrap()
+}
+
 #[tokio::test]
 async fn api_handle_healthz() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
     let api = Api::new(Arc::clone(&engine));
     assert!(Arc::ptr_eq(api.engine(), &engine));
 
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri("/healthz")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let resp = api.handle(req).await;
+    let request = req(Method::GET, "/healthz");
+    let resp = api.handle(request).await;
     assert_eq!(resp.status(), StatusCode::OK);
 
     let body = resp.into_body().collect().await.unwrap().to_bytes();
@@ -34,12 +38,8 @@ async fn api_tower_service_healthz() {
         .await
         .unwrap();
 
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri("/healthz")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let fut = api.call(req);
+    let request = req(Method::GET, "/healthz");
+    let fut = api.call(request);
     let resp = fut.await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
@@ -172,39 +172,17 @@ async fn api_handle_head_options_404_405_and_request_id_echo() {
 
     // Unknown route returns 404 Not Found.
     let not_found = api
-        .handle(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/definitely-not-a-route")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .handle(req(Method::GET, "/definitely-not-a-route"))
         .await;
     assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
 
     // Disallowed method on a known route returns 405 Method Not Allowed with Allow.
-    let not_allowed = api
-        .handle(
-            Request::builder()
-                .method(Method::DELETE)
-                .uri("/healthz")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .await;
+    let not_allowed = api.handle(req(Method::DELETE, "/healthz")).await;
     assert_eq!(not_allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert!(not_allowed.headers().get(ALLOW).is_some());
 
     // OPTIONS preflight succeeds.
-    let options = api
-        .handle(
-            Request::builder()
-                .method(Method::OPTIONS)
-                .uri("/healthz")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .await;
+    let options = api.handle(req(Method::OPTIONS, "/healthz")).await;
     assert!(options.status().is_success());
 }
 
@@ -217,15 +195,7 @@ async fn api_instances_isolate_engine_policies() {
         TileEngine::new(1024 * 1024).with_disable_html_ui(true),
     ));
 
-    let docs_enabled = html_enabled
-        .handle(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/docs")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .await;
+    let docs_enabled = html_enabled.handle(req(Method::GET, "/docs")).await;
     assert_eq!(docs_enabled.status(), StatusCode::OK);
     assert!(
         docs_enabled
@@ -237,38 +207,16 @@ async fn api_instances_isolate_engine_policies() {
             .starts_with("text/html")
     );
 
-    let docs_disabled = html_disabled
-        .handle(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/docs")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .await;
+    let docs_disabled = html_disabled.handle(req(Method::GET, "/docs")).await;
     assert_eq!(docs_disabled.status(), StatusCode::NOT_FOUND);
 
     // With HTML UI disabled, ?f=html returns 404 while JSON /conformance stays 200.
     let conf_html_disabled = html_disabled
-        .handle(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/conformance?f=html")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .handle(req(Method::GET, "/conformance?f=html"))
         .await;
     assert_eq!(conf_html_disabled.status(), StatusCode::NOT_FOUND);
 
-    let conf_json_disabled = html_disabled
-        .handle(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/conformance")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .await;
+    let conf_json_disabled = html_disabled.handle(req(Method::GET, "/conformance")).await;
     assert_eq!(conf_json_disabled.status(), StatusCode::OK);
     assert!(
         conf_json_disabled

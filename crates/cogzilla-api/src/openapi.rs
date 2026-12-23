@@ -82,39 +82,54 @@ fn post_op(tag: &str, summary: &str, params: Vec<Value>, body_ref: &str, ct: &st
     })
 }
 
-fn get(
-    paths: &mut Map<String, Value>,
-    path: impl Into<String>,
-    tag: &str,
-    summary: impl AsRef<str>,
-    params: Vec<Value>,
-    ct: &str,
-) {
-    paths.insert(
-        path.into(),
-        json!({ "get": op(tag, summary.as_ref(), params, ct) }),
-    );
+/// Adds routes to the OpenAPI `paths`, all under one tag.
+struct Routes<'a> {
+    paths: &'a mut Map<String, Value>,
+    tag: &'a str,
 }
 
-fn post(
-    paths: &mut Map<String, Value>,
-    path: impl Into<String>,
-    tag: &str,
-    summary: impl AsRef<str>,
-    params: Vec<Value>,
-    body_ref: &str,
-    ct: &str,
-) {
-    paths.insert(
-        path.into(),
-        json!({ "post": post_op(tag, summary.as_ref(), params, body_ref, ct) }),
-    );
+impl<'a> Routes<'a> {
+    fn new(paths: &'a mut Map<String, Value>, tag: &'a str) -> Self {
+        Self { paths, tag }
+    }
+
+    fn get(
+        &mut self,
+        path: impl Into<String>,
+        summary: impl AsRef<str>,
+        params: Vec<Value>,
+        ct: &str,
+    ) {
+        self.paths.insert(
+            path.into(),
+            json!({ "get": op(self.tag, summary.as_ref(), params, ct) }),
+        );
+    }
+
+    fn post(
+        &mut self,
+        path: impl Into<String>,
+        summary: impl AsRef<str>,
+        params: Vec<Value>,
+        body_ref: &str,
+        ct: &str,
+    ) {
+        self.paths.insert(
+            path.into(),
+            json!({ "post": post_op(self.tag, summary.as_ref(), params, body_ref, ct) }),
+        );
+    }
 }
 
 const GEOJSON_REF: &str = "#/components/schemas/GeoJSONFeature";
 const TMS_DESC: &str = "TileMatrixSet identifier";
 const PMTILES_TMS_DESC: &str = "TileMatrixSet identifier (WebMercatorQuad)";
 const F_JSON_HTML: P<'static> = P::Str("f", "Response format (json or html)");
+
+const VERTICAL_DATUM: P<'static> = P::Str(
+    "vertical_datum",
+    "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights",
+);
 
 /// `variables=`: only `/zarr` tiles and bbox read a `(U, V)` pair.
 const ZARR_VARIABLES: P<'static> = P::Arr(
@@ -344,7 +359,6 @@ fn bbox_path() -> Vec<Value> {
 
 struct TileVariantSpec<'a> {
     base_path: &'a str,
-    tag: &'a str,
     verb_label: &'a str,
     path_base: &'a [Value],
     query: &'a [Value],
@@ -352,10 +366,9 @@ struct TileVariantSpec<'a> {
     fmt_path_desc: &'a str,
 }
 
-fn add_tile_variants(paths: &mut Map<String, Value>, spec: &TileVariantSpec<'_>) {
+fn add_tile_variants(r: &mut Routes<'_>, spec: &TileVariantSpec<'_>) {
     let TileVariantSpec {
         base_path,
-        tag,
         verb_label,
         path_base,
         query,
@@ -365,34 +378,26 @@ fn add_tile_variants(paths: &mut Map<String, Value>, spec: &TileVariantSpec<'_>)
     let scale_p = [P::Path("scale", "integer", "Tile scale factor (1..4)").to_json()];
     let fmt_q = [P::Str("format", fmt_override_desc).to_json()];
     let fmt_p = [P::Path("format", "string", fmt_path_desc).to_json()];
-    get(
-        paths,
+    r.get(
         base_path,
-        tag,
         format!("{verb_label} tile (auto format)"),
         concat(&[path_base, query, &fmt_q]),
         "image/png",
     );
-    get(
-        paths,
+    r.get(
         format!("{base_path}.{{format}}"),
-        tag,
         format!("{verb_label} tile"),
         concat(&[path_base, &fmt_p, query]),
         "image/png",
     );
-    get(
-        paths,
+    r.get(
         format!("{base_path}@{{scale}}x"),
-        tag,
         format!("{verb_label} scaled tile (auto format)"),
         concat(&[path_base, &scale_p, query, &fmt_q]),
         "image/png",
     );
-    get(
-        paths,
+    r.get(
         format!("{base_path}@{{scale}}x.{{format}}"),
-        tag,
         format!("{verb_label} scaled tile"),
         concat(&[path_base, &scale_p, &fmt_p, query]),
         "image/png",
@@ -400,59 +405,47 @@ fn add_tile_variants(paths: &mut Map<String, Value>, spec: &TileVariantSpec<'_>)
 }
 
 fn add_tilejson_map_wmts(
-    paths: &mut Map<String, Value>,
+    r: &mut Routes<'_>,
     prefix: &str,
-    tag: &str,
     tms_desc: &str,
     wmts_root_suffix: &str,
     tj_q: &[Value],
     wmts_q: &[Value],
 ) {
+    let tag = r.tag;
     let tms_p = [P::Path("tileMatrixSetId", "string", tms_desc).to_json()];
-    get(
-        paths,
+    r.get(
         format!("{prefix}/{{tileMatrixSetId}}/tilejson.json"),
-        tag,
         format!("{tag} TileJSON 3.0"),
         concat(&[&tms_p, tj_q]),
         "application/json",
     );
-    get(
-        paths,
+    r.get(
         format!("{prefix}/tilejson.json"),
-        tag,
         format!("{tag} TileJSON 3.0 (WebMercatorQuad)"),
         tj_q.to_vec(),
         "application/json",
     );
-    get(
-        paths,
+    r.get(
         format!("{prefix}/{{tileMatrixSetId}}/map.html"),
-        tag,
         format!("{tag} interactive map viewer"),
         concat(&[&tms_p, tj_q]),
         "text/html",
     );
-    get(
-        paths,
+    r.get(
         format!("{prefix}/map.html"),
-        tag,
         format!("{tag} interactive map viewer (WebMercatorQuad)"),
         tj_q.to_vec(),
         "text/html",
     );
-    get(
-        paths,
+    r.get(
         format!("{prefix}/WMTSCapabilities.xml"),
-        tag,
         format!("{tag} OGC WMTS Capabilities ({wmts_root_suffix})"),
         wmts_q.to_vec(),
         "application/xml",
     );
-    get(
-        paths,
+    r.get(
         format!("{prefix}/{{tileMatrixSetId}}/WMTSCapabilities.xml"),
-        tag,
         format!("{tag} OGC WMTS Capabilities"),
         concat(&[&tms_p, wmts_q]),
         "application/xml",
@@ -549,13 +542,8 @@ struct FamilyCaps {
     catalog_filters: bool,
 }
 
-fn add_family_routes(
-    paths: &mut Map<String, Value>,
-    prefix: &str,
-    tag: &str,
-    url_desc: &str,
-    caps: FamilyCaps,
-) {
+fn add_family_routes(r: &mut Routes<'_>, prefix: &str, url_desc: &str, caps: FamilyCaps) {
+    let tag = r.tag;
     let has_name = prefix.contains("{name}");
     let url_p = P::ReqStr("url", url_desc).to_json();
     let name_p = P::Path("name", "string", "Registered mosaic catalog name").to_json();
@@ -622,18 +610,14 @@ fn add_family_routes(
 
     // Info / Bounds / Viewer
     let crs_bounds = [P::Str("crs", "Target CRS for bounds").to_json()];
-    get(
-        paths,
+    r.get(
         format!("{prefix}/info"),
-        tag,
         format!("{tag} metadata"),
         extra.clone(),
         "application/json",
     );
-    get(
-        paths,
+    r.get(
         format!("{prefix}/info.geojson"),
-        tag,
         format!("{tag} GeoJSON metadata"),
         concat(&[&extra, &crs_bounds]),
         "application/geo+json",
@@ -649,20 +633,16 @@ fn add_family_routes(
         bp.extend(ortho_params());
     }
     bp.extend(crs_bounds);
-    get(
-        paths,
+    r.get(
         format!("{prefix}/bounds"),
-        tag,
         format!("{tag} WGS84 bounds"),
         bp,
         "application/json",
     );
     if caps.viewer {
         let vp = if has_name { vec![name_p] } else { vec![] };
-        get(
-            paths,
+        r.get(
             format!("{prefix}/viewer"),
-            tag,
             format!("{tag} interactive viewer"),
             vp,
             "text/html",
@@ -674,18 +654,14 @@ fn add_family_routes(
         &extra,
         &ps(&[P::Str("crs", "Filter or target CRS"), F_JSON_HTML]),
     ]);
-    get(
-        paths,
+    r.get(
         format!("{prefix}/tiles"),
-        tag,
         format!("List {tag} tilesets"),
         tp.clone(),
         "application/json",
     );
-    get(
-        paths,
+    r.get(
         format!("{prefix}/tiles/{{tileMatrixSetId}}"),
-        tag,
         format!("{tag} tileset metadata"),
         concat(&[
             &[P::Path("tileMatrixSetId", "string", TMS_DESC).to_json()],
@@ -720,7 +696,7 @@ fn add_family_routes(
     };
     tile_q.extend_from_slice(&bivariate);
     if prefix == "/cog" {
-        tile_q.push(P::Str("vertical_datum", "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights").to_json());
+        tile_q.push(VERTICAL_DATUM.to_json());
     }
     if prefix == "/zarr" {
         tile_q.push(ZARR_VARIABLES.to_json());
@@ -732,10 +708,9 @@ fn add_family_routes(
         tile_q.push(P::Str("output_dtype", "Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the mosaic declaration or per-tile inference.").to_json());
     }
     add_tile_variants(
-        paths,
+        r,
         &TileVariantSpec {
             base_path: &format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}"),
-            tag,
             verb_label: &format!("Render {tag}"),
             path_base: &tile_xyz_path(Some(TMS_DESC)),
             query: &tile_q,
@@ -747,7 +722,7 @@ fn add_family_routes(
     // TileJSON, map.html, WMTSCapabilities.xml
     let tj_q = concat(&[&extra_render, &tms_tilejson_params()]);
     let wmts_q = concat(&[&extra_render, &wmts_params()]);
-    add_tilejson_map_wmts(paths, prefix, tag, TMS_DESC, "all TMS", &tj_q, &wmts_q);
+    add_tilejson_map_wmts(r, prefix, TMS_DESC, "all TMS", &tj_q, &wmts_q);
     let wms_summary =
         format!("{tag} OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)");
     let mut wms_q = concat(&[&extra_render, &wms_params()]);
@@ -759,14 +734,7 @@ fn add_family_routes(
             P::Str("elevation_dim", "Dimension ELEVATION selects (default elevation)"),
         ]));
     }
-    get(
-        paths,
-        format!("{prefix}/wms"),
-        tag,
-        wms_summary,
-        wms_q,
-        "image/png",
-    );
+    r.get(format!("{prefix}/wms"), wms_summary, wms_q, "image/png");
     if matches!(prefix, "/cog" | "/zarr") {
         let mut cov_q = concat(&[
             &extra_render,
@@ -788,10 +756,8 @@ fn add_family_routes(
             ]),
         ]);
         cov_q.retain(|p| p["name"] != "format");
-        get(
-            paths,
+        r.get(
             format!("{prefix}/coverage"),
-            tag,
             format!("{tag} OGC API - Coverages 2-D coverage (GeoTIFF, PNG or NPY)"),
             cov_q,
             "image/tiff",
@@ -799,18 +765,14 @@ fn add_family_routes(
     }
     if prefix == "/cog" {
         let url_only = ps(&[P::ReqStr("url", url_desc)]);
-        get(
-            paths,
+        r.get(
             "/cog/coverage/domainset",
-            tag,
             "COG OGC API - Coverages domain set (CRS84 grid)",
             url_only.clone(),
             "application/json",
         );
-        get(
-            paths,
+        r.get(
             "/cog/coverage/rangetype",
-            tag,
             "COG OGC API - Coverages range type (one field per band)",
             url_only,
             "application/json",
@@ -819,17 +781,12 @@ fn add_family_routes(
 
     // Point
     let point_vd = if prefix == "/cog" {
-        ps(&[P::Str(
-            "vertical_datum",
-            "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights",
-        )])
+        ps(&[VERTICAL_DATUM])
     } else {
         Vec::new()
     };
-    get(
-        paths,
+    r.get(
         format!("{prefix}/point/{{lon}},{{lat}}"),
-        tag,
         format!("Sample {tag} pixel values at point"),
         concat(&[
             &ps(&[
@@ -882,20 +839,16 @@ fn add_family_routes(
     let bbox_q_sized = concat(&[&bbox_q_base, &crop_dims_sized]);
     let bp_xy = bbox_path();
     let fmt_img = [P::Path("format", "string", "Output image format").to_json()];
-    get(
-        paths,
+    r.get(
         format!("{prefix}/bbox/{{minx}},{{miny}},{{maxx}},{{maxy}}.{{format}}"),
-        tag,
         format!("Render {tag} bounding-box crop"),
         concat(&[&bp_xy, &fmt_img, &bbox_q]),
         "image/png",
     );
-    get(
-        paths,
+    r.get(
         format!(
             "{prefix}/bbox/{{minx}},{{miny}},{{maxx}},{{maxy}}/{{width}}x{{height}}.{{format}}"
         ),
-        tag,
         format!("Render sized {tag} bounding-box crop"),
         concat(&[
             &bp_xy,
@@ -915,10 +868,8 @@ fn add_family_routes(
     ]);
     let feat_q = concat(&[&feat_q_base, &crop_dims]);
     let feat_q_sized = concat(&[&feat_q_base, &crop_dims_sized]);
-    post(
-        paths,
+    r.post(
         format!("{prefix}/feature"),
-        tag,
         format!("Render {tag} GeoJSON feature crop (auto format)"),
         concat(&[
             &feat_q,
@@ -927,19 +878,15 @@ fn add_family_routes(
         GEOJSON_REF,
         "image/png",
     );
-    post(
-        paths,
+    r.post(
         format!("{prefix}/feature.{{format}}"),
-        tag,
         format!("Render {tag} GeoJSON feature crop"),
         concat(&[&fmt_img, &feat_q]),
         GEOJSON_REF,
         "image/png",
     );
-    post(
-        paths,
+    r.post(
         format!("{prefix}/feature/{{width}}x{{height}}.{{format}}"),
-        tag,
         format!("Render sized {tag} GeoJSON feature crop"),
         concat(&[
             &ps(&[
@@ -955,77 +902,54 @@ fn add_family_routes(
 
     // Statistics, Batch Points & Transect Profile
     let mut sp = concat(&[&extra_render, &stats_params()]);
-    let (zones_label, sp_extra) = if caps.mosaic {
+    let (zones_label, zones_crs_desc, zones_url_desc) = if caps.mosaic {
         (
             "FlatGeobuf",
-            ps(&[
-                P::Str(
-                    "coord_crs",
-                    "CRS of incoming GeoJSON or external FlatGeobuf zones geometry (overrides FlatGeobuf header CRS)",
-                ),
-                P::Bool(
-                    "area_weighted",
-                    "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)",
-                ),
-                P::Str(
-                    "zones_url",
-                    "Cloud-native FlatGeobuf (.fgb) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree bbox pruning (.parquet returns 501 Not Implemented until GeoParquet lands)",
-                ),
-                P::Str(
-                    "id_field",
-                    "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)",
-                ),
-                P::Bool(
-                    "return_geometry",
-                    "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)",
-                ),
-                P::Str(
-                    "f",
-                    "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)",
-                ),
-            ]),
+            "CRS of incoming GeoJSON or external FlatGeobuf zones geometry (overrides FlatGeobuf header CRS)",
+            "Cloud-native FlatGeobuf (.fgb) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree bbox pruning (.parquet returns 501 Not Implemented until GeoParquet lands)",
         )
     } else {
         (
             "FlatGeobuf/GeoParquet",
-            ps(&[
-                P::Str(
-                    "coord_crs",
-                    "CRS of incoming GeoJSON or external FlatGeobuf/GeoParquet zones geometry (overrides header / 'geo' CRS metadata)",
-                ),
-                P::Bool(
-                    "area_weighted",
-                    "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)",
-                ),
-                P::Str(
-                    "zones_url",
-                    "Cloud-native FlatGeobuf (.fgb) or GeoParquet (.parquet / .geoparquet) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree / RowGroup bbox pruning (native GeoArrow geometry encodings return 501 Not Implemented)",
-                ),
-                P::Str(
-                    "id_field",
-                    "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)",
-                ),
-                P::Str(
-                    "columns",
-                    "Comma-separated zone attribute columns to project from zones_url (by default projects flat scalar columns; nested LIST/MAP columns are skipped unless requested)",
-                ),
-                P::Str(
-                    "bbox",
-                    "Optional spatial filter bbox (minx,miny,maxx,maxy) intersected with dataset bounds when pruning zones_url",
-                ),
-                P::Str("bbox_crs", "CRS of optional ?bbox= filter (default WGS84)"),
-                P::Bool(
-                    "return_geometry",
-                    "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)",
-                ),
-                P::Str(
-                    "f",
-                    "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)",
-                ),
-            ]),
+            "CRS of incoming GeoJSON or external FlatGeobuf/GeoParquet zones geometry (overrides header / 'geo' CRS metadata)",
+            "Cloud-native FlatGeobuf (.fgb) or GeoParquet (.parquet / .geoparquet) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree / RowGroup bbox pruning (native GeoArrow geometry encodings return 501 Not Implemented)",
         )
     };
-    sp.extend(sp_extra);
+    sp.extend(ps(&[
+        P::Str("coord_crs", zones_crs_desc),
+        P::Bool(
+            "area_weighted",
+            "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)",
+        ),
+        P::Str("zones_url", zones_url_desc),
+        P::Str(
+            "id_field",
+            "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)",
+        ),
+    ]));
+    if !caps.mosaic {
+        sp.extend(ps(&[
+            P::Str(
+                "columns",
+                "Comma-separated zone attribute columns to project from zones_url (by default projects flat scalar columns; nested LIST/MAP columns are skipped unless requested)",
+            ),
+            P::Str(
+                "bbox",
+                "Optional spatial filter bbox (minx,miny,maxx,maxy) intersected with dataset bounds when pruning zones_url",
+            ),
+            P::Str("bbox_crs", "CRS of optional ?bbox= filter (default WGS84)"),
+        ]));
+    }
+    sp.extend(ps(&[
+        P::Bool(
+            "return_geometry",
+            "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)",
+        ),
+        P::Str(
+            "f",
+            "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)",
+        ),
+    ]));
     let post_sp = concat(&[
         &sp,
         &ps(&[
@@ -1039,7 +963,7 @@ fn add_family_routes(
             ),
         ]),
     ]);
-    paths.insert(format!("{prefix}/statistics"), json!({
+    r.paths.insert(format!("{prefix}/statistics"), json!({
         "get": op(tag, &format!("{tag} raster statistics (supports ?zones_url= {zones_label} & Accept: application/x-ndjson)"), sp, "application/json"),
         "post": post_op(tag, &format!("Polygon-clipped {tag} statistics (GeoJSON body or ?zones_url= {zones_label}; supports Accept: application/x-ndjson)"), post_sp, GEOJSON_REF, "application/geo+json")
     }));
@@ -1063,10 +987,8 @@ fn add_family_routes(
             P::Str("nodata", "Override nodata sentinel"),
         ]),
     ]);
-    post(
-        paths,
+    r.post(
         format!("{prefix}/points"),
-        tag,
         format!(
             "Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"
         ),
@@ -1074,10 +996,8 @@ fn add_family_routes(
         GEOJSON_REF,
         "application/json",
     );
-    post(
-        paths,
+    r.post(
         format!("{prefix}/profile"),
-        tag,
         format!(
             "Geodesic elevation/band transect profile along LineString or MultiLineString on {tag}"
         ),
@@ -1122,10 +1042,8 @@ fn add_family_routes(
                 P::Int("height", "Explicit preview height"),
             ]),
         ]);
-        get(
-            paths,
+        r.get(
             format!("{prefix}/preview"),
-            tag,
             format!("Render {tag} preview (auto format)"),
             concat(&[
                 &prev_q,
@@ -1133,18 +1051,14 @@ fn add_family_routes(
             ]),
             "image/png",
         );
-        get(
-            paths,
+        r.get(
             format!("{prefix}/preview.{{format}}"),
-            tag,
             format!("Render {tag} preview"),
             concat(&[&fmt_img, &prev_q]),
             "image/png",
         );
-        get(
-            paths,
+        r.get(
             format!("{prefix}/preview/{{width}}x{{height}}.{{format}}"),
-            tag,
             format!("Render sized {tag} preview"),
             concat(&[
                 &ps(&[
@@ -1158,10 +1072,8 @@ fn add_family_routes(
         );
 
         if caps.ogc_maps {
-            get(
-                paths,
+            r.get(
                 format!("{prefix}/map"),
-                tag,
                 format!("{tag} OGC API Maps"),
                 concat(&[
                     &extra_render,
@@ -1182,10 +1094,8 @@ fn add_family_routes(
             );
         }
 
-        get(
-            paths,
+        r.get(
             format!("{prefix}/contours"),
-            tag,
             format!(
                 "Pure-Rust vector contours, filled isobands, or discrete polygonize (GeoJSON or MVT) on {tag}"
             ),
@@ -1234,18 +1144,15 @@ fn add_family_routes(
 }
 
 fn add_mosaic_asset_routes(
-    paths: &mut Map<String, Value>,
+    r: &mut Routes<'_>,
     prefix: &str,
-    tag: &str,
     path_prefix_params: &[Value],
     query_params: &[Value],
 ) {
     let coord_crs = [P::Str("coord_crs", "CRS of lon,lat coordinates").to_json()];
     let bbox_crs = [P::Str("coord_crs", "CRS of bbox coordinates").to_json()];
-    get(
-        paths,
+    r.get(
         format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}/assets"),
-        tag,
         "List mosaic assets intersecting a tile",
         concat(&[
             path_prefix_params,
@@ -1254,10 +1161,8 @@ fn add_mosaic_asset_routes(
         ]),
         "application/json",
     );
-    get(
-        paths,
+    r.get(
         format!("{prefix}/point/{{lon}},{{lat}}/assets"),
-        tag,
         "List mosaic assets intersecting a point",
         concat(&[
             path_prefix_params,
@@ -1270,10 +1175,8 @@ fn add_mosaic_asset_routes(
         ]),
         "application/json",
     );
-    get(
-        paths,
+    r.get(
         format!("{prefix}/bbox/{{minx}},{{miny}},{{maxx}},{{maxy}}/assets"),
-        tag,
         "List mosaic assets intersecting a bounding box",
         concat(&[path_prefix_params, &bbox_path(), &bbox_crs, query_params]),
         "application/json",
@@ -1281,7 +1184,7 @@ fn add_mosaic_asset_routes(
 }
 
 fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
-    let tag = "PMTiles";
+    let r = &mut Routes::new(paths, "PMTiles");
     let base = ps(&[
         P::ReqStr("url", "PMTiles v3 archive path or HTTP/S3/GCS/Azure URL"),
         P::Str(
@@ -1290,26 +1193,20 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         ),
     ]);
     let crs_p = [P::Str("crs", "Target CRS for bounds").to_json()];
-    get(
-        paths,
+    r.get(
         "/pmtiles/info",
-        tag,
         "PMTiles archive header, metadata & capabilities",
         base.clone(),
         "application/json",
     );
-    get(
-        paths,
+    r.get(
         "/pmtiles/info.geojson",
-        tag,
         "PMTiles GeoJSON metadata",
         concat(&[&base, &crs_p]),
         "application/geo+json",
     );
-    get(
-        paths,
+    r.get(
         "/pmtiles/bounds",
-        tag,
         "PMTiles bounds",
         concat(&[&base[..1], &crs_p]),
         "application/json",
@@ -1325,10 +1222,9 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
     ]);
     for (tms_desc, tms_prefix) in [(None, ""), (Some(PMTILES_TMS_DESC), "/{tileMatrixSetId}")] {
         add_tile_variants(
-            paths,
+            r,
             &TileVariantSpec {
                 base_path: &format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}"),
-                tag,
                 verb_label: "Serve or dynamically render PMTiles",
                 path_base: &tile_xyz_path(tms_desc),
                 query: &tile_q,
@@ -1341,19 +1237,16 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
     let tj_q = concat(&[&base_render, &tms_tilejson_params()]);
     let wmts_q = concat(&[&base_render, &wmts_params()]);
     add_tilejson_map_wmts(
-        paths,
+        r,
         "/pmtiles",
-        tag,
         PMTILES_TMS_DESC,
         "WebMercatorQuad",
         &tj_q,
         &wmts_q,
     );
 
-    get(
-        paths,
+    r.get(
         "/pmtiles/point/{lon},{lat}",
-        tag,
         "Sample elevation or raster pixel values at lon,lat from PMTiles",
         concat(&[
             &ps(&[
@@ -1814,19 +1707,15 @@ pub fn build_openapi_spec() -> Value {
             "application/json",
         ),
     ] {
-        get(
-            &mut paths,
+        Routes::new(&mut paths, tag).get(
             path,
-            tag,
             summary,
             if has_f { ps(&[F_JSON_HTML]) } else { vec![] },
             ct,
         );
     }
-    get(
-        &mut paths,
+    Routes::new(&mut paths, "Algorithms").get(
         "/algorithms/{algorithmId}",
-        "Algorithms",
         "Get algorithm metadata and parameters",
         ps(&[
             P::Path("algorithmId", "string", "Algorithm identifier"),
@@ -1834,10 +1723,8 @@ pub fn build_openapi_spec() -> Value {
         ]),
         "application/json",
     );
-    get(
-        &mut paths,
+    Routes::new(&mut paths, "ColorMaps").get(
         "/colorMaps/{colorMapId}",
-        "ColorMaps",
         "Get colormap RGBA LUT or colorbar image",
         ps(&[
             P::Path("colorMapId", "string", "Colormap identifier"),
@@ -1852,10 +1739,8 @@ pub fn build_openapi_spec() -> Value {
         ]),
         "application/json",
     );
-    get(
-        &mut paths,
+    Routes::new(&mut paths, "ColorMaps").get(
         "/colorMaps2d/{colorMap2dId}.png",
-        "ColorMaps",
         "2D colormap legend image (x rightward, y upward)",
         ps(&[
             P::Path("colorMap2dId", "string", "2D colormap identifier"),
@@ -1863,21 +1748,18 @@ pub fn build_openapi_spec() -> Value {
         ]),
         "image/png",
     );
-    get(
-        &mut paths,
+    Routes::new(&mut paths, "OGC Tiles").get(
         "/tileMatrixSets/{tileMatrixSetId}",
-        "OGC Tiles",
         "Get OGC TileMatrixSet 2.0 definition",
         ps(&[P::Path("tileMatrixSetId", "string", TMS_DESC), F_JSON_HTML]),
         "application/json",
     );
 
     // COG family + COG-specific routes
-    let cog_tag = "Cloud Optimized GeoTIFF";
+    let mut r = Routes::new(&mut paths, "Cloud Optimized GeoTIFF");
     add_family_routes(
-        &mut paths,
+        &mut r,
         "/cog",
-        cog_tag,
         "Dataset URL",
         FamilyCaps {
             assets: false,
@@ -1888,10 +1770,8 @@ pub fn build_openapi_spec() -> Value {
             catalog_filters: false,
         },
     );
-    get(
-        &mut paths,
+    r.get(
         "/cog/validate",
-        cog_tag,
         "Validate COG structure and layout",
         ps(&[
             P::ReqStr("url", "Dataset URL"),
@@ -1899,10 +1779,8 @@ pub fn build_openapi_spec() -> Value {
         ]),
         "application/json",
     );
-    get(
-        &mut paths,
+    r.get(
         "/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.terrain",
-        cog_tag,
         "Cesium Quantized-Mesh 1.0 terrain tile (Martini RTIN; WorldCRS84Quad only; 204 when all nodata)",
         ps(&[
             P::Path(
@@ -1933,12 +1811,10 @@ pub fn build_openapi_spec() -> Value {
         ]),
         "application/vnd.quantized-mesh",
     );
-    paths["/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.terrain"]["get"]["responses"]["204"] =
+    r.paths["/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.terrain"]["get"]["responses"]["204"] =
         json!({ "description": "No Content (tile outside the data or all nodata)" });
-    get(
-        &mut paths,
+    r.get(
         "/cog/layer.json",
-        cog_tag,
         "Cesium quantized-mesh terrain layer.json",
         ps(&[
             P::ReqStr("url", "Dataset URL"),
@@ -1971,18 +1847,9 @@ pub fn build_openapi_spec() -> Value {
         P::Int("height", "Output height, 2..=1024 (default 256)"),
     ];
     let viewshed_desc = "Geodesic R2 viewshed around an observer on an observer-centred LAEA grid: PNG mask (visible green), uint8 npy (0 occluded, 1 visible, 255 nodata), or EPSG:4326 GeoTIFF";
-    get(
-        &mut paths,
-        "/cog/viewshed",
-        cog_tag,
-        viewshed_desc,
-        ps(&viewshed_q),
-        "image/png",
-    );
-    get(
-        &mut paths,
+    r.get("/cog/viewshed", viewshed_desc, ps(&viewshed_q), "image/png");
+    r.get(
         "/cog/viewshed.{format}",
-        cog_tag,
         viewshed_desc,
         concat(&[
             &ps(&[P::Path("format", "string", "Output format (png, npy, tif)")]),
@@ -1990,12 +1857,10 @@ pub fn build_openapi_spec() -> Value {
         ]),
         "image/png",
     );
-    paths["/cog/viewshed.{format}"]["get"]["responses"]["200"]["content"] =
+    r.paths["/cog/viewshed.{format}"]["get"]["responses"]["200"]["content"] =
         json!({ "image/png": {}, "application/x-binary": {}, "image/tiff": {} });
-    get(
-        &mut paths,
+    r.get(
         "/cog/stac",
-        cog_tag,
         "Generate STAC 1.1.0 Item for COG",
         ps(&[
             P::ReqStr("url", "Dataset URL"),
@@ -2019,11 +1884,10 @@ pub fn build_openapi_spec() -> Value {
     );
 
     // STAC family + STAC-specific routes
-    let stac_tag = "SpatioTemporal Asset Catalog";
+    let mut r = Routes::new(&mut paths, "SpatioTemporal Asset Catalog");
     add_family_routes(
-        &mut paths,
+        &mut r,
         "/stac",
-        stac_tag,
         "STAC Item URL (repeatable up to 4 items for multi-epoch t1_/t2_ algebra)",
         FamilyCaps {
             assets: true,
@@ -2035,18 +1899,14 @@ pub fn build_openapi_spec() -> Value {
         },
     );
     let stac_url = [P::ReqStr("url", "STAC Item URL").to_json()];
-    get(
-        &mut paths,
+    r.get(
         "/stac/assets",
-        stac_tag,
         "List STAC Item raster assets",
         stac_url.to_vec(),
         "application/json",
     );
-    get(
-        &mut paths,
+    r.get(
         "/stac/asset_statistics",
-        stac_tag,
         "Per-asset STAC statistics",
         concat(&[
             &stac_url,
@@ -2056,18 +1916,14 @@ pub fn build_openapi_spec() -> Value {
         ]),
         "application/json",
     );
-    get(
-        &mut paths,
+    r.get(
         "/stac/renders",
-        stac_tag,
         "List STAC Item render definitions",
         stac_url.to_vec(),
         "application/json",
     );
-    get(
-        &mut paths,
+    r.get(
         "/stac/renders/{render_id}",
-        stac_tag,
         "Get a STAC Item render definition",
         concat(&[
             &[P::Path("render_id", "string", "Render identifier").to_json()],
@@ -2077,10 +1933,10 @@ pub fn build_openapi_spec() -> Value {
     );
 
     // MosaicJSON family + MosaicJSON-specific routes
+    let mut r = Routes::new(&mut paths, "MosaicJSON");
     add_family_routes(
-        &mut paths,
+        &mut r,
         "/mosaicjson",
-        "MosaicJSON",
         "MosaicJSON document URL",
         FamilyCaps {
             assets: false,
@@ -2092,40 +1948,33 @@ pub fn build_openapi_spec() -> Value {
         },
     );
     let mj_url = [P::ReqStr("url", "MosaicJSON document URL").to_json()];
-    get(
-        &mut paths,
+    r.get(
         "/mosaicjson/",
-        "MosaicJSON",
         "Read MosaicJSON document",
         mj_url.to_vec(),
         "application/json",
     );
-    post(
-        &mut paths,
+    r.post(
         "/mosaicjson/validate",
-        "MosaicJSON",
         "Validate a MosaicJSON document",
         vec![],
         "#/components/schemas/MosaicJSON",
         "application/json",
     );
-    add_mosaic_asset_routes(&mut paths, "/mosaicjson", "MosaicJSON", &[], &mj_url);
+    add_mosaic_asset_routes(&mut r, "/mosaicjson", &[], &mj_url);
 
     // Registered Mosaic / STAC-GeoParquet Catalog family (/mosaic/register + /mosaic/{name}/*)
-    let mc_tag = "Mosaic Catalog";
-    post(
-        &mut paths,
+    let mut r = Routes::new(&mut paths, "Mosaic Catalog");
+    r.post(
         "/mosaic/register",
-        mc_tag,
         "Register a MosaicJSON, STAC FeatureCollection, STAC API search, or single/partitioned/Hive/Iceberg STAC-GeoParquet catalog",
         vec![],
         GEOJSON_REF,
         "application/json",
     );
     add_family_routes(
-        &mut paths,
+        &mut r,
         "/mosaic/{name}",
-        mc_tag,
         "Catalog name",
         FamilyCaps {
             assets: true,
@@ -2143,10 +1992,8 @@ pub fn build_openapi_spec() -> Value {
         P::Str("filter", "CQL2 predicate filter"),
         P::Str("filter-lang", "CQL2 filter language"),
     ]);
-    get(
-        &mut paths,
+    r.get(
         "/mosaic/{name}/assets",
-        mc_tag,
         "List intersecting catalog scene assets",
         concat(&[
             &mc_name,
@@ -2158,13 +2005,13 @@ pub fn build_openapi_spec() -> Value {
         ]),
         "application/json",
     );
-    add_mosaic_asset_routes(&mut paths, "/mosaic/{name}", mc_tag, &mc_name, &mc_filters);
+    add_mosaic_asset_routes(&mut r, "/mosaic/{name}", &mc_name, &mc_filters);
 
     // Zarr family + Zarr-specific introspection & validation routes
+    let mut r = Routes::new(&mut paths, "Zarr");
     add_family_routes(
-        &mut paths,
+        &mut r,
         "/zarr",
-        "Zarr",
         "Zarr store URL",
         FamilyCaps {
             assets: false,
@@ -2179,10 +2026,8 @@ pub fn build_openapi_spec() -> Value {
         P::ReqStr("url", "Zarr store URL"),
         P::Str("group", "Group subtree path"),
     ]);
-    get(
-        &mut paths,
+    r.get(
         "/zarr/validate",
-        "Zarr",
         "Validate Zarr v2/v3 structure, codecs, sharding, regularity and CRS",
         ps(&[
             P::ReqStr("url", "Zarr store URL"),
@@ -2203,19 +2048,15 @@ pub fn build_openapi_spec() -> Value {
             "Return dimension names and sizes for a Zarr store or group",
         ),
     ] {
-        get(
-            &mut paths,
+        r.get(
             format!("/zarr/dataset{suffix}"),
-            "Zarr",
             summary,
             zarr_ug.clone(),
             "application/json",
         );
     }
-    get(
-        &mut paths,
+    r.get(
         "/zarr/dataset/coordinates/{name}",
-        "Zarr",
         "Return 1-D coordinate array values (with optional CF time decoding)",
         concat(&[
             &[P::Path("name", "string", "Coordinate array name").to_json()],
@@ -2248,10 +2089,8 @@ pub fn build_openapi_spec() -> Value {
         P::Bool("unscale", "Apply dataset internal scale/offset"),
         P::Str("f", "Response format (json or ndjson)"),
     ]);
-    get(
-        &mut paths,
+    r.get(
         "/zarr/timeseries/{lon},{lat}",
-        "Zarr",
         "Chunk-amortized point time-series extraction (JSON or streaming ?f=ndjson)",
         concat(&[
             &ps(&[
@@ -2262,10 +2101,8 @@ pub fn build_openapi_spec() -> Value {
         ]),
         "application/json",
     );
-    post(
-        &mut paths,
+    r.post(
         "/zarr/timeseries",
-        "Zarr",
         "Chunk-amortized batch point or analytical zonal time-series extraction (JSON or streaming ?f=ndjson)",
         concat(&[
             &declared(ts_base, ParamSurface::ZarrTimeseriesPost),

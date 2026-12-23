@@ -16,9 +16,10 @@ use crate::pgstac_http::item_meta::{
     readable_assets, urlencode_doseq,
 };
 use crate::pgstac_http::item_meta::{
-    check_item_asset_options, filter_item_search_query, fixup_item_json_doc, item_mosaic_item,
-    item_renders_list_doc, item_self_href, parse_preview_zero_dims, parse_respelled_headers,
-    validate_item_asset_bidx, validate_item_readable_assets,
+    check_item_asset_options, filter_item_search_query, fixup_item_json_doc,
+    is_item_picture_by_asset, item_mosaic_item, item_renders_list_doc, item_self_href,
+    parse_preview_zero_dims, parse_respelled_headers, validate_item_asset_bidx,
+    validate_item_readable_assets,
 };
 use crate::pgstac_http::query_params::error_parameter;
 use crate::stac::{StacItem, stac_item_from_json};
@@ -464,7 +465,7 @@ pub(in crate::http) async fn item_route(
             ));
         }
     }
-    if (get && item_picture_by_asset(rest, pairs))
+    if (get && is_item_picture_by_asset(rest, pairs))
         || (*method == Method::POST && rest == ["statistics"])
     {
         if let ["tiles", _, zs, xs, ys] = rest
@@ -501,9 +502,7 @@ pub(in crate::http) async fn item_route(
             only: Some(&only),
             ..*ctx
         };
-        let query = filter_item_search_query(ctx.raw_query, *method == Method::POST, rest, |k| {
-            crate::http::query_key(k).into_owned()
-        });
+        let query = filter_item_search_query(ctx.raw_query, *method == Method::POST, rest);
         let filtered = crate::http::query::parse_searches_request(&query);
         return Done(
             Box::pin(mosaic_route(
@@ -522,27 +521,6 @@ pub(in crate::http) async fn item_route(
         );
     }
     ItemRoute::Stac(item, extent)
-}
-
-#[cfg(test)]
-pub(super) fn without_search_options(raw_query: &str) -> String {
-    crate::pgstac_http::item_meta::without_search_options(raw_query, |k| {
-        crate::http::query_key(k).into_owned()
-    })
-}
-
-pub(super) fn item_picture_by_asset(rest: &[&str], pairs: &[(String, String)]) -> bool {
-    crate::pgstac_http::item_meta::is_item_picture_by_asset(
-        rest,
-        pairs,
-        |seg| matches!(crate::http::parsing::parse_bbox4(seg), Some((_, Some(_)))),
-        |dims| {
-            matches!(
-                crate::http::parsing::parse_wxh_ext(dims),
-                Ok((_, _, Some(_)))
-            )
-        },
-    )
 }
 
 #[cfg(test)]

@@ -100,9 +100,7 @@ pub(in crate::http) fn strict_render_error(
                 "Could not parse the colormap value.".into(),
             ));
         }
-        if let Some(err) =
-            validate_colormap_name(pairs, |n| dialect.parse_colormap_name(n).is_some())
-        {
+        if let Some(err) = validate_colormap_name(pairs) {
             return Some(err);
         }
     }

@@ -12,7 +12,7 @@ use cogzilla_server::engine::TileEngine;
 use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{
     GeoTiffBuilder, Grid4326, MockHttpRangeServer, TempDir, decode_npy_f32, decode_png_rgba, get,
-    get_hdrs, get_json, get_ok_json, post_json, post_json_raw, send, test_engine,
+    get_hdrs, get_json, get_ok_json, post_json_raw, post_ok_json, send, test_engine,
     write_zarr_v3_f32_4326,
 };
 use hyper::StatusCode;
@@ -49,12 +49,6 @@ async fn get_ok_point(engine: &Arc<TileEngine>, uri: &str) -> f64 {
     get_ok_json(engine, uri).await["values"][0]
         .as_f64()
         .unwrap()
-}
-
-async fn post_ok_json(engine: &Arc<TileEngine>, uri: &str, body: &Value) -> Value {
-    let (st, v) = post_json(engine, uri, body).await;
-    assert_eq!(st, StatusCode::OK, "POST {uri} failed: {v}");
-    v
 }
 
 fn gpu_always_engine() -> Arc<TileEngine> {
@@ -3495,115 +3489,73 @@ async fn zarr_v3_fill_value_not_nodata_1276() {
 
     let v3_url = v3_dir.to_string_lossy().to_string();
 
+    // `stats` is (valid_pixels, masked_pixels, min); without it no statistics are asked for.
+    let check = async |url: &str,
+                       variable: &str,
+                       nodata: Value,
+                       nodata_type: &str,
+                       stats: Option<(u64, u64, f64)>,
+                       points: &[(&str, Value)]| {
+        let info = get_ok_json(
+            &engine,
+            &format!("/zarr/info?url={url}&variable={variable}"),
+        )
+        .await;
+        assert_eq!(info["nodata_value"], nodata, "{variable}: info={info}");
+        assert_eq!(info["nodata_type"], nodata_type, "{variable}: info={info}");
+        let mut b1 = Value::Null;
+        if let Some((valid, masked, min)) = stats {
+            let uri = format!("/zarr/statistics?url={url}&variable={variable}");
+            b1 = get_ok_json(&engine, &uri).await["b1"].take();
+            assert_eq!(
+                b1["valid_pixels"].as_u64(),
+                Some(valid),
+                "{variable}: stats={b1}"
+            );
+            assert_eq!(
+                b1["masked_pixels"].as_u64(),
+                Some(masked),
+                "{variable}: stats={b1}"
+            );
+            assert_eq!(b1["min"].as_f64(), Some(min), "{variable}: stats={b1}");
+        }
+        for (lonlat, want) in points {
+            let uri = format!("/zarr/point/{lonlat}?url={url}&variable={variable}");
+            let pt = get_ok_json(&engine, &uri).await;
+            assert_eq!(
+                pt["values"],
+                json!([want]),
+                "{variable} at {lonlat}: pt={pt}"
+            );
+        }
+        b1
+    };
+    // Pixel (row=0, col=0) has value 0 at (lon=-55.0, lat=35.0).
+    let zero = "-55.0,35.0";
+
     // Case 1: cls_no_cf -> nodata is null, all 96 pixels valid (0 masked), min=0.0, 0-cell returns [0.0].
-    let info_no_cf = get_ok_json(
-        &engine,
-        &format!("/zarr/info?url={v3_url}&variable=cls_no_cf"),
-    )
-    .await;
-    assert_eq!(info_no_cf["nodata_value"], Value::Null, "info={info_no_cf}");
-    assert_eq!(info_no_cf["nodata_type"], "None", "info={info_no_cf}");
-
-    let stats_no_cf = get_ok_json(
-        &engine,
-        &format!("/zarr/statistics?url={v3_url}&variable=cls_no_cf"),
-    )
-    .await;
-    let b1 = &stats_no_cf["b1"];
-    assert_eq!(b1["valid_pixels"].as_u64().unwrap(), 96, "stats={b1}");
-    assert_eq!(b1["masked_pixels"].as_u64().unwrap(), 0, "stats={b1}");
-    assert_eq!(b1["min"].as_f64().unwrap(), 0.0, "stats={b1}");
-    assert_eq!(b1["max"].as_f64().unwrap(), 3.0, "stats={b1}");
-
-    // Pixel (row=0, col=0) has value 0 at (lon=-55.0, lat=35.0)
-    let pt_zero = get_ok_json(
-        &engine,
-        &format!("/zarr/point/-55.0,35.0?url={v3_url}&variable=cls_no_cf"),
-    )
-    .await;
-    assert_eq!(pt_zero["values"], json!([0.0]), "pt={pt_zero}");
+    let points = [(zero, json!(0.0))];
+    let stats = Some((96, 0, 0.0));
+    let b1 = check(&v3_url, "cls_no_cf", Value::Null, "None", stats, &points).await;
+    assert_eq!(b1["max"].as_f64(), Some(3.0), "stats={b1}");
 
     // Case 2: cls_cf_fill -> _FillValue=0 masks the 24 zero pixels.
-    let info_cf_fill = get_ok_json(
-        &engine,
-        &format!("/zarr/info?url={v3_url}&variable=cls_cf_fill"),
-    )
-    .await;
-    assert_eq!(
-        info_cf_fill["nodata_value"],
-        json!(0.0),
-        "info={info_cf_fill}"
-    );
-    assert_eq!(info_cf_fill["nodata_type"], "Nodata", "info={info_cf_fill}");
-
-    let stats_cf_fill = get_ok_json(
-        &engine,
-        &format!("/zarr/statistics?url={v3_url}&variable=cls_cf_fill"),
-    )
-    .await;
-    let b1_fill = &stats_cf_fill["b1"];
-    assert_eq!(
-        b1_fill["valid_pixels"].as_u64().unwrap(),
-        72,
-        "stats={b1_fill}"
-    );
-    assert_eq!(
-        b1_fill["masked_pixels"].as_u64().unwrap(),
-        24,
-        "stats={b1_fill}"
-    );
-    assert_eq!(b1_fill["min"].as_f64().unwrap(), 1.0, "stats={b1_fill}");
-
-    let pt_fill_zero = get_ok_json(
-        &engine,
-        &format!("/zarr/point/-55.0,35.0?url={v3_url}&variable=cls_cf_fill"),
-    )
-    .await;
-    assert_eq!(pt_fill_zero["values"], json!([null]), "pt={pt_fill_zero}");
+    let points = [(zero, Value::Null)];
+    let stats = Some((72, 24, 1.0));
+    check(&v3_url, "cls_cf_fill", json!(0.0), "Nodata", stats, &points).await;
 
     // Case 3: cls_cf_miss -> missing_value=255 masks pixel (0, 1) only; 0 remains valid.
-    let info_cf_miss = get_ok_json(
-        &engine,
-        &format!("/zarr/info?url={v3_url}&variable=cls_cf_miss"),
-    )
-    .await;
-    assert_eq!(
-        info_cf_miss["nodata_value"],
+    let points = [(zero, json!(0.0)), ("-45.0,35.0", Value::Null)];
+    let stats = Some((95, 1, 0.0));
+    check(
+        &v3_url,
+        "cls_cf_miss",
         json!(255.0),
-        "info={info_cf_miss}"
-    );
-    assert_eq!(info_cf_miss["nodata_type"], "Nodata", "info={info_cf_miss}");
-
-    let stats_cf_miss = get_ok_json(
-        &engine,
-        &format!("/zarr/statistics?url={v3_url}&variable=cls_cf_miss"),
+        "Nodata",
+        stats,
+        &points,
     )
     .await;
-    let b1_miss = &stats_cf_miss["b1"];
-    assert_eq!(
-        b1_miss["valid_pixels"].as_u64().unwrap(),
-        95,
-        "stats={b1_miss}"
-    );
-    assert_eq!(
-        b1_miss["masked_pixels"].as_u64().unwrap(),
-        1,
-        "stats={b1_miss}"
-    );
-    assert_eq!(b1_miss["min"].as_f64().unwrap(), 0.0, "stats={b1_miss}");
-
-    let pt_miss_zero = get_ok_json(
-        &engine,
-        &format!("/zarr/point/-55.0,35.0?url={v3_url}&variable=cls_cf_miss"),
-    )
-    .await;
-    assert_eq!(pt_miss_zero["values"], json!([0.0]), "pt={pt_miss_zero}");
-    let pt_miss_255 = get_ok_json(
-        &engine,
-        &format!("/zarr/point/-45.0,35.0?url={v3_url}&variable=cls_cf_miss"),
-    )
-    .await;
-    assert_eq!(pt_miss_255["values"], json!([null]), "pt={pt_miss_255}");
 
     // Case 4: Zarr v2 control with `.zarray` fill_value=0 (masks 0) and fill_value=null (no nodata).
     let v2_dir = tmp.join("v2_classes.zarr");
@@ -3634,39 +3586,8 @@ async fn zarr_v3_fill_value_not_nodata_1276() {
         .write_to_dir(&v2_dir);
     let v2_url = v2_dir.to_string_lossy().to_string();
 
-    let info_v2_zero = get_ok_json(
-        &engine,
-        &format!("/zarr/info?url={v2_url}&variable=v2_fill_zero"),
-    )
-    .await;
-    assert_eq!(
-        info_v2_zero["nodata_value"],
-        json!(0.0),
-        "info={info_v2_zero}"
-    );
-    assert_eq!(info_v2_zero["nodata_type"], "Nodata", "info={info_v2_zero}");
-    let pt_v2_zero = get_ok_json(
-        &engine,
-        &format!("/zarr/point/-55.0,35.0?url={v2_url}&variable=v2_fill_zero"),
-    )
-    .await;
-    assert_eq!(pt_v2_zero["values"], json!([null]), "pt={pt_v2_zero}");
-
-    let info_v2_null = get_ok_json(
-        &engine,
-        &format!("/zarr/info?url={v2_url}&variable=v2_fill_null"),
-    )
-    .await;
-    assert_eq!(
-        info_v2_null["nodata_value"],
-        Value::Null,
-        "info={info_v2_null}"
-    );
-    assert_eq!(info_v2_null["nodata_type"], "None", "info={info_v2_null}");
-    let pt_v2_null = get_ok_json(
-        &engine,
-        &format!("/zarr/point/-55.0,35.0?url={v2_url}&variable=v2_fill_null"),
-    )
-    .await;
-    assert_eq!(pt_v2_null["values"], json!([0.0]), "pt={pt_v2_null}");
+    let points = [(zero, Value::Null)];
+    check(&v2_url, "v2_fill_zero", json!(0.0), "Nodata", None, &points).await;
+    let points = [(zero, json!(0.0))];
+    check(&v2_url, "v2_fill_null", Value::Null, "None", None, &points).await;
 }

@@ -33,7 +33,7 @@ use crate::stats::build_map_html;
 use bytes::Bytes;
 use cogzilla_pgstac::PgStac;
 use cogzilla_tiler::mercator_to_lonlat_deg;
-use cogzilla_tiler::pgstac_ops::posted_geojson_3857_to_4326;
+use cogzilla_tiler::pgstac_ops::{PartSize, posted_geojson_3857_to_4326};
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
@@ -173,15 +173,7 @@ pub(super) fn item_path_error(
             Method::POST
         })));
     }
-    if let Some(err) = validate_item_path_errors(
-        *method == Method::POST,
-        rest,
-        pairs,
-        &pq.errors,
-        |tms| cogzilla_tiler::lookup_tms(tms).is_some(),
-        |ys| parse_y_scale_ext(ys).map(|(y, _, ext)| (y, ext)),
-        crate::http::parsing::percent_decode,
-    ) {
+    if let Some(err) = validate_item_path_errors(*method == Method::POST, rest, pairs, &pq.errors) {
         return Some(param_error(err));
     }
     if rest == ["WMTSCapabilities.xml"]
@@ -534,11 +526,20 @@ pub(super) async fn mosaic_route(
                 (Err(r), _) | (_, Err(r)) => return r,
                 (Ok(b), Ok(l)) => (b, l),
             };
-            let (max_size, width, height) = match parse_part_size_from_query(pairs) {
-                Ok((None, None, None)) | Err(_) => (Some(1024), None, None),
-                Ok(dims) => dims,
+            let size = match parse_part_size_from_query(pairs) {
+                Ok(PartSize::Query {
+                    max_size: None,
+                    width: None,
+                    height: None,
+                })
+                | Err(_) => PartSize::Query {
+                    max_size: Some(1024),
+                    width: None,
+                    height: None,
+                },
+                Ok(size) => size,
             };
-            let grid = sample_grid_for_part(None, width, height, max_size, box4);
+            let grid = sample_grid_for_part(size, box4);
             geometry_assets(pg, source, bbox_polygon(box4), limits, pairs, grid).await
         }
         ["bbox", seg, dims] => {
