@@ -743,9 +743,8 @@ fn empty_mask_stats(
     Value::Object(out)
 }
 
-fn mask_native_dims(geo: &ZarrGeo, mask: &PolygonMask) -> (u32, u32) {
-    let native = mask.bbox_in_crs(&geo.crs.model).unwrap_or(geo.bounds);
-    crate::plan::dims::native_window_dims(native, geo.bounds, geo.width, geo.height)
+fn mask_native_bbox(geo: &ZarrGeo, mask: &PolygonMask) -> [f64; 4] {
+    mask.bbox_in_crs(&geo.crs.model).unwrap_or(geo.bounds)
 }
 
 /// Apply the polygon preview cap only when the native window needs downsampling.
@@ -762,7 +761,13 @@ pub fn apply_mask_max_size(
     if cap == 0 || opts.width.is_some() || opts.height.is_some() || mask.is_empty() {
         return;
     }
-    let (w, h) = mask_native_dims(geo, mask);
+    let cap = cap.min(4096);
+    let (w, h) = crate::plan::dims::native_window_size(
+        mask_native_bbox(geo, mask),
+        geo.bounds,
+        geo.width,
+        geo.height,
+    );
     if w.max(h) <= cap {
         return;
     }
@@ -803,7 +808,12 @@ async fn sampled_mask_stats<Z: ZarrStore>(
         .ok_or_else(|| ZarrError::InvalidSelection {
             detail: "cannot project statistics geometry".into(),
         })?;
-    let (nw, nh) = mask_native_dims(geo, mask);
+    let (nw, nh) = crate::plan::dims::native_window_dims(
+        mask_native_bbox(geo, mask),
+        geo.bounds,
+        geo.width,
+        geo.height,
+    );
 
     for axis in 0..2 {
         if bbox[axis] == bbox[axis + 2] {

@@ -89,10 +89,10 @@ pub fn preview_dims(
     }
 }
 
-/// Size a WGS84 window at the reference raster's resolution. Composite grids
-/// use the first source as their reference and retain the 4096 render limit.
+/// Size a WGS84 window at the reference raster's resolution, with no output limit.
+/// The float casts saturate, so a huge window stops at `u32::MAX`.
 #[cfg(feature = "polygon-stats")]
-pub(crate) fn native_window_dims(
+pub(crate) fn native_window_size(
     bounds: [f64; 4],
     source: [f64; 4],
     width: u32,
@@ -104,7 +104,21 @@ pub(crate) fn native_window_dims(
             .round()
             .max(1.) as u32
     };
-    max_size_dims(side(0, width), side(1, height), 4096)
+    (side(0, width), side(1, height))
+}
+
+/// [`native_window_size`] under the 4096 render limit. Composite grids
+/// use the first source as their reference. A caller with its own `max_size`
+/// must apply it to the uncapped size, so the short side is rounded only once.
+#[cfg(feature = "polygon-stats")]
+pub(crate) fn native_window_dims(
+    bounds: [f64; 4],
+    source: [f64; 4],
+    width: u32,
+    height: u32,
+) -> (u32, u32) {
+    let (w, h) = native_window_size(bounds, source, width, height);
+    max_size_dims(w, h, 4096)
 }
 
 fn cog_band_scale_offset<A: StacAssetLike>(
