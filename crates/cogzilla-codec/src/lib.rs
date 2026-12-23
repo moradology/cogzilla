@@ -110,7 +110,7 @@ pub use layout::{
 pub use png::{decode_png_image, decode_png_rgba};
 pub use predictor::{f16_to_f32, f32_to_f16_bits, quantize_f16_nodata};
 pub use varint::{
-    VarintError, decode_varint_u32, decode_varint_u64, encode_varint_u32, encode_varint_u64,
+    VarintError, decode_varint_u64, encode_varint_u64,
 };
 
 /// Unified general-purpose compression codec with consistent argument order and [`CodecError`]
@@ -1591,23 +1591,8 @@ pub fn zstd_prefix_into(
 }
 
 /// Decompress a Brotli stream into an owned `Vec<u8>`, enforcing an upper cap of `max_bytes`.
-#[cfg(feature = "brotli")]
 pub fn brotli_to_vec(src: &[u8], max_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    let mut reader = brotli::Decompressor::new(src, 4096);
-    read_to_vec_capped(
-        &mut reader,
-        src.len(),
-        max_bytes,
-        |e| CodecError::Brotli(format!("brotli decompress error: {e}")),
-        |_| CodecError::OutputLimitExceeded { limit: max_bytes },
-    )
-}
-
-#[cfg(not(feature = "brotli"))]
-pub fn brotli_to_vec(_src: &[u8], _max_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    Err(CodecError::Unsupported(
-        "brotli decompression requires the `brotli` feature".into(),
-    ))
+    decompress_brotli_limited(src, max_bytes)
 }
 
 /// Decompress a Zstd frame with an upper bound `max_out_bytes`, using an exponential growth loop
