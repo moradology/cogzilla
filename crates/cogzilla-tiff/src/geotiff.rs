@@ -1330,8 +1330,9 @@ enum PayloadLengthPolicy {
 /// downgrading codecs this build cannot encode (see [`downgrade_unsupported_compression`]).
 ///
 /// Accepts an optional per-sample validity mask (packed band-major, independent of
-/// `spec.layout`) for overview downsampling and an optional per-pixel validity mask (`w * h`, `0` = invalid, non-zero = valid) written as a
-/// TIFF 6.0 §14 internal 1-bit transparency mask IFD (`NewSubfileType = 4` / `5`, `Photometric = 4`).
+/// `spec.layout`) for overview downsampling and an optional per-pixel validity mask
+/// (`w * h`, `0` = invalid, non-zero = valid) written as a TIFF 6.0 §14 internal 1-bit
+/// transparency mask IFD (`NewSubfileType = 4` / `5`, `Photometric = 4`).
 fn write_geotiff_placed_with_options_and_mask(
     plan: &TiffValidityPlan<'_>,
     placement: GeoTiffPlacement,
