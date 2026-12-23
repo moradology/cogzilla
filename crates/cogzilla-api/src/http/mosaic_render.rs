@@ -8,9 +8,7 @@ use cogzilla_tiler::ColorFormula;
 use cogzilla_tiler::OpenedCog;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::mosaic::render_ops::{
-    self, MosaicHeaders, MosaicLook, MosaicTileRenderOpts, MosaicTileSpec,
-};
+use cogzilla_tiler::mosaic::render_ops::{self, MosaicHeaders, MosaicLook, MosaicTileRenderOpts};
 use cogzilla_tiler::output::select::masked_f32_render_format;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use cogzilla_tiler::stac::tile_helpers::names_in_expression;
@@ -297,14 +295,6 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
     output_dtype: Option<SampleType>,
 ) -> Result<render_ops::MosaicStyledTile, TilerError> {
     let cf = pq.parse_color_formula()?;
-    let spec = MosaicTileSpec {
-        tile: treq.tile,
-        tile_size: treq.tile_size,
-        style: treq.style,
-        resample: treq.resample,
-        format: treq.format,
-        unscale: treq.unscale,
-    };
     let opts = MosaicTileRenderOpts {
         common_nodata,
         headers,
@@ -323,7 +313,7 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
     render_ops::render_mosaic_scenes_styled_with_coverage(
         &engine.tiler,
         scenes,
-        spec,
+        treq,
         &opts,
         first_has_colormap,
         first_on_one_grid,

@@ -91,7 +91,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     let err_styled_rgba = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &bad_req_scenes,
-        MosaicTileSpec {
+        ResolvedTileRequest {
             tile,
             tile_size: 8,
             style: band3_style.clone(),
@@ -116,7 +116,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     let err_styled_npy = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &bad_req_scenes,
-        MosaicTileSpec {
+        ResolvedTileRequest {
             tile,
             tile_size: 8,
             style: band3_style.clone(),
@@ -143,7 +143,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     let err_mean = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &bad_req_scenes,
-        MosaicTileSpec {
+        ResolvedTileRequest {
             tile,
             tile_size: 8,
             style: band3_style.clone(),
@@ -233,7 +233,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     let ok_styled = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &skippable_scenes,
-        MosaicTileSpec {
+        ResolvedTileRequest {
             tile,
             tile_size: 8,
             style: band1_style.clone(),
@@ -351,7 +351,7 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
     let npy_i32 = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &scenes_i32,
-        MosaicTileSpec {
+        ResolvedTileRequest {
             tile,
             tile_size: dim,
             style: style_2b.clone(),
@@ -399,7 +399,7 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
     let raw_f64 = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &scenes_f64,
-        MosaicTileSpec {
+        ResolvedTileRequest {
             tile,
             tile_size: dim,
             style: style_2b,
@@ -686,7 +686,7 @@ async fn render_mosaic_scenes_pixel_selection_quality_expr_scores_raw_bands_with
         let raw = render_mosaic_scenes_pixel_selection(
             &tiler,
             &scenes,
-            MosaicTileSpec {
+            ResolvedTileRequest {
                 tile,
                 tile_size,
                 style,
@@ -758,7 +758,7 @@ async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
     let raw = render_mosaic_scenes_pixel_selection(
         &tiler,
         &scenes,
-        MosaicTileSpec {
+        ResolvedTileRequest {
             tile,
             tile_size,
             style: band_style(2, (0.0, 255.0), ColormapName::Grayscale),
@@ -849,7 +849,7 @@ async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
             let raw = render_mosaic_scenes_pixel_selection(
                 &tiler,
                 &scenes,
-                MosaicTileSpec {
+                ResolvedTileRequest {
                     tile,
                     tile_size: 8,
                     style: style.clone(),
@@ -966,7 +966,7 @@ async fn render_mosaic_scenes_quality_expr_skips_nan_expression_output() {
         let raw = render_mosaic_scenes_pixel_selection(
             &tiler,
             &scenes,
-            MosaicTileSpec {
+            ResolvedTileRequest {
                 tile,
                 tile_size,
                 style,
@@ -1220,7 +1220,7 @@ async fn visual_rgb_folds_preserve_straight_alpha_3216() {
                             let body = render_mosaic_scenes_pixel_selection(
                                 &tiler,
                                 &scenes,
-                                MosaicTileSpec {
+                                ResolvedTileRequest {
                                     tile,
                                     tile_size: 1,
                                     style: style.clone(),

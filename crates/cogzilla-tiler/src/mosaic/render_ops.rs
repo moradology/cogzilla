@@ -30,6 +30,7 @@ pub use crate::mosaic::loader::headers::MosaicHeaders;
 use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 use crate::plan::dims::apply_unscale_cogs;
+use crate::plan::tile::ResolvedTileRequest;
 use crate::stac::multi_asset::render_multi_asset_bbox_with_ortho;
 use crate::style::resolve::{RescaleSpec, numeric_rescale_at};
 
@@ -821,17 +822,6 @@ pub struct MosaicTileRenderOpts<'a> {
     pub quality_expr: Option<&'a str>,
 }
 
-/// Tile target & styling parameters for [`render_mosaic_scenes_styled_with_coverage`].
-#[derive(Debug, Clone)]
-pub struct MosaicTileSpec {
-    pub tile: cogzilla_proj::TileCoord,
-    pub tile_size: u32,
-    pub style: RenderStyle,
-    pub resample: ResampleMode,
-    pub format: OutputFormat,
-    pub unscale: bool,
-}
-
 /// How selected mosaic pixels are coloured and resampled, as the request gave it.
 #[derive(Debug, Clone, Copy)]
 pub struct MosaicLook<'a> {
@@ -961,7 +951,7 @@ pub fn paint_rescales(
 pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     scenes: &[Vec<String>],
-    treq: MosaicTileSpec,
+    treq: ResolvedTileRequest,
     opts: &MosaicTileRenderOpts<'_>,
     failed_out: &mut Vec<String>,
 ) -> Result<Bytes, TilerError> {
@@ -1265,7 +1255,7 @@ pub struct MosaicStyledTile {
 pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     scenes: &[Vec<String>],
-    mut treq: MosaicTileSpec,
+    treq: ResolvedTileRequest,
     opts: &MosaicTileRenderOpts<'_>,
     first_has_colormap: bool,
     first_on_one_grid: bool,
@@ -1537,21 +1527,23 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         });
     }
 
+    let dispatch = TileDispatch {
+        tile: treq.tile,
+        tile_size: treq.tile_size,
+        style: &treq.style,
+        resample: treq.resample,
+        format: treq.format,
+        unscale: treq.unscale,
+    };
     if (opts.look.color_formula.is_some() || !opts.return_mask)
         && !matches!(
             treq.format,
             OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
         )
     {
-        let orig_format = treq.format;
-        treq.format = OutputFormat::RawRgba;
         let dispatch = TileDispatch {
-            tile: treq.tile,
-            tile_size: treq.tile_size,
-            style: &treq.style,
-            resample: treq.resample,
-            format: treq.format,
-            unscale: treq.unscale,
+            format: OutputFormat::RawRgba,
+            ..dispatch
         };
         let (raw, failed) = tiler
             .render_mosaic_scenes_style_with_report(scenes, dispatch)
@@ -1566,23 +1558,15 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 buf.as_chunks_mut::<4>().0,
                 cogzilla_kernel::color_formula::Transparent::Skip,
             );
-            encode_rgba_output(dim, dim, &buf, orig_format, opts.return_mask)
+            encode_rgba_output(dim, dim, &buf, treq.format, opts.return_mask)
         } else {
-            encode_rgba_output(dim, dim, &raw, orig_format, opts.return_mask)
+            encode_rgba_output(dim, dim, &raw, treq.format, opts.return_mask)
         };
         Ok(MosaicStyledTile {
             bytes: data,
             has_unfilled_pixels,
         })
     } else {
-        let dispatch = TileDispatch {
-            tile: treq.tile,
-            tile_size: treq.tile_size,
-            style: &treq.style,
-            resample: treq.resample,
-            format: treq.format,
-            unscale: treq.unscale,
-        };
         let (raw, failed, _, has_unfilled) = tiler
             .render_mosaic_scenes_style_with_coverage(scenes, dispatch, true, probe_unfilled)
             .await?;

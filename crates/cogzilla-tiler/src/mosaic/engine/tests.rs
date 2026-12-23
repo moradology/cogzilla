@@ -415,7 +415,7 @@ fn make_3band_nodata_i16_cog(
 #[tokio::test]
 async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
     use crate::mosaic::render_ops::{
-        MosaicTileRenderOpts, MosaicTileSpec, render_mosaic_scenes_styled_with_coverage,
+        MosaicTileRenderOpts, render_mosaic_scenes_styled_with_coverage,
     };
     use cogzilla_kernel::pixel_selection::Selection;
 
@@ -504,7 +504,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
             },
             quality_expr: None,
         };
-        let treq = MosaicTileSpec {
+        let treq = crate::plan::tile::ResolvedTileRequest {
             tile,
             tile_size: dim,
             style,
@@ -701,7 +701,7 @@ async fn out_of_bounds_multi_cog_scene_carries_empty_receipt() {
 #[tokio::test]
 async fn unscale_cancellation_cog_tile_expression_and_mosaic_selection() {
     use crate::mosaic::render_ops::{
-        MosaicTileRenderOpts, MosaicTileSpec, render_mosaic_scenes_styled_with_coverage,
+        MosaicTileRenderOpts, render_mosaic_scenes_styled_with_coverage,
     };
     use cogzilla_kernel::pixel_selection::Selection;
 
@@ -821,7 +821,7 @@ async fn unscale_cancellation_cog_tile_expression_and_mosaic_selection() {
             },
             quality_expr: None,
         };
-        let treq = MosaicTileSpec {
+        let treq = crate::plan::tile::ResolvedTileRequest {
             tile,
             tile_size: dim,
             style,
