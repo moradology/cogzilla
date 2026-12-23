@@ -95,7 +95,6 @@ pub struct ByteBudget {
 pub struct EntryBudget {
     max: AtomicU64,
     evicting: AtomicU8,
-    requested_limit: AtomicU64,
     clock: AtomicU64,
     shard_cursor: AtomicUsize,
     /// Shards per sampled pass, adapted to hold [`MIN_SAMPLE_CANDIDATES`]..=[`MAX_SAMPLE_CANDIDATES`].
@@ -329,7 +328,6 @@ impl EntryBudget {
         Self {
             max: AtomicU64::new(limit),
             evicting: AtomicU8::new(IDLE),
-            requested_limit: AtomicU64::new(u64::MAX),
             clock: AtomicU64::new(0),
             shard_cursor: AtomicUsize::new(0),
             sample_window: AtomicUsize::new(1),
@@ -488,20 +486,6 @@ impl ByteBudget {
         self.evict_with_limit(target, || self.max_bytes());
     }
 
-    /// Drain to a per-call ceiling without changing the configured maximum.
-    pub fn evict_to_limit<T: EvictTarget>(&self, target: &T, limit: u64) {
-        if target
-            .current_usage()
-            .unwrap_or_else(|| self.current_bytes_acquire())
-            > limit
-        {
-            self.policy
-                .requested_limit
-                .fetch_min(limit, Ordering::AcqRel);
-            self.evict_to_budget(target);
-        }
-    }
-
     /// Drain against a live ceiling, including on passes requested by concurrent writers.
     pub fn evict_with_limit<T: EvictTarget>(&self, target: &T, limit_fn: impl Fn() -> u64) {
         // A maintenance pass has no triggering insert to protect.
@@ -546,7 +530,7 @@ impl EntryBudget {
         usage: impl Fn() -> u64,
         charged: Option<&ByteBudget>,
     ) {
-        if self.requested_limit.load(Ordering::Acquire) == u64::MAX && usage() <= limit_fn() {
+        if usage() <= limit_fn() {
             return;
         }
         let Some(guard) = Evicting::request(&self.evicting) else {
@@ -555,14 +539,9 @@ impl EntryBudget {
         let mut sampler = Sampler::new(self);
         loop {
             // Drain until within cap with rotating shard samples; see the module docs.
-            let requested_limit = if self.requested_limit.load(Ordering::Acquire) == u64::MAX {
-                u64::MAX
-            } else {
-                self.requested_limit.swap(u64::MAX, Ordering::AcqRel)
-            };
             let mut scope = Scope::Window;
             loop {
-                let limit = limit_fn().min(requested_limit);
+                let limit = limit_fn();
                 let cur = usage();
                 if cur <= limit {
                     break;
