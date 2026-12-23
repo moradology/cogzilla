@@ -164,7 +164,7 @@ pub fn encode_wkb_opts(
 }
 
 fn compress_payload(raw: &[u8], codec: CompressionCodec) -> Vec<u8> {
-    crate::parquet_fixture::writer::compress_page(raw, codec, 3)
+    crate::parquet_fixture::writer::compress_page(raw, codec)
         .unwrap_or_else(|e| panic!("test fixture compress_page failed: {e}"))
 }
 
