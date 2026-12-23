@@ -449,7 +449,7 @@ fn retype_preserves_mask_and_exact_band_bytes() {
                 .collect(),
         )
         .unwrap();
-        let out = retype_buffer_to_sample_type(buf, expected.sample_type()).unwrap();
+        let out = buf.retype_to_sample_type(expected.sample_type()).unwrap();
         assert_eq!(out.mask().as_alpha_slice(), Some(alpha.as_slice()));
         let RasterStorage::ContiguousChw { data, .. } = out.storage() else {
             panic!("expected contiguous output");

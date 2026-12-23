@@ -311,6 +311,16 @@ fn resolve_export_geobox(cog: &OpenedCog, req: &CogExportRequest) -> Result<GeoB
             .map_err(|e| WasmError::unsupported(format!("unsupported native EPSG:{code}: {e}")))
     };
 
+    let project_to_dst = |src: &CrsModel, bounds: [f64; 4]| {
+        if *src == dst_crs {
+            return Some(bounds);
+        }
+        src.transformer_to(&dst_crs)
+            .bounds(cogzilla_tiler::Bounds::from_array(bounds))
+            .ok()
+            .map(|out| out.to_array())
+    };
+
     // Determine target bounds in `dst_crs`.
     let dst_bounds = if let Some(raw_bounds) = req.bounds {
         let b = validate_bounds(raw_bounds, "export")?;
@@ -318,32 +328,14 @@ fn resolve_export_geobox(cog: &OpenedCog, req: &CogExportRequest) -> Result<GeoB
             req.bounds_crs.as_deref().unwrap_or("EPSG:4326"),
             native_epsg,
         )?;
-        if src_crs == dst_crs {
-            b
-        } else {
-            src_crs
-                .transformer_to(&dst_crs)
-                .bounds(cogzilla_tiler::Bounds::from_array(b))
-                .ok()
-                .map(|out| out.to_array())
-                .ok_or_else(|| {
-                    WasmError::bad_request("failed to project export bounds into target CRS")
-                })?
-        }
+        project_to_dst(&src_crs, b).ok_or_else(|| {
+            WasmError::bad_request("failed to project export bounds into target CRS")
+        })?
     } else {
         let nat_crs = native_crs_for_transform()?;
-        if nat_crs == dst_crs {
-            native_bounds
-        } else {
-            nat_crs
-                .transformer_to(&dst_crs)
-                .bounds(cogzilla_tiler::Bounds::from_array(native_bounds))
-                .ok()
-                .map(|out| out.to_array())
-                .ok_or_else(|| {
-                    WasmError::bad_request("failed to project source bounds into target CRS")
-                })?
-        }
+        project_to_dst(&nat_crs, native_bounds).ok_or_else(|| {
+            WasmError::bad_request("failed to project source bounds into target CRS")
+        })?
     };
     let dst_bounds = validate_bounds(dst_bounds, "projected export")?;
 
@@ -390,17 +382,7 @@ fn resolve_export_geobox(cog: &OpenedCog, req: &CogExportRequest) -> Result<GeoB
             let full = cog.index.full_res();
             let src_in_dst = native_crs_for_transform()
                 .ok()
-                .and_then(|nat_crs| {
-                    if nat_crs == dst_crs {
-                        Some(native_bounds)
-                    } else {
-                        nat_crs
-                            .transformer_to(&dst_crs)
-                            .bounds(cogzilla_tiler::Bounds::from_array(native_bounds))
-                            .ok()
-                            .map(|out| out.to_array())
-                    }
-                })
+                .and_then(|nat_crs| project_to_dst(&nat_crs, native_bounds))
                 .unwrap_or(dst_bounds);
             let span_x = (src_in_dst[2] - src_in_dst[0]).abs();
             let span_y = (src_in_dst[3] - src_in_dst[1]).abs();
@@ -656,9 +638,10 @@ fn finish_crop_export(
     retype_to: Option<SampleType>,
     on_progress: &mut impl FnMut(&'static str, f32),
 ) -> Result<Bytes, WasmError> {
-    reconcile_crop_nodata(&mut buf, req.render.nodata, req.render.unscale);
+    buf.reconcile_crop_nodata(req.render.nodata, req.render.unscale);
     let buf = match retype_to {
-        Some(target) => retype_buffer_to_sample_type(buf, target)?,
+        // A crop is resampled as `f32`; write the source's own type (#1872).
+        Some(target) => buf.retype_to_sample_type(target)?,
         None => buf,
     };
     on_progress("encoding", 0.85);
@@ -670,18 +653,6 @@ fn finish_crop_export(
     Ok(bytes)
 }
 
-/// Convert a resampled `RasterBuffer` (typically `F32` from `CogReader::read`) back to the
-/// source's native `SampleType` for plain crops (`#1872`), preserving `nodata` on masked pixels.
-fn retype_buffer_to_sample_type(
-    buf: RasterBuffer,
-    target: SampleType,
-) -> Result<RasterBuffer, WasmError> {
-    Ok(buf.retype_to_sample_type(target)?)
-}
-
-/// Wrap raw CHW `f32` bytes (produced by `render(..., OutputFormat::RawF32)` for derived
-/// expressions, DEM algorithms, or SAR filters) into a `RasterBuffer` and encode via the unified
-/// tiled COG encoder (`encode_raster_buffer`).
 fn resolve_export_bands(req: &CogExportRequest, cog: &OpenedCog) -> Vec<u16> {
     if let Some(ref b) = req.render.bidx {
         return b.clone().into_vec();
@@ -696,10 +667,9 @@ fn resolve_export_bands(req: &CogExportRequest, cog: &OpenedCog) -> Vec<u16> {
     (1..=data_bands).collect()
 }
 
-fn reconcile_crop_nodata(buf: &mut RasterBuffer, nodata_override: Option<f64>, unscale: bool) {
-    buf.reconcile_crop_nodata(nodata_override, unscale);
-}
-
+/// Wrap raw CHW `f32` bytes (produced by `render(..., OutputFormat::RawF32)` for derived
+/// expressions, DEM algorithms, or SAR filters) into a `RasterBuffer` and encode via the unified
+/// tiled COG encoder (`encode_raster_buffer`).
 fn encode_derived_raw_f32_cog(
     raw_f32: &[u8],
     geobox: GeoBox,
