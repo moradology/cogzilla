@@ -4722,3 +4722,42 @@ async fn analytics_wide_integer_points_and_profile_3220() {
         }
     }
 }
+
+#[tokio::test]
+async fn invalid_algorithm_params_are_refused_wherever_algorithm_applies_3477() {
+    let source = buffer_test_source();
+    let url = source.url();
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let reader = cogzilla_tiler::CogReader::open(Arc::clone(&engine.tiler), &url)
+        .await
+        .unwrap();
+    engine.register_dataset("d", reader);
+    let map = format!("/cog/map?url={url}&bbox=-1,-1,1,1&algorithm=hillshade");
+    let wms = format!(
+        "/cog/wms?url={url}&service=WMS&request=GetMap&version=1.3.0&layers=cog&styles=\
+         &crs=EPSG:3857&bbox=-1000,-1000,1000,1000&width=16&height=16&format=image/png\
+         &algorithm=hillshade"
+    );
+    let dataset = "/datasets/d/preview.png?algorithm=hillshade".to_string();
+    let contours = format!("/cog/contours?url={url}&increment=10&algorithm=contours");
+    let mut wrong = Vec::new();
+    for route in [&map, &wms, &dataset, &contours] {
+        for (params, expected) in [
+            ("%7Bbad", StatusCode::UNPROCESSABLE_ENTITY),
+            ("%7B%22azimuth%22%3A9999%7D", StatusCode::BAD_REQUEST),
+            ("%7B%22azimuth%22%3A180%7D", StatusCode::OK),
+        ] {
+            // Contours reads no `azimuth`, so only unreadable JSON and a valid object apply.
+            if route == &contours && expected == StatusCode::BAD_REQUEST {
+                continue;
+            }
+            let uri = format!("{route}&algorithm_params={params}");
+            let (status, _, _) = get_req(&engine, &uri).await;
+            if status != expected {
+                let route = route.replace(&url, "COG");
+                wrong.push(format!("{route} {params}: {status}, expected {expected}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

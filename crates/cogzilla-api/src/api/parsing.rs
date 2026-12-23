@@ -225,6 +225,14 @@ pub fn route_applies_algorithm(segs: &[&str]) -> bool {
     if segs.first() == Some(&"tiles") && segs.len() == 5 {
         return true;
     }
+    // A registered dataset's name is its second segment; only its pictures are styled.
+    if let ["datasets", _, op, ..] = segs {
+        return matches!(*op, "tiles" | "bbox" | "preview")
+            || op
+                .strip_prefix("preview")
+                .is_some_and(|ext| ext.starts_with('.'))
+            || segs.last() == Some(&"tilejson.json");
+    }
     if !matches!(
         segs.first(),
         Some(&("cog" | "stac" | "mosaicjson" | "mosaic" | "pmtiles"))
@@ -242,9 +250,17 @@ pub fn route_applies_algorithm(segs: &[&str]) -> bool {
         segs.last(),
         Some(&("tilejson.json" | "map.html" | "WMTSCapabilities.xml"))
     ) || (segs.get(1) == Some(&"tiles") && segs.len() > 3)
-        || ["preview", "bbox", "feature", "statistics"]
-            .iter()
-            .any(|r| named(r))
+        || [
+            "preview",
+            "bbox",
+            "feature",
+            "statistics",
+            "map",
+            "wms",
+            "contours",
+        ]
+        .iter()
+        .any(|r| named(r))
 }
 
 /// Classification of a query-parameter parsing or route-validation failure.
