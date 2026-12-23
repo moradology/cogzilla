@@ -20,10 +20,10 @@ use super::single_band::{
     encode_single_band_rows_with_scratch,
 };
 use super::{
-    OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
-    bilinear_row_flat_dispatch, build_plte_nodata, coord_plan_scale, empty_tile_bytes,
-    encode_rgba_tile, fast_floor_i32, fill_uv_row, for_each_pixel_in_row, plan_widened_scale,
-    sample_cubic, sample_general_unwidened, sample_kernel_widened, sample_nearest,
+    OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, SingleBlockRef, WidenedSampler,
+    build_plte_nodata, coord_plan_scale, empty_tile_bytes, encode_rgba_tile, fill_uv_row,
+    for_each_pixel_in_row, plan_widened_scale, sample_cubic, sample_general_unwidened,
+    sample_kernel_widened, sample_nearest,
 };
 
 pub use cogzilla_raster::dem::{CurvatureKind, DemAlgorithm, OpennessKind};
@@ -511,20 +511,9 @@ pub fn render_terrain_tile<const N: usize>(
                             Some((slice, bc, br, stride)),
                         ) = (plan, flat_dem)
                         {
-                            let (y0_raw, fy) = fast_floor_i32(v[py] - br as f32);
-                            let max_y = ((slice.len() / stride) as i32 - 2).max(0);
-                            let y0 = y0_raw.clamp(0, max_y) as usize;
-                            let r0_off = y0 * stride;
-                            let r1_off = r0_off + stride;
                             let frow = &mut frow[..N];
-                            bilinear_row_flat_dispatch::<N>(
-                                u,
-                                bc,
-                                &slice[r0_off..r0_off + stride],
-                                &slice[r1_off..r1_off + stride],
-                                fy,
-                                frow,
-                            );
+                            SingleBlockRef::F32(slice, bc, br, stride)
+                                .sample_bilinear_row_f32::<N>(u, v[py], frow);
                             for px in 0..N {
                                 let [r, g, b] = encode_terrain_pixel(algorithm, frow[px]);
                                 let off = px * 3;
@@ -1662,17 +1651,9 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
         if let (CoordPlan::Separable1D { u, v, .. }, Some((slice, bc, br, stride))) =
             (plan, flat_dem)
         {
-            let (y0_raw, fy) = fast_floor_i32(v[py] - br as f32);
-            let max_y = ((slice.len() / stride) as i32 - 2).max(0);
-            let y0 = y0_raw.clamp(0, max_y) as usize;
-            let r0_off = y0 * stride;
-            let r1_off = r0_off + stride;
-            bilinear_row_flat_dispatch::<N>(
+            SingleBlockRef::F32(slice, bc, br, stride).sample_bilinear_row_f32::<N>(
                 u,
-                bc,
-                &slice[r0_off..r0_off + stride],
-                &slice[r1_off..r1_off + stride],
-                fy,
+                v[py],
                 &mut elev[row_off + halo..row_off + halo + N],
             );
         } else {
