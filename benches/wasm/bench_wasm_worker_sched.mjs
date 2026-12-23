@@ -38,14 +38,26 @@ export function summarizeTrace(samples) {
 }
 
 /**
- * Create a lightweight HTTP byte-range origin server for worker scheduling and memory tests.
+ * Create a lightweight HTTP byte-range origin server for worker scheduling, memory and cancellation
+ * tests. GETs count on arrival; a client that closes before its response ends counts as aborted.
  */
 export async function createRangeOrigin(cogBytes, rttMs = 25) {
   let gets = 0;
   let bytesSent = 0;
+  let abortedOnWire = 0;
+
   const server = createServer(async (req, res) => {
-    if (rttMs > 0) await new Promise((r) => setTimeout(r, rttMs));
+    let closed = false;
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        closed = true;
+        abortedOnWire += 1;
+      }
+    });
     gets += 1;
+    if (rttMs > 0) await new Promise((r) => setTimeout(r, rttMs));
+    if (closed) return;
+
     const range = req.headers.range;
     const baseHeaders = {
       'Access-Control-Allow-Origin': '*',
@@ -80,13 +92,14 @@ export async function createRangeOrigin(cogBytes, rttMs = 25) {
     reset: () => {
       gets = 0;
       bytesSent = 0;
+      abortedOnWire = 0;
     },
-    stats: () => ({ gets, bytesSent }),
+    stats: () => ({ gets, bytesSent, abortedOnWire }),
     close: () => new Promise((r) => server.close(r)),
   };
 }
 
-function lonLatToTile(lon, lat, z) {
+export function lonLatToTile(lon, lat, z) {
   const n = 2 ** z;
   const x = Math.floor(((lon + 180) / 360) * n);
   const rad = (lat * Math.PI) / 180;
@@ -94,7 +107,7 @@ function lonLatToTile(lon, lat, z) {
   return { x, y };
 }
 
-function grid4x4(cx, cy, z) {
+export function grid4x4(cx, cy, z) {
   const out = [];
   for (let dy = -1; dy <= 2; dy++) {
     for (let dx = -1; dx <= 2; dx++) {

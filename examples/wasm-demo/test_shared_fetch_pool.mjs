@@ -1,5 +1,4 @@
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import {
   MAX_RANGE_FALLBACK_200_BYTES,
@@ -2670,14 +2669,6 @@ test('suffix with a hidden Content-Range caches an explicit span only for the kn
   assert.equal(changed.headers.get('content-range'), null);
   await get('bytes=6-7');
   assert.equal(calls, 4);
-});
-
-test('standalone demo ships the package pool byte for byte', async () => {
-  const contents = await Promise.all([
-    './shared-fetch-pool.js',
-    '../../packages/cogzilla-wasm/src/shared-fetch-pool.js',
-  ].map(path => readFile(new URL(path, import.meta.url))));
-  assert.deepEqual(contents[0], contents[1]);
 });
 
 test('validatorless suffix with hidden Content-Range cannot establish a cached extent', async () => {

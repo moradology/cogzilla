@@ -19,6 +19,7 @@ import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import { applyPredictor, writeWorldGeoTiff } from './synthetic_geotiff.mjs';
 
 function detectEngine() {
   if (typeof Bun !== 'undefined') return { name: 'bun', version: Bun.version };
@@ -96,14 +97,9 @@ function buildSyntheticTiledGeoTiff({
   seed = 0,
 }) {
   const isF32 = sampleType === 'f32';
-  const bps = isF32 ? 32 : 8;
-  const sampleFormat = isF32 ? 3 : 1; // 3 = IEEE float, 1 = uint
-  const photo = bands === 3 ? 2 : 1; // 2 = RGB, 1 = MinIsBlack
-  const bytesPerSample = bps / 8;
-
+  const bytesPerSample = isF32 ? 4 : 1;
   const tilesX = Math.ceil(width / tileSize);
   const tilesY = Math.ceil(height / tileSize);
-  const numTiles = tilesX * tilesY;
 
   const encodedTiles = [];
   for (let ty = 0; ty < tilesY; ty++) {
@@ -127,29 +123,6 @@ function buildSyntheticTiledGeoTiff({
             }
           }
         }
-        if (predictor === 3) {
-          // TIFF Predictor 3: per-row big-endian byte-plane shuffle + horizontal byte diff
-          const rowSamples = tileSize * bands;
-          const rowBytes = rowSamples * 4;
-          const out = new Uint8Array(tileBytes.length);
-          for (let r = 0; r < tileSize; r++) {
-            const rowOff = r * rowBytes;
-            const shuffled = new Uint8Array(rowBytes);
-            for (let s = 0; s < rowSamples; s++) {
-              // little-endian bytes [b0,b1,b2,b3] -> big-endian planes [b3,b2,b1,b0]
-              const base = rowOff + s * 4;
-              shuffled[0 * rowSamples + s] = tileBytes[base + 3];
-              shuffled[1 * rowSamples + s] = tileBytes[base + 2];
-              shuffled[2 * rowSamples + s] = tileBytes[base + 1];
-              shuffled[3 * rowSamples + s] = tileBytes[base + 0];
-            }
-            out[rowOff] = shuffled[0];
-            for (let i = 1; i < rowBytes; i++) {
-              out[rowOff + i] = (shuffled[i] - shuffled[i - 1]) & 0xff;
-            }
-          }
-          tileBytes.set(out);
-        }
       } else {
         for (let r = 0; r < tileSize; r++) {
           const gy = ty * tileSize + r;
@@ -164,140 +137,15 @@ function buildSyntheticTiledGeoTiff({
             }
           }
         }
-        if (predictor === 2) {
-          const rowBytes = tileSize * bands;
-          for (let r = 0; r < tileSize; r++) {
-            const rowOff = r * rowBytes;
-            for (let i = rowBytes - 1; i >= bands; i--) {
-              tileBytes[rowOff + i] =
-                (tileBytes[rowOff + i] - tileBytes[rowOff + i - bands]) & 0xff;
-            }
-          }
-        }
       }
+      applyPredictor(tileBytes, { predictor, isF32, tileSize, bands });
 
       const payload = compression === 8 ? new Uint8Array(deflateSync(tileBytes)) : tileBytes;
       encodedTiles.push(payload);
     }
   }
 
-  // GeoTIFF tags for EPSG:3857 covering WebMercator world [-20037508.342789244, +20037508.342789244]
-  const HALF = 20037508.342789244;
-  const pixelScale = new Float64Array([(2 * HALF) / width, (2 * HALF) / height, 0.0]);
-  const tiepoint = new Float64Array([0, 0, 0, -HALF, HALF, 0]);
-  // GeoKeyDirectory: version 1, rev 1.0, 3 keys:
-  //   1024 GTModelTypeGeoKey = 1 (Projected)
-  //   1025 GTRasterTypeGeoKey = 1 (PixelIsArea)
-  //   3072 ProjectedCSTypeGeoKey = 3857
-  const geoKeys = new Uint16Array([
-    1, 1, 0, 3,
-    1024, 0, 1, 1,
-    1025, 0, 1, 1,
-    3072, 0, 1, 3857,
-  ]);
-
-  const extraBuffers = [];
-  const addExtra = (u8) => {
-    const idx = extraBuffers.length;
-    extraBuffers.push(u8);
-    return idx;
-  };
-
-  // Build IFD entries (sorted strictly by tag ID per TIFF spec)
-  const entries = [];
-  const pushTag = (tag, type, count, inlineOrExtraIdx, isExtra = false) => {
-    entries.push({ tag, type, count, val: inlineOrExtraIdx, isExtra });
-  };
-
-  pushTag(256, 4, 1, width); // ImageWidth
-  pushTag(257, 4, 1, height); // ImageLength
-  if (bands === 1) {
-    pushTag(258, 3, 1, bps); // BitsPerSample
-  } else {
-    const arr = new Uint16Array(bands).fill(bps);
-    pushTag(258, 3, bands, addExtra(new Uint8Array(arr.buffer)), true);
-  }
-  pushTag(259, 3, 1, compression); // Compression
-  pushTag(262, 3, 1, photo); // PhotometricInterpretation
-  pushTag(277, 3, 1, bands); // SamplesPerPixel
-  pushTag(284, 3, 1, 1); // PlanarConfiguration = Chunky
-  pushTag(317, 3, 1, predictor); // Predictor
-  pushTag(322, 4, 1, tileSize); // TileWidth
-  pushTag(323, 4, 1, tileSize); // TileLength
-
-  const tileOffsetsIdx = addExtra(new Uint8Array(numTiles * 4));
-  const tileCountsArr = new Uint32Array(encodedTiles.map((t) => t.byteLength));
-  const tileCountsIdx = addExtra(new Uint8Array(tileCountsArr.buffer));
-  pushTag(324, 4, numTiles, tileOffsetsIdx, true); // TileOffsets
-  pushTag(325, 4, numTiles, tileCountsIdx, true); // TileByteCounts
-
-  if (bands === 1) {
-    pushTag(339, 3, 1, sampleFormat); // SampleFormat
-  } else {
-    const arr = new Uint16Array(bands).fill(sampleFormat);
-    pushTag(339, 3, bands, addExtra(new Uint8Array(arr.buffer)), true);
-  }
-
-  pushTag(33550, 12, 3, addExtra(new Uint8Array(pixelScale.buffer)), true); // ModelPixelScaleTag
-  pushTag(33922, 12, 6, addExtra(new Uint8Array(tiepoint.buffer)), true); // ModelTiepointTag
-  pushTag(34735, 3, geoKeys.length, addExtra(new Uint8Array(geoKeys.buffer)), true); // GeoKeyDirectoryTag
-
-  entries.sort((a, b) => a.tag - b.tag);
-
-  // Layout: [Header 8B] [IFD: 2 + 12*N + 4] [extra tag payloads] [tile payloads]
-  const ifdOffset = 8;
-  const ifdSize = 2 + entries.length * 12 + 4;
-  let cursor = ifdOffset + ifdSize;
-  const extraOffsets = extraBuffers.map((b) => {
-    // 4-byte align
-    cursor = (cursor + 3) & ~3;
-    const off = cursor;
-    cursor += b.byteLength;
-    return off;
-  });
-
-  const tileOffsetsArr = new Uint32Array(numTiles);
-  for (let i = 0; i < numTiles; i++) {
-    cursor = (cursor + 3) & ~3;
-    tileOffsetsArr[i] = cursor;
-    cursor += encodedTiles[i].byteLength;
-  }
-  extraBuffers[tileOffsetsIdx] = new Uint8Array(tileOffsetsArr.buffer);
-
-  const totalBytes = new Uint8Array(cursor);
-  const dv = new DataView(totalBytes.buffer);
-  // Little-endian TIFF header
-  totalBytes[0] = 0x49;
-  totalBytes[1] = 0x49;
-  dv.setUint16(2, 42, true);
-  dv.setUint32(4, ifdOffset, true);
-
-  let p = ifdOffset;
-  dv.setUint16(p, entries.length, true);
-  p += 2;
-  for (const e of entries) {
-    dv.setUint16(p, e.tag, true);
-    dv.setUint16(p + 2, e.type, true);
-    dv.setUint32(p + 4, e.count, true);
-    if (e.isExtra) {
-      dv.setUint32(p + 8, extraOffsets[e.val], true);
-    } else if (e.type === 3 && e.count === 1) {
-      dv.setUint16(p + 8, e.val, true);
-      dv.setUint16(p + 10, 0, true);
-    } else {
-      dv.setUint32(p + 8, e.val, true);
-    }
-    p += 12;
-  }
-  dv.setUint32(p, 0, true); // next IFD = 0
-
-  for (let i = 0; i < extraBuffers.length; i++) {
-    totalBytes.set(extraBuffers[i], extraOffsets[i]);
-  }
-  for (let i = 0; i < numTiles; i++) {
-    totalBytes.set(encodedTiles[i], tileOffsetsArr[i]);
-  }
-  return totalBytes;
+  return writeWorldGeoTiff({ width, height, tileSize, bands, isF32, compression, predictor, encodedTiles });
 }
 
 function statsFromSamples(samples) {

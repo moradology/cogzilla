@@ -20,23 +20,15 @@
 
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { sendRange } from './chrome_e2e_lib.mjs';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const REPO_ROOT = resolve(__dirname, '../..');
 const DEMO_DIR = resolve(REPO_ROOT, 'examples/wasm-demo');
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.json': 'application/json; charset=utf-8',
-  '.tif': 'image/tiff',
-};
 
 function parseArgs(argv) {
   const out = {
@@ -89,58 +81,6 @@ if (genProc.status !== 0) {
 
 const observed = { rangeRequests: 0, exportsSaved: [] };
 let injectFixtureDelayMs = 0;
-
-function sendRange(req, res, filePath, isFixture = false) {
-  const buf = readFileSync(filePath);
-  const st = statSync(filePath);
-  const etag = `"${st.size}-${Math.floor(st.mtimeMs)}"`;
-  const headers = {
-    'Content-Type': MIME[extname(filePath)] || 'application/octet-stream',
-    'Accept-Ranges': 'bytes',
-    ETag: etag,
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-    'Access-Control-Allow-Headers': 'Range, If-Match, If-None-Match',
-    'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges, ETag',
-  };
-  const respond = () => {
-    if (res.writableEnded) return;
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, headers);
-      res.end();
-      return;
-    }
-    const range = req.headers.range;
-    if (range) {
-      if (isFixture) observed.rangeRequests += 1;
-      const m = /^bytes=(\d+)-(\d*)$/.exec(range);
-      if (m) {
-        const start = Number(m[1]);
-        const end = m[2] ? Math.min(Number(m[2]), buf.length - 1) : buf.length - 1;
-        if (start >= buf.length || start > end) {
-          res.writeHead(416, { ...headers, 'Content-Range': `bytes */${buf.length}` });
-          res.end();
-          return;
-        }
-        const slice = buf.subarray(start, end + 1);
-        res.writeHead(206, {
-          ...headers,
-          'Content-Range': `bytes ${start}-${end}/${buf.length}`,
-          'Content-Length': String(slice.length),
-        });
-        res.end(slice);
-        return;
-      }
-    }
-    res.writeHead(200, { ...headers, 'Content-Length': String(buf.length) });
-    res.end(buf);
-  };
-  if (isFixture && injectFixtureDelayMs > 0) {
-    setTimeout(respond, injectFixtureDelayMs);
-  } else {
-    respond();
-  }
-}
 
 const E2E_DRIVER_SCRIPT = `
 <script type="module">
@@ -322,7 +262,10 @@ const server = createServer((req, res) => {
   }
 
   if (p === '/fixtures/masked_u16.tif') {
-    sendRange(req, res, fixturePath, true);
+    sendRange(req, res, fixturePath, {
+      delayMs: injectFixtureDelayMs,
+      onRange: () => { observed.rangeRequests += 1; },
+    });
     return;
   }
 

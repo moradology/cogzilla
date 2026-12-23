@@ -48,6 +48,31 @@ export function pickWorkerIndex(url, z, x, y, poolSize) {
   return (((bx + by * 2 + (salt >>> 0)) % poolSize) + poolSize) % poolSize;
 }
 
+/**
+ * Settle like `promise`, but once `signal` aborts call `cancel()` and reject with `AbortError`.
+ * `onResult` maps the resolved value, also when it arrives after an abort.
+ */
+function abortable(promise, signal, cancel, onResult) {
+  if (!signal) return onResult ? promise.then(onResult) : promise;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      cancel();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (res) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(onResult ? onResult(res) : res);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export function defaultPoolSize() {
   const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
   return Math.max(1, Math.min(4, cores > 2 ? cores - 1 : cores));
@@ -833,6 +858,15 @@ export class CogzillaWorkerPool {
     );
   }
 
+  /**
+   * `preferred` if that worker is ready, not draining and holds the compiled options; otherwise the
+   * first worker that does (the preferred one may still be initializing or recycling), or -1.
+   */
+  _readyIndex(preferred, poolHandle) {
+    const usable = (c, i) => c?.ready && !c.draining && poolHandle.handles[i] != null;
+    return usable(this.clients[preferred], preferred) ? preferred : this.clients.findIndex(usable);
+  }
+
   async _dispatchRender(op, url, z, x, y, poolHandle, signal) {
     if (signal && signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');
@@ -840,21 +874,8 @@ export class CogzillaWorkerPool {
     const targetIdx = this._rowAffinity
       ? ((y % this.clients.length) + this.clients.length) % this.clients.length
       : pickWorkerIndex(url, z, x, y, this.clients.length);
-    // Fall back to another ready non-draining worker if target is still initializing or recycling
-    let idx = targetIdx;
-    if (
-      !this.clients[idx]?.ready ||
-      this.clients[idx]?.draining ||
-      poolHandle.handles[idx] == null
-    ) {
-      const fallback = this.clients.findIndex(
-        (c, i) => c.ready && !c.draining && poolHandle.handles[i] != null,
-      );
-      if (fallback < 0) {
-        throw new Error('No ready workers available with compiled render options');
-      }
-      idx = fallback;
-    }
+    const idx = this._readyIndex(targetIdx, poolHandle);
+    if (idx < 0) throw new Error('No ready workers available with compiled render options');
     const handle = poolHandle.handles[idx];
     const t0 = performance.now();
     const { id: reqId, promise: p } = this.clients[idx].callWithId({
@@ -881,29 +902,9 @@ export class CogzillaWorkerPool {
         });
       }
     };
-    if (!signal) {
-      return p.then((res) => {
-        emitSingle();
-        return res;
-      });
-    }
-    return await new Promise((resolve, reject) => {
-      const onAbort = () => {
-        this.clients[idx].cancelRender(reqId);
-        reject(new DOMException('Aborted', 'AbortError'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-      p.then(
-        (res) => {
-          signal.removeEventListener('abort', onAbort);
-          emitSingle();
-          resolve(res);
-        },
-        (err) => {
-          signal.removeEventListener('abort', onAbort);
-          reject(err);
-        },
-      );
+    return await abortable(p, signal, () => this.clients[idx].cancelRender(reqId), (res) => {
+      emitSingle();
+      return res;
     });
   }
 
@@ -1021,19 +1022,9 @@ export class CogzillaWorkerPool {
         }
         if (xs.length === 0) continue;
 
-        let idx = stripSeq % this.clients.length;
+        const idx = this._readyIndex(stripSeq % this.clients.length, poolHandle);
         stripSeq += 1;
-        if (
-          !this.clients[idx]?.ready ||
-          this.clients[idx]?.draining ||
-          poolHandle.handles[idx] == null
-        ) {
-          const fallback = this.clients.findIndex(
-            (c, i) => c.ready && !c.draining && poolHandle.handles[i] != null,
-          );
-          if (fallback < 0) continue;
-          idx = fallback;
-        }
+        if (idx < 0) continue;
 
         const handle = poolHandle.handles[idx];
         const stripStartMs = performance.now();
@@ -1262,26 +1253,17 @@ export class CogzillaWorkerPool {
       this._tilesInStrips = (this._tilesInStrips || 0) + run.xs.length;
 
       // Route row `y` to worker `y % poolSize` so 4 viewport rows render in parallel across 4 workers
-      let idx = ((group.y % this.clients.length) + this.clients.length) % this.clients.length;
-      if (
-        !this.clients[idx]?.ready ||
-        this.clients[idx]?.draining ||
-        group.poolHandle.handles[idx] == null
-      ) {
-        const fallback = this.clients.findIndex(
-          (c, i) => c.ready && !c.draining && group.poolHandle.handles[i] != null,
-        );
-        if (fallback < 0) {
-          const err = new Error('No ready workers available with compiled render options');
-          for (const x of run.xs) {
-            for (const w of byX.get(x)) {
-              w._cleanup?.();
-              if (!w.aborted) w.reject(err);
-            }
+      const rowIdx = ((group.y % this.clients.length) + this.clients.length) % this.clients.length;
+      const idx = this._readyIndex(rowIdx, group.poolHandle);
+      if (idx < 0) {
+        const err = new Error('No ready workers available with compiled render options');
+        for (const x of run.xs) {
+          for (const w of byX.get(x)) {
+            w._cleanup?.();
+            if (!w.aborted) w.reject(err);
           }
-          continue;
         }
-        idx = fallback;
+        continue;
       }
 
       const handle = group.poolHandle.handles[idx];
@@ -1364,20 +1346,8 @@ export class CogzillaWorkerPool {
     const targetIdx = preferredWorkerIdx != null
       ? ((preferredWorkerIdx % this.clients.length) + this.clients.length) % this.clients.length
       : ((y % this.clients.length) + this.clients.length) % this.clients.length;
-    let idx = targetIdx;
-    if (
-      !this.clients[idx]?.ready ||
-      this.clients[idx]?.draining ||
-      poolHandle.handles[idx] == null
-    ) {
-      const fallback = this.clients.findIndex(
-        (c, i) => c.ready && !c.draining && poolHandle.handles[i] != null,
-      );
-      if (fallback < 0) {
-        throw new Error('No ready workers available with compiled render options');
-      }
-      idx = fallback;
-    }
+    const idx = this._readyIndex(targetIdx, poolHandle);
+    if (idx < 0) throw new Error('No ready workers available with compiled render options');
     const handle = poolHandle.handles[idx];
     const t0 = performance.now();
     const { id: reqId, promise: p } = this.clients[idx].callWithId({
@@ -1394,24 +1364,7 @@ export class CogzillaWorkerPool {
       workerIdx: idx,
       durationMs: performance.now() - t0,
     });
-    if (!signal) return p.then(wrap);
-    return await new Promise((resolve, reject) => {
-      const onAbort = () => {
-        this.clients[idx].cancelRender(reqId);
-        reject(new DOMException('Aborted', 'AbortError'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-      p.then(
-        (res) => {
-          signal.removeEventListener('abort', onAbort);
-          resolve(wrap(res));
-        },
-        (err) => {
-          signal.removeEventListener('abort', onAbort);
-          reject(err);
-        },
-      );
-    });
+    return await abortable(p, signal, () => this.clients[idx].cancelRender(reqId), wrap);
   }
 
   async renderTileRgba(url, z, x, y, poolHandle, signal) {
@@ -1445,25 +1398,7 @@ export class CogzillaWorkerPool {
       [],
       onProgress || null,
     );
-    const buf = !signal
-      ? await p
-      : await new Promise((resolve, reject) => {
-          const onAbort = () => {
-            client.cancelRender(reqId);
-            reject(new DOMException('Aborted', 'AbortError'));
-          };
-          signal.addEventListener('abort', onAbort, { once: true });
-          p.then(
-            (res) => {
-              signal.removeEventListener('abort', onAbort);
-              resolve(res);
-            },
-            (err) => {
-              signal.removeEventListener('abort', onAbort);
-              reject(err);
-            },
-          );
-        });
+    const buf = await abortable(p, signal, () => client.cancelRender(reqId));
     const bytes = new Uint8Array(buf);
     const blob = typeof Blob !== 'undefined'
       ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })
@@ -1787,27 +1722,9 @@ export async function createCogzillaEngine(opts = {}) {
           requestJson,
           onProgress ? (stage, fraction) => onProgress({ stage, fraction }) : undefined,
         );
-        if (!signal) {
-          u8 = await p;
-        } else {
-          u8 = await new Promise((resolve, reject) => {
-            const onAbort = () => {
-              if (typeof mod.cancel_render === 'function') mod.cancel_render(reqId);
-              reject(new DOMException('Aborted', 'AbortError'));
-            };
-            signal.addEventListener('abort', onAbort, { once: true });
-            p.then(
-              (res) => {
-                signal.removeEventListener('abort', onAbort);
-                resolve(res);
-              },
-              (err) => {
-                signal.removeEventListener('abort', onAbort);
-                reject(err);
-              },
-            );
-          });
-        }
+        u8 = await abortable(p, signal, () => {
+          if (typeof mod.cancel_render === 'function') mod.cancel_render(reqId);
+        });
       } else {
         u8 = await mod.export_cog(url, requestJson);
       }
