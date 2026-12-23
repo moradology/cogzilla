@@ -900,6 +900,14 @@ pub(super) struct BboxGridGeomParams<'a> {
     pub rpc_ctx: Option<ResolvedCogRpc>,
 }
 
+/// `(min_u, max_u, min_v, max_v)` of an output that samples no source pixel.
+const NO_UV_BOUNDS: (f32, f32, f32, f32) = (
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+);
+
 pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     engine: &TilerContext<S>,
     admission: &super::core::BboxAdmission,
@@ -1068,42 +1076,21 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 }
             }
             if !min_u.is_finite() || !min_v.is_finite() {
-                (min_u, max_u, min_v, max_v) = (
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                );
+                (min_u, max_u, min_v, max_v) = NO_UV_BOUNDS;
             }
-            if let Some((mask_bits, covered)) = coverage() {
+            let coord_map = if let Some((mask_bits, covered)) = coverage() {
                 if covered == 0 {
-                    (min_u, max_u, min_v, max_v) = (
-                        f32::INFINITY,
-                        f32::NEG_INFINITY,
-                        f32::INFINITY,
-                        f32::NEG_INFINITY,
-                    );
+                    (min_u, max_u, min_v, max_v) = NO_UV_BOUNDS;
                 }
-                (
-                    BboxCoordMap::SeparableMasked {
-                        u_cols,
-                        v_rows,
-                        mask_bits,
-                    },
-                    min_u,
-                    max_u,
-                    min_v,
-                    max_v,
-                )
+                BboxCoordMap::SeparableMasked {
+                    u_cols,
+                    v_rows,
+                    mask_bits,
+                }
             } else {
-                (
-                    BboxCoordMap::Separable { u_cols, v_rows },
-                    min_u,
-                    max_u,
-                    min_v,
-                    max_v,
-                )
-            }
+                BboxCoordMap::Separable { u_cols, v_rows }
+            };
+            (coord_map, min_u, max_u, min_v, max_v)
         } else {
             let geos_near_limb = match crs.projection() {
                 Projection::Geostationary(p) => {
@@ -1191,42 +1178,21 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                             || max_v < -margin_y
                             || min_v > v_limit
                         {
-                            (min_u, max_u, min_v, max_v) = (
-                                f32::INFINITY,
-                                f32::NEG_INFINITY,
-                                f32::INFINITY,
-                                f32::NEG_INFINITY,
-                            );
+                            (min_u, max_u, min_v, max_v) = NO_UV_BOUNDS;
                         }
-                        if let Some((mask_bits, covered)) = coverage() {
+                        let coord_map = if let Some((mask_bits, covered)) = coverage() {
                             if covered == 0 {
-                                (min_u, max_u, min_v, max_v) = (
-                                    f32::INFINITY,
-                                    f32::NEG_INFINITY,
-                                    f32::INFINITY,
-                                    f32::NEG_INFINITY,
-                                );
+                                (min_u, max_u, min_v, max_v) = NO_UV_BOUNDS;
                             }
-                            Some((
-                                BboxCoordMap::Grid2DMasked {
-                                    grid_u,
-                                    grid_v,
-                                    mask_bits,
-                                },
-                                min_u,
-                                max_u,
-                                min_v,
-                                max_v,
-                            ))
+                            BboxCoordMap::Grid2DMasked {
+                                grid_u,
+                                grid_v,
+                                mask_bits,
+                            }
                         } else {
-                            Some((
-                                BboxCoordMap::Grid2D { grid_u, grid_v },
-                                min_u,
-                                max_u,
-                                min_v,
-                                max_v,
-                            ))
-                        }
+                            BboxCoordMap::Grid2D { grid_u, grid_v }
+                        };
+                        Some((coord_map, min_u, max_u, min_v, max_v))
                     } else {
                         None
                     }
