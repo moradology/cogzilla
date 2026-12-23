@@ -3,12 +3,12 @@
 
 use crate::ByteOrder;
 
-use super::pred1::{
-    f16_to_f32, quantize_f16_nodata, reconstruct_f16_uncompressed, reconstruct_f64_uncompressed,
-};
+use super::pred1::{f16_to_f32, quantize_f16_nodata, reconstruct_f16_words, reconstruct_f64_words};
 use super::{
-    BandStatAcc, check_complex_f32, check_complex_f64, check_val, check_val_f64,
-    deltiff_prefix_sum_row, finalize_deltiff_stats, map_deltiff_err, validate_tile_buf,
+    BandStatAcc, ComplexBands, FloatSample, ReconstructTileSpec, SINGLE_PASS,
+    deltiff_prefix_sum_row, fill_row, finalize_deltiff_stats, float_bands, map_deltiff_err,
+    map_deltiff_err_at, per_byte_order, read_complex_word, read_word, reconstruct_complex_words,
+    validate_tile_buf,
 };
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
@@ -86,68 +86,56 @@ pub fn reconstruct_predictor3(
         .collect())
 }
 
-/// Reconstruct IEEE 754 `float16` (Predictor 1, Predictor 2, or 2-plane Predictor 3) -> `BandData::F32`.
-#[allow(clippy::too_many_arguments)]
-fn reconstruct_float_pred<Out, Slab, const B: usize>(
-    raw: &mut [u8],
-    tile_w: u32,
-    tile_h: u32,
-    bands_in_tile: usize,
-    is_floating_point: bool,
-    mut slabs: Vec<Slab>,
-    empty_stat: BandStatAcc<Out>,
-    mut check: impl FnMut(Out) -> (Out, bool),
-    mut from_planes: impl FnMut(&[u8], usize, usize) -> Out,
-    mut decode_int_row: impl FnMut(&[[u8; B]], usize, &mut [Out], &mut BandStatAcc<Out>),
-    to_band: impl Fn(Slab, BandStatAcc<Out>) -> DecodedBand,
-) -> Result<Vec<DecodedBand>, CodecError>
-where
-    Out: Copy + PartialOrd,
-    Slab: std::ops::DerefMut<Target = [Out]>,
-{
-    const { assert!(B == 2 || B == 8) };
-    let (_, samples_per_row, row_bytes) =
-        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, B)?;
-    let w = tile_w as usize;
-    let h = tile_h as usize;
-    let mut stats = vec![empty_stat; bands_in_tile];
-
-    if is_floating_point {
-        for y in 0..h {
-            let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-            deltiff_prefix_sum_row(row, bands_in_tile);
-            let row = &*row;
-            // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
-            for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-                let dst = &mut slab[y * w..(y + 1) * w];
-                let mut s = *stat;
-                for (x, out) in dst.iter_mut().enumerate() {
-                    let (v, is_nd) =
-                        check(from_planes(row, samples_per_row, x * bands_in_tile + b));
-                    *out = v;
-                    s.record(v, is_nd);
-                }
-                *stat = s;
-            }
-        }
-    } else {
-        for y in 0..h {
-            let (row, _) = raw[y * row_bytes..(y + 1) * row_bytes].as_chunks::<B>();
-            for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-                let mut s = *stat;
-                decode_int_row(row, b, &mut slab[y * w..(y + 1) * w], &mut s);
-                *stat = s;
-            }
-        }
-    }
-
-    Ok(slabs
-        .into_iter()
-        .zip(stats)
-        .map(|(slab, stat)| to_band(slab, stat))
-        .collect())
+/// The `N` byte planes of one row, least significant first so joining them needs no byte swap, which
+/// wasm lacks. Slicing each to the same length leaves one bounds check per sample.
+#[inline(always)]
+fn byte_planes<const N: usize>(row: &[u8], samples_per_row: usize) -> [&[u8]; N] {
+    std::array::from_fn(|k| &row[(N - 1 - k) * samples_per_row..][..samples_per_row])
 }
 
+/// Undo byte-plane Predictor 3 row by row; `from_planes(planes, index)` joins one sample's bytes.
+#[inline(never)]
+fn reconstruct_float_planes<const N: usize, F: FloatSample>(
+    raw: &mut [u8],
+    tile: ReconstructTileSpec,
+    finite_nodata: Option<F>,
+    from_planes: impl Fn([&[u8]; N], usize) -> F,
+) -> Result<Vec<DecodedBand>, CodecError> {
+    let ReconstructTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        ..
+    } = tile;
+    let (pixels, samples_per_row, row_bytes) =
+        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, N)?;
+    let w = tile_w as usize;
+    let mut slabs: Vec<F::Slab> = (0..bands_in_tile).map(|_| F::new_slab(pixels)).collect();
+    let mut stats = vec![BandStatAcc::<F>::EMPTY; bands_in_tile];
+
+    for y in 0..tile_h as usize {
+        let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
+        deltiff_prefix_sum_row(row, bands_in_tile);
+        let planes = byte_planes(row, samples_per_row);
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+            let dst = &mut slab[y * w..(y + 1) * w];
+            let sample = |x| from_planes(planes, x * bands_in_tile + b);
+            if SINGLE_PASS {
+                stat.fill_row(dst, (0..w).map(sample), finite_nodata);
+                continue;
+            }
+            fill_row(dst, stat, finite_nodata, |x, block| {
+                for (i, out) in block.iter_mut().enumerate() {
+                    *out = sample(x + i);
+                }
+            });
+        }
+    }
+    Ok(float_bands::<F>(slabs, stats, tile_w, tile_h))
+}
+
+/// Reconstruct IEEE 754 `float16` (Predictor 1, Predictor 2, or 2-plane Predictor 3) -> `BandData::F32`.
 pub fn reconstruct_f16(
     raw: &mut [u8],
     tile_w: u32,
@@ -157,56 +145,22 @@ pub fn reconstruct_f16(
     predictor: crate::Predictor,
     nodata: Option<f32>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let is_fp = match predictor {
-        crate::Predictor::None => {
-            return reconstruct_f16_uncompressed(
-                raw,
-                tile_w,
-                tile_h,
-                bands_in_tile,
-                byte_order,
-                nodata,
-            );
-        }
-        crate::Predictor::FloatingPoint => true,
-        crate::Predictor::HorizontalInt => false,
-    };
-    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 2)?;
-    let finite_nodata = nodata.filter(|v| !v.is_nan()).map(quantize_f16_nodata);
-    let slabs = (0..bands_in_tile)
-        .map(|_| AlignedF32Slab::new_uninit(pixels))
-        .collect();
-    reconstruct_float_pred::<f32, AlignedF32Slab, 2>(
-        raw,
+    let tile = ReconstructTileSpec {
         tile_w,
         tile_h,
         bands_in_tile,
-        is_fp,
-        slabs,
-        BandStatAcc::<f32>::EMPTY,
-        |v| check_val(v, finite_nodata),
-        |row, spr, idx| f16_to_f32(u16::from_be_bytes([row[idx], row[spr + idx]])),
-        |row, b, dst, s| {
-            let mut acc = 0u16;
-            for (x, out) in dst.iter_mut().enumerate() {
-                let bytes = row[x * bands_in_tile + b];
-                let delta = match byte_order {
-                    ByteOrder::Little => u16::from_le_bytes(bytes),
-                    ByteOrder::Big => u16::from_be_bytes(bytes),
-                };
-                acc = acc.wrapping_add(delta);
-                let (v, is_nd) = check_val(f16_to_f32(acc), finite_nodata);
-                *out = v;
-                s.record(v, is_nd);
-            }
-        },
-        |slab, stat| DecodedBand {
-            data: BandData::F32(slab),
-            width: tile_w,
-            height: tile_h,
-            stats: stat.finalize(),
-        },
-    )
+        byte_order,
+    };
+    match predictor {
+        crate::Predictor::None => reconstruct_f16_words(raw, tile, false, nodata),
+        crate::Predictor::HorizontalInt => reconstruct_f16_words(raw, tile, true, nodata),
+        crate::Predictor::FloatingPoint => reconstruct_float_planes(
+            raw,
+            tile,
+            nodata.filter(|v| !v.is_nan()).map(quantize_f16_nodata),
+            |planes, i| f16_to_f32(u16::from_le_bytes(planes.map(|p| p[i]))),
+        ),
+    }
 }
 
 /// Reconstruct `float64` (Predictor 1, Predictor 2, or 8-plane Predictor 3) -> exact `BandData::F64`.
@@ -219,331 +173,62 @@ pub fn reconstruct_f64(
     predictor: crate::Predictor,
     nodata: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let is_fp = match predictor {
-        crate::Predictor::None => {
-            return reconstruct_f64_uncompressed(
-                raw,
-                tile_w,
-                tile_h,
-                bands_in_tile,
-                byte_order,
-                nodata,
-            );
-        }
-        crate::Predictor::FloatingPoint => true,
-        crate::Predictor::HorizontalInt => false,
-    };
-    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 8)?;
-    let finite_nodata = nodata.filter(|v| !v.is_nan());
-    let slabs = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
-    reconstruct_float_pred::<f64, Vec<f64>, 8>(
-        raw,
-        tile_w,
-        tile_h,
-        bands_in_tile,
-        is_fp,
-        slabs,
-        BandStatAcc::<f64>::EMPTY,
-        |v| check_val_f64(v, finite_nodata),
-        |row, spr, idx| f64::from_le_bytes(std::array::from_fn(|k| row[(7 - k) * spr + idx])),
-        |row, b, dst, s| {
-            let mut acc = 0u64;
-            for (x, out) in dst.iter_mut().enumerate() {
-                let bytes = row[x * bands_in_tile + b];
-                let delta = match byte_order {
-                    ByteOrder::Little => u64::from_le_bytes(bytes),
-                    ByteOrder::Big => u64::from_be_bytes(bytes),
-                };
-                acc = acc.wrapping_add(delta);
-                let (v, is_nd) = check_val_f64(f64::from_bits(acc), finite_nodata);
-                *out = v;
-                s.record(v, is_nd);
-            }
-        },
-        |data, stat| DecodedBand {
-            data: BandData::F64(data.into_boxed_slice()),
-            width: tile_w,
-            height: tile_h,
-            stats: stat.finalize(),
-        },
-    )
-}
-
-trait ComplexFloatSample: Copy {
-    type Word: Copy + Default;
-    type Chunk: Copy;
-    type Slab: std::ops::DerefMut<Target = [Self]>;
-    const COMP_BYTES: usize;
-    const EMPTY_STAT: BandStatAcc<Self>;
-
-    fn new_slab(pixels: usize) -> Self::Slab;
-    fn nodata_from_f64(nd: Option<f64>) -> Option<Self>;
-    fn from_planes(planes: &[&[u8]; 8], idx: usize) -> Self;
-    fn as_chunks(raw: &[u8]) -> &[Self::Chunk];
-    fn read_word(chunk: Self::Chunk, bo: ByteOrder, horizontal: bool) -> Self::Word;
-    fn add_words(a: Self::Word, b: Self::Word) -> Self::Word;
-    fn components(word: Self::Word) -> (Self, Self);
-    fn check(
-        re: Self,
-        im: Self,
-        nodata: Option<Self>,
-        stat: &mut BandStatAcc<Self>,
-    ) -> (Self, Self);
-    fn into_band_data(re: Self::Slab, im: Self::Slab) -> BandData;
-    fn finalize_stat(stat: BandStatAcc<Self>) -> crate::slab::BlockStats;
-}
-
-impl ComplexFloatSample for f32 {
-    type Word = u64;
-    type Chunk = [u8; 8];
-    type Slab = AlignedF32Slab;
-    const COMP_BYTES: usize = 4;
-    const EMPTY_STAT: BandStatAcc<f32> = BandStatAcc::<f32>::EMPTY;
-
-    #[inline(always)]
-    fn new_slab(pixels: usize) -> Self::Slab {
-        AlignedF32Slab::new_uninit(pixels)
-    }
-    #[inline(always)]
-    fn nodata_from_f64(nd: Option<f64>) -> Option<f32> {
-        nd.filter(|v| !v.is_nan()).map(|v| v as f32)
-    }
-    #[inline(always)]
-    fn from_planes(planes: &[&[u8]; 8], idx: usize) -> f32 {
-        f32::from_le_bytes([
-            planes[3][idx],
-            planes[2][idx],
-            planes[1][idx],
-            planes[0][idx],
-        ])
-    }
-    #[inline(always)]
-    fn as_chunks(raw: &[u8]) -> &[[u8; 8]] {
-        raw.as_chunks::<8>().0
-    }
-    #[inline(always)]
-    fn read_word(chunk: Self::Chunk, bo: ByteOrder, horizontal: bool) -> Self::Word {
-        u64::from_le_bytes(super::complex_le_bytes(chunk, bo, horizontal))
-    }
-    #[inline(always)]
-    fn add_words(a: Self::Word, b: Self::Word) -> Self::Word {
-        a.wrapping_add(b)
-    }
-    #[inline(always)]
-    fn components(word: Self::Word) -> (Self, Self) {
-        (
-            Self::from_bits(word as u32),
-            Self::from_bits((word >> 32) as u32),
-        )
-    }
-    #[inline(always)]
-    fn check(re: f32, im: f32, nodata: Option<f32>, s: &mut BandStatAcc<f32>) -> (f32, f32) {
-        check_complex_f32(
-            re,
-            im,
-            nodata,
-            &mut s.any_valid,
-            &mut s.any_nodata,
-            &mut s.min,
-            &mut s.max,
-        )
-    }
-    #[inline(always)]
-    fn into_band_data(re: AlignedF32Slab, im: AlignedF32Slab) -> BandData {
-        BandData::ComplexF32 { re, im }
-    }
-    #[inline(always)]
-    fn finalize_stat(stat: BandStatAcc<f32>) -> crate::slab::BlockStats {
-        stat.finalize()
-    }
-}
-
-impl ComplexFloatSample for f64 {
-    type Word = u128;
-    type Chunk = [u8; 16];
-    type Slab = Vec<f64>;
-    const COMP_BYTES: usize = 8;
-    const EMPTY_STAT: BandStatAcc<f64> = BandStatAcc::<f64>::EMPTY;
-
-    #[inline(always)]
-    fn new_slab(pixels: usize) -> Self::Slab {
-        vec![0.0f64; pixels]
-    }
-    #[inline(always)]
-    fn nodata_from_f64(nd: Option<f64>) -> Option<f64> {
-        nd.filter(|v| !v.is_nan())
-    }
-    #[inline(always)]
-    fn from_planes(planes: &[&[u8]; 8], idx: usize) -> f64 {
-        f64::from_le_bytes(std::array::from_fn(|k| planes[7 - k][idx]))
-    }
-    #[inline(always)]
-    fn as_chunks(raw: &[u8]) -> &[[u8; 16]] {
-        raw.as_chunks::<16>().0
-    }
-    #[inline(always)]
-    fn read_word(chunk: Self::Chunk, bo: ByteOrder, horizontal: bool) -> Self::Word {
-        u128::from_le_bytes(super::complex_le_bytes(chunk, bo, horizontal))
-    }
-    #[inline(always)]
-    fn add_words(a: Self::Word, b: Self::Word) -> Self::Word {
-        a.wrapping_add(b)
-    }
-    #[inline(always)]
-    fn components(word: Self::Word) -> (Self, Self) {
-        (
-            Self::from_bits(word as u64),
-            Self::from_bits((word >> 64) as u64),
-        )
-    }
-    #[inline(always)]
-    fn check(re: f64, im: f64, nodata: Option<f64>, s: &mut BandStatAcc<f64>) -> (f64, f64) {
-        check_complex_f64(
-            re,
-            im,
-            nodata,
-            &mut s.any_valid,
-            &mut s.any_nodata,
-            &mut s.min,
-            &mut s.max,
-        )
-    }
-    #[inline(always)]
-    fn into_band_data(re: Vec<f64>, im: Vec<f64>) -> BandData {
-        BandData::ComplexF64 {
-            re: re.into_boxed_slice(),
-            im: im.into_boxed_slice(),
-        }
-    }
-    #[inline(always)]
-    fn finalize_stat(stat: BandStatAcc<f64>) -> crate::slab::BlockStats {
-        stat.finalize()
-    }
-}
-
-fn reconstruct_complex_float_typed<S: ComplexFloatSample>(
-    raw: &[u8],
-    raw_mut: Option<&mut [u8]>,
-    tile: super::ReconstructTileSpec,
-    predictor: crate::Predictor,
-    nodata_f64: Option<f64>,
-    preserve_components: bool,
-) -> Result<Vec<DecodedBand>, CodecError> {
-    let super::ReconstructTileSpec {
+    let tile = ReconstructTileSpec {
         tile_w,
         tile_h,
         bands_in_tile,
         byte_order,
-    } = tile;
-    let (buf_mut, active_len) = match predictor {
-        crate::Predictor::FloatingPoint => {
-            let b = raw_mut.ok_or_else(|| {
-                CodecError::Unsupported("Predictor::FloatingPoint requires a mutable buffer".into())
-            })?;
-            let len = b.len();
-            (Some(b), len)
-        }
-        crate::Predictor::HorizontalInt | crate::Predictor::None => (None, raw.len()),
     };
-    let (pixels, _, row_bytes) =
-        validate_tile_buf(active_len, tile_w, tile_h, bands_in_tile, S::COMP_BYTES * 2)?;
-    let w = tile_w as usize;
-    let h = tile_h as usize;
-    let comp_stride = 2usize
-        .checked_mul(bands_in_tile)
-        .ok_or(CodecError::SizeMismatch {
-            expected: usize::MAX,
-            got: active_len,
-        })?;
-    let samples_per_row = w.checked_mul(comp_stride).ok_or(CodecError::SizeMismatch {
-        expected: usize::MAX,
-        got: active_len,
-    })?;
-
-    let finite_nodata = S::nodata_from_f64(nodata_f64);
-    let mut re_slabs: Vec<S::Slab> = (0..bands_in_tile).map(|_| S::new_slab(pixels)).collect();
-    let mut im_slabs: Vec<S::Slab> = (0..bands_in_tile).map(|_| S::new_slab(pixels)).collect();
-    let mut stats = vec![S::EMPTY_STAT; bands_in_tile];
-
-    let sample = |re, im, stat: &mut BandStatAcc<S>| {
-        let normalized = S::check(re, im, finite_nodata, stat);
-        if preserve_components {
-            (re, im)
-        } else {
-            normalized
-        }
-    };
-
     match predictor {
+        crate::Predictor::None => reconstruct_f64_words(raw, tile, false, nodata),
+        crate::Predictor::HorizontalInt => reconstruct_f64_words(raw, tile, true, nodata),
         crate::Predictor::FloatingPoint => {
-            let Some(buf) = buf_mut else {
-                return Err(CodecError::Unsupported(
-                    "Predictor::FloatingPoint requires a mutable buffer".into(),
-                ));
-            };
-            for y in 0..h {
-                let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
-                deltiff_prefix_sum_row(row, comp_stride);
-                let row = &*row;
-                // Byte planes sliced once per row (unused trailing planes stay empty).
-                let planes: [&[u8]; 8] = std::array::from_fn(|k| {
-                    row.get(k * samples_per_row..(k + 1) * samples_per_row)
-                        .unwrap_or(&[])
-                });
-                let row_off = y * w;
-                // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
-                for (b, (slab, stat)) in re_slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-                    let re_row = &mut slab[row_off..row_off + w];
-                    let mut s = *stat;
-                    let im_row = &mut im_slabs[b][row_off..row_off + w];
-                    for (x, (re_out, im_out)) in re_row.iter_mut().zip(im_row).enumerate() {
-                        let idx_re = (x * bands_in_tile + b) * 2;
-                        let re_raw = S::from_planes(&planes, idx_re);
-                        let im_raw = S::from_planes(&planes, idx_re + 1);
-                        (*re_out, *im_out) = sample(re_raw, im_raw, &mut s);
-                    }
-                    *stat = s;
-                }
-            }
-        }
-        crate::Predictor::HorizontalInt | crate::Predictor::None => {
-            let horizontal = matches!(predictor, crate::Predictor::HorizontalInt);
-            let chunks = S::as_chunks(raw);
-            for y in 0..h {
-                let row_off = y * w;
-                // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
-                for (b, (slab, stat)) in re_slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-                    let re_row = &mut slab[row_off..row_off + w];
-                    let mut s = *stat;
-                    let im_row = &mut im_slabs[b][row_off..row_off + w];
-                    let mut acc = S::Word::default();
-                    for (x, (re_out, im_out)) in re_row.iter_mut().zip(im_row).enumerate() {
-                        let idx = (row_off + x) * bands_in_tile + b;
-                        let mut word = S::read_word(chunks[idx], byte_order, horizontal);
-                        if horizontal {
-                            word = S::add_words(acc, word);
-                            acc = word;
-                        }
-                        let (re, im) = S::components(word);
-                        (*re_out, *im_out) = sample(re, im, &mut s);
-                    }
-                    *stat = s;
-                }
-            }
+            reconstruct_float_planes(raw, tile, nodata.filter(|v| !v.is_nan()), |planes, i| {
+                f64::from_le_bytes(planes.map(|p| p[i]))
+            })
         }
     }
+}
 
-    Ok(re_slabs
-        .into_iter()
-        .zip(im_slabs)
-        .enumerate()
-        .map(|(b, (re, im))| DecodedBand {
-            data: S::into_band_data(re, im),
-            width: tile_w,
-            height: tile_h,
-            stats: S::finalize_stat(stats[b]),
-        })
-        .collect())
+/// Undo byte-plane Predictor 3 on interleaved `(re, im)` components.
+#[inline(always)]
+fn reconstruct_complex_planes<const N: usize, F: FloatSample>(
+    buf: &mut [u8],
+    tile: ReconstructTileSpec,
+    finite_nodata: Option<F>,
+    preserve_components: bool,
+    from_planes: impl Fn([&[u8]; N], usize) -> F,
+) -> Result<Vec<DecodedBand>, CodecError> {
+    let ReconstructTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        ..
+    } = tile;
+    let comp_stride = bands_in_tile
+        .checked_mul(2)
+        .ok_or(CodecError::SizeMismatch {
+            expected: usize::MAX,
+            got: buf.len(),
+        })?;
+    let (_, samples_per_row, row_bytes) =
+        validate_tile_buf(buf.len(), tile_w, tile_h, comp_stride, N)?;
+    let mut bands = ComplexBands::<F>::new(tile);
+
+    for y in 0..tile_h as usize {
+        let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
+        deltiff_prefix_sum_row(row, comp_stride);
+        let planes = byte_planes(row, samples_per_row);
+        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+        for b in 0..bands_in_tile {
+            let pixel = |x| {
+                let idx_re = (x * bands_in_tile + b) * 2;
+                (from_planes(planes, idx_re), from_planes(planes, idx_re + 1))
+            };
+            bands.fill_row(b, y, finite_nodata, preserve_components, pixel);
+        }
+    }
+    Ok(bands.finish())
 }
 
 /// Reconstruct complex floating-point tiles (`CFloat32` when `!is_f64`, `CFloat64` when `is_f64`)
@@ -552,7 +237,7 @@ fn reconstruct_complex_float_typed<S: ComplexFloatSample>(
 pub fn reconstruct_complex_float(
     raw: &[u8],
     raw_mut: Option<&mut [u8]>,
-    tile: super::ReconstructTileSpec,
+    tile: ReconstructTileSpec,
     is_f64: bool,
     predictor: crate::Predictor,
     nodata_f64: Option<f64>,
@@ -563,30 +248,54 @@ pub fn reconstruct_complex_float(
 pub(crate) fn reconstruct_complex_float_impl(
     raw: &[u8],
     raw_mut: Option<&mut [u8]>,
-    tile: super::ReconstructTileSpec,
+    tile: ReconstructTileSpec,
     is_f64: bool,
     predictor: crate::Predictor,
     nodata_f64: Option<f64>,
     preserve_components: bool,
 ) -> Result<Vec<DecodedBand>, CodecError> {
+    let nd = nodata_f64.filter(|v| !v.is_nan());
+    let nd_f32 = nd.map(|v| v as f32);
+    let horizontal = match predictor {
+        crate::Predictor::None => false,
+        crate::Predictor::HorizontalInt => true,
+        crate::Predictor::FloatingPoint => {
+            let buf = raw_mut.ok_or_else(|| {
+                CodecError::Unsupported("Predictor::FloatingPoint requires a mutable buffer".into())
+            })?;
+            return if is_f64 {
+                reconstruct_complex_planes(buf, tile, nd, preserve_components, |planes, i| {
+                    f64::from_le_bytes(planes.map(|p| p[i]))
+                })
+            } else {
+                reconstruct_complex_planes(buf, tile, nd_f32, preserve_components, |planes, i| {
+                    f32::from_le_bytes(planes.map(|p| p[i]))
+                })
+            };
+        }
+    };
     if is_f64 {
-        reconstruct_complex_float_typed::<f64>(
+        per_byte_order!(tile.byte_order, |BO| reconstruct_complex_words(
             raw,
-            raw_mut,
             tile,
-            predictor,
-            nodata_f64,
+            horizontal,
+            nd,
             preserve_components,
-        )
+            |bytes| read_complex_word!(u128, bytes, BO, horizontal),
+            u128::wrapping_add,
+            |w| (f64::from_bits(w as u64), f64::from_bits((w >> 64) as u64)),
+        ))
     } else {
-        reconstruct_complex_float_typed::<f32>(
+        per_byte_order!(tile.byte_order, |BO| reconstruct_complex_words(
             raw,
-            raw_mut,
             tile,
-            predictor,
-            nodata_f64,
+            horizontal,
+            nd_f32,
             preserve_components,
-        )
+            |bytes| read_complex_word!(u64, bytes, BO, horizontal),
+            u64::wrapping_add,
+            |w| (f32::from_bits(w as u32), f32::from_bits((w >> 32) as u32)),
+        ))
     }
 }
 
@@ -609,17 +318,7 @@ fn encode_predictor3_le(
     bands_in_tile: usize,
 ) -> Result<(), CodecError> {
     let buf_len = buf.len();
-    let map_err = |e: deltiff::Error| match e {
-        deltiff::Error::BufferTooSmall { needed, got, .. } => CodecError::SizeMismatch {
-            expected: needed,
-            got,
-        },
-        deltiff::Error::LayoutOverflow => CodecError::SizeMismatch {
-            expected: usize::MAX,
-            got: buf_len,
-        },
-        other => CodecError::Unsupported(format!("encode_predictor3: {other}")),
-    };
+    let map_err = |e| map_deltiff_err_at(e, buf_len, "encode_predictor3: ");
     let width = deltiff::FloatWidth::try_from(bytes_per_sample).map_err(map_err)?;
     let layout =
         deltiff::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile).map_err(map_err)?;

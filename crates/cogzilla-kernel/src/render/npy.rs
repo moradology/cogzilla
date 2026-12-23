@@ -343,36 +343,37 @@ pub fn retype_f32_npy_in_place_with<'a>(
     }
     let bands = planes - usize::from(mask);
     let data_bytes = bands * pixels * 4;
+    let read = |bytes: &[u8]| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    // Sample `i` of the data planes and one mask sample as they are written back.
+    let retype_sample = |i: usize, raw: f32, mask_slice: &[u8]| {
+        let x = f64::from(raw);
+        let val = if x.is_nan() {
+            let mask_sample = mask.then(|| f64::from(read(&mask_slice[(i % pixels) * 4..])));
+            nodata_fill.missing(i / pixels, mask_sample)
+        } else {
+            x
+        };
+        (prepare(val) as f32).clamp(f32::MIN, f32::MAX)
+    };
+    let retype_mask = |raw: f32| {
+        if is_valid_mask_sample(f64::from(raw)) {
+            f32::MAX
+        } else {
+            f32::MIN
+        }
+    };
 
     match npy.try_into_mut() {
         Ok(mut buf) => {
             let (data_slice, mask_slice) = buf[start..].split_at_mut(data_bytes);
             for (i, chunk) in data_slice.chunks_exact_mut(4).enumerate() {
-                let x = f64::from(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                let val = if x.is_nan() {
-                    let mask_sample = mask.then(|| {
-                        let moff = (i % pixels) * 4;
-                        f64::from(f32::from_le_bytes([
-                            mask_slice[moff],
-                            mask_slice[moff + 1],
-                            mask_slice[moff + 2],
-                            mask_slice[moff + 3],
-                        ]))
-                    });
-                    nodata_fill.missing(i / pixels, mask_sample)
-                } else {
-                    x
-                };
-                let out_f32 = (prepare(val) as f32).clamp(f32::MIN, f32::MAX);
-                chunk.copy_from_slice(&out_f32.to_le_bytes());
+                let out = retype_sample(i, read(chunk), mask_slice);
+                chunk.copy_from_slice(&out.to_le_bytes());
             }
             if mask {
                 for chunk in mask_slice.chunks_exact_mut(4) {
-                    let there = is_valid_mask_sample(f64::from(f32::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3],
-                    ])));
-                    let out_f32 = if there { f32::MAX } else { f32::MIN };
-                    chunk.copy_from_slice(&out_f32.to_le_bytes());
+                    let out = retype_mask(read(chunk));
+                    chunk.copy_from_slice(&out.to_le_bytes());
                 }
             }
             Ok(buf.freeze())
@@ -381,33 +382,13 @@ pub fn retype_f32_npy_in_place_with<'a>(
             let body = &shared[start..];
             let (data_slice, mask_slice) = body.split_at(data_bytes);
             let data_identical = data_slice.chunks_exact(4).enumerate().all(|(i, chunk)| {
-                let raw = [chunk[0], chunk[1], chunk[2], chunk[3]];
-                let orig = f32::from_le_bytes(raw);
-                let x = f64::from(orig);
-                let val = if x.is_nan() {
-                    let mask_sample = mask.then(|| {
-                        let moff = (i % pixels) * 4;
-                        f64::from(f32::from_le_bytes([
-                            mask_slice[moff],
-                            mask_slice[moff + 1],
-                            mask_slice[moff + 2],
-                            mask_slice[moff + 3],
-                        ]))
-                    });
-                    nodata_fill.missing(i / pixels, mask_sample)
-                } else {
-                    x
-                };
-                let out_f32 = (prepare(val) as f32).clamp(f32::MIN, f32::MAX);
-                out_f32.to_bits() == orig.to_bits()
+                let raw = read(chunk);
+                retype_sample(i, raw, mask_slice).to_bits() == raw.to_bits()
             });
             let mask_identical = !mask
                 || mask_slice.chunks_exact(4).all(|chunk| {
-                    let raw = [chunk[0], chunk[1], chunk[2], chunk[3]];
-                    let orig = f32::from_le_bytes(raw);
-                    let there = is_valid_mask_sample(f64::from(orig));
-                    let out_f32 = if there { f32::MAX } else { f32::MIN };
-                    out_f32.to_bits() == orig.to_bits()
+                    let raw = read(chunk);
+                    retype_mask(raw).to_bits() == raw.to_bits()
                 });
             if data_identical && mask_identical {
                 Ok(shared)

@@ -2,12 +2,12 @@
 
 use crate::ByteOrder;
 
-#[cfg(test)]
-use super::finalize_stats;
 use super::{
-    BandStatAcc, check_val, check_val_f64, finalize_deltiff_stats, map_deltiff_err,
-    validate_tile_buf,
+    BandStatAcc, ReconstructTileSpec, finalize_deltiff_stats, map_deltiff_err, per_byte_order,
+    read_word, reconstruct_words, validate_tile_buf,
 };
+#[cfg(test)]
+use super::{check_val, check_val_f64, finalize_stats};
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 
@@ -23,78 +23,32 @@ pub fn reconstruct_predictor1(
     let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 4)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
 
-    if bands_in_tile == 1 {
+    if bands_in_tile == 1 && byte_order == ByteOrder::Little {
         let mut slab = AlignedF32Slab::new_uninit(pixels);
-
-        if byte_order == ByteOrder::Little {
-            let stats = deltiff::stats::copy_le(raw, slab.as_mut_slice(), finite_nodata)
-                .map_err(map_deltiff_err)?;
-            return Ok(vec![DecodedBand {
-                data: BandData::F32(slab),
-                width: tile_w,
-                height: tile_h,
-                stats: finalize_deltiff_stats(stats),
-            }]);
-        }
-
-        let mut acc = BandStatAcc::<f32>::EMPTY;
-        for i in 0..pixels {
-            let off = i * 4;
-            let bytes = [raw[off], raw[off + 1], raw[off + 2], raw[off + 3]];
-            let v_raw = match byte_order {
-                ByteOrder::Little => f32::from_le_bytes(bytes),
-                ByteOrder::Big => f32::from_be_bytes(bytes),
-            };
-            let (v, is_nd) = check_val(v_raw, finite_nodata);
-            slab[i] = v;
-            acc.record(v, is_nd);
-        }
-
-        Ok(vec![DecodedBand {
+        let stats = deltiff::stats::copy_le(raw, slab.as_mut_slice(), finite_nodata)
+            .map_err(map_deltiff_err)?;
+        return Ok(vec![DecodedBand {
             data: BandData::F32(slab),
             width: tile_w,
             height: tile_h,
-            stats: acc.finalize(),
-        }])
-    } else {
-        let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
-            .map(|_| AlignedF32Slab::new_uninit(pixels))
-            .collect();
-        let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
-        let (chunks, _) = raw.as_chunks::<4>();
-        let w = tile_w as usize;
-
-        for y in 0..tile_h as usize {
-            let row_off = y * w;
-            // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
-            for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-                let dst = &mut slab[row_off..row_off + w];
-                let mut s = *stat;
-                for (x, out) in dst.iter_mut().enumerate() {
-                    let bytes = chunks[(row_off + x) * bands_in_tile + b];
-                    let v_raw = match byte_order {
-                        ByteOrder::Little => f32::from_le_bytes(bytes),
-                        ByteOrder::Big => f32::from_be_bytes(bytes),
-                    };
-                    let (v, is_nd) = check_val(v_raw, finite_nodata);
-                    *out = v;
-                    s.record(v, is_nd);
-                }
-                *stat = s;
-            }
-        }
-
-        Ok(slabs
-            .into_iter()
-            .enumerate()
-            .map(|(b, data)| DecodedBand {
-                data: BandData::F32(data),
-                width: tile_w,
-                height: tile_h,
-                stats: stats[b].finalize(),
-            })
-            .collect())
+            stats: finalize_deltiff_stats(stats),
+        }]);
     }
+    let tile = ReconstructTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        byte_order,
+    };
+    per_byte_order!(tile.byte_order, |BO| reconstruct_words(
+        raw,
+        tile,
+        false,
+        finite_nodata,
+        |bytes| read_word!(f32, bytes, BO),
+        |_, v| v,
+        |v| v,
+    ))
 }
 
 /// Unpack packed unsigned samples (`unpack(row, sample_index)`) from rows of `row_bytes` bytes
@@ -273,45 +227,32 @@ pub fn reconstruct_f16_uncompressed(
     byte_order: ByteOrder,
     nodata: Option<f32>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 2)?;
-    let finite_nodata = nodata.filter(|v| !v.is_nan()).map(quantize_f16_nodata);
-    let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
-        .map(|_| AlignedF32Slab::new_uninit(pixels))
-        .collect();
-    let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
-    let (chunks, _) = raw.as_chunks::<2>();
-    let w = tile_w as usize;
+    let tile = ReconstructTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        byte_order,
+    };
+    reconstruct_f16_words(raw, tile, false, nodata)
+}
 
-    for y in 0..tile_h as usize {
-        let row_off = y * w;
-        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
-        for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-            let dst = &mut slab[row_off..row_off + w];
-            let mut s = *stat;
-            for (x, out) in dst.iter_mut().enumerate() {
-                let bytes = chunks[(row_off + x) * bands_in_tile + b];
-                let bits = match byte_order {
-                    ByteOrder::Little => u16::from_le_bytes(bytes),
-                    ByteOrder::Big => u16::from_be_bytes(bytes),
-                };
-                let (v, is_nd) = check_val(f16_to_f32(bits), finite_nodata);
-                *out = v;
-                s.record(v, is_nd);
-            }
-            *stat = s;
-        }
-    }
-
-    Ok(slabs
-        .into_iter()
-        .enumerate()
-        .map(|(b, slab)| DecodedBand {
-            data: BandData::F32(slab),
-            width: tile_w,
-            height: tile_h,
-            stats: stats[b].finalize(),
-        })
-        .collect())
+/// `float16` samples stored as whole words: Predictor 1, or Predictor 2 when `horizontal_diff`.
+#[inline(always)]
+pub(super) fn reconstruct_f16_words(
+    raw: &[u8],
+    tile: ReconstructTileSpec,
+    horizontal_diff: bool,
+    nodata: Option<f32>,
+) -> Result<Vec<DecodedBand>, CodecError> {
+    per_byte_order!(tile.byte_order, |BO| reconstruct_words(
+        raw,
+        tile,
+        horizontal_diff,
+        nodata.filter(|v| !v.is_nan()).map(quantize_f16_nodata),
+        |bytes| read_word!(u16, bytes, BO),
+        u16::wrapping_add,
+        f16_to_f32,
+    ))
 }
 
 /// Zero-copy `float64` (`Predictor::None`) decode directly into exact `BandData::F64`.
@@ -323,43 +264,32 @@ pub fn reconstruct_f64_uncompressed(
     byte_order: ByteOrder,
     nodata: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 8)?;
-    let finite_nodata = nodata.filter(|v| !v.is_nan());
-    let mut slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
-    let mut stats = vec![BandStatAcc::<f64>::EMPTY; bands_in_tile];
+    let tile = ReconstructTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        byte_order,
+    };
+    reconstruct_f64_words(raw, tile, false, nodata)
+}
 
-    let (chunks, _) = raw.as_chunks::<8>();
-    let w = tile_w as usize;
-    for y in 0..tile_h as usize {
-        let row_off = y * w;
-        // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
-        for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-            let dst = &mut slab[row_off..row_off + w];
-            let mut s = *stat;
-            for (x, out) in dst.iter_mut().enumerate() {
-                let bytes = chunks[(row_off + x) * bands_in_tile + b];
-                let vf = match byte_order {
-                    ByteOrder::Little => f64::from_le_bytes(bytes),
-                    ByteOrder::Big => f64::from_be_bytes(bytes),
-                };
-                let (v, is_nd) = check_val_f64(vf, finite_nodata);
-                *out = v;
-                s.record(v, is_nd);
-            }
-            *stat = s;
-        }
-    }
-
-    Ok(slabs
-        .into_iter()
-        .enumerate()
-        .map(|(b, data)| DecodedBand {
-            data: BandData::F64(data.into_boxed_slice()),
-            width: tile_w,
-            height: tile_h,
-            stats: stats[b].finalize(),
-        })
-        .collect())
+/// `float64` samples stored as whole words: Predictor 1, or Predictor 2 when `horizontal_diff`.
+#[inline(always)]
+pub(super) fn reconstruct_f64_words(
+    raw: &[u8],
+    tile: ReconstructTileSpec,
+    horizontal_diff: bool,
+    nodata: Option<f64>,
+) -> Result<Vec<DecodedBand>, CodecError> {
+    per_byte_order!(tile.byte_order, |BO| reconstruct_words(
+        raw,
+        tile,
+        horizontal_diff,
+        nodata.filter(|v| !v.is_nan()),
+        |bytes| read_word!(u64, bytes, BO),
+        u64::wrapping_add,
+        f64::from_bits,
+    ))
 }
 
 #[cfg(test)]

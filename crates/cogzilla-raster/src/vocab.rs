@@ -16,6 +16,50 @@ pub use pure_proj_core::{Bounds, LonSpan};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseEnumError(pub String);
 
+/// `Display` and `FromStr` for an enum that has `as_str` and `from_str_opt`.
+macro_rules! impl_enum_text {
+    ($ty:ty, $what:literal, $expected:literal) => {
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl std::str::FromStr for $ty {
+            type Err = crate::ParseEnumError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::from_str_opt(s).ok_or_else(|| {
+                    crate::ParseEnumError(format!(
+                        concat!(
+                            "unknown ",
+                            $what,
+                            " '{}' (expected one of: ",
+                            $expected,
+                            ")"
+                        ),
+                        s
+                    ))
+                })
+            }
+        }
+    };
+}
+pub(crate) use impl_enum_text;
+
+/// `s` in ASCII lowercase, written to `buf` without allocating (`None` when it does not fit).
+#[inline]
+pub fn ascii_lower<'b, const N: usize>(s: &str, buf: &'b mut [u8; N]) -> Option<&'b str> {
+    let bytes = s.as_bytes();
+    if bytes.len() > N {
+        return None;
+    }
+    for (dst, src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
 impl std::fmt::Display for ParseEnumError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)

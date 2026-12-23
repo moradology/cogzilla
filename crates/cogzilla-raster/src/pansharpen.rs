@@ -16,15 +16,7 @@ pub enum PansharpenMethod {
 impl PansharpenMethod {
     /// Parse a method name or alias (`"brovey"`, `"ihs"`, `"weighted"`, `"vey"`, `"hpm"`), ASCII case-insensitive.
     pub fn from_str_opt(s: &str) -> Option<Self> {
-        let b = s.as_bytes();
-        if b.len() > 16 {
-            return None;
-        }
-        let mut buf = [0u8; 16];
-        for (dst, &src) in buf.iter_mut().zip(b) {
-            *dst = src.to_ascii_lowercase();
-        }
-        match std::str::from_utf8(&buf[..b.len()]).ok()? {
+        match crate::ascii_lower(s, &mut [0u8; 16])? {
             "brovey" => Some(Self::Brovey),
             "ihs" => Some(Self::Ihs),
             "weighted" | "vey" => Some(Self::Weighted),
@@ -57,23 +49,11 @@ impl PansharpenMethod {
     }
 }
 
-impl std::fmt::Display for PansharpenMethod {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for PansharpenMethod {
-    type Err = crate::ParseEnumError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_str_opt(s).ok_or_else(|| {
-            crate::ParseEnumError(format!(
-                "unknown pansharpen method '{s}' (expected one of: brovey, ihs, weighted, hpm)"
-            ))
-        })
-    }
-}
+crate::vocab::impl_enum_text!(
+    PansharpenMethod,
+    "pansharpen method",
+    "brovey, ihs, weighted, hpm"
+);
 
 /// Validated parameters for multi-band / multi-asset pansharpening.
 #[derive(Debug, Clone, Copy, PartialEq)]

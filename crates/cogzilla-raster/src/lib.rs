@@ -162,13 +162,6 @@ impl DecodeMask {
             Self::Apply
         }
     }
-
-    /// Resolve the decode mask mode given whether the source IFD has an alpha/mask band
-    /// and whether the caller requested mask application (`return_mask`).
-    #[inline]
-    pub const fn from_mask_mode(has_alpha_or_mask: bool, return_mask: bool) -> Self {
-        Self::from_validity_need(has_alpha_or_mask, return_mask)
-    }
 }
 
 /// Whether a floating-point validity mask sample represents a valid pixel.
@@ -401,7 +394,7 @@ pub fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
 }
 
-pub use vocab::ParseEnumError;
+pub use vocab::{ParseEnumError, ascii_lower};
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -722,15 +715,7 @@ pub enum ComplexMode {
 impl ComplexMode {
     /// Parse a `complex_mode` query parameter (ASCII case-insensitive).
     pub fn from_str_opt(s: &str) -> Option<Self> {
-        let mut buf = [0u8; 16];
-        let b = s.as_bytes();
-        if b.len() > buf.len() {
-            return None;
-        }
-        for (dst, &src) in buf.iter_mut().zip(b) {
-            *dst = src.to_ascii_lowercase();
-        }
-        match std::str::from_utf8(&buf[..b.len()]).ok()? {
+        match ascii_lower(s, &mut [0u8; 16])? {
             "amplitude" | "amp" | "mag" | "magnitude" => Some(Self::Amplitude),
             "intensity" | "power" | "pwr" => Some(Self::Intensity),
             "db" => Some(Self::Db),
@@ -773,23 +758,11 @@ impl ComplexMode {
     }
 }
 
-impl std::fmt::Display for ComplexMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for ComplexMode {
-    type Err = ParseEnumError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_str_opt(s).ok_or_else(|| {
-            ParseEnumError(format!(
-                "unknown complex mode '{s}' (expected one of: amplitude, intensity, db, phase, real, imag, coherence)"
-            ))
-        })
-    }
-}
+crate::vocab::impl_enum_text!(
+    ComplexMode,
+    "complex mode",
+    "amplitude, intensity, db, phase, real, imag, coherence"
+);
 
 pub use pure_proj_core::Affine2D;
 

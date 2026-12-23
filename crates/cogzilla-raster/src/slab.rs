@@ -625,16 +625,6 @@ unsafe fn int64_opt_unchecked<T: Copy + PartialEq>(
     (nodata != Some(v)).then_some(v)
 }
 
-#[inline(always)]
-fn scalar_or_nan<T: Copy + PartialEq, F>(
-    v: T,
-    nodata: Option<T>,
-    nan: F,
-    cast: impl FnOnce(T) -> F,
-) -> F {
-    if nodata == Some(v) { nan } else { cast(v) }
-}
-
 fn promote_to_f32<T: Copy + PartialEq + Into<f32>>(src: &[T], nodata: Option<T>, dst: &mut [f32]) {
     if let Some(nd) = nodata {
         for (&value, out) in src.iter().zip(dst) {
@@ -645,6 +635,243 @@ fn promote_to_f32<T: Copy + PartialEq + Into<f32>>(src: &[T], nodata: Option<T>,
             *out = value.into();
         }
     }
+}
+
+/// `$v` cast to `$f`, or `NaN` when it equals the band's own nodata.
+macro_rules! value_or_nan {
+    ($f:ident, $nodata:ident, $v:expr) => {{
+        let v = $v;
+        if *$nodata == Some(v) {
+            $f::NAN
+        } else {
+            v as $f
+        }
+    }};
+}
+
+/// Slice and exact-value accessors of one 64-bit integer variant of [`BandData`].
+macro_rules! int_accessors {
+    ($variant:ident, $t:ident, $as_slice:ident, $get:ident, $get_unchecked:ident) => {
+        #[doc = concat!("Borrow the underlying `", stringify!($t), "` slice if this band is stored as contiguous `", stringify!($variant), "`.")]
+        #[inline(always)]
+        pub fn $as_slice(&self) -> Option<&[$t]> {
+            match self {
+                Self::$variant { data, .. } => Some(data),
+                _ => None,
+            }
+        }
+
+        #[doc = concat!("Bounds-checked exact `", stringify!($t), "` read (`None` if nodata/masked or not `", stringify!($variant), "`).")]
+        #[inline(always)]
+        pub fn $get(&self, idx: usize) -> Option<$t> {
+            match self {
+                Self::$variant {
+                    data,
+                    nodata,
+                    valid,
+                } => int64_opt(data, *nodata, valid.as_deref(), idx),
+                _ => None,
+            }
+        }
+
+        #[doc = concat!("Unchecked exact `", stringify!($t), "` read (`None` if nodata/masked or not `", stringify!($variant), "`).")]
+        ///
+        /// # Safety
+        /// - `idx` must be `< self.len()`.
+        /// - With `valid: Some(m)`, `idx` must be `< m.len()`.
+        #[inline(always)]
+        pub unsafe fn $get_unchecked(&self, idx: usize) -> Option<$t> {
+            match self {
+                Self::$variant {
+                    data,
+                    nodata,
+                    valid,
+                } => {
+                    // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
+                    unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                }
+                _ => None,
+            }
+        }
+    };
+}
+
+/// `s[idx]` with a panic location of its own. Within [`float_readers`] every index reports the macro
+/// call, so the arms' panic paths merge. The complex `f64` arm then also shares its conversion with the
+/// `F64` arm, which costs `f64` loops a jump per pixel.
+#[inline(always)]
+fn f64_at(s: &[f64], idx: usize) -> f64 {
+    s[idx]
+}
+
+/// Per-pixel readers of [`BandData`] in one float width.
+///
+/// The arms of `$get` are expanded in place rather than routed through helpers such as
+/// `int64_opt`: the helper form compiles to a 13-19% slower per-pixel loop.
+macro_rules! float_readers {
+    ($f:ident, $get:ident, $get_unchecked:ident, $get_complex:ident) => {
+        #[doc = concat!("Bounds-checked read of pixel `idx` as `(re, im)` `", stringify!($f), "` (`nodata` / non-finite pairs normalized to `(NaN, NaN)`).")]
+        #[inline(always)]
+        pub fn $get_complex(&self, idx: usize) -> ($f, $f) {
+            // The finite check is repeated per arm: one shared check after the match is slower.
+            match self {
+                Self::ComplexF32 { re, im } => {
+                    let r = re.as_slice()[idx] as $f;
+                    let i = im.as_slice()[idx] as $f;
+                    if r.is_finite() && i.is_finite() {
+                        (r, i)
+                    } else {
+                        ($f::NAN, $f::NAN)
+                    }
+                }
+                Self::ComplexF64 { re, im } => {
+                    let r = re[idx] as $f;
+                    let i = im[idx] as $f;
+                    if r.is_finite() && i.is_finite() {
+                        (r, i)
+                    } else {
+                        ($f::NAN, $f::NAN)
+                    }
+                }
+                _ => {
+                    let v = self.$get(idx);
+                    if v.is_finite() {
+                        (v, 0.0)
+                    } else {
+                        ($f::NAN, $f::NAN)
+                    }
+                }
+            }
+        }
+
+        #[doc = concat!("Read pixel `idx` as `", stringify!($f), "` without bounds checking (`nodata` normalized to `NaN`).")]
+        /// For complex bands, returns scalar amplitude `re.hypot(im)`.
+        ///
+        /// # Safety
+        /// - `idx` must be `< self.len()`.
+        /// - For `I64`/`U64` with `valid: Some(m)`, `idx` must be `< m.len()`.
+        /// - For `ComplexF32`/`ComplexF64`, `idx` must be `< im.len()`.
+        /// - For `RgbU8Channel`, `channel` must be `< 3`.
+        #[inline(always)]
+        pub unsafe fn $get_unchecked(&self, idx: usize) -> $f {
+            match self {
+                // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
+                Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) as $f },
+                // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
+                Self::F64(s) => unsafe { *s.get_unchecked(idx) as $f },
+                Self::I64 {
+                    data,
+                    nodata,
+                    valid,
+                } => {
+                    // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
+                    unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                        .map_or($f::NAN, |v| v as $f)
+                }
+                Self::U64 {
+                    data,
+                    nodata,
+                    valid,
+                } => {
+                    // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
+                    unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                        .map_or($f::NAN, |v| v as $f)
+                }
+                // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
+                Self::ComplexF32 { re, im } => unsafe {
+                    let r = *re.as_slice().get_unchecked(idx) as $f;
+                    let i = *im.as_slice().get_unchecked(idx) as $f;
+                    if r.is_finite() && i.is_finite() {
+                        r.hypot(i)
+                    } else {
+                        $f::NAN
+                    }
+                },
+                // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
+                Self::ComplexF64 { re, im } => unsafe {
+                    let r = *re.get_unchecked(idx);
+                    let i = *im.get_unchecked(idx);
+                    if r.is_finite() && i.is_finite() {
+                        r.hypot(i) as $f
+                    } else {
+                        $f::NAN
+                    }
+                },
+                Self::U16 { data, nodata } => {
+                    // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
+                    value_or_nan!($f, nodata, unsafe { *data.get_unchecked(idx) })
+                }
+                Self::U8 { data, nodata } => {
+                    // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
+                    value_or_nan!($f, nodata, unsafe { *data.get_unchecked(idx) })
+                }
+                Self::RgbU8Channel {
+                    rgb,
+                    channel,
+                    nodata,
+                } => {
+                    let at = idx * 3 + (*channel as usize);
+                    // SAFETY: Caller guarantees idx indexes a complete RGB triplet and channel < 3.
+                    value_or_nan!($f, nodata, unsafe { *rgb.get_unchecked(at) })
+                }
+            }
+        }
+
+        #[doc = concat!("Bounds-checked read of pixel `idx` as `", stringify!($f), "` (`nodata` normalized to `NaN`).")]
+        /// For complex bands, returns scalar amplitude `re.hypot(im)`.
+        #[inline(always)]
+        pub fn $get(&self, idx: usize) -> $f {
+            match self {
+                Self::F32(s) => s.as_slice()[idx] as $f,
+                Self::F64(s) => s[idx] as $f,
+                Self::I64 {
+                    data,
+                    nodata,
+                    valid,
+                } => {
+                    if valid.as_ref().is_some_and(|m| m[idx] == 0) {
+                        return $f::NAN;
+                    }
+                    value_or_nan!($f, nodata, data[idx])
+                }
+                Self::U64 {
+                    data,
+                    nodata,
+                    valid,
+                } => {
+                    if valid.as_ref().is_some_and(|m| m[idx] == 0) {
+                        return $f::NAN;
+                    }
+                    value_or_nan!($f, nodata, data[idx])
+                }
+                Self::ComplexF32 { re, im } => {
+                    let r = re.as_slice()[idx] as $f;
+                    let i = im.as_slice()[idx] as $f;
+                    if r.is_finite() && i.is_finite() {
+                        r.hypot(i)
+                    } else {
+                        $f::NAN
+                    }
+                }
+                Self::ComplexF64 { re, im } => {
+                    let r = f64_at(re, idx);
+                    let i = f64_at(im, idx);
+                    if r.is_finite() && i.is_finite() {
+                        r.hypot(i) as $f
+                    } else {
+                        $f::NAN
+                    }
+                }
+                Self::U16 { data, nodata } => value_or_nan!($f, nodata, data[idx]),
+                Self::U8 { data, nodata } => value_or_nan!($f, nodata, data[idx]),
+                Self::RgbU8Channel {
+                    rgb,
+                    channel,
+                    nodata,
+                } => value_or_nan!($f, nodata, rgb[idx * 3 + (*channel as usize)]),
+            }
+        }
+    };
 }
 
 impl BandData {
@@ -704,24 +931,6 @@ impl BandData {
     pub fn as_u8_slice(&self) -> Option<&[u8]> {
         match self {
             Self::U8 { data, .. } => Some(data),
-            _ => None,
-        }
-    }
-
-    /// Borrow the underlying `i64` slice if this band is stored as contiguous `I64`.
-    #[inline(always)]
-    pub fn as_i64_slice(&self) -> Option<&[i64]> {
-        match self {
-            Self::I64 { data, .. } => Some(data),
-            _ => None,
-        }
-    }
-
-    /// Borrow the underlying `u64` slice if this band is stored as contiguous `U64`.
-    #[inline(always)]
-    pub fn as_u64_slice(&self) -> Option<&[u64]> {
-        match self {
-            Self::U64 { data, .. } => Some(data),
             _ => None,
         }
     }
@@ -846,475 +1055,10 @@ impl BandData {
         }
     }
 
-    /// Bounds-checked read of pixel `idx` as `(re, im)` `f32` (`nodata` / non-finite pairs normalized to `(NaN, NaN)`).
-    #[inline(always)]
-    pub fn get_complex_f32(&self, idx: usize) -> (f32, f32) {
-        match self {
-            Self::ComplexF32 { re, im } => {
-                let r = re.as_slice()[idx];
-                let i = im.as_slice()[idx];
-                if r.is_finite() && i.is_finite() {
-                    (r, i)
-                } else {
-                    (f32::NAN, f32::NAN)
-                }
-            }
-            Self::ComplexF64 { re, im } => {
-                let r = re[idx] as f32;
-                let i = im[idx] as f32;
-                if r.is_finite() && i.is_finite() {
-                    (r, i)
-                } else {
-                    (f32::NAN, f32::NAN)
-                }
-            }
-            _ => {
-                let v = self.get_f32(idx);
-                if v.is_finite() {
-                    (v, 0.0)
-                } else {
-                    (f32::NAN, f32::NAN)
-                }
-            }
-        }
-    }
-
-    /// Bounds-checked read of pixel `idx` as `(re, im)` `f64` (`nodata` / non-finite pairs normalized to `(NaN, NaN)`).
-    #[inline(always)]
-    pub fn get_complex_f64(&self, idx: usize) -> (f64, f64) {
-        match self {
-            Self::ComplexF64 { re, im } => {
-                let r = re[idx];
-                let i = im[idx];
-                if r.is_finite() && i.is_finite() {
-                    (r, i)
-                } else {
-                    (f64::NAN, f64::NAN)
-                }
-            }
-            Self::ComplexF32 { re, im } => {
-                let r = f64::from(re.as_slice()[idx]);
-                let i = f64::from(im.as_slice()[idx]);
-                if r.is_finite() && i.is_finite() {
-                    (r, i)
-                } else {
-                    (f64::NAN, f64::NAN)
-                }
-            }
-            _ => {
-                let v = self.get_f64(idx);
-                if v.is_finite() {
-                    (v, 0.0)
-                } else {
-                    (f64::NAN, f64::NAN)
-                }
-            }
-        }
-    }
-
-    /// Read pixel `idx` as `f32` without bounds checking (`nodata` normalized to `f32::NAN`).
-    /// For complex bands, returns scalar amplitude `re.hypot(im)`.
-    ///
-    /// # Safety
-    /// - `idx` must be `< self.len()`.
-    /// - For `I64`/`U64` with `valid: Some(m)`, `idx` must be `< m.len()`.
-    /// - For `ComplexF32`/`ComplexF64`, `idx` must be `< im.len()`.
-    /// - For `RgbU8Channel`, `channel` must be `< 3`.
-    #[inline(always)]
-    pub unsafe fn get_f32_unchecked(&self, idx: usize) -> f32 {
-        match self {
-            // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
-            Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) },
-            // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
-            Self::F64(s) => unsafe { *s.get_unchecked(idx) as f32 },
-            Self::I64 {
-                data,
-                nodata,
-                valid,
-            } => {
-                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                    .map_or(f32::NAN, |v| v as f32)
-            }
-            Self::U64 {
-                data,
-                nodata,
-                valid,
-            } => {
-                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                    .map_or(f32::NAN, |v| v as f32)
-            }
-            // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
-            Self::ComplexF32 { re, im } => unsafe {
-                let r = *re.as_slice().get_unchecked(idx);
-                let i = *im.as_slice().get_unchecked(idx);
-                if r.is_finite() && i.is_finite() {
-                    r.hypot(i)
-                } else {
-                    f32::NAN
-                }
-            },
-            // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
-            Self::ComplexF64 { re, im } => unsafe {
-                let r = *re.get_unchecked(idx);
-                let i = *im.get_unchecked(idx);
-                if r.is_finite() && i.is_finite() {
-                    r.hypot(i) as f32
-                } else {
-                    f32::NAN
-                }
-            },
-            // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-            Self::U16 { data, nodata } => scalar_or_nan(
-                unsafe { *data.get_unchecked(idx) },
-                *nodata,
-                f32::NAN,
-                |v| v as f32,
-            ),
-            // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-            Self::U8 { data, nodata } => scalar_or_nan(
-                unsafe { *data.get_unchecked(idx) },
-                *nodata,
-                f32::NAN,
-                |v| v as f32,
-            ),
-            Self::RgbU8Channel {
-                rgb,
-                channel,
-                nodata,
-            } => scalar_or_nan(
-                // SAFETY: Caller guarantees idx indexes a complete RGB triplet and channel < 3.
-                unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) },
-                *nodata,
-                f32::NAN,
-                |v| v as f32,
-            ),
-        }
-    }
-
-    /// Bounds-checked read of pixel `idx` as `f32` (`nodata` normalized to `f32::NAN`).
-    /// For complex bands, returns scalar amplitude `re.hypot(im)`.
-    #[inline(always)]
-    pub fn get_f32(&self, idx: usize) -> f32 {
-        match self {
-            // Arms are written out rather than routed through `int64_opt` / `scalar_or_nan`:
-            // the helper form compiles to a 13-19% slower per-pixel loop.
-            Self::F32(s) => s.as_slice()[idx],
-            Self::F64(s) => s[idx] as f32,
-            Self::I64 {
-                data,
-                nodata,
-                valid,
-            } => {
-                if valid.as_ref().is_some_and(|m| m[idx] == 0) {
-                    return f32::NAN;
-                }
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
-            }
-            Self::U64 {
-                data,
-                nodata,
-                valid,
-            } => {
-                if valid.as_ref().is_some_and(|m| m[idx] == 0) {
-                    return f32::NAN;
-                }
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
-            }
-            Self::ComplexF32 { re, im } => {
-                let r = re.as_slice()[idx];
-                let i = im.as_slice()[idx];
-                if r.is_finite() && i.is_finite() {
-                    r.hypot(i)
-                } else {
-                    f32::NAN
-                }
-            }
-            Self::ComplexF64 { re, im } => {
-                let r = re[idx];
-                let i = im[idx];
-                if r.is_finite() && i.is_finite() {
-                    r.hypot(i) as f32
-                } else {
-                    f32::NAN
-                }
-            }
-            Self::U16 { data, nodata } => {
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
-            }
-            Self::U8 { data, nodata } => {
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
-            }
-            Self::RgbU8Channel {
-                rgb,
-                channel,
-                nodata,
-            } => {
-                let v = rgb[idx * 3 + (*channel as usize)];
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
-            }
-        }
-    }
-
-    /// Bounds-checked read of pixel `idx` as exact `f64` (`nodata` normalized to `f64::NAN`).
-    /// For complex bands, returns scalar amplitude `re.hypot(im)`.
-    #[inline(always)]
-    pub fn get_f64(&self, idx: usize) -> f64 {
-        match self {
-            // Arms are written out rather than routed through `int64_opt` / `scalar_or_nan`:
-            // the helper form compiles to a 13-19% slower per-pixel loop.
-            Self::F64(s) => s[idx],
-            Self::I64 {
-                data,
-                nodata,
-                valid,
-            } => {
-                if valid.as_ref().is_some_and(|m| m[idx] == 0) {
-                    return f64::NAN;
-                }
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
-            }
-            Self::U64 {
-                data,
-                nodata,
-                valid,
-            } => {
-                if valid.as_ref().is_some_and(|m| m[idx] == 0) {
-                    return f64::NAN;
-                }
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
-            }
-            Self::F32(s) => s.as_slice()[idx] as f64,
-            Self::ComplexF64 { re, im } => {
-                let r = re[idx];
-                let i = im[idx];
-                if r.is_finite() && i.is_finite() {
-                    r.hypot(i)
-                } else {
-                    f64::NAN
-                }
-            }
-            Self::ComplexF32 { re, im } => {
-                let r = f64::from(re.as_slice()[idx]);
-                let i = f64::from(im.as_slice()[idx]);
-                if r.is_finite() && i.is_finite() {
-                    r.hypot(i)
-                } else {
-                    f64::NAN
-                }
-            }
-            Self::U16 { data, nodata } => {
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
-            }
-            Self::U8 { data, nodata } => {
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
-            }
-            Self::RgbU8Channel {
-                rgb,
-                channel,
-                nodata,
-            } => {
-                let v = rgb[idx * 3 + (*channel as usize)];
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
-            }
-        }
-    }
-
-    /// Read pixel `idx` as exact `f64` without bounds checking (`nodata` normalized to `f64::NAN`).
-    /// For complex bands, returns scalar amplitude `re.hypot(im)`.
-    ///
-    /// # Safety
-    /// - `idx` must be `< self.len()`.
-    /// - For `I64`/`U64` with `valid: Some(m)`, `idx` must be `< m.len()`.
-    /// - For `ComplexF32`/`ComplexF64`, `idx` must be `< im.len()`.
-    /// - For `RgbU8Channel`, `channel` must be `< 3`.
-    #[inline(always)]
-    pub unsafe fn get_f64_unchecked(&self, idx: usize) -> f64 {
-        match self {
-            // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
-            Self::F64(s) => unsafe { *s.get_unchecked(idx) },
-            Self::I64 {
-                data,
-                nodata,
-                valid,
-            } => {
-                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                    .map_or(f64::NAN, |v| v as f64)
-            }
-            Self::U64 {
-                data,
-                nodata,
-                valid,
-            } => {
-                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                    .map_or(f64::NAN, |v| v as f64)
-            }
-            // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
-            Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) as f64 },
-            // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
-            Self::ComplexF64 { re, im } => unsafe {
-                let r = *re.get_unchecked(idx);
-                let i = *im.get_unchecked(idx);
-                if r.is_finite() && i.is_finite() {
-                    r.hypot(i)
-                } else {
-                    f64::NAN
-                }
-            },
-            // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
-            Self::ComplexF32 { re, im } => unsafe {
-                let r = f64::from(*re.as_slice().get_unchecked(idx));
-                let i = f64::from(*im.as_slice().get_unchecked(idx));
-                if r.is_finite() && i.is_finite() {
-                    r.hypot(i)
-                } else {
-                    f64::NAN
-                }
-            },
-            // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-            Self::U16 { data, nodata } => scalar_or_nan(
-                unsafe { *data.get_unchecked(idx) },
-                *nodata,
-                f64::NAN,
-                |v| v as f64,
-            ),
-            // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-            Self::U8 { data, nodata } => scalar_or_nan(
-                unsafe { *data.get_unchecked(idx) },
-                *nodata,
-                f64::NAN,
-                |v| v as f64,
-            ),
-            Self::RgbU8Channel {
-                rgb,
-                channel,
-                nodata,
-            } => scalar_or_nan(
-                // SAFETY: Caller guarantees idx indexes a complete RGB triplet and channel < 3.
-                unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) },
-                *nodata,
-                f64::NAN,
-                |v| v as f64,
-            ),
-        }
-    }
-
-    /// Bounds-checked exact `i64` read for `BandData::I64` (`None` if nodata/masked or not `I64`).
-    #[inline(always)]
-    pub fn get_i64(&self, idx: usize) -> Option<i64> {
-        match self {
-            Self::I64 {
-                data,
-                nodata,
-                valid,
-            } => int64_opt(data, *nodata, valid.as_deref(), idx),
-            _ => None,
-        }
-    }
-
-    /// Bounds-checked exact `u64` read for `BandData::U64` (`None` if nodata/masked or not `U64`).
-    #[inline(always)]
-    pub fn get_u64(&self, idx: usize) -> Option<u64> {
-        match self {
-            Self::U64 {
-                data,
-                nodata,
-                valid,
-            } => int64_opt(data, *nodata, valid.as_deref(), idx),
-            _ => None,
-        }
-    }
-
-    /// Unchecked exact `i64` read for `BandData::I64` (`None` if nodata/masked or not `I64`).
-    ///
-    /// # Safety
-    /// - `idx` must be `< self.len()`.
-    /// - For `I64` with `valid: Some(m)`, `idx` must be `< m.len()`.
-    #[inline(always)]
-    pub unsafe fn get_i64_unchecked(&self, idx: usize) -> Option<i64> {
-        match self {
-            Self::I64 {
-                data,
-                nodata,
-                valid,
-            } => {
-                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-            }
-            _ => None,
-        }
-    }
-
-    /// Unchecked exact `u64` read for `BandData::U64` (`None` if nodata/masked or not `U64`).
-    ///
-    /// # Safety
-    /// - `idx` must be `< self.len()`.
-    /// - For `U64` with `valid: Some(m)`, `idx` must be `< m.len()`.
-    #[inline(always)]
-    pub unsafe fn get_u64_unchecked(&self, idx: usize) -> Option<u64> {
-        match self {
-            Self::U64 {
-                data,
-                nodata,
-                valid,
-            } => {
-                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-            }
-            _ => None,
-        }
-    }
+    int_accessors!(I64, i64, as_i64_slice, get_i64, get_i64_unchecked);
+    int_accessors!(U64, u64, as_u64_slice, get_u64, get_u64_unchecked);
+    float_readers!(f32, get_f32, get_f32_unchecked, get_complex_f32);
+    float_readers!(f64, get_f64, get_f64_unchecked, get_complex_f64);
 
     /// Materialize this band into a mutable `AlignedF32Slab` (in-place if already `F32`,
     /// promoting `U8`/`U16` when arbitrary per-pixel `NaN` masking is needed).

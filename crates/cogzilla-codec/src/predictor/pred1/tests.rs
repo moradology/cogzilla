@@ -1,21 +1,7 @@
 use super::*;
 use crate::predictor::clamp_f64_stat;
+use crate::predictor::unit_tests::assert_block_stats_eq as assert_stats_eq;
 use crate::slab::BlockStats;
-
-fn assert_stats_eq(got: BlockStats, exp: BlockStats, ctx: &str) {
-    assert_eq!(got.all_nodata, exp.all_nodata, "all_nodata mismatch: {ctx}");
-    assert_eq!(got.no_nodata, exp.no_nodata, "no_nodata mismatch: {ctx}");
-    if exp.min.is_nan() {
-        assert!(got.min.is_nan(), "expected NaN min: {ctx}");
-    } else {
-        assert_eq!(got.min.to_bits(), exp.min.to_bits(), "min mismatch: {ctx}");
-    }
-    if exp.max.is_nan() {
-        assert!(got.max.is_nan(), "expected NaN max: {ctx}");
-    } else {
-        assert_eq!(got.max.to_bits(), exp.max.to_bits(), "max mismatch: {ctx}");
-    }
-}
 
 #[test]
 fn f16_exhaustive_65536_bit_roundtrip() {

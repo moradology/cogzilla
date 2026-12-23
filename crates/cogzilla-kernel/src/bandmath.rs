@@ -79,16 +79,7 @@ impl SpectralExpr {
     }
 
     pub fn from_str_opt(s: &str) -> Option<Self> {
-        let b = s.as_bytes();
-        if b.len() > 16 {
-            return None;
-        }
-        let mut buf = [0u8; 16];
-        for (dst, &src) in buf.iter_mut().zip(b) {
-            *dst = src.to_ascii_lowercase();
-        }
-        let lower = std::str::from_utf8(&buf[..b.len()]).ok()?;
-        match lower {
+        match cogzilla_raster::ascii_lower(s, &mut [0u8; 16])? {
             "db" | "sar_db" | "decibel" => Some(Self::Db),
             "sar_rgb" | "sarrgb" | "dualpol" => Some(Self::SarRgb),
             "ndvi" | "ndwi" | "mndwi" | "ndmi" | "ndbi" | "gndvi" | "ndre" | "rfdi" | "nbr"

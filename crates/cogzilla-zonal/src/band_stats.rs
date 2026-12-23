@@ -944,26 +944,12 @@ impl BandStatsAcc {
 
     /// Stream a `u8` slice (with optional alpha mask) directly into a 256-bin histogram accumulator.
     pub fn from_u8_slice(slice: &[u8], alpha: Option<&[u8]>) -> Self {
-        let mut acc = exactcover::BandStatsAcc::new(
-            exactcover::SampleType::Uint8,
-            ValueTransform::IDENTITY,
-            slice.len(),
-        );
         let n = alpha.map_or(slice.len(), |a| slice.len().min(a.len()));
-        if n > 0 {
-            let data = exactcover::BandData::U8 {
-                data: std::borrow::Cow::Borrowed(&slice[..n]),
-                nodata: None,
-            };
-            let region = TileRegion::new(n, n, 1);
-            let _ = match alpha {
-                None => acc.push_tile(&data, region),
-                Some(a) => acc.push_tile_masked(&data, region, &a[..n]),
-            };
-        }
-        Self {
-            state: AccState::RawHistogram(acc),
-        }
+        let data = exactcover::BandData::U8 {
+            data: std::borrow::Cow::Borrowed(&slice[..n]),
+            nodata: None,
+        };
+        Self::from_integer_tile(exactcover::SampleType::Uint8, slice.len(), &data, n, alpha)
     }
 
     /// Stream a boolean byte slice (`0` -> `0`, non-zero -> `1`, with optional alpha mask)
@@ -1003,21 +989,28 @@ impl BandStatsAcc {
     /// Stream a `u16` slice (with optional alpha mask) directly into a 65,536-bin histogram
     /// accumulator.
     pub fn from_u16_slice(slice: &[u16], alpha: Option<&[u8]>) -> Self {
-        let mut acc = exactcover::BandStatsAcc::new(
-            exactcover::SampleType::Uint16,
-            ValueTransform::IDENTITY,
-            slice.len(),
-        );
         let n = alpha.map_or(slice.len(), |a| slice.len().min(a.len()));
+        let data = exactcover::BandData::U16 {
+            data: std::borrow::Cow::Borrowed(&slice[..n]),
+            nodata: None,
+        };
+        Self::from_integer_tile(exactcover::SampleType::Uint16, slice.len(), &data, n, alpha)
+    }
+
+    /// Raw histogram of the first `n` samples of `data`, skipping those masked by `alpha`.
+    fn from_integer_tile(
+        sample: exactcover::SampleType,
+        capacity: usize,
+        data: &exactcover::BandData<'_>,
+        n: usize,
+        alpha: Option<&[u8]>,
+    ) -> Self {
+        let mut acc = exactcover::BandStatsAcc::new(sample, ValueTransform::IDENTITY, capacity);
         if n > 0 {
-            let data = exactcover::BandData::U16 {
-                data: std::borrow::Cow::Borrowed(&slice[..n]),
-                nodata: None,
-            };
             let region = TileRegion::new(n, n, 1);
             let _ = match alpha {
-                None => acc.push_tile(&data, region),
-                Some(a) => acc.push_tile_masked(&data, region, &a[..n]),
+                None => acc.push_tile(data, region),
+                Some(a) => acc.push_tile_masked(data, region, &a[..n]),
             };
         }
         Self {

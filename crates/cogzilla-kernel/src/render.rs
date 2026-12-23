@@ -555,6 +555,7 @@ impl RgbStyle {
     }
 }
 
+#[derive(Default)]
 struct KernelScratch {
     img_buf: Vec<u8>,
     row_buf: Vec<u8>,
@@ -562,15 +563,9 @@ struct KernelScratch {
     dem_elev: Vec<f32>,
     expr_halo_planes: Vec<f32>,
     expr_out_plane: Vec<f32>,
-    sat_sum: Vec<f64>,
-    sat_sq: Vec<f64>,
-    sat_cnt: Vec<u32>,
-    diag_sw_sum: Vec<f64>,
-    diag_sw_sq: Vec<f64>,
-    diag_sw_cnt: Vec<u32>,
-    diag_nw_sum: Vec<f64>,
-    diag_nw_sq: Vec<f64>,
-    diag_nw_cnt: Vec<u32>,
+    sat: speckle::MomentTables,
+    diag_sw: speckle::MomentTables,
+    diag_nw: speckle::MomentTables,
 }
 
 /// Maximum retained byte capacity for thread-local tile image buffers (`512×512` RGBA PNG
@@ -591,26 +586,6 @@ pub(super) fn trim_tls_vec<T>(v: &mut Vec<T>, max_elems: usize) {
 }
 
 impl KernelScratch {
-    fn new() -> Self {
-        Self {
-            img_buf: Vec::new(),
-            row_buf: Vec::new(),
-            f32_row: Vec::new(),
-            dem_elev: Vec::new(),
-            expr_halo_planes: Vec::new(),
-            expr_out_plane: Vec::new(),
-            sat_sum: Vec::new(),
-            sat_sq: Vec::new(),
-            sat_cnt: Vec::new(),
-            diag_sw_sum: Vec::new(),
-            diag_sw_sq: Vec::new(),
-            diag_sw_cnt: Vec::new(),
-            diag_nw_sum: Vec::new(),
-            diag_nw_sq: Vec::new(),
-            diag_nw_cnt: Vec::new(),
-        }
-    }
-
     #[inline]
     fn trim_oversized(&mut self) {
         trim_tls_vec(&mut self.img_buf, MAX_TLS_IMG_BYTES);
@@ -619,15 +594,9 @@ impl KernelScratch {
         trim_tls_vec(&mut self.dem_elev, MAX_TLS_F32_ELEMS);
         trim_tls_vec(&mut self.expr_halo_planes, MAX_TLS_F32_ELEMS);
         trim_tls_vec(&mut self.expr_out_plane, MAX_TLS_F32_ELEMS);
-        trim_tls_vec(&mut self.sat_sum, MAX_TLS_F32_ELEMS / 2);
-        trim_tls_vec(&mut self.sat_sq, MAX_TLS_F32_ELEMS / 2);
-        trim_tls_vec(&mut self.sat_cnt, MAX_TLS_F32_ELEMS);
-        trim_tls_vec(&mut self.diag_sw_sum, MAX_TLS_F32_ELEMS / 2);
-        trim_tls_vec(&mut self.diag_sw_sq, MAX_TLS_F32_ELEMS / 2);
-        trim_tls_vec(&mut self.diag_sw_cnt, MAX_TLS_F32_ELEMS);
-        trim_tls_vec(&mut self.diag_nw_sum, MAX_TLS_F32_ELEMS / 2);
-        trim_tls_vec(&mut self.diag_nw_sq, MAX_TLS_F32_ELEMS / 2);
-        trim_tls_vec(&mut self.diag_nw_cnt, MAX_TLS_F32_ELEMS);
+        self.sat.trim_oversized();
+        self.diag_sw.trim_oversized();
+        self.diag_nw.trim_oversized();
     }
 }
 
@@ -670,7 +639,7 @@ impl KernelScratchCell {
 }
 
 thread_local! {
-    static SCRATCH: KernelScratchCell = KernelScratchCell(RefCell::new(KernelScratch::new()));
+    static SCRATCH: KernelScratchCell = KernelScratchCell(RefCell::new(KernelScratch::default()));
 }
 
 // ============================================================================

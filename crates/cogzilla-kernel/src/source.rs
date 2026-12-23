@@ -788,17 +788,27 @@ impl<'a> BandSource<'a> {
         }
     }
 
-    /// Resolve a pixel to its block-grid index, decoded block, and linear index within the block.
+    /// Split a column into its tile column and the offset inside that tile.
     #[inline(always)]
-    fn resolve_inbounds(&self, col: u32, row: u32) -> Option<(usize, &'a DecodedBand, usize)> {
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (col >> s, col & self.mask_x),
-            None => (col / self.tile_w, col % self.tile_w),
-        };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (row >> s, row & self.mask_y),
-            None => (row / self.tile_h, row % self.tile_h),
-        };
+    fn split_x(&self, x: u32) -> (u32, u32) {
+        match self.shift_x {
+            Some(s) => (x >> s, x & self.mask_x),
+            None => (x / self.tile_w, x % self.tile_w),
+        }
+    }
+
+    /// Split a row into its tile row and the offset inside that tile.
+    #[inline(always)]
+    fn split_y(&self, y: u32) -> (u32, u32) {
+        match self.shift_y {
+            Some(s) => (y >> s, y & self.mask_y),
+            None => (y / self.tile_h, y % self.tile_h),
+        }
+    }
+
+    /// The decoded block of tile `(tx, ty)` with its block-grid index, if it is in the grid.
+    #[inline(always)]
+    fn block_at(&self, tx: u32, ty: u32) -> Option<(usize, &'a DecodedBand)> {
         let gx = self.grid_column(tx);
         let gy = ty.wrapping_sub(self.ty0);
         if gx >= self.grid_w || gy >= self.grid_h {
@@ -807,8 +817,16 @@ impl<'a> BandSource<'a> {
         let bidx = (gy * self.grid_w + gx) as usize;
         // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
         // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
-        match unsafe { *self.blocks.get_unchecked(bidx) } {
-            Some(blk) if ly < blk.height && lx < blk.width => Some((
+        unsafe { *self.blocks.get_unchecked(bidx) }.map(|blk| (bidx, blk))
+    }
+
+    /// Resolve a pixel to its block-grid index, decoded block, and linear index within the block.
+    #[inline(always)]
+    fn resolve_inbounds(&self, col: u32, row: u32) -> Option<(usize, &'a DecodedBand, usize)> {
+        let (tx, lx) = self.split_x(col);
+        let (ty, ly) = self.split_y(row);
+        match self.block_at(tx, ty) {
+            Some((bidx, blk)) if ly < blk.height && lx < blk.width => Some((
                 bidx,
                 blk,
                 (ly as usize) * (self.tile_w as usize) + (lx as usize),
@@ -976,144 +994,114 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     pub(crate) fn raw_quad_inbounds(&self, ux0: u32, uy0: u32) -> (f32, f32, f32, f32) {
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (ux0 >> s, ux0 & self.mask_x),
-            None => (ux0 / self.tile_w, ux0 % self.tile_w),
-        };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (uy0 >> s, uy0 & self.mask_y),
-            None => (uy0 / self.tile_h, uy0 % self.tile_h),
-        };
+        let (tx, lx) = self.split_x(ux0);
+        let (ty, ly) = self.split_y(uy0);
         if lx + 1 < self.tile_w && ly + 1 < self.tile_h {
-            let gx = self.grid_column(tx);
-            let gy = ty.wrapping_sub(self.ty0);
-            if gx < self.grid_w && gy < self.grid_h {
-                let bidx = (gy * self.grid_w + gx) as usize;
-                // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
-                // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
-                return match unsafe { *self.blocks.get_unchecked(bidx) } {
-                    Some(blk) if ly + 1 < blk.height && lx + 1 < blk.width => {
-                        let tw = self.tile_w as usize;
-                        let p00 = (ly as usize) * tw + (lx as usize);
-                        let p01 = p00 + tw;
-                        // All four indices `p00 < p00 + 1 < p01 < p01 + 1` satisfy
-                        // `p01 + 1 <= (blk.height - 1) * tile_w + (blk.width - 1) < required`,
-                        // where `BandSource::try_new` enforces `actual >= required` for every
-                        // `BandData` variant (and `channel < 3`, `rgb.len() / 3 >= required`
-                        // for `RgbU8Channel`, and `re.len().min(im.len()) >= required` for complex).
-                        match &blk.data {
-                            cogzilla_codec::BandData::F32(s) => {
-                                let sl = s.as_slice();
-                                // SAFETY: `p00..=p01 + 1 < required <= sl.len()` by `BandSource::try_new`.
-                                unsafe {
-                                    (
-                                        *sl.get_unchecked(p00),
-                                        *sl.get_unchecked(p00 + 1),
-                                        *sl.get_unchecked(p01),
-                                        *sl.get_unchecked(p01 + 1),
-                                    )
-                                }
-                            }
-                            // SAFETY: `p00..=p01 + 1 < required <= s.len()` by `BandSource::try_new`.
-                            cogzilla_codec::BandData::F64(s) => unsafe {
+            return match self.block_at(tx, ty) {
+                Some((_, blk)) if ly + 1 < blk.height && lx + 1 < blk.width => {
+                    let tw = self.tile_w as usize;
+                    let p00 = (ly as usize) * tw + (lx as usize);
+                    let p01 = p00 + tw;
+                    // All four indices `p00 < p00 + 1 < p01 < p01 + 1` satisfy
+                    // `p01 + 1 <= (blk.height - 1) * tile_w + (blk.width - 1) < required`,
+                    // where `BandSource::try_new` enforces `actual >= required` for every
+                    // `BandData` variant (and `channel < 3`, `rgb.len() / 3 >= required`
+                    // for `RgbU8Channel`, and `re.len().min(im.len()) >= required` for complex).
+                    match &blk.data {
+                        cogzilla_codec::BandData::F32(s) => {
+                            let sl = s.as_slice();
+                            // SAFETY: `p00..=p01 + 1 < required <= sl.len()` by `BandSource::try_new`.
+                            unsafe {
                                 (
-                                    *s.get_unchecked(p00) as f32,
-                                    *s.get_unchecked(p00 + 1) as f32,
-                                    *s.get_unchecked(p01) as f32,
-                                    *s.get_unchecked(p01 + 1) as f32,
+                                    *sl.get_unchecked(p00),
+                                    *sl.get_unchecked(p00 + 1),
+                                    *sl.get_unchecked(p01),
+                                    *sl.get_unchecked(p01 + 1),
                                 )
-                            },
-                            cogzilla_codec::BandData::I64 { .. }
-                            | cogzilla_codec::BandData::U64 { .. } => {
-                                // SAFETY: The interior quad fits the block, including the mask checked by BandSource::try_new.
-                                unsafe {
-                                    (
-                                        blk.data.get_f32_unchecked(p00),
-                                        blk.data.get_f32_unchecked(p00 + 1),
-                                        blk.data.get_f32_unchecked(p01),
-                                        blk.data.get_f32_unchecked(p01 + 1),
-                                    )
-                                }
                             }
-                            // SAFETY: `p00..=p01 + 1 < required <= data.len()` by `BandSource::try_new`.
-                            cogzilla_codec::BandData::U16 { data, nodata } => unsafe {
-                                let a = *data.get_unchecked(p00);
-                                let b = *data.get_unchecked(p00 + 1);
-                                let c = *data.get_unchecked(p01);
-                                let d = *data.get_unchecked(p01 + 1);
-                                match *nodata {
-                                    None => (a as f32, b as f32, c as f32, d as f32),
-                                    Some(nd) => (
-                                        if a == nd { f32::NAN } else { a as f32 },
-                                        if b == nd { f32::NAN } else { b as f32 },
-                                        if c == nd { f32::NAN } else { c as f32 },
-                                        if d == nd { f32::NAN } else { d as f32 },
-                                    ),
-                                }
-                            },
-                            // SAFETY: `p00..=p01 + 1 < required <= data.len()` by `BandSource::try_new`.
-                            cogzilla_codec::BandData::U8 { data, nodata } => unsafe {
-                                let a = *data.get_unchecked(p00);
-                                let b = *data.get_unchecked(p00 + 1);
-                                let c = *data.get_unchecked(p01);
-                                let d = *data.get_unchecked(p01 + 1);
-                                match *nodata {
-                                    None => (a as f32, b as f32, c as f32, d as f32),
-                                    Some(nd) => (
-                                        if a == nd { f32::NAN } else { a as f32 },
-                                        if b == nd { f32::NAN } else { b as f32 },
-                                        if c == nd { f32::NAN } else { c as f32 },
-                                        if d == nd { f32::NAN } else { d as f32 },
-                                    ),
-                                }
-                            },
-                            cogzilla_codec::BandData::RgbU8Channel {
-                                rgb,
-                                channel,
-                                nodata,
-                            } => {
-                                // SAFETY: BandSource validates the channel and all four RGB triplets fit the interior quad.
-                                unsafe {
-                                    let ch = *channel as usize;
-                                    let a = *rgb.get_unchecked(p00 * 3 + ch);
-                                    let b = *rgb.get_unchecked((p00 + 1) * 3 + ch);
-                                    let c = *rgb.get_unchecked(p01 * 3 + ch);
-                                    let d = *rgb.get_unchecked((p01 + 1) * 3 + ch);
-                                    match *nodata {
-                                        None => (a as f32, b as f32, c as f32, d as f32),
-                                        Some(nd) => (
-                                            if a == nd { f32::NAN } else { a as f32 },
-                                            if b == nd { f32::NAN } else { b as f32 },
-                                            if c == nd { f32::NAN } else { c as f32 },
-                                            if d == nd { f32::NAN } else { d as f32 },
-                                        ),
-                                    }
-                                }
+                        }
+                        // SAFETY: `p00..=p01 + 1 < required <= s.len()` by `BandSource::try_new`.
+                        cogzilla_codec::BandData::F64(s) => unsafe {
+                            (
+                                *s.get_unchecked(p00) as f32,
+                                *s.get_unchecked(p00 + 1) as f32,
+                                *s.get_unchecked(p01) as f32,
+                                *s.get_unchecked(p01 + 1) as f32,
+                            )
+                        },
+                        // The complex types keep their own arm so that each repeats the
+                        // storage dispatch over two variants only.
+                        cogzilla_codec::BandData::I64 { .. }
+                        | cogzilla_codec::BandData::U64 { .. } => {
+                            // SAFETY: The interior quad fits the block, including the mask checked by BandSource::try_new.
+                            unsafe {
+                                (
+                                    blk.data.get_f32_unchecked(p00),
+                                    blk.data.get_f32_unchecked(p00 + 1),
+                                    blk.data.get_f32_unchecked(p01),
+                                    blk.data.get_f32_unchecked(p01 + 1),
+                                )
                             }
-                            cogzilla_codec::BandData::ComplexF32 { .. }
-                            | cogzilla_codec::BandData::ComplexF64 { .. } => {
-                                // SAFETY: Both complex components cover the block, including p01 + 1.
-                                unsafe {
-                                    (
-                                        blk.data.get_f32_unchecked(p00),
-                                        blk.data.get_f32_unchecked(p00 + 1),
-                                        blk.data.get_f32_unchecked(p01),
-                                        blk.data.get_f32_unchecked(p01 + 1),
-                                    )
-                                }
+                        }
+                        cogzilla_codec::BandData::ComplexF32 { .. }
+                        | cogzilla_codec::BandData::ComplexF64 { .. } => {
+                            // SAFETY: Both complex components cover the block, including p01 + 1.
+                            unsafe {
+                                (
+                                    blk.data.get_f32_unchecked(p00),
+                                    blk.data.get_f32_unchecked(p00 + 1),
+                                    blk.data.get_f32_unchecked(p01),
+                                    blk.data.get_f32_unchecked(p01 + 1),
+                                )
+                            }
+                        }
+                        // SAFETY: `p00..=p01 + 1 < required <= data.len()` by `BandSource::try_new`.
+                        cogzilla_codec::BandData::U16 { data, nodata } => unsafe {
+                            let quad = [
+                                *data.get_unchecked(p00),
+                                *data.get_unchecked(p00 + 1),
+                                *data.get_unchecked(p01),
+                                *data.get_unchecked(p01 + 1),
+                            ];
+                            quad_to_f32(quad, *nodata)
+                        },
+                        // SAFETY: `p00..=p01 + 1 < required <= data.len()` by `BandSource::try_new`.
+                        cogzilla_codec::BandData::U8 { data, nodata } => unsafe {
+                            let quad = [
+                                *data.get_unchecked(p00),
+                                *data.get_unchecked(p00 + 1),
+                                *data.get_unchecked(p01),
+                                *data.get_unchecked(p01 + 1),
+                            ];
+                            quad_to_f32(quad, *nodata)
+                        },
+                        cogzilla_codec::BandData::RgbU8Channel {
+                            rgb,
+                            channel,
+                            nodata,
+                        } => {
+                            // SAFETY: BandSource validates the channel and all four RGB triplets fit the interior quad.
+                            unsafe {
+                                let ch = *channel as usize;
+                                let quad = [
+                                    *rgb.get_unchecked(p00 * 3 + ch),
+                                    *rgb.get_unchecked((p00 + 1) * 3 + ch),
+                                    *rgb.get_unchecked(p01 * 3 + ch),
+                                    *rgb.get_unchecked((p01 + 1) * 3 + ch),
+                                ];
+                                quad_to_f32(quad, *nodata)
                             }
                         }
                     }
-                    None => (f32::NAN, f32::NAN, f32::NAN, f32::NAN),
-                    Some(_) => (
-                        self.raw_inbounds(ux0, uy0),
-                        self.raw_inbounds(ux0 + 1, uy0),
-                        self.raw_inbounds(ux0, uy0 + 1),
-                        self.raw_inbounds(ux0 + 1, uy0 + 1),
-                    ),
-                };
-            }
-            return (f32::NAN, f32::NAN, f32::NAN, f32::NAN);
+                }
+                None => (f32::NAN, f32::NAN, f32::NAN, f32::NAN),
+                Some(_) => (
+                    self.raw_inbounds(ux0, uy0),
+                    self.raw_inbounds(ux0 + 1, uy0),
+                    self.raw_inbounds(ux0, uy0 + 1),
+                    self.raw_inbounds(ux0 + 1, uy0 + 1),
+                ),
+            };
         }
         (
             self.raw_inbounds(ux0, uy0),
@@ -1150,6 +1138,23 @@ impl<'a> BandSource<'a> {
             }
         }
         true
+    }
+}
+
+/// A 2x2 integer quad as `f32`, with nodata read as `NaN`.
+#[inline(always)]
+fn quad_to_f32<T: Copy + PartialEq + Into<f32>>(
+    [a, b, c, d]: [T; 4],
+    nodata: Option<T>,
+) -> (f32, f32, f32, f32) {
+    match nodata {
+        None => (a.into(), b.into(), c.into(), d.into()),
+        Some(nd) => (
+            if a == nd { f32::NAN } else { a.into() },
+            if b == nd { f32::NAN } else { b.into() },
+            if c == nd { f32::NAN } else { c.into() },
+            if d == nd { f32::NAN } else { d.into() },
+        ),
     }
 }
 
@@ -1342,6 +1347,15 @@ pub fn apply_continuous_alpha_to_rgba(rgba: &mut [u8], alpha: &[f32]) {
     }
 }
 
+/// Whether `len` samples hold `height` rows of `stride`, and the row count fits `i32`.
+#[inline(always)]
+fn covers_rows(len: usize, height: u32, stride: usize) -> bool {
+    (height as usize)
+        .checked_mul(stride)
+        .is_some_and(|need| len >= need)
+        && len / stride <= i32::MAX as usize
+}
+
 impl<'a> BandSource<'a> {
     #[inline(always)]
     fn single_block_base_exact(&self) -> Option<(i32, i32)> {
@@ -1350,98 +1364,72 @@ impl<'a> BandSource<'a> {
         (x.abs() < 1 << 24 && y.abs() < 1 << 24).then_some((x as i32, y as i32))
     }
 
+    /// The only block of a `1 x 1` grid with its `(base_col, base_row, row_stride)`, when it is
+    /// at least `2 x 2` and its geometry fits `i32`.
+    #[inline(always)]
+    fn single_block(&self) -> Option<(&'a DecodedBand, i32, i32, usize)> {
+        if self.grid_w != 1 || self.grid_h != 1 {
+            return None;
+        }
+        let (base_col, base_row) = self.single_block_base_exact()?;
+        let blk = self.blocks[0]?;
+        let stride = self.tile_w as usize;
+        (blk.width >= 2 && blk.height >= 2 && stride >= 2 && stride <= i32::MAX as usize)
+            .then_some((blk, base_col, base_row, stride))
+    }
+
     /// Block bases returned by these accessors are relative to [Self::origin].
     /// If the tile intersects a single decoded `f32` block (`grid_w == 1 && grid_h == 1`), return
     /// `(flat_slice, base_col, base_row, row_stride)` so hot scanline loops can hoist pointers
     /// and bypass per-pixel tile-grid indexing completely!
     #[inline(always)]
     pub fn single_block_flat(&self) -> Option<(&'a [f32], i32, i32, usize)> {
-        if self.grid_w == 1
-            && self.grid_h == 1
-            && self.scale_offset.is_none()
-            && self.nodata_override.is_none()
-        {
-            let (base_col, base_row) = self.single_block_base_exact()?;
-            let blk = self.blocks[0]?;
-            let stride = self.tile_w as usize;
-            if blk.width < 2 || blk.height < 2 || stride < 2 || stride > i32::MAX as usize {
-                return None;
-            }
-            let min_elems = (blk.height as usize).checked_mul(stride)?;
-            let slice = blk.data.as_f32_slice()?;
-            if slice.len() < min_elems || (slice.len() / stride) > i32::MAX as usize {
-                return None;
-            }
-            Some((slice, base_col, base_row, stride))
-        } else {
-            None
+        if self.scale_offset.is_some() || self.nodata_override.is_some() {
+            return None;
         }
+        let (blk, base_col, base_row, stride) = self.single_block()?;
+        let slice = blk.data.as_f32_slice()?;
+        covers_rows(slice.len(), blk.height, stride).then_some((slice, base_col, base_row, stride))
     }
 
     /// Single-block raw typed slice view for clean (`no_nodata`) `U8`/`U16`/`F32` bands.
     #[inline(always)]
     pub fn single_block_u16(&self) -> Option<(&'a [u16], i32, i32, usize)> {
-        if self.grid_w == 1 && self.grid_h == 1 && self.is_unscaled_no_nodata() {
-            let (base_col, base_row) = self.single_block_base_exact()?;
-            let blk = self.blocks[0]?;
-            let stride = self.tile_w as usize;
-            if blk.width < 2 || blk.height < 2 || stride < 2 || stride > i32::MAX as usize {
-                return None;
-            }
-            let min_elems = (blk.height as usize).checked_mul(stride)?;
-            if let cogzilla_codec::BandData::U16 { data, .. } = &blk.data
-                && data.len() >= min_elems
-                && (data.len() / stride) <= i32::MAX as usize
-            {
-                return Some((data.as_ref(), base_col, base_row, stride));
-            }
+        if !self.is_unscaled_no_nodata() {
+            return None;
         }
-        None
+        let (blk, base_col, base_row, stride) = self.single_block()?;
+        let data = blk.data.as_u16_slice()?;
+        covers_rows(data.len(), blk.height, stride).then_some((data, base_col, base_row, stride))
     }
 
     /// Single-block raw `u8` slice view for clean (`no_nodata`) `U8` bands.
     #[inline(always)]
     pub fn single_block_u8(&self) -> Option<(&'a [u8], i32, i32, usize)> {
-        if self.grid_w == 1 && self.grid_h == 1 && self.is_unscaled_no_nodata() {
-            let (base_col, base_row) = self.single_block_base_exact()?;
-            let blk = self.blocks[0]?;
-            let stride = self.tile_w as usize;
-            if blk.width < 2 || blk.height < 2 || stride < 2 || stride > i32::MAX as usize {
-                return None;
-            }
-            let min_elems = (blk.height as usize).checked_mul(stride)?;
-            if let cogzilla_codec::BandData::U8 { data, .. } = &blk.data
-                && data.len() >= min_elems
-                && (data.len() / stride) <= i32::MAX as usize
-            {
-                return Some((data.as_ref(), base_col, base_row, stride));
-            }
+        if !self.is_unscaled_no_nodata() {
+            return None;
         }
-        None
+        let (blk, base_col, base_row, stride) = self.single_block()?;
+        let data = blk.data.as_u8_slice()?;
+        covers_rows(data.len(), blk.height, stride).then_some((data, base_col, base_row, stride))
     }
 
     /// Single-block interleaved RGB8 view `(rgb_slice, channel, base_col, base_row, stride)`
     /// for clean chunky 3-band `uint8` COGs.
     #[inline(always)]
     pub fn single_block_rgb_u8(&self) -> Option<(&'a [u8], u8, i32, i32, usize)> {
-        if self.grid_w == 1 && self.grid_h == 1 && self.is_unscaled_no_nodata() {
-            let (base_col, base_row) = self.single_block_base_exact()?;
-            let blk = self.blocks[0]?;
-            let stride = self.tile_w as usize;
-            if blk.width < 2 || blk.height < 2 || stride < 2 || stride > i32::MAX as usize {
-                return None;
-            }
-            let stride3 = stride.checked_mul(3)?;
-            let min_bytes = (blk.height as usize).checked_mul(stride3)?;
-            if let cogzilla_codec::BandData::RgbU8Channel { rgb, channel, .. } = &blk.data
-                && *channel < 3
-                && rgb.len() >= min_bytes
-                && (rgb.len() / stride3) <= i32::MAX as usize
-            {
-                return Some((rgb.as_ref(), *channel, base_col, base_row, stride));
-            }
+        if !self.is_unscaled_no_nodata() {
+            return None;
         }
-        None
+        let (blk, base_col, base_row, stride) = self.single_block()?;
+        match &blk.data {
+            BandData::RgbU8Channel { rgb, channel, .. }
+                if *channel < 3 && covers_rows(rgb.len(), blk.height, stride.checked_mul(3)?) =>
+            {
+                Some((rgb, *channel, base_col, base_row, stride))
+            }
+            _ => None,
+        }
     }
 
     /// True if `other` shares the exact same tile grid geometry as `self`, allowing multi-band
@@ -1460,30 +1448,17 @@ impl<'a> BandSource<'a> {
     /// inside a single internal block (`lx + 1 < tile_w && ly + 1 < tile_h`).
     #[inline(always)]
     pub fn interior_quad_loc(&self, ux0: u32, uy0: u32) -> Option<(usize, usize, usize)> {
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (ux0 >> s, ux0 & self.mask_x),
-            None => (ux0 / self.tile_w, ux0 % self.tile_w),
-        };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (uy0 >> s, uy0 & self.mask_y),
-            None => (uy0 / self.tile_h, uy0 % self.tile_h),
-        };
-        if lx + 1 < self.tile_w && ly + 1 < self.tile_h {
-            let gx = self.grid_column(tx);
-            let gy = ty.wrapping_sub(self.ty0);
-            if gx < self.grid_w && gy < self.grid_h {
-                let bidx = (gy * self.grid_w + gx) as usize;
-                // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
-                // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
-                if let Some(blk) = unsafe { *self.blocks.get_unchecked(bidx) }
-                    && ly + 1 < blk.height
-                    && lx + 1 < blk.width
-                {
-                    let tw = self.tile_w as usize;
-                    let p00 = (ly as usize) * tw + (lx as usize);
-                    return Some((bidx, p00, p00 + tw));
-                }
-            }
+        let (tx, lx) = self.split_x(ux0);
+        let (ty, ly) = self.split_y(uy0);
+        if lx + 1 < self.tile_w
+            && ly + 1 < self.tile_h
+            && let Some((bidx, blk)) = self.block_at(tx, ty)
+            && ly + 1 < blk.height
+            && lx + 1 < blk.width
+        {
+            let tw = self.tile_w as usize;
+            let p00 = (ly as usize) * tw + (lx as usize);
+            return Some((bidx, p00, p00 + tw));
         }
         None
     }
@@ -1517,26 +1492,12 @@ impl<'a> BandSource<'a> {
         {
             return None;
         }
-        let (ux, uy) = (x0 as u32, y0 as u32);
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (ux >> s, ux & self.mask_x),
-            None => (ux / self.tile_w, ux % self.tile_w),
-        };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (uy >> s, uy & self.mask_y),
-            None => (uy / self.tile_h, uy % self.tile_h),
-        };
+        let (tx, lx) = self.split_x(x0 as u32);
+        let (ty, ly) = self.split_y(y0 as u32);
         if lx + w > self.tile_w || ly + h > self.tile_h {
             return None;
         }
-        let gx = self.grid_column(tx);
-        let gy = ty.wrapping_sub(self.ty0);
-        if gx >= self.grid_w || gy >= self.grid_h {
-            return None;
-        }
-        // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
-        // overflow, and `gx < grid_w && gy < grid_h` guarantees `(gy * grid_w + gx) < blocks.len()`.
-        let blk = unsafe { *self.blocks.get_unchecked((gy * self.grid_w + gx) as usize) }?;
+        let (_, blk) = self.block_at(tx, ty)?;
         if lx + w > blk.width || ly + h > blk.height {
             return None;
         }
@@ -1557,24 +1518,9 @@ impl<'a> BandSource<'a> {
         {
             return None;
         }
-        let ux = col0 as u32;
-        let uy = row as u32;
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (ux >> s, ux & self.mask_x),
-            None => (ux / self.tile_w, ux % self.tile_w),
-        };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (uy >> s, uy & self.mask_y),
-            None => (uy / self.tile_h, uy % self.tile_h),
-        };
-        let gx = self.grid_column(tx);
-        let gy = ty.wrapping_sub(self.ty0);
-        if gx >= self.grid_w || gy >= self.grid_h {
-            return None;
-        }
-        // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
-        // overflow, and `gx < grid_w && gy < grid_h` guarantees `(gy * grid_w + gx) < blocks.len()`.
-        let b = unsafe { *self.blocks.get_unchecked((gy * self.grid_w + gx) as usize) }?;
+        let (tx, lx) = self.split_x(col0 as u32);
+        let (ty, ly) = self.split_y(row as u32);
+        let (_, b) = self.block_at(tx, ty)?;
         if ly >= b.height || (lx as usize) + len > b.width as usize {
             return None;
         }
@@ -1590,12 +1536,7 @@ impl<'a> BandSource<'a> {
             out.fill(f32::NAN);
             return;
         }
-        let uy = row as u32;
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (uy >> s, uy & self.mask_y),
-            None => (uy / self.tile_h, uy % self.tile_h),
-        };
-        let gy = ty.wrapping_sub(self.ty0);
+        let (ty, ly) = self.split_y(row as u32);
         let mut i = 0usize;
         while i < out.len() {
             let col = col0 + i as i32;
@@ -1604,25 +1545,13 @@ impl<'a> BandSource<'a> {
                 i += 1;
                 continue;
             }
-            let ux = col as u32;
-            let (tx, lx) = match self.shift_x {
-                Some(s) => (ux >> s, ux & self.mask_x),
-                None => (ux / self.tile_w, ux % self.tile_w),
-            };
+            let (tx, lx) = self.split_x(col as u32);
             let run = (out.len() - i)
                 .min((self.tile_w - lx) as usize)
                 .min((self.ifd_w - col) as usize);
             let dst = &mut out[i..i + run];
-            let gx = self.grid_column(tx);
-            let blk = if gx < self.grid_w && gy < self.grid_h {
-                // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
-                // overflow, and `gx < grid_w && gy < grid_h` guarantees `(gy * grid_w + gx) < blocks.len()`.
-                unsafe { *self.blocks.get_unchecked((gy * self.grid_w + gx) as usize) }
-            } else {
-                None
-            };
-            match blk {
-                Some(b) if ly < b.height && lx < b.width => {
+            match self.block_at(tx, ty) {
+                Some((_, b)) if ly < b.height && lx < b.width => {
                     let base = ly as usize * self.tile_w as usize + lx as usize;
                     let valid = ((b.width - lx) as usize).min(run);
                     match b.data.as_f32_slice() {
@@ -1663,35 +1592,20 @@ impl<'a> BandSource<'a> {
         {
             return None;
         }
-        let ux = x0 as u32;
-        let uy = y0 as u32;
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (ux >> s, ux & self.mask_x),
-            None => (ux / self.tile_w, ux % self.tile_w),
-        };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (uy >> s, uy & self.mask_y),
-            None => (uy / self.tile_h, uy % self.tile_h),
-        };
+        let (tx, lx) = self.split_x(x0 as u32);
+        let (ty, ly) = self.split_y(y0 as u32);
         if lx >= 1 && lx + 2 < self.tile_w && ly >= 1 && ly + 2 < self.tile_h {
-            let gx = self.grid_column(tx);
-            let gy = ty.wrapping_sub(self.ty0);
-            if gx < self.grid_w && gy < self.grid_h {
-                let bidx = (gy * self.grid_w + gx) as usize;
-                // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
-                // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
-                let blk = unsafe { *self.blocks.get_unchecked(bidx) }?;
-                if ly + 2 >= blk.height || lx + 2 >= blk.width {
-                    return None;
-                }
-                let sl = blk.data.as_f32_slice()?;
-                let tw = self.tile_w as usize;
-                let off = (ly as usize - 1) * tw + (lx as usize - 1);
-                // SAFETY: `BandSource::try_new` enforces `sl.len() >= (blk.height - 1) * tw + blk.width`.
-                // Since `ly + 2 < blk.height` and `lx + 2 < blk.width`, both `off` and the entire
-                // 4×4 window ending at `(ly + 2) * tw + (lx + 2)` lie strictly within `sl`.
-                return Some((unsafe { sl.as_ptr().add(off) }, tw));
+            let (_, blk) = self.block_at(tx, ty)?;
+            if ly + 2 >= blk.height || lx + 2 >= blk.width {
+                return None;
             }
+            let sl = blk.data.as_f32_slice()?;
+            let tw = self.tile_w as usize;
+            let off = (ly as usize - 1) * tw + (lx as usize - 1);
+            // SAFETY: `BandSource::try_new` enforces `sl.len() >= (blk.height - 1) * tw + blk.width`.
+            // Since `ly + 2 < blk.height` and `lx + 2 < blk.width`, both `off` and the entire
+            // 4×4 window ending at `(ly + 2) * tw + (lx + 2)` lie strictly within `sl`.
+            return Some((unsafe { sl.as_ptr().add(off) }, tw));
         }
         None
     }

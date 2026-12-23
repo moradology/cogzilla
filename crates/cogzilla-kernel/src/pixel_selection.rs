@@ -499,28 +499,14 @@ impl Fold<f32> {
                 }
             }
             #[cfg(feature = "expr-vm")]
-            State::Scored {
-                kept,
-                scores,
-                program,
-                score_bands,
-            } => {
+            State::Scored { .. } => {
                 self.scenes += 1;
                 self.integer &= integer;
-                if scene.len() < kept.len() || *score_bands != self.bands {
-                    return;
-                }
-                let scene = &scene[..kept.len()];
-                Self::score_and_keep(
-                    self.method != Selection::QualityLow,
-                    self.pixels,
-                    self.bands,
-                    *score_bands,
-                    scene,
-                    scene,
-                    kept,
-                    scores,
-                    program,
+                let (bands, pixels) = (self.bands, self.pixels);
+                self.add_scored(
+                    scene.get(..bands * pixels).unwrap_or_default(),
+                    |score_bands| score_bands == bands,
+                    |b, i| scene[b * pixels + i],
                 );
             }
             _ => self.add(scene.iter().copied(), integer),
@@ -818,29 +804,13 @@ impl<T: Sample> Fold<T> {
                 }
             }
             #[cfg(feature = "expr-vm")]
-            State::Scored {
-                kept,
-                scores,
-                program,
-                score_bands,
-            } => {
-                let high = self.method != Selection::QualityLow;
-                let pixels = self.pixels;
-                let bands = self.bands;
-                let scene: Vec<T> = scene.take(kept.len()).collect();
-                if scene.len() != kept.len() || *score_bands != bands {
-                    return;
-                }
-                Self::score_and_keep(
-                    high,
-                    pixels,
-                    bands,
-                    *score_bands,
+            State::Scored { .. } => {
+                let (bands, pixels) = (self.bands, self.pixels);
+                let scene: Vec<T> = scene.take(bands * pixels).collect();
+                self.add_scored(
                     &scene,
-                    &scene,
-                    kept,
-                    scores,
-                    program,
+                    |score_bands| score_bands == bands,
+                    |b, i| scene[b * pixels + i],
                 );
             }
             State::Moments {
@@ -900,37 +870,19 @@ impl<T: Sample> Fold<T> {
     ) {
         #[cfg(not(feature = "expr-vm"))]
         let _ = score_scene;
-        match &mut self.state {
-            #[cfg(feature = "expr-vm")]
-            State::Scored {
-                kept,
-                scores,
-                program,
-                score_bands,
-            } => {
-                self.scenes += 1;
-                self.integer &= integer;
-                let high = self.method != Selection::QualityLow;
-                let pixels = self.pixels;
-                let bands = self.bands;
-                let scene: Vec<T> = scene.take(kept.len()).collect();
-                if scene.len() != kept.len() || score_scene.len() != *score_bands * pixels {
-                    return;
-                }
-                Self::score_and_keep(
-                    high,
-                    pixels,
-                    bands,
-                    *score_bands,
-                    &scene,
-                    score_scene,
-                    kept,
-                    scores,
-                    program,
-                );
-            }
-            _ => self.add(scene, integer),
+        #[cfg(feature = "expr-vm")]
+        if matches!(self.state, State::Scored { .. }) {
+            self.scenes += 1;
+            self.integer &= integer;
+            let pixels = self.pixels;
+            let scene: Vec<T> = scene.take(self.bands * pixels).collect();
+            return self.add_scored(
+                &scene,
+                |score_bands| score_scene.len() == score_bands * pixels,
+                |b, i| score_scene[b * pixels + i],
+            );
         }
+        self.add(scene, integer);
     }
 
     /// Take one scene whose `quality_expr` is evaluated on separate per-band `score_planes`
@@ -945,85 +897,52 @@ impl<T: Sample> Fold<T> {
     ) {
         #[cfg(not(feature = "expr-vm"))]
         let _ = score_planes;
-        match &mut self.state {
-            #[cfg(feature = "expr-vm")]
-            State::Scored {
-                kept,
-                scores,
-                program,
-                score_bands,
-            } => {
-                self.scenes += 1;
-                self.integer &= integer;
-                let high = self.method != Selection::QualityLow;
-                let pixels = self.pixels;
-                let bands = self.bands;
-                let scene: Vec<T> = scene.take(kept.len()).collect();
-                if scene.len() != kept.len()
-                    || score_planes.len() != *score_bands
-                    || score_planes.iter().any(|p| p.as_ref().len() != pixels)
-                {
-                    return;
-                }
-                Self::score_and_keep_with(
-                    high,
-                    pixels,
-                    bands,
-                    *score_bands,
-                    &scene,
-                    |b, i| score_planes[b].as_ref()[i],
-                    kept,
-                    scores,
-                    program,
-                );
-            }
-            _ => self.add(scene, integer),
+        #[cfg(feature = "expr-vm")]
+        if matches!(self.state, State::Scored { .. }) {
+            self.scenes += 1;
+            self.integer &= integer;
+            let pixels = self.pixels;
+            let scene: Vec<T> = scene.take(self.bands * pixels).collect();
+            return self.add_scored(
+                &scene,
+                |score_bands| {
+                    score_planes.len() == score_bands
+                        && score_planes.iter().all(|p| p.as_ref().len() == pixels)
+                },
+                |b, i| score_planes[b].as_ref()[i],
+            );
         }
+        self.add(scene, integer);
     }
 
+    /// Keep the pixels of one scene that score better than those kept so far. `score_at(band,
+    /// pixel)` reads the inputs of the quality expression; a scene whose planes do not
+    /// match the fold's shape is ignored.
     #[cfg(feature = "expr-vm")]
-    #[allow(clippy::too_many_arguments)]
-    fn score_and_keep(
-        high: bool,
-        pixels: usize,
-        bands: usize,
-        score_bands: usize,
+    fn add_scored(
+        &mut self,
         scene: &[T],
-        score_scene: &[T],
-        kept: &mut [T],
-        scores: &mut [f64],
-        program: &crate::point_expr::NumexprProgram,
+        score_shape_ok: impl FnOnce(usize) -> bool,
+        score_at: impl Fn(usize, usize) -> T,
     ) {
-        Self::score_and_keep_with(
-            high,
-            pixels,
-            bands,
-            score_bands,
-            scene,
-            |b, i| score_scene[b * pixels + i],
+        let State::Scored {
             kept,
             scores,
             program,
-        );
-    }
-
-    #[cfg(feature = "expr-vm")]
-    #[allow(clippy::too_many_arguments)]
-    fn score_and_keep_with(
-        high: bool,
-        pixels: usize,
-        bands: usize,
-        score_bands: usize,
-        scene: &[T],
-        score_at: impl Fn(usize, usize) -> T,
-        kept: &mut [T],
-        scores: &mut [f64],
-        program: &crate::point_expr::NumexprProgram,
-    ) {
+            score_bands,
+        } = &mut self.state
+        else {
+            return;
+        };
+        let high = self.method != Selection::QualityLow;
+        let (pixels, bands) = (self.pixels, self.bands);
+        if scene.len() != kept.len() || !score_shape_ok(*score_bands) {
+            return;
+        }
         let Some(output) = program.outputs().next() else {
             return;
         };
-        let mut px_bands = vec![f64::NAN; score_bands];
+        let mut px_bands = vec![f64::NAN; *score_bands];
         for i in 0..pixels {
             if (0..bands).all(|b| scene[b * pixels + i].is_nan()) {
                 continue;

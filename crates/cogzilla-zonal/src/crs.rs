@@ -381,25 +381,35 @@ impl PolygonMask {
         bbox: [f64; 4],
         geographic: bool,
     ) -> Vec<bool> {
-        let n = w.saturating_mul(h);
-        let kind = if geographic {
-            GridKind::Geographic
-        } else {
-            GridKind::Planar
-        };
-        let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else {
-            return vec![false; n];
-        };
-        Grid::from_bbox(bbox, wu, hu, kind)
-            .and_then(|grid| {
-                if let Some((src, mask)) = self.source_geometry.as_deref() {
-                    mask.rasterize_all_touched_with(&grid, transform_between(src, &WGS84))
-                } else {
-                    self.inner.rasterize_all_touched(&grid)
-                }
-            })
-            .unwrap_or_else(|_| vec![false; n])
+        rasterize_on_bbox(w, h, bbox, geographic, |grid| {
+            if let Some((src, mask)) = self.source_geometry.as_deref() {
+                mask.rasterize_all_touched_with(grid, transform_between(src, &WGS84))
+            } else {
+                self.inner.rasterize_all_touched(grid)
+            }
+        })
     }
+}
+
+/// Run `rasterize` on the `w x h` grid covering `bbox`; an invalid grid covers no pixel.
+fn rasterize_on_bbox(
+    w: usize,
+    h: usize,
+    bbox: [f64; 4],
+    geographic: bool,
+    rasterize: impl FnOnce(&Grid) -> Result<Vec<bool>, exactcover::Error>,
+) -> Vec<bool> {
+    let kind = if geographic {
+        GridKind::Geographic
+    } else {
+        GridKind::Planar
+    };
+    let grid = match (u32::try_from(w), u32::try_from(h)) {
+        (Ok(w), Ok(h)) => Grid::from_bbox(bbox, w, h, kind).ok(),
+        _ => None,
+    };
+    grid.and_then(|grid| rasterize(&grid).ok())
+        .unwrap_or_else(|| vec![false; w.saturating_mul(h)])
 }
 
 /// The geometry kind of a mask (`Point` for an empty mask).
@@ -511,27 +521,16 @@ impl PolygonMaskCrsExt for PolygonMask {
         dst_crs: &CrsModel,
     ) -> Vec<bool> {
         let (src, mask) = self.source();
-        let n = w.saturating_mul(h);
-        let kind = if dst_crs.is_geographic() {
-            GridKind::Geographic
-        } else {
-            GridKind::Planar
-        };
-        let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else {
-            return vec![false; n];
-        };
-        Grid::from_bbox(bbox, wu, hu, kind)
-            .and_then(|grid| {
-                if same_crs(src, dst_crs) {
-                    mask.rasterize_all_touched(&grid)
-                } else {
-                    // Keep source edges intact so exactcover subdivides them adaptively
-                    // in pixel space; projecting vertices first loses cells touched only
-                    // by the curve between those vertices.
-                    mask.rasterize_all_touched_with(&grid, transform_between(src, dst_crs))
-                }
-            })
-            .unwrap_or_else(|_| vec![false; n])
+        rasterize_on_bbox(w, h, bbox, dst_crs.is_geographic(), |grid| {
+            if same_crs(src, dst_crs) {
+                mask.rasterize_all_touched(grid)
+            } else {
+                // Keep source edges intact so exactcover subdivides them adaptively
+                // in pixel space; projecting vertices first loses cells touched only
+                // by the curve between those vertices.
+                mask.rasterize_all_touched_with(grid, transform_between(src, dst_crs))
+            }
+        })
     }
 
     fn rasterize_all_touched_bits_in_crs(

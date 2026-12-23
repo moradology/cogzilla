@@ -1,6 +1,6 @@
 use super::*;
 
-fn assert_block_stats_eq(got: BlockStats, exp: BlockStats, ctx: &str) {
+pub(super) fn assert_block_stats_eq(got: BlockStats, exp: BlockStats, ctx: &str) {
     assert_eq!(got.all_nodata, exp.all_nodata, "all_nodata mismatch: {ctx}");
     assert_eq!(got.no_nodata, exp.no_nodata, "no_nodata mismatch: {ctx}");
     if exp.min.is_nan() {

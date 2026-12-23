@@ -387,8 +387,12 @@ impl GeoBox {
             .height
             .checked_add(two_h)
             .ok_or_else(|| TmsError::InvalidGeoBox("padded height overflow".into()))?;
-        let h = halo as f64;
-        let (c, f) = self.affine.forward(-h, -h);
+        self.reframed(-(halo as f64), width, height)
+    }
+
+    /// The same pixel lattice as a `width x height` box whose origin is pixel `(offset, offset)`.
+    fn reframed(&self, offset: f64, width: u32, height: u32) -> Result<Self, TmsError> {
+        let (c, f) = self.affine.forward(offset, offset);
         let affine = Affine2D {
             c,
             f,
@@ -413,19 +417,7 @@ impl GeoBox {
                 self.width, self.height
             )));
         }
-        let width = self.width - two_h;
-        let height = self.height - two_h;
-        let h = halo as f64;
-        let (c, f) = self.affine.forward(h, h);
-        let affine = Affine2D {
-            c,
-            f,
-            ..self.affine
-        };
-        Self::new(self.crs.clone(), affine, width, height).map(|mut gb| {
-            gb.epsg = self.epsg.or(gb.epsg);
-            gb
-        })
+        self.reframed(halo as f64, self.width - two_h, self.height - two_h)
     }
 
     /// Return the axis-aligned bounding box `[min_x, min_y, max_x, max_y]` in `self.crs`,

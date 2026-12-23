@@ -14,7 +14,7 @@ use crate::source::BandSource;
 use super::{
     ResampleFloat, ResampleMode, SingleBandStyle, coord_plan_scale, cubic_weights,
     empty_tile_bytes, for_each_pixel_in_row, kernel_widens, nearest_index_f64, render_plane_single,
-    widened::{WIDE_MAX_TAPS, widened_axis_taps_f64, widened_scale},
+    widened::{WIDE_MAX_TAPS, widened_axis_taps, widened_scale},
 };
 
 /// Project a single interpolated `(re, im)` pair to the requested scalar [`ComplexMode`].
@@ -334,8 +334,8 @@ fn pair_widened(
 ) -> (f64, f64) {
     let mut wx = [0.0f64; WIDE_MAX_TAPS];
     let mut wy = [0.0f64; WIDE_MAX_TAPS];
-    let (x0, nx) = widened_axis_taps_f64(mode, u, widened_scale(mode, scale_x), &mut wx);
-    let (y0, ny) = widened_axis_taps_f64(mode, v, widened_scale(mode, scale_y), &mut wy);
+    let (x0, nx) = widened_axis_taps(mode, u, widened_scale(mode, scale_x), &mut wx);
+    let (y0, ny) = widened_axis_taps(mode, v, widened_scale(mode, scale_y), &mut wy);
     let (wx, wy) = (&wx[..nx], &wy[..ny]);
     let wtot = wx.iter().sum::<f64>() * wy.iter().sum::<f64>();
     let in_axis = |start: i32, w: &[f64], lim: i32| -> f64 {

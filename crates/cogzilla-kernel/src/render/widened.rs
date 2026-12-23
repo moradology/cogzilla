@@ -114,7 +114,7 @@ fn conv_kernel_weight<T: ResampleFloat>(mode: ResampleMode, x: T) -> T {
 }
 
 /// Sealed float specialization (`f32` / `f64`) for widened convolution resampling.
-trait WidenedFloat: ResampleFloat {
+pub(super) trait WidenedFloat: ResampleFloat {
     const ROW_GROUPED_ACCUM: bool;
     const MIN_SIGNED_SHARE: Self;
 
@@ -265,7 +265,7 @@ impl WidenedFloat for f64 {
 /// coordinates) at kernel scale `s`: every source pixel `j` with `|j - c| < radius * s`, weighed
 /// `K((j - c) / s)`. Writes the weights into `w` and returns `(first_pixel, tap_count)`.
 #[inline(always)]
-fn widened_axis_taps<T: WidenedFloat>(
+pub(super) fn widened_axis_taps<T: WidenedFloat>(
     mode: ResampleMode,
     c: T,
     s: f32,
@@ -278,17 +278,6 @@ fn widened_axis_taps<T: WidenedFloat>(
     let n = ((stop - start + 1).max(0) as usize).min(w.len());
     T::fill_axis_weights(mode, c, s_t, start, &mut w[..n]);
     (start, n)
-}
-
-/// `f64` [`widened_axis_taps`] for samplers outside this module (complex `(re, im)` pairs).
-#[inline(always)]
-pub(super) fn widened_axis_taps_f64(
-    mode: ResampleMode,
-    c: f64,
-    s: f32,
-    w: &mut [f64],
-) -> (i32, usize) {
-    widened_axis_taps(mode, c, s, w)
 }
 
 /// `sum_j wy[j] * sum_i wx[i] * sl[base + j * stride + i]` over `K` columns (`wx` zero-padded).
