@@ -927,14 +927,11 @@ fn try_resolve_spatial_convention_geo(
     }
     // If the variable explicitly declares `coordinates` pointing to a 2-D auxiliary grid,
     // defer to coordinate-array discovery rather than assuming an axis-aligned affine grid.
-    if let Some(coords_attr) = meta.attributes.get("coordinates").and_then(Value::as_str) {
-        for name in coords_attr.split_whitespace() {
-            if let Some(cm) = group.array(name)
-                && cm.rank() >= 2
-            {
-                return Ok(None);
-            }
-        }
+    if collect_coord_attr_names(meta)
+        .iter()
+        .any(|name| group.array(name).is_some_and(|cm| cm.rank() >= 2))
+    {
+        return Ok(None);
     }
     if let Some(tt_val) = attrs.get("spatial:transform_type") {
         let Some(tt) = tt_val.as_str() else {

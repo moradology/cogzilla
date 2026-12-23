@@ -965,3 +965,68 @@ async fn cf_axis_order_controls_geo_selection_and_window_extraction() {
     assert_eq!(window.value(2, 0), Some(SampleValue::U8(3)));
     assert_eq!(window.value(0, 1), Some(SampleValue::U8(4)));
 }
+
+#[tokio::test]
+async fn coordinates_string_and_array_both_override_spatial_transform() {
+    let (h, w) = (60u32, 80u32);
+    let (mut lat, mut lon, mut val) = (Vec::new(), Vec::new(), Vec::new());
+    for j in 0..h {
+        for i in 0..w {
+            let (i, j) = (f64::from(i), f64::from(j));
+            lat.extend((40.0 - 0.05 * j + 0.01 * i).to_le_bytes());
+            lon.extend((-110.0 + 0.05 * i + 0.02 * j).to_le_bytes());
+            val.extend((i + 100.0 * j).to_le_bytes());
+        }
+    }
+    let shape = [u64::from(h), u64::from(w)];
+
+    for coordinates in [
+        serde_json::json!("lat lon"),
+        serde_json::json!(["lat", "lon"]),
+    ] {
+        let mut builder = crate::fixture::ZarrFixtureBuilder::v3().consolidated(true);
+        for (name, attrs) in [
+            ("lat", serde_json::json!({"standard_name": "latitude"})),
+            ("lon", serde_json::json!({"standard_name": "longitude"})),
+            (
+                "data",
+                serde_json::json!({
+                    "coordinates": coordinates,
+                    "spatial:transform": [0.05, 0, -110, 0, -0.05, 40],
+                    "proj:code": "EPSG:4326",
+                }),
+            ),
+        ] {
+            builder = builder.array_meta(
+                name,
+                &shape,
+                &shape,
+                "float64",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                attrs,
+            );
+        }
+        let store = builder
+            .chunk("lat", &[0, 0], lat.clone())
+            .chunk("lon", &[0, 0], lon.clone())
+            .chunk("data", &[0, 0], val.clone())
+            .build_memory();
+        let hierarchy = crate::ZarrHierarchy::open(&store).await.unwrap();
+        let group = hierarchy.group(None).unwrap();
+        let meta = group.array("data").unwrap();
+        let geo = resolve_geo(&store, &group, meta).await.unwrap();
+
+        assert_eq!(geo.grid_type_label(), "curvilinear", "{coordinates}");
+        let bounds = geo.wgs84_bounds();
+        for (got, want) in bounds.iter().zip([-110.035, 37.02, -104.835, 40.82]) {
+            assert!((got - want).abs() < 1e-9, "{coordinates}: {bounds:?}");
+        }
+        let (col, row) = geo.crs_to_pixel(-107.4, 38.9).unwrap();
+        let window = crate::reader::read_chunk_window(&store, "data", meta, 0, 0, w, h)
+            .await
+            .unwrap();
+        let value = window.sample_f64_checked(col as u32, row as u32);
+        assert_eq!(value, 3040.0, "{coordinates}");
+    }
+}
