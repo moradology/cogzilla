@@ -217,7 +217,7 @@ pub(crate) fn cog_tilejson_spec<'a, S: CogBlockStore>(
     })
 }
 
-/// Parameters for the TileJSON of a Zarr asset served under a STAC route prefix.
+/// Parameters for [`build_stac_zarr_tilejson`].
 #[derive(Debug, Clone, Copy)]
 pub struct StacZarrTileJsonParams<'a> {
     pub item_id: &'a str,
@@ -230,7 +230,11 @@ pub struct StacZarrTileJsonParams<'a> {
     pub wgs: [f64; 4],
 }
 
-/// TileJSON 3.0.0 fields for a Zarr asset served under a STAC route prefix.
+/// Build a TileJSON 3.0.0 document for a Zarr asset served under a STAC route prefix.
+pub fn build_stac_zarr_tilejson(params: &StacZarrTileJsonParams<'_>) -> Value {
+    build_tilejson_3(stac_zarr_tilejson_spec(params))
+}
+
 pub(crate) fn stac_zarr_tilejson_spec<'a>(params: &StacZarrTileJsonParams<'a>) -> TileJsonSpec<'a> {
     let StacZarrTileJsonParams {
         item_id,
@@ -333,7 +337,7 @@ pub fn build_zarr_tilejson(
     })
 }
 
-/// Options for the Zarr WMTS Capabilities document.
+/// Options for [`build_zarr_wmts_xml`].
 #[derive(Debug, Clone, Copy)]
 pub struct ZarrWmtsOptions<'a> {
     pub host: &'a str,
@@ -344,6 +348,15 @@ pub struct ZarrWmtsOptions<'a> {
 }
 
 /// Build a WMTS 1.0.0 Capabilities XML document for `/zarr/{tms}/WMTSCapabilities.xml`.
+pub fn build_zarr_wmts_xml(
+    tms: &TmsDef,
+    geo: &ZarrGeo,
+    var_name: &str,
+    opts: &ZarrWmtsOptions<'_>,
+) -> String {
+    build_zarr_wmts_xml_with_zoom(tms, geo, var_name, opts, None, None)
+}
+
 pub(crate) fn build_zarr_wmts_xml_with_zoom(
     tms: &TmsDef,
     geo: &ZarrGeo,

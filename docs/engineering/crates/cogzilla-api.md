@@ -16,7 +16,7 @@ Owns the TiTiler-compatible HTTP surface: routing, request parsing, response sha
 - `src/http/` — request dispatch, router, per-format handlers (cog, zarr, stac, mosaic, pmtiles, wms, ogc, statistics, analytics)
 - `src/api/` — OGC/WMTS/WMS, TileJSON, metadata, HTML viewer, OpenAPI docs
 - `src/pgstac_http/` — TiTiler-pgSTAC query parsing and search/mosaic response shaping *(feature `pgstac`)*
-- `src/engine.rs` — `TileEngine` state, bounded doc caches, MosaicJSON cache entries
+- `src/engine.rs` — `TileEngine` state, catalog registry, MosaicJSON cache entries
 - `src/config/` and `src/config.rs` — env/CLI config and `boot_engine`
 - `src/tile_cache.rs` — rendered-tile cache with ETag and singleflight
 - `src/aimd.rs` — class-aware AIMD admission limiter

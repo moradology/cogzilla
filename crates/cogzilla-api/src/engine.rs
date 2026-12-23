@@ -1365,6 +1365,17 @@ impl TileEngine {
     /// Enforces startup-catalog protection, the catalog count cap, and the aggregate byte budget.
     /// Returns `Ok(true)` if an existing catalog with `name` was replaced, or `Ok(false)` if `name`
     /// is newly registered.
+    pub fn register_dynamic_catalog(
+        &self,
+        name: String,
+        catalog: Arc<dyn SceneCatalog>,
+        approx_bytes: u64,
+    ) -> Result<bool, RegisterCatalogError> {
+        self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, None, None)
+    }
+
+    /// [`Self::register_dynamic_catalog`], keeping the GeoParquet source to revalidate and the
+    /// output type to render in.
     pub(crate) fn register_dynamic_catalog_with_dtype(
         &self,
         name: String,

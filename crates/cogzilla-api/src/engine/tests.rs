@@ -315,13 +315,7 @@ async fn async_catalog_refresh_does_not_resurrect_deleted_or_overwrite_replaced_
     let replacement: Arc<dyn SceneCatalog> = dummy_mosaicjson();
     assert!(
         engine
-            .register_dynamic_catalog_with_dtype(
-                "live".into(),
-                Arc::clone(&replacement),
-                128,
-                None,
-                None
-            )
+            .register_dynamic_catalog("live".into(), Arc::clone(&replacement), 128)
             .unwrap()
     );
     assert_eq!(engine.registered_mosaic_bytes(), 128);
