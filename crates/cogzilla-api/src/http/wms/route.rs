@@ -7,6 +7,7 @@ use hyper::{Request, StatusCode};
 use super::*;
 use crate::api::wms::wms_dataset_query;
 use crate::http::RespBody;
+use crate::http::responses::OutOfCoverage;
 
 /// The layer name of a WMS endpoint the adapter serves, or `None` for any other path: the
 /// route family (`stac`, `zarr`, `mosaicjson`), the catalog name, or the pgSTAC id.
@@ -139,17 +140,20 @@ pub(in crate::http) async fn handle_route_wms(
                 let x =
                     bbox[0] + (f64::from(column) + 0.5) * (bbox[2] - bbox[0]) / f64::from(out_w);
                 let y = bbox[3] - (f64::from(row) + 0.5) * (bbox[3] - bbox[1]) / f64::from(out_h);
-                let (status, body) = internal_get(
+                let resp = internal_get_resp(
                     engine,
                     &format!("{base}/point/{x},{y}?{query}&coord_crs={crs}"),
                 )
                 .await;
-                let point = match status {
-                    s if s.is_success() => serde_json::from_slice(&body).unwrap_or_default(),
-                    StatusCode::NOT_FOUND if is_outside(&body) => {
-                        serde_json::json!({ "values": [null] })
-                    }
-                    _ => return engine_fault(status, &body, version),
+                let status = resp.status();
+                let off_data = resp.extensions().get::<OutOfCoverage>().is_some();
+                let body = collect(resp).await;
+                let point = if status.is_success() {
+                    serde_json::from_slice(&body).unwrap_or_default()
+                } else if off_data {
+                    serde_json::json!({ "values": [null] })
+                } else {
+                    return engine_fault(status, &body, version);
                 };
                 let mut flat = Vec::new();
                 flatten_values(&point, &mut flat);
@@ -227,7 +231,9 @@ pub(in crate::http) async fn handle_route_wms(
                 }
                 return resp;
             }
-            let body = collect(resp).await;
+            let off_data = resp.extensions().get::<OutOfCoverage>().is_some();
+            let (parts, body) = resp.into_parts();
+            let body = collect_body(body).await;
             let pixels = out_w as usize * out_h as usize;
             let mut rgba = if status.is_success() {
                 match cogzilla_tiler::decode_png_rgba(&body) {
@@ -240,7 +246,7 @@ pub(in crate::http) async fn handle_route_wms(
                         );
                     }
                 }
-            } else if picture && status == StatusCode::NOT_FOUND && is_outside(&body) {
+            } else if picture && off_data {
                 // A box off the layer gets a blank map (WMS 1.3.0 §7.3.3.6).
                 vec![0u8; pixels * 4]
             } else {
@@ -250,7 +256,23 @@ pub(in crate::http) async fn handle_route_wms(
                 lay_on_background(&mut rgba, bgcolor);
             }
             let data = encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, !opaque);
-            plain_resp(StatusCode::OK, data, ct)
+            let mut resp = plain_resp(StatusCode::OK, data, ct);
+            // What the route said about the pixels still holds once they are re-encoded. Its
+            // ETag does not: these are other bytes.
+            if status.is_success() {
+                for name in [
+                    "cache-control",
+                    "x-failed-assets",
+                    "x-assets",
+                    "content-bbox",
+                    "content-crs",
+                ] {
+                    if let Some(value) = parts.headers.get(name) {
+                        resp.headers_mut().insert(name, value.clone());
+                    }
+                }
+            }
+            resp
         }
     }
 }
@@ -369,10 +391,6 @@ fn flatten_values(value: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
     }
 }
 
-fn is_outside(body: &[u8]) -> bool {
-    String::from_utf8_lossy(body).contains("outside")
-}
-
 fn outcome_resp(status: StatusCode, outcome: WmsOutcome) -> Resp {
     match outcome {
         WmsOutcome::ServiceException(xml, ct) => plain_resp(status, Bytes::from(xml), ct),
@@ -424,7 +442,10 @@ pub(in crate::http) async fn internal_get(
 }
 
 async fn collect(resp: Resp) -> Bytes {
-    let body: RespBody = resp.into_body();
+    collect_body(resp.into_body()).await
+}
+
+async fn collect_body(body: RespBody) -> Bytes {
     body.collect()
         .await
         .map(|c| c.to_bytes())

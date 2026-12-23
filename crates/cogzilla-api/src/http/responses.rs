@@ -503,6 +503,11 @@ pub(super) fn log_working_mem_rejection(work_err: &cogzilla_tiler::WorkError) {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RetryOnSourceChanged;
 
+/// Private typed response extension marking a `404` for a request that lies off the data, as
+/// opposed to a resource that does not exist. WMS answers it with a blank map.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OutOfCoverage;
+
 pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Bytes>> {
     match err {
         TilerError::Shared(inner) => error_to_full_http_response(inner),
@@ -513,8 +518,12 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
                 .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             resp
         }
+        TilerError::OutOfBounds(msg) => {
+            let mut resp = json_error_full_resp(HttpErrorClass::NotFound.status(), msg);
+            resp.extensions_mut().insert(OutOfCoverage);
+            resp
+        }
         TilerError::NotFound(msg)
-        | TilerError::OutOfBounds(msg)
         | TilerError::NotImplemented(msg)
         | TilerError::Upstream(msg)
         | TilerError::BadRequest(msg)
@@ -563,7 +572,13 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
         TilerError::Tms(e) => {
             json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string())
         }
-        TilerError::Zarr(e) => super::zarr::zarr_error_to_response(e),
+        TilerError::Zarr(e) => {
+            let mut resp = super::zarr::zarr_error_to_response(e);
+            if err.kind() == cogzilla_tiler::ErrorKind::OutOfBounds {
+                resp.extensions_mut().insert(OutOfCoverage);
+            }
+            resp
+        }
         TilerError::Io(io_e) => {
             let class = classify_io_error(io_e);
             let status = class.status();
