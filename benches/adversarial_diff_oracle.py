@@ -7047,20 +7047,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             failures.append({"label": lb, "method": method, "path": path, "kind": "w30", "detail": detail})
         print(f"{'PASS' if ok else 'FAIL'} | {lb:54s} | {detail}")
 
-    labels = [
-        "W30 ZARR v2 Gzip /bbox .npy",
-        "W30 ZARR v2 LZ4 raw block /bbox .npy",
-        "W30 ZARR v2 Blosc zlib+byte-shuffle /bbox .npy",
-        "W30 ZARR v2 Blosc zlib+bit-shuffle /bbox .npy",
-        "W30 ZARR v2 Blosc memcpy /bbox .npy",
-        "W30 MULTI-URL /cog/point 2-band stack",
-        "W30 MULTI-URL /cog/point expr (b2-b1)/(b2+b1)",
-        "W30 MULTI-URL /cog/bbox b1+b2 .npy",
-        "W30 TIFF ungeoreferenced -> 400 tile & 200 validate",
-        "W30 TIFF RPC-only (tag 50844) -> 400 RPC msg & 200 validate",
-        "W32 ZARR v3 sharding_indexed + gzip + missing chunk .npy",
-        "W32 ZARR v3 /zarr/preview cubic .png",
-        "W39 ZARR f64 >1e9 /zarr/point exact",
+    w44_labels = [
         "W44 ZARR v3 transpose [1,0] Fortran /bbox .npy & /point",
         "W44 ZARR v3 crc32c standalone codec /bbox .npy & /point",
         "W44 ZARR v3 crc32c corrupt checksum -> 502",
@@ -7137,6 +7124,22 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W109 ZARR v3 /tiles color_formula=Gamma RGB 2.0 .png (differs from base)",
         "W109 ZARR v3 /bbox custom JSON colormap .png (exact RGB palette)",
         "W109 ZARR v3 /tiles buffer=4 .png (264x264 buffered tile)",
+    ]
+    labels = [
+        "W30 ZARR v2 Gzip /bbox .npy",
+        "W30 ZARR v2 LZ4 raw block /bbox .npy",
+        "W30 ZARR v2 Blosc zlib+byte-shuffle /bbox .npy",
+        "W30 ZARR v2 Blosc zlib+bit-shuffle /bbox .npy",
+        "W30 ZARR v2 Blosc memcpy /bbox .npy",
+        "W30 MULTI-URL /cog/point 2-band stack",
+        "W30 MULTI-URL /cog/point expr (b2-b1)/(b2+b1)",
+        "W30 MULTI-URL /cog/bbox b1+b2 .npy",
+        "W30 TIFF ungeoreferenced -> 400 tile & 200 validate",
+        "W30 TIFF RPC-only (tag 50844) -> 400 RPC msg & 200 validate",
+        "W32 ZARR v3 sharding_indexed + gzip + missing chunk .npy",
+        "W32 ZARR v3 /zarr/preview cubic .png",
+        "W39 ZARR f64 >1e9 /zarr/point exact",
+        *w44_labels,
     ]
     if not any(wanted(lb) for lb in labels):
         return 0
@@ -7356,13 +7359,6 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     sidx.append((len(sbuf), len(comp)))
                     sbuf.extend(comp)
         idx_b = b"".join(struct.pack("<QQ", o, l) for o, l in sidx)
-        def _crc32c(data: bytes) -> int:
-            crc = 0xFFFFFFFF
-            for b in data:
-                crc ^= b
-                for _ in range(8):
-                    crc = (crc >> 1) ^ 0x82F63B78 if (crc & 1) else (crc >> 1)
-            return crc ^ 0xFFFFFFFF
         (z3 / "v" / "c" / "0" / "0").write_bytes(bytes(sbuf) + idx_b + struct.pack("<I", _crc32c(idx_b)))
         (z3 / "v" / "zarr.json").write_text(json.dumps({
             "zarr_format": 3, "node_type": "array", "shape": [64, 64], "data_type": "float32",
@@ -7447,94 +7443,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             rec(lb, False, f"HTTP {r.status_code} {r.text[:100]!r}", p)
 
     # --- Wave 44: Zarr v3 transpose [1,0], standalone crc32c (+ corrupt rejection), gzip, POST /zarr/statistics FC + coord_crs=EPSG:3857 ---
-    w44_labels = [
-        "W44 ZARR v3 transpose [1,0] Fortran /bbox .npy & /point",
-        "W44 ZARR v3 crc32c standalone codec /bbox .npy & /point",
-        "W44 ZARR v3 crc32c corrupt checksum -> 502",
-        "W44 ZARR v3 gzip codec /bbox .npy",
-        "W44 ZARR POST /statistics 2-feature FeatureCollection",
-        "W44 ZARR POST /statistics coord_crs=EPSG:3857",
-        "W50 ZARR v3 4-stage (transpose+big-endian+gzip+crc32c) .npy",
-        "W52 ZARR v2 shuffle filter + zlib compressor /bbox .npy",
-        "W54 ZARR v3 blosc (v3 spec byte-shuffle+zlib) /bbox .npy",
-        "W54 ZARR GET /tiles algorithm=hillshade .png",
-        "W54 ZARR POST /feature donut coord_crs=EPSG:3857 .npy",
-        "W57 ZARR v3 standalone bitshuffle + gzip /bbox .npy",
-        "W68 ZARR v3 zstd codec /bbox .npy",
-        "W68 ZARR v2 3D sel=time=nearest/pad/backfill /point",
-        "W68 ZARR v2 3D sel= conflicting methods -> 400",
-        "W86 ZARR v3 sharding index_location=start + zstd + crc32c /bbox .npy",
-        "W86 ZARR v3 sharding index_location=start /point (valid & missing)",
-        "W86 ZARR v3 sharding index_location=start GET /statistics",
-        "W86 ZARR v3 sharding + transpose + blosc /bbox .npy",
-        "W86 ZARR v3 CF int16 unscale=false vs true /bbox .npy",
-        "W86 ZARR v3 CF int16 unscale=true /point",
-        "W86 ZARR v3 CF int16 unscale=true GET /statistics",
-        "W86 ZARR v3 CF int16 unscale=true tile viridis .png",
-        "W86 ZARR v3 3D fill_value=NaN sel=time=0 vs 1 /bbox .npy",
-        "W86 ZARR v3 3D fill_value=NaN sel=time=nearest/pad/backfill /point",
-        "W100 ZARR v3 float16 fill_value=-9999.0 /bbox .npy",
-        "W100 ZARR v3 float16 fill_value=-9999.0 /point (valid & hole)",
-        "W100 ZARR v3 float16 fill_value=-9999.0 GET /statistics",
-        "W100 ZARR v3 float16 fill_value=-9999.0 tile viridis .png",
-        "W100 ZARR v3 int64 >2^32 zstd /point exact",
-        "W100 ZARR v3 tile .tif (GeoTIFF EPSG:3857)",
-        "W100 ZARR v3 /bbox .tif (GeoTIFF EPSG:4326)",
-        "W100 ZARR v3 POST /feature triangle .npy (polygon masked)",
-        "W100 ZARR v3 tile algorithm=slope .png",
-        "W100 ZARR v3 HEAD tile + ETag + If-None-Match 304",
-        "W101 ZARR v3 /bbox .tif dst_crs=EPSG:3857 (GeoTIFF + Content-Crs)",
-        "W101 ZARR v3 /bbox .tif dst_crs=EPSG:32610 (UTM 10N GeoTIFF)",
-        "W101 ZARR v3 /bbox coord_crs=EPSG:3857 dst_crs=EPSG:4326 .tif",
-        "W101 ZARR v3 /bbox dst_crs=EPSG:9999 -> 400",
-        "W101 ZARR v3 POST /feature shape_mask=false vs true .npy",
-        "W101 ZARR v3 POST /feature dst_crs=EPSG:3857 .tif (+ Content-Crs)",
-        "W101 ZARR v3 /tiles WebMercatorQuad Content-Crs & Content-Bbox",
-        "W101 ZARR v3 /tiles WorldCRS84Quad Content-Crs (CRS84) & Content-Bbox",
-        "W101 ZARR v3 GeoZarr multiscales pyramid auto-level selection (z10 vs z5)",
-        "W104 ZARR v3 CF calendar=360_day /info?show_times=true (2000-02-30)",
-        "W104 ZARR v3 CF calendar=360_day sel=time=2000-02-30 /point",
-        "W104 ZARR v3 CF calendar=360_day invalid date 2000-02-31 -> 400",
-        "W104 ZARR v3 CF calendar=noleap sel=time=2000-03-01 & 2000-02-29 -> 400",
-        "W104 ZARR v3 CF calendar=all_leap sel=time=2001-02-29 /point",
-        "W104 ZARR v3 projected UTM 10N (CF grid_mapping) /info & /bounds",
-        "W104 ZARR v3 projected UTM 10N /tiles WebMercatorQuad .npy",
-        "W104 ZARR v3 projected UTM 10N /point (WGS84 & coord_crs=EPSG:32610)",
-        "W104 ZARR v3 missing grid_mapping variable -> 400",
-        "W104 ZARR /info.geojson (Feature + WGS84 polygon)",
-        "W104 ZARR /dataset/dict & /dataset/dimensions",
-        "W104 ZARR /dataset/coordinates/time (decode_times=true vs false)",
-        "W104 ZARR OGC /tiles & /tiles/WebMercatorQuad",
-        "W104 ZARR /WebMercatorQuad/tilejson.json & /map.html",
-        "W104 ZARR /WebMercatorQuad/WMTSCapabilities.xml",
-        "W108 ZARR GET /statistics categorical=true & c=10,20",
-        "W108 ZARR GET /statistics p=10,90 & histogram_bins=5 & range",
-        "W108 ZARR POST /statistics area_weighted=false vs true (40N..60N)",
-        "W108 ZARR POST /statistics categorical=true (category_areas == area)",
-        "W108 ZARR /tiles @2x (512x512) & tilesize=128 .npy",
-        "W108 ZARR /tiles resampling=bilinear vs nearest .npy",
-        "W108 ZARR /tiles return_mask=false .npy (1-band no mask)",
-        "W108 ZARR /tiles ?nodata= override .npy",
-        "W108 ZARR 3D ?bidx=1 integer time slice /point",
-        "W108 ZARR /tiles/WGS1984Quad non-3857 TMS .npy (+ Content-Crs)",
-        "W109 ZARR v3 /tiles algorithm=terrarium .png (RGB decodes to elevation)",
-        "W109 ZARR v3 /bbox algorithm=slope .npy (analytical slope > 0)",
-        "W109 ZARR v3 /tiles algorithm=bogus -> 400",
-        "W109 ZARR v3 /bbox expression=b1*2+10 .npy (exact band math)",
-        "W109 ZARR v3 /tiles color_formula=Gamma RGB 2.0 .png (differs from base)",
-        "W109 ZARR v3 /bbox custom JSON colormap .png (exact RGB palette)",
-        "W109 ZARR v3 /tiles buffer=4 .png (264x264 buffered tile)",
-    ]
     if any(wanted(l) for l in w44_labels):
-        def _crc32c_w44(data: bytes) -> int:
-            poly = 0x82F63B78
-            crc = 0xFFFFFFFF
-            for b_ in data:
-                crc ^= b_
-                for _ in range(8):
-                    crc = (crc >> 1) ^ poly if (crc & 1) else (crc >> 1)
-            return crc ^ 0xFFFFFFFF
-
         h44, w44 = 64, 64
         yy44, xx44 = np.mgrid[0:h44, 0:w44].astype(np.float32)
         arr44 = (10.0 + xx44 * 10.0 + yy44 * 0.5).astype(np.float32)
@@ -7612,7 +7521,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             z_crc = _mk_z3_w44(
                 "w44_z3_crc32c.zarr",
                 [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c", "configuration": {}}],
-                raw44 + struct.pack("<I", _crc32c_w44(raw44)),
+                raw44 + struct.pack("<I", _crc32c(raw44)),
             )
             p_bb = f"/zarr/bbox/-122.5,37.5,-122.0,38.0/64x64.npy?url={q(z_crc)}&variable=data"
             p_pt = f"/zarr/point/{lon44},{lat44}?url={q(z_crc)}&variable=data"
@@ -7636,7 +7545,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
 
         lb = "W44 ZARR v3 crc32c corrupt checksum -> 502"
         if wanted(lb):
-            bad_crc = _crc32c_w44(raw44) ^ 0xDEAD0001
+            bad_crc = _crc32c(raw44) ^ 0xDEAD0001
             z_bad = _mk_z3_w44(
                 "w44_z3_crc32c_bad.zarr",
                 [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c", "configuration": {}}],
@@ -7743,7 +7652,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     {"name": "gzip", "configuration": {"level": 5}},
                     {"name": "crc32c", "configuration": {}},
                 ],
-                gz_be + struct.pack("<I", _crc32c_w44(gz_be)),
+                gz_be + struct.pack("<I", _crc32c(gz_be)),
             )
             p_bb = f"/zarr/bbox/-122.5,37.5,-122.0,38.0/64x64.npy?url={q(z_4s)}&variable=data"
             rb = client.get(cw_base + p_bb)
@@ -8073,7 +7982,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                         entries_s.append((idx_size + len(payloads_s), len(enc_s)))
                         payloads_s.extend(enc_s)
             idx_raw = b"".join(struct.pack("<QQ", o_, l_) for o_, l_ in entries_s)
-            shard_bytes = idx_raw + struct.pack("<I", _crc32c_w44(idx_raw)) + bytes(payloads_s)
+            shard_bytes = idx_raw + struct.pack("<I", _crc32c(idx_raw)) + bytes(payloads_s)
             (dd / "c" / "0").mkdir(parents=True, exist_ok=True)
             (dd / "c" / "0" / "0").write_bytes(shard_bytes)
 
