@@ -447,27 +447,14 @@ fn blend_quad<const CLEAN: bool>(v00: f32, v10: f32, v01: f32, v11: f32, fx: f32
         let w11 = fx * fy;
         let mut sum = 0.0f32;
         let mut wsum = 0.0f32;
-        let mut wtot = 0.0f32;
-        wtot += w00;
-        if !v00.is_nan() {
-            sum += v00 * w00;
-            wsum += w00;
+        // An infinite tap of zero weight must not make the sum NaN.
+        for (v, w) in [(v00, w00), (v10, w10), (v01, w01), (v11, w11)] {
+            if w != 0.0 && !v.is_nan() {
+                sum += v * w;
+                wsum += w;
+            }
         }
-        wtot += w10;
-        if !v10.is_nan() {
-            sum += v10 * w10;
-            wsum += w10;
-        }
-        wtot += w01;
-        if !v01.is_nan() {
-            sum += v01 * w01;
-            wsum += w01;
-        }
-        wtot += w11;
-        if !v11.is_nan() {
-            sum += v11 * w11;
-            wsum += w11;
-        }
+        let wtot = w00 + w10 + w01 + w11;
         if wsum >= 0.5 * wtot && wsum > 1e-6 {
             sum / wsum
         } else {
@@ -1053,6 +1040,11 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
 ) -> Option<Bytes> {
     // `CLEAN` picks the sampling arithmetic; an infinity leaves that alone but needs transparency.
     let opaque = CLEAN && src.all_finite();
+    let resample_nonfinite = |py: usize, row_f32: &mut [f32; N]| {
+        if BILINEAR && CLEAN && !opaque {
+            super::resample_nonfinite_bilinear_row(plan, py, src, row_f32);
+        }
+    };
 
     // Ultra-hot Nearest path: Separable1D + Nearest + CleanFastPath + Single-Block (F32/U16/U8)!
     // Hoists `[usize; N]` X-indices once outside `for py in 0..N` for direct flat slice indexing.
@@ -1158,6 +1150,7 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
     {
         return finish_single_rows::<N>(sink, opaque, |py, row_f32| {
             blk.sample_bilinear_row_f32(u, v[py], row_f32);
+            resample_nonfinite(py, row_f32);
         });
     }
 
@@ -1173,6 +1166,7 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
             let x_plan = SeparableBilinearPlan::<N>::build(u, src);
             return finish_single_rows::<N>(sink, opaque, |py, row_f32| {
                 x_plan.sample_row::<CLEAN>(src, u, v[py], row_f32);
+                resample_nonfinite(py, row_f32);
             });
         }
     }
@@ -1181,6 +1175,7 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
         for_each_pixel_in_row(plan, py, |px, u, v| {
             row_f32[px] = sample_val::<BILINEAR, CLEAN>(src, u, v);
         });
+        resample_nonfinite(py, row_f32);
     })
 }
 
@@ -1340,6 +1335,13 @@ pub fn sample_bands_into<const N: usize>(
         if c0_clean == c1_clean && c1_clean == c2_clean {
             if c0_clean {
                 sample_rgb_bands_bilinear_separable::<N, true>(u, v, srcs, &mut dst[..needed]);
+                for (src, plane) in srcs.iter().zip(dst.chunks_exact_mut(npix)) {
+                    if !src.all_finite() {
+                        for (py, row) in plane.chunks_exact_mut(N).enumerate() {
+                            super::resample_nonfinite_bilinear_row(plan, py, src, row);
+                        }
+                    }
+                }
             } else {
                 sample_rgb_bands_bilinear_separable::<N, false>(u, v, srcs, &mut dst[..needed]);
             }

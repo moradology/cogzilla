@@ -191,17 +191,18 @@ fn rgb_validity_four_rules_and_scalar_rescale_parity() {
     assert_eq!(&all_finite[..4], &[0, 0, 0, 0]);
     assert_eq!(&all_finite[4..8], &[0, 0, 0, 0]);
 
-    let mut any_non_nan = vec![0u8; 8];
+    let mut any_finite = vec![0u8; 8];
     paint_rgb_planes_rgba(
-        &mut any_non_nan,
+        &mut any_finite,
         [&r, &g, &b],
         lo,
         hi,
         None,
-        RgbValidity::AnyNonNan,
+        RgbValidity::AnyFinite,
     );
-    assert_eq!(&any_non_nan[..4], &[127, 255, 255, 255]);
-    assert_eq!(&any_non_nan[4..8], &[255, 0, 255, 255]);
+    // An infinite channel evaluates as 0.0 like a NaN one, and all-infinite is transparent (#3510).
+    assert_eq!(&any_finite[..4], &[127, 255, 127, 255]);
+    assert_eq!(&any_finite[4..8], &[0, 0, 0, 0]);
 
     #[cfg(feature = "mosaic")]
     {
@@ -215,7 +216,8 @@ fn rgb_validity_four_rules_and_scalar_rescale_parity() {
             RgbValidity::MaskDriven,
         );
         assert_eq!(&mask_driven[..4], &[0, 255, 0, 128]);
-        assert_eq!(&mask_driven[4..8], &[0, 0, 0, 128]);
+        // A set mask cannot make a pixel without one finite channel visible (#3510).
+        assert_eq!(&mask_driven[4..8], &[0, 0, 0, 0]);
     }
 
     // 4th distinct rule: `Paint::Rgb` (pgSTAC) accepts any finite channel and writes non-finite

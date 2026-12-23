@@ -487,6 +487,49 @@ fn render_sar_rgb_outputs_db_planes_rgba_and_png() {
     assert!(nd_out.iter().all(|v| v.is_nan()));
 }
 
+/// Infinite power in either polarization is transparent, like NaN or non-positive power (#3510).
+#[test]
+fn render_sar_rgb_infinite_power_is_transparent() {
+    const N: usize = 8;
+    let (inf, nan) = (f32::INFINITY, f32::NAN);
+    let plan = sep_plan::<N>((0.0, 1.0), (0.0, 1.0), 32, 32);
+    for (vv, vh) in [
+        (inf, inf),
+        (-inf, -inf),
+        (inf, -inf),
+        (nan, inf),
+        (inf, 0.5),
+        (0.5, inf),
+        (0.5, -inf),
+    ] {
+        let [vv_band, vh_band] = [vv, vh].map(|odd| {
+            make_f32_band(32, 32, |c, r| {
+                if (c, r) == (1, 1) {
+                    odd
+                } else {
+                    0.01 * (1 + c + r) as f32
+                }
+            })
+        });
+        let (vv_blk, vh_blk) = ([Some(&vv_band)], [Some(&vh_band)]);
+        for resample in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+            let rgba = render_sar_rgb(
+                &plan,
+                &[single_src(&vv_blk), single_src(&vh_blk)],
+                &RgbStyle {
+                    rescale_min: [-25.0; 3],
+                    rescale_max: [15.0; 3],
+                    resample,
+                    format: OutputFormat::RawRgba,
+                },
+            );
+            let at = (N + 1) * 4;
+            assert_eq!(rgba[at..at + 4], [0; 4], "{vv} {vh} {resample:?}");
+            assert_eq!(rgba[3], 255);
+        }
+    }
+}
+
 #[cfg(feature = "expr-vm")]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

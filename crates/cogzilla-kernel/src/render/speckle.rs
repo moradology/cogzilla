@@ -683,12 +683,12 @@ fn encode_rgb_planes<const N: usize>(
             let g = g_plane[off0 + px];
             let b = b_plane[off0 + px];
             let off = px * 4;
-            if r.is_nan() && g.is_nan() && b.is_nan() {
+            if !r.is_finite() && !g.is_finite() && !b.is_finite() {
                 row_rgba[off..off + 4].fill(0);
             } else {
-                row_rgba[off] = if r.is_nan() { 0 } else { ramps[0].apply_u8(r) };
-                row_rgba[off + 1] = if g.is_nan() { 0 } else { ramps[1].apply_u8(g) };
-                row_rgba[off + 2] = if b.is_nan() { 0 } else { ramps[2].apply_u8(b) };
+                row_rgba[off] = ramps[0].apply_finite_u8(r).unwrap_or(0);
+                row_rgba[off + 1] = ramps[1].apply_finite_u8(g).unwrap_or(0);
+                row_rgba[off + 2] = ramps[2].apply_finite_u8(b).unwrap_or(0);
                 row_rgba[off + 3] = 255;
             }
         }
@@ -746,9 +746,15 @@ pub fn apply_speckle_post_planes(
                 } else {
                     fast_db_from_power(vh)
                 };
-                r.push(vv_db);
-                g.push(vh_db);
-                b.push(vv_db - vh_db);
+                // False color needs both polarizations.
+                let rgb = if vv_db.is_finite() && vh_db.is_finite() {
+                    [vv_db, vh_db, vv_db - vh_db]
+                } else {
+                    [f32::NAN; 3]
+                };
+                r.push(rgb[0]);
+                g.push(rgb[1]);
+                b.push(rgb[2]);
             }
             vec![r, g, b]
         }

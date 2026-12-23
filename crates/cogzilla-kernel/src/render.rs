@@ -1186,6 +1186,95 @@ fn cubic_weights<T: ResampleFloat>(t: T) -> [T; 4] {
     ]
 }
 
+/// Weighted sum of the 4x4 samples whose rows start `stride` apart from `base_ptr`.
+///
+/// # Safety
+///
+/// Four samples must be readable at each of the four rows.
+#[inline(always)]
+unsafe fn blend_4x4_f32(base_ptr: *const f32, stride: usize, wx: &[f32; 4], wy: &[f32; 4]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: The caller guarantees four readable samples per row, and wx has four weights.
+    unsafe {
+        use std::arch::aarch64::*;
+        let vwx = vld1q_f32(wx.as_ptr());
+        let r0 = vld1q_f32(base_ptr);
+        let r1 = vld1q_f32(base_ptr.add(stride));
+        let r2 = vld1q_f32(base_ptr.add(stride * 2));
+        let r3 = vld1q_f32(base_ptr.add(stride * 3));
+        // Vertical blend of the 4 rows first: acc = r0*wy[0] + r1*wy[1] + r2*wy[2] + r3*wy[3]
+        let mut col = vmulq_n_f32(r0, wy[0]);
+        col = vfmaq_n_f32(col, r1, wy[1]);
+        col = vfmaq_n_f32(col, r2, wy[2]);
+        col = vfmaq_n_f32(col, r3, wy[3]);
+        vaddvq_f32(vmulq_f32(col, vwx))
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: The caller guarantees four readable samples per row, and wx has four weights.
+    unsafe {
+        use std::arch::x86_64::*;
+        let vwx = _mm_loadu_ps(wx.as_ptr());
+        let r0 = _mm_loadu_ps(base_ptr);
+        let r1 = _mm_loadu_ps(base_ptr.add(stride));
+        let r2 = _mm_loadu_ps(base_ptr.add(stride * 2));
+        let r3 = _mm_loadu_ps(base_ptr.add(stride * 3));
+        let col = _mm_add_ps(
+            _mm_add_ps(
+                _mm_mul_ps(r0, _mm_set1_ps(wy[0])),
+                _mm_mul_ps(r1, _mm_set1_ps(wy[1])),
+            ),
+            _mm_add_ps(
+                _mm_mul_ps(r2, _mm_set1_ps(wy[2])),
+                _mm_mul_ps(r3, _mm_set1_ps(wy[3])),
+            ),
+        );
+        let prod = _mm_mul_ps(col, vwx);
+        let shuf = _mm_movehl_ps(prod, prod);
+        let sums = _mm_add_ps(prod, shuf);
+        let shuf2 = _mm_shuffle_ps::<1>(sums, sums);
+        _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    // SAFETY: The caller guarantees four readable samples per row, and wx has four weights.
+    unsafe {
+        use core::arch::wasm32::*;
+        let vwx = v128_load(wx.as_ptr() as *const v128);
+        let r0 = v128_load(base_ptr as *const v128);
+        let r1 = v128_load(base_ptr.add(stride) as *const v128);
+        let r2 = v128_load(base_ptr.add(stride * 2) as *const v128);
+        let r3 = v128_load(base_ptr.add(stride * 3) as *const v128);
+        let col = f32x4_add(
+            f32x4_add(
+                f32x4_mul(r0, f32x4_splat(wy[0])),
+                f32x4_mul(r1, f32x4_splat(wy[1])),
+            ),
+            f32x4_add(
+                f32x4_mul(r2, f32x4_splat(wy[2])),
+                f32x4_mul(r3, f32x4_splat(wy[3])),
+            ),
+        );
+        let prod = f32x4_mul(col, vwx);
+        let s1 = f32x4_add(prod, u32x4_shuffle::<2, 3, 0, 1>(prod, prod));
+        let s2 = f32x4_add(s1, u32x4_shuffle::<1, 0, 3, 2>(s1, s1));
+        f32x4_extract_lane::<0>(s2)
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    // SAFETY: The caller guarantees four readable samples per row, and wx has four weights.
+    unsafe {
+        let mut acc = 0.0f32;
+        for j in 0..4 {
+            let rp = base_ptr.add(j * stride);
+            let row = *rp * wx[0] + *rp.add(1) * wx[1] + *rp.add(2) * wx[2] + *rp.add(3) * wx[3];
+            acc += row * wy[j];
+        }
+        acc
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
@@ -1196,86 +1285,11 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
     // Fast SIMD path: all 16 samples lie strictly inside one clean f32 block.
     if let Some((base_ptr, stride)) = src.interior_4x4_f32(p.x, p.y) {
         let (wx, wy) = p.cubic_weights();
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: interior_4x4_f32 guarantees four readable samples per row and wx has four weights.
-        unsafe {
-            use std::arch::aarch64::*;
-            let vwx = vld1q_f32(wx.as_ptr());
-            let r0 = vld1q_f32(base_ptr);
-            let r1 = vld1q_f32(base_ptr.add(stride));
-            let r2 = vld1q_f32(base_ptr.add(stride * 2));
-            let r3 = vld1q_f32(base_ptr.add(stride * 3));
-            // Vertical blend of the 4 rows first: acc = r0*wy[0] + r1*wy[1] + r2*wy[2] + r3*wy[3]
-            let mut col = vmulq_n_f32(r0, wy[0]);
-            col = vfmaq_n_f32(col, r1, wy[1]);
-            col = vfmaq_n_f32(col, r2, wy[2]);
-            col = vfmaq_n_f32(col, r3, wy[3]);
-            return src.scale_interpolated(vaddvq_f32(vmulq_f32(col, vwx)));
-        }
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: interior_4x4_f32 guarantees four readable samples per row and wx has four weights.
-        unsafe {
-            use std::arch::x86_64::*;
-            let vwx = _mm_loadu_ps(wx.as_ptr());
-            let r0 = _mm_loadu_ps(base_ptr);
-            let r1 = _mm_loadu_ps(base_ptr.add(stride));
-            let r2 = _mm_loadu_ps(base_ptr.add(stride * 2));
-            let r3 = _mm_loadu_ps(base_ptr.add(stride * 3));
-            let col = _mm_add_ps(
-                _mm_add_ps(
-                    _mm_mul_ps(r0, _mm_set1_ps(wy[0])),
-                    _mm_mul_ps(r1, _mm_set1_ps(wy[1])),
-                ),
-                _mm_add_ps(
-                    _mm_mul_ps(r2, _mm_set1_ps(wy[2])),
-                    _mm_mul_ps(r3, _mm_set1_ps(wy[3])),
-                ),
-            );
-            let prod = _mm_mul_ps(col, vwx);
-            let shuf = _mm_movehl_ps(prod, prod);
-            let sums = _mm_add_ps(prod, shuf);
-            let shuf2 = _mm_shuffle_ps::<1>(sums, sums);
-            return src.scale_interpolated(_mm_cvtss_f32(_mm_add_ss(sums, shuf2)));
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        // SAFETY: interior_4x4_f32 guarantees four readable samples per row and wx has four weights.
-        unsafe {
-            use core::arch::wasm32::*;
-            let vwx = v128_load(wx.as_ptr() as *const v128);
-            let r0 = v128_load(base_ptr as *const v128);
-            let r1 = v128_load(base_ptr.add(stride) as *const v128);
-            let r2 = v128_load(base_ptr.add(stride * 2) as *const v128);
-            let r3 = v128_load(base_ptr.add(stride * 3) as *const v128);
-            let col = f32x4_add(
-                f32x4_add(
-                    f32x4_mul(r0, f32x4_splat(wy[0])),
-                    f32x4_mul(r1, f32x4_splat(wy[1])),
-                ),
-                f32x4_add(
-                    f32x4_mul(r2, f32x4_splat(wy[2])),
-                    f32x4_mul(r3, f32x4_splat(wy[3])),
-                ),
-            );
-            let prod = f32x4_mul(col, vwx);
-            let s1 = f32x4_add(prod, u32x4_shuffle::<2, 3, 0, 1>(prod, prod));
-            let s2 = f32x4_add(s1, u32x4_shuffle::<1, 0, 3, 2>(s1, s1));
-            return src.scale_interpolated(f32x4_extract_lane::<0>(s2));
-        }
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "x86_64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        )))]
-        // SAFETY: interior_4x4_f32 guarantees four readable samples per row and wx has four weights.
-        unsafe {
-            let mut acc = 0.0f32;
-            for j in 0..4 {
-                let rp = base_ptr.add(j * stride);
-                let row =
-                    *rp * wx[0] + *rp.add(1) * wx[1] + *rp.add(2) * wx[2] + *rp.add(3) * wx[3];
-                acc += row * wy[j];
-            }
-            return src.scale_interpolated(acc);
+        // SAFETY: interior_4x4_f32 guarantees four rows of four readable samples.
+        let value = unsafe { blend_4x4_f32(base_ptr, stride, &wx, &wy) };
+        // An infinite tap of zero weight makes a NaN here. The checked sampler skips such taps.
+        if src.all_finite() || value.is_finite() {
+            return src.scale_interpolated(value);
         }
     }
 
@@ -1411,6 +1425,9 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
                         continue;
                     }
                     let w = wx[i] * wyj;
+                    if w == T::ZERO {
+                        continue;
+                    }
                     wtot += w;
                     let s = T::sample_checked(src, rx, ry);
                     if !s.is_nan() {
@@ -1457,7 +1474,7 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
                 let wyj = wy[j];
                 for i in 0..6 {
                     let w = wx[i] * wyj;
-                    if T::SKIP_ZERO_LANCZOS_WEIGHT && w == T::ZERO {
+                    if w == T::ZERO {
                         continue;
                     }
                     let s = T::sample_checked(src, x0.saturating_add(i as i32 - 2), ry);
@@ -1548,7 +1565,6 @@ trait ResampleFloat:
     const NEG_INFINITY: Self;
     const GAUSS_NEG_COEFF: Self;
     const POINT_WEIGHT_EPS: Self;
-    const SKIP_ZERO_LANCZOS_WEIGHT: bool;
 
     fn origin(src: &BandSource<'_>) -> cogzilla_proj::PlanOrigin;
     fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self;
@@ -1588,7 +1604,6 @@ impl ResampleFloat for f32 {
     const NEG_INFINITY: Self = f32::NEG_INFINITY;
     const GAUSS_NEG_COEFF: Self = -0.888_888_9;
     const POINT_WEIGHT_EPS: Self = 1e-6;
-    const SKIP_ZERO_LANCZOS_WEIGHT: bool = false;
 
     #[inline(always)]
     fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self {
@@ -1679,7 +1694,11 @@ impl ResampleFloat for f32 {
                 wxs += wx[i];
             }
             let wys: f32 = wy[0] + wy[1] + wy[2] + wy[3] + wy[4] + wy[5];
-            return Some(src.scale_interpolated(sum / (wxs * wys)));
+            let value = sum / (wxs * wys);
+            // An infinite tap of zero weight makes a NaN here. The checked loop skips such taps.
+            if src.all_finite() || value.is_finite() {
+                return Some(src.scale_interpolated(value));
+            }
         }
         None
     }
@@ -1697,7 +1716,6 @@ impl ResampleFloat for f64 {
     const NEG_INFINITY: Self = f64::NEG_INFINITY;
     const GAUSS_NEG_COEFF: Self = -(8.0 / 9.0);
     const POINT_WEIGHT_EPS: Self = 1e-12;
-    const SKIP_ZERO_LANCZOS_WEIGHT: bool = true;
 
     #[inline(always)]
     fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self {
@@ -2140,6 +2158,24 @@ fn sample_val<const BILINEAR: bool, const CLEAN: bool>(
     } else {
         sample_nearest::<CLEAN>(src, u, v)
     }
+}
+
+/// Resample the non-finite pixels of a clean bilinear row with the checked sampler. The clean
+/// blend turns an infinite tap of zero weight into NaN; the checked one skips it. Callers need
+/// this only for a source that is not [`BandSource::all_finite`].
+#[cold]
+#[inline(never)]
+fn resample_nonfinite_bilinear_row<const N: usize>(
+    plan: &CoordPlan<N>,
+    py: usize,
+    src: &BandSource<'_>,
+    row: &mut [f32],
+) {
+    for_each_pixel_in_row(plan, py, |px, u, v| {
+        if !row[px].is_finite() {
+            row[px] = sample_bilinear_outlined::<false>(src, u, v);
+        }
+    });
 }
 
 #[inline(always)]

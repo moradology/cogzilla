@@ -2,7 +2,7 @@ use super::super::test_support::*;
 use super::super::*;
 use crate::ExprProgram;
 use cogzilla_codec::DecodedBand;
-use cogzilla_kernel::{ColormapName, LuptonParams, RgbStyle, SpectralExpr};
+use cogzilla_kernel::{ColormapName, LuptonParams, RgbStyle, SpeckleAlgorithm, SpectralExpr};
 
 #[test]
 fn raw_f32_single_dem_and_expr_match_cpu() {
@@ -1131,5 +1131,204 @@ async fn gpu_widened_downsampling_tile_and_f32_paths_match_cpu() {
             )
             .unwrap_or_else(|| panic!("expected GPU widened lupton f32 at mode={mode:?}"));
         assert_eq!(f32_lupton.len(), N * N * 3 * 4);
+    }
+}
+
+/// Infinities make the same pixels transparent on the GPU and the CPU, and a partly infinite RGB
+/// pixel gets the same fill (#3510).
+#[test]
+fn infinite_pixels_match_cpu() {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU infinity test (no adapter)");
+        return;
+    };
+    // Whole offsets give an infinite neighbor zero weight.
+    let cases = [
+        (ResampleMode::Nearest, 0.0),
+        (ResampleMode::Bilinear, 0.0),
+        (ResampleMode::Bilinear, 0.3),
+        (ResampleMode::Cubic, 0.0),
+        (ResampleMode::Cubic, 0.3),
+        (ResampleMode::Lanczos, 0.0),
+        (ResampleMode::Lanczos, 0.3),
+    ];
+    for (resample, start) in cases {
+        check_infinite_pixels::<192>(&gpu, resample, start, 0.5);
+        check_infinite_pixels::<64>(&gpu, resample, start, 2.0);
+    }
+}
+
+fn check_infinite_pixels<const N: usize>(
+    gpu: &GpuBackend,
+    resample: ResampleMode,
+    start: f32,
+    step: f32,
+) {
+    const W: u32 = 256;
+    let (inf, nan) = (f32::INFINITY, f32::NAN);
+    let odd: [((u32, u32), [f32; 3]); 7] = [
+        ((40, 40), [inf; 3]),
+        ((60, 40), [-inf; 3]),
+        ((80, 40), [nan, inf, -inf]),
+        ((100, 40), [inf, nan, nan]),
+        ((40, 80), [inf, 100.0, 50.0]),
+        ((60, 80), [60.0, -inf, inf]),
+        ((80, 80), [70.0, 90.0, -inf]),
+    ];
+    let coords: [f32; N] = std::array::from_fn(|i| 16.0 + start + i as f32 * step);
+    let plan = cogzilla_proj::CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
+        u: Box::new(coords),
+        v: Box::new(coords),
+        src_min_col: 0,
+        src_max_col: W as i32 - 1,
+        src_min_row: 0,
+        src_max_row: W as i32 - 1,
+        all_in_bounds: true,
+    };
+    let style = |lo: f32, hi: f32| RgbStyle {
+        rescale_min: [lo; 3],
+        rescale_max: [hi; 3],
+        resample,
+        format: OutputFormat::RawRgba,
+    };
+    let (rgb_style, sar_style) = (style(-51.0, 204.0), style(-5.0, 25.0));
+    let single_style = |format| SingleBandStyle {
+        rescale_min: -51.0,
+        rescale_max: 204.0,
+        colormap: ColormapName::Grayscale,
+        resample,
+        format,
+    };
+    let lee = SpeckleAlgorithm::Lee {
+        window: 3,
+        looks: 1.0,
+        to_db: false,
+    };
+    for clean in [true, false] {
+        // Without the NaN triples, only the infinities keep the source from being opaque.
+        let bands: [DecodedBand; 3] = std::array::from_fn(|b| {
+            f32_band(W, W, clean, -inf, inf, |x, y| {
+                let special = odd.iter().find(|(at, _)| *at == (x, y)).map(|(_, v)| v[b]);
+                match special {
+                    Some(v) if !(clean && v.is_nan()) => v,
+                    Some(_) => inf,
+                    None => 20.0 + (x as f32 + y as f32) * 0.25 + b as f32 * 9.0,
+                }
+            })
+        });
+        let blocks = bands.each_ref().map(|band| [Some(band)]);
+        let source = |b: usize| BandSource::new(W, W, W, W, 0, 0, 1, 1, &blocks[b]);
+        let srcs = [source(0), source(1), source(2)];
+        let sar = [source(0), source(1)];
+        let speckle = |format| {
+            cogzilla_kernel::render_speckle_tile(
+                &plan,
+                &sar.each_ref(),
+                lee,
+                Some(SpectralExpr::SarRgb),
+                &single_style(format),
+                Some(&RgbStyle {
+                    format,
+                    ..sar_style
+                }),
+            )
+            .unwrap()
+        };
+        let speckle_bands = GpuBboxBands::Speckle {
+            cache_key: None,
+            srcs: &sar,
+            algorithm: lee,
+            post: Some(SpectralExpr::SarRgb),
+        };
+        let rgb_out = |style| GpuBboxOutput::StyledRgb {
+            style,
+            color_formula: None,
+            return_mask: true,
+        };
+        let lut: [[u8; 3]; 256] = std::array::from_fn(|i| [i as u8; 3]);
+        let lut_style = single_style(OutputFormat::RawRgba);
+        let case = |name| format!("{name} {resample:?} start={start} step={step} clean={clean}");
+        let render = |name, bands: &GpuBboxBands<'_>, out: &GpuBboxOutput<'_>| {
+            gpu.render_bbox(separable(&coords, &coords), bands, out)
+                .unwrap_or_else(|| panic!("{}: GPU must render", case(name)))
+        };
+        for (name, cpu, bands, out) in [
+            (
+                "rgb",
+                cogzilla_kernel::render_rgb_bands(&plan, &srcs, &rgb_style),
+                GpuBboxBands::Rgb {
+                    cache_key: None,
+                    srcs: &srcs,
+                },
+                rgb_out(&rgb_style),
+            ),
+            (
+                "sar",
+                cogzilla_kernel::render_sar_rgb(&plan, &sar, &sar_style),
+                GpuBboxBands::SarRgb {
+                    cache_key: None,
+                    srcs: &sar,
+                },
+                rgb_out(&sar_style),
+            ),
+            (
+                "speckle",
+                speckle(OutputFormat::RawRgba),
+                speckle_bands,
+                rgb_out(&sar_style),
+            ),
+            (
+                "single",
+                cogzilla_kernel::render_single_band(&plan, &srcs[0], &lut_style),
+                GpuBboxBands::Single {
+                    cache_key: None,
+                    src: &srcs[0],
+                },
+                GpuBboxOutput::StyledLut {
+                    style: &lut_style,
+                    rgb_lut: &lut,
+                    return_mask: true,
+                },
+            ),
+        ] {
+            // The GPU leaves widened SAR and speckle kernels to the CPU.
+            if step > 1.0 && matches!(name, "sar" | "speckle") {
+                continue;
+            }
+            let gpu = render(name, &bands, &out);
+            assert_eq!((cpu.len(), gpu.len()), (N * N * 4, N * N * 4));
+            let transparent = cpu.chunks_exact(4).filter(|px| px[3] == 0).count();
+            assert!(transparent > 0, "{}: no transparent pixel", case(name));
+            for (i, (c, g)) in cpu.chunks_exact(4).zip(gpu.chunks_exact(4)).enumerate() {
+                assert!(
+                    c[3] == g[3] && rgb_diff(c, g) <= 1,
+                    "{} at {:?}: cpu {c:?}, gpu {g:?}",
+                    case(name),
+                    (coords[i % N], coords[i / N]),
+                );
+            }
+        }
+
+        if step > 1.0 {
+            continue;
+        }
+        // Raw filtered SAR has all three channels or none.
+        let cpu = speckle(OutputFormat::RawF32);
+        let raw = render(
+            "raw speckle",
+            &GpuBboxBands::Speckle {
+                cache_key: None,
+                srcs: &sar,
+                algorithm: lee,
+                post: Some(SpectralExpr::SarRgb),
+            },
+            &f32_out(resample),
+        );
+        assert_eq!(cpu.len(), raw.len());
+        for (i, (c, g)) in cpu.chunks_exact(4).zip(raw.chunks_exact(4)).enumerate() {
+            let (c, g) = (f32_at(c, 0), f32_at(g, 0));
+            assert_eq!(c.is_nan(), g.is_nan(), "{} at {i}", case("raw speckle"));
+        }
     }
 }

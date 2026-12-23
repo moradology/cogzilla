@@ -101,11 +101,14 @@ fn sample_widened_rgb(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec3<f32> 
             continue;
         }
         in_wy += wy;
+        // An infinite tap of zero weight must not make the sum NaN.
+        if (wy == 0.0) { continue; }
         let row_off = u32(y) * params.src_stride;
         var rs = vec3<f32>(0.0, 0.0, 0.0);
         var rw = vec3<f32>(0.0, 0.0, 0.0);
         for (var x: i32 = x_lo; x <= x_hi; x = x + 1) {
             let wx = wx_buf[u32(x - x_lo)];
+            if (wx == 0.0) { continue; }
             let idx = row_off + u32(x);
             let s0 = bands_slab[idx];
             let s1 = bands_slab[b1 + idx];
@@ -383,7 +386,8 @@ fn sar_rgb_color_formula_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst_words[out_idx] = pack_rgb_formula(vv, vh, vv - vh);
 }
 
-/// Fused Dual-Pol SAR False-Color dB ([VV_dB, VH_dB, VV_dB - VH_dB]) -> 3 planar f32 bands.
+/// Fused Dual-Pol SAR False-Color dB ([VV_dB, VH_dB, VV_dB - VH_dB]) -> 3 planar f32 bands,
+/// all NaN unless both polarizations are finite and positive.
 @compute @workgroup_size(16, 16, 1)
 fn sar_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = gid.x;
@@ -394,19 +398,13 @@ fn sar_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uv = eval_uv(px, py);
     let p_vv = sample_band(0u, uv.x, uv.y);
     let p_vh = sample_band(1u, uv.x, uv.y);
-    var vv = nan_f32();
-    var vh = nan_f32();
-    var diff = nan_f32();
-    if (is_finite_f32(p_vv) && p_vv > 0.0) {
-        vv = 10.0 * log(p_vv) * INV_LN10;
+    var rgb = vec3<f32>(nan_f32());
+    if (is_finite_f32(p_vv) && is_finite_f32(p_vh) && p_vv > 0.0 && p_vh > 0.0) {
+        let vv = 10.0 * log(p_vv) * INV_LN10;
+        let vh = 10.0 * log(p_vh) * INV_LN10;
+        rgb = vec3<f32>(vv, vh, vv - vh);
     }
-    if (is_finite_f32(p_vh) && p_vh > 0.0) {
-        vh = 10.0 * log(p_vh) * INV_LN10;
-    }
-    if (is_finite_f32(vv) && is_finite_f32(vh)) {
-        diff = vv - vh;
-    }
-    write_planar_rgb_f32(py * params.dst_w + px, vec3<f32>(vv, vh, diff));
+    write_planar_rgb_f32(py * params.dst_w + px, rgb);
 }
 
 /// Fused 3-expression CustomExprRgb (`[prog_r, prog_g, prog_b]`) -> rescale ->

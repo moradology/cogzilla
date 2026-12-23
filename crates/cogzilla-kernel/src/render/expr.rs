@@ -335,7 +335,7 @@ pub fn render_sar_rgb<const N: usize>(
                 for_each_pixel_in_row(plan, py, |px, u, v| {
                     let (r, g, b) = sample_pair(u, v);
                     let off = px * 4;
-                    if r.is_nan() || g.is_nan() {
+                    if !r.is_finite() || !g.is_finite() {
                         row_rgba[off..off + 4].fill(0);
                     } else {
                         row_rgba[off] = ramps[0].apply_u8(r);

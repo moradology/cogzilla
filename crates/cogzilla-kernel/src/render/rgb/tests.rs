@@ -290,3 +290,336 @@ fn bilinear_rgb_single_block_row_panics_on_short_output() {
         |x| x as f32,
     );
 }
+
+mod infinities {
+    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
+
+    use super::*;
+
+    const W: usize = 16;
+    const N: usize = 8;
+    const INF: f32 = f32::INFINITY;
+    const NAN: f32 = f32::NAN;
+    /// The odd source pixel, in the first of the 8-pixel blocks when the source is split.
+    const ODD: (usize, usize) = (5, 5);
+
+    /// Three `W x W` planes cut into `block`-pixel blocks, with decoder-style stats: only NaN is
+    /// missing, and an infinity is an extremum.
+    fn blocks(planes: &[Vec<f32>; 3], block: usize) -> [Vec<DecodedBand>; 3] {
+        planes.each_ref().map(|plane| {
+            let grid = W / block;
+            (0..grid * grid)
+                .map(|i| {
+                    let (bx, by) = (i % grid * block, i / grid * block);
+                    let values: Vec<f32> = (0..block * block)
+                        .map(|p| plane[(by + p / block) * W + bx + p % block])
+                        .collect();
+                    let mut slab = AlignedF32Slab::filled(values.len(), 0.0);
+                    slab.as_mut_slice().copy_from_slice(&values);
+                    let valid = || values.iter().copied().filter(|v| !v.is_nan());
+                    DecodedBand {
+                        width: block as u32,
+                        height: block as u32,
+                        data: BandData::F32(slab),
+                        stats: BlockStats {
+                            all_nodata: false,
+                            no_nodata: valid().count() == values.len(),
+                            min: valid().fold(INF, f32::min),
+                            max: valid().fold(-INF, f32::max),
+                        },
+                    }
+                })
+                .collect()
+        })
+    }
+
+    /// A smooth ramp per band with `odd` at [`ODD`] and, if asked, a NaN far away from it.
+    fn planes(odd: [f32; 3], far_nan: bool) -> [Vec<f32>; 3] {
+        std::array::from_fn(|b| {
+            let mut plane: Vec<f32> = (0..W * W)
+                .map(|i| 20.0 + (i % W * 5 + i / W * 7 + b * 11) as f32)
+                .collect();
+            plane[ODD.1 * W + ODD.0] = odd[b];
+            if far_nan {
+                plane[W * W - 1] = NAN;
+            }
+            plane
+        })
+    }
+
+    fn plan(exact: bool, start: f32, step: f32) -> CoordPlan<N> {
+        let at = |i: usize| start + i as f32 * step;
+        if exact {
+            CoordPlan::Exact2D {
+                origin: Default::default(),
+                u: (0..N * N).map(|i| at(i % N)).collect(),
+                v: (0..N * N).map(|i| at(i / N)).collect(),
+                src_min_col: 0,
+                src_max_col: W as i32 - 1,
+                src_min_row: 0,
+                src_max_row: W as i32 - 1,
+                all_in_bounds: true,
+            }
+        } else {
+            CoordPlan::Separable1D {
+                origin: Default::default(),
+                u: Box::new(std::array::from_fn(at)),
+                v: Box::new(std::array::from_fn(at)),
+                src_min_col: 0,
+                src_max_col: W as i32 - 1,
+                src_min_row: 0,
+                src_max_row: W as i32 - 1,
+                all_in_bounds: true,
+            }
+        }
+    }
+
+    type Render = fn(&CoordPlan<N>, &[BandSource<'_>; 3], &RgbStyle) -> Bytes;
+
+    fn pixels(
+        render: Render,
+        plan: &CoordPlan<N>,
+        planes: &[Vec<f32>; 3],
+        block: usize,
+        resample: ResampleMode,
+        format: OutputFormat,
+    ) -> Vec<[u8; 4]> {
+        let blocks = blocks(planes, block);
+        let refs = blocks
+            .each_ref()
+            .map(|band| band.iter().map(Some).collect::<Vec<_>>());
+        let (w, b, grid) = (W as u32, block as u32, (W / block) as u32);
+        let srcs = refs
+            .each_ref()
+            .map(|refs| BandSource::new(w, w, b, b, 0, 0, grid, grid, refs));
+        let style = RgbStyle {
+            // A minimum below zero tells a zero *sample* from a zero *byte*.
+            rescale_min: [-51.0; 3],
+            rescale_max: [204.0; 3],
+            resample,
+            format,
+        };
+        let out = render(plan, &srcs, &style);
+        let rgba = if matches!(format, OutputFormat::Png) {
+            cogzilla_codec::png::decode_png_rgba(&out)
+                .unwrap()
+                .2
+                .to_vec()
+        } else {
+            out.to_vec()
+        };
+        assert_eq!(rgba.len(), N * N * 4);
+        rgba.chunks_exact(4)
+            .map(|px| px.try_into().unwrap())
+            .collect()
+    }
+
+    const MIXES: [[f32; 3]; 8] = [
+        [INF; 3],
+        [-INF; 3],
+        [NAN, INF, -INF],
+        [INF, NAN, NAN],
+        [INF, -INF, INF],
+        [INF, 100.0, 50.0],
+        [60.0, -INF, INF],
+        [NAN, 90.0, -INF],
+    ];
+
+    /// Nearest: an infinite band is drawn exactly like a NaN one, in one band or in all, and
+    /// whether or not the source has a NaN that keeps it off the clean samplers (#3510).
+    #[test]
+    fn nearest_draws_infinity_like_nan() {
+        let mut wrong = Vec::new();
+        for odd in MIXES {
+            let as_nan = odd.map(|v| if v.is_finite() { v } else { NAN });
+            for (far_nan, exact, block) in [
+                (false, false, W),
+                (false, true, W),
+                (false, false, 8),
+                (true, false, W),
+                (true, true, 8),
+            ] {
+                let plan = plan(exact, 2.0, 1.0);
+                for format in [OutputFormat::Png, OutputFormat::RawRgba] {
+                    let draw = |odd| {
+                        pixels(
+                            render_rgb_bands,
+                            &plan,
+                            &planes(odd, far_nan),
+                            block,
+                            ResampleMode::Nearest,
+                            format,
+                        )
+                    };
+                    let (got, want) = (draw(odd), draw(as_nan));
+                    let at = (ODD.1 - 2) * N + ODD.0 - 2;
+                    let expected = if odd.iter().any(|v| v.is_finite()) {
+                        let [r, g, b] =
+                            as_nan.map(|v| (if v.is_nan() { 0.0 } else { v } + 51.0) as u8);
+                        [r, g, b, 255]
+                    } else {
+                        [0; 4]
+                    };
+                    if got != want || got[at] != expected {
+                        wrong.push(format!(
+                            "{odd:?} {format:?} far_nan={far_nan} exact={exact} block={block}: \
+                             got {:?}, want {expected:?}",
+                            got[at]
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    const INTERPOLATED: [ResampleMode; 4] = [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::CubicSpline,
+        ResampleMode::Lanczos,
+    ];
+
+    /// Whether output pixel `i` gives [`ODD`] a weight other than zero.
+    fn touches_odd(mode: ResampleMode, start: f32, step: f32, i: usize) -> bool {
+        let near = |p: usize, odd: usize| {
+            let d = (start + p as f32 * step - odd as f32).abs();
+            // All but the spline weigh zero at every whole offset except 0.
+            if d.fract() == 0.0 && mode != ResampleMode::CubicSpline {
+                d == 0.0
+            } else {
+                d < f32::from(mode.convolution_radius())
+            }
+        };
+        near(i % N, ODD.0) && near(i / N, ODD.1)
+    }
+
+    /// Interpolation: a band whose blend takes in an infinity is missing there, and every other
+    /// pixel keeps the bytes it has without the infinity (#3510).
+    #[test]
+    fn interpolated_infinity_is_missing_and_leaves_finite_neighborhoods_alone() {
+        let mut wrong = Vec::new();
+        for mode in INTERPOLATED {
+            for (start, step) in [(2.3, 1.0), (3.25, 0.5), (3.0, 1.0)] {
+                for (far_nan, exact, block) in [
+                    (false, false, W),
+                    (false, true, W),
+                    (false, false, 8),
+                    (false, true, 8),
+                    (true, false, W),
+                    (true, true, W),
+                    (true, true, 8),
+                ] {
+                    let plan = plan(exact, start, step);
+                    for odd in [[INF; 3], [-INF; 3], [INF, -INF, NAN], [INF, 77.0, 88.0]] {
+                        let draw = |odd| {
+                            pixels(
+                                render_rgb_bands,
+                                &plan,
+                                &planes(odd, far_nan),
+                                block,
+                                mode,
+                                OutputFormat::Png,
+                            )
+                        };
+                        let finite = odd.map(|v| if v.is_finite() { v } else { 99.0 });
+                        let (got, plain) = (draw(odd), draw(finite));
+                        for (i, (got, plain)) in got.iter().zip(&plain).enumerate() {
+                            let touched = touches_odd(mode, start, step, i);
+                            // A NaN among the taps may leave the rest enough weight to be drawn.
+                            let ok = if !touched {
+                                got == plain
+                            } else if odd[1].is_finite() {
+                                got[0] == 51 && got[1..] == plain[1..]
+                            } else if odd[2].is_nan() {
+                                got[..2] == [51; 2] || *got == [0; 4]
+                            } else {
+                                *got == [0; 4]
+                            };
+                            if !ok {
+                                wrong.push(format!(
+                                    "{mode:?} {odd:?} start={start} step={step} \
+                                     far_nan={far_nan} exact={exact} block={block} px={i} \
+                                     touched={touched}: got {got:?}, without {plain:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{}\n{}",
+            wrong.len(),
+            wrong[..wrong.len().min(40)].join("\n")
+        );
+    }
+
+    /// The strict renderer drops the whole pixel for one infinite band, on a source that is clean
+    /// apart from it too (#3510).
+    #[test]
+    fn strict_rgb_drops_a_pixel_with_any_infinite_band() {
+        let at = (ODD.1 - 2) * N + ODD.0 - 2;
+        for odd in MIXES {
+            for far_nan in [false, true] {
+                let got = pixels(
+                    render_rgb_bands_strict,
+                    &plan(false, 2.0, 1.0),
+                    &planes(odd, far_nan),
+                    W,
+                    ResampleMode::Nearest,
+                    OutputFormat::Png,
+                );
+                assert_eq!(got[at], [0; 4], "{odd:?} far_nan={far_nan}");
+                assert_eq!(got.iter().filter(|px| px[3] == 0).count(), 1);
+            }
+        }
+    }
+
+    /// Strict interpolation drops the pixels that blend an infinite band. A finite pixel beside
+    /// the infinity, which gives it zero weight at a whole offset, stays valid (#3510).
+    #[test]
+    fn strict_interpolation_drops_only_pixels_that_blend_an_infinity() {
+        for mode in INTERPOLATED {
+            for (start, step) in [(2.3, 1.0), (3.0, 0.5), (3.0, 1.0)] {
+                for odd in MIXES {
+                    for (far_nan, exact, block) in [
+                        (false, false, W),
+                        (false, true, W),
+                        (false, false, 8),
+                        (false, true, 8),
+                        (true, false, W),
+                        (true, true, W),
+                        (true, false, 8),
+                    ] {
+                        let plan = plan(exact, start, step);
+                        let draw = |odd| {
+                            pixels(
+                                render_rgb_bands_strict,
+                                &plan,
+                                &planes(odd, far_nan),
+                                block,
+                                mode,
+                                OutputFormat::Png,
+                            )
+                        };
+                        let (got, plain) = (draw(odd), draw([99.0; 3]));
+                        for (i, (got, plain)) in got.iter().zip(&plain).enumerate() {
+                            assert_eq!(plain[3], 255);
+                            let touched = touches_odd(mode, start, step, i);
+                            let want = if touched { [0; 4] } else { *plain };
+                            // Bytes may round apart where only one draw is on the clean sampler.
+                            let same = got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1);
+                            assert!(
+                                same && got[3] == want[3],
+                                "{mode:?} {odd:?} start={start} step={step} far_nan={far_nan} \
+                                 exact={exact} block={block} px={i}: got {got:?}, want {want:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
