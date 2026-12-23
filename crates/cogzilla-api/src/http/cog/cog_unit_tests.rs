@@ -1693,3 +1693,52 @@ async fn cog_map_honors_resampling_on_a_user_defined_crs() {
         "reproject= ignored"
     );
 }
+
+#[tokio::test]
+async fn cog_preview_unscale_applies_with_or_without_georeferencing() {
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let px = 100i16.to_le_bytes().repeat(64 * 64);
+    // `scale == 0` cannot fold into the rescale bounds and unscales per sample.
+    for (scale, unscaled) in [(0.1, 15u8), (0.0, 5)] {
+        for georef in [false, true] {
+            let mut b = RawTiffBuilder::new(64, 64).bps(16).sample_format(2);
+            if georef {
+                b = b.geo_4326_bbox([10.0, 40.0, 11.0, 41.0]);
+            }
+            let tif = TempTestFile::write_bytes(
+                "unscale-preview",
+                "tif",
+                &b.gdal_metadata(format!("<GDALMetadata><Item name=\"SCALE\" sample=\"0\" role=\"scale\">{scale}</Item><Item name=\"OFFSET\" sample=\"0\" role=\"offset\">5</Item></GDALMetadata>"))
+                    .pixels_bytes(px.clone())
+                    .build(),
+            );
+            let url = tif.url();
+            for (unscale, expected) in [(false, 100u8), (true, unscaled)] {
+                let case = format!("georef={georef} scale={scale} unscale={unscale}");
+                let uri = format!("/cog/preview.png?url={url}&unscale={unscale}&rescale=0,255");
+                let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+                assert_eq!(status, StatusCode::OK, "{case}");
+                let (_, _, rgba) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+                assert_eq!(rgba[0], expected, "PNG {case}");
+
+                let uri = format!("/cog/preview.npy?url={url}&unscale={unscale}");
+                let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+                assert_eq!(status, StatusCode::OK, "{case}");
+                // Band 1 comes first; the mask band follows it.
+                let data = 10 + usize::from(u16::from_le_bytes([body[8], body[9]]));
+                let header = String::from_utf8_lossy(&body[10..data]);
+                let first = if header.contains("<f4") {
+                    f64::from(f32::from_le_bytes(body[data..data + 4].try_into().unwrap()))
+                } else if header.contains("<f8") {
+                    f64::from_le_bytes(body[data..data + 8].try_into().unwrap())
+                } else {
+                    assert!(header.contains("<i2"), "{header}");
+                    f64::from(i16::from_le_bytes([body[data], body[data + 1]]))
+                };
+                assert_eq!(first, f64::from(expected), "NPY {case}");
+            }
+        }
+    }
+}
