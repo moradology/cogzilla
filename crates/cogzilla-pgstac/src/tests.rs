@@ -1,5 +1,14 @@
 use super::*;
 
+/// A client for a host no test contacts.
+fn offline_pg() -> PgStac {
+    let cfg = PgStacConfig::from_lookup(&|k| match k {
+        "PGHOST" => Some("127.0.0.1".into()),
+        _ => None,
+    });
+    PgStac::new(cfg.unwrap().unwrap()).unwrap()
+}
+
 #[test]
 fn features_become_items() {
     let f = serde_json::json!({
@@ -117,13 +126,7 @@ fn default_limits_match_titiler_pgstac() {
 
 #[test]
 fn ttl_cache_clear_and_len() {
-    let cfg = PgStacConfig::from_lookup(&|k| match k {
-        "PGHOST" => Some("127.0.0.1".into()),
-        _ => None,
-    })
-    .unwrap()
-    .unwrap();
-    let pg = PgStac::new(cfg).unwrap();
+    let pg = offline_pg();
     let snap_a = pg.cache_snapshot().unwrap();
     assert_eq!(snap_a.collections.len(), 0);
     snap_a
@@ -805,13 +808,7 @@ fn search_types_stats_debug_and_server_message() {
 
 #[tokio::test]
 async fn issue_1704_ttl_cache_epoch_gates_singleflight_and_direct_fills_across_clear() {
-    let cfg = PgStacConfig::from_lookup(&|k| match k {
-        "PGHOST" => Some("127.0.0.1".into()),
-        _ => None,
-    })
-    .unwrap()
-    .unwrap();
-    let pg = PgStac::new(cfg).unwrap();
+    let pg = offline_pg();
 
     // 1. Singleflight path: pause loader A on pre-clear snapshot, clear_caches(), run B on
     //    post-clear snapshot, release A last. Fresh snapshot must see B, never stale A.
@@ -877,13 +874,7 @@ async fn issue_1704_ttl_cache_epoch_gates_singleflight_and_direct_fills_across_c
 
 #[test]
 fn issue_1704_typed_search_and_item_cache_namespaces_cannot_collide() {
-    let cfg = PgStacConfig::from_lookup(&|k| match k {
-        "PGHOST" => Some("127.0.0.1".into()),
-        _ => None,
-    })
-    .unwrap()
-    .unwrap();
-    let pg = PgStac::new(cfg).unwrap();
+    let pg = offline_pg();
     let caches = pg.cache_snapshot().unwrap();
     let searches = &caches.searches;
     let items = &caches.items;
@@ -1004,13 +995,7 @@ fn issue_1704_typed_search_and_item_cache_namespaces_cannot_collide() {
 
 #[test]
 fn issue_1704_w2_compiled_item_cache_keys_include_where_clause_and_orderby() {
-    let cfg = PgStacConfig::from_lookup(&|k| match k {
-        "PGHOST" => Some("127.0.0.1".into()),
-        _ => None,
-    })
-    .unwrap()
-    .unwrap();
-    let pg = PgStac::new(cfg).unwrap();
+    let pg = offline_pg();
     let caches = pg.cache_snapshot().unwrap();
     let items = &caches.items;
 
@@ -1179,18 +1164,8 @@ fn issue_1704_w2_compiled_item_cache_keys_include_where_clause_and_orderby() {
 async fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_permanent() {
     use tokio_postgres::error::SqlState;
 
-    let new_pg = || {
-        let cfg = PgStacConfig::from_lookup(&|k| match k {
-            "PGHOST" => Some("127.0.0.1".into()),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
-        PgStac::new(cfg).unwrap()
-    };
-
     // 1. Transient server & transport errors must NOT permanently latch lean_checked = false.
-    let pg = new_pg();
+    let pg = offline_pg();
     for transient in [
         SqlState::QUERY_CANCELED,
         SqlState::ADMIN_SHUTDOWN,
@@ -1239,7 +1214,7 @@ async fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_
             lean_version_sql_state_is_permanent(&permanent),
             "{permanent:?}"
         );
-        let pg_perm = new_pg();
+        let pg_perm = offline_pg();
         assert!(
             !pg_perm
                 .apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&permanent)))
@@ -1255,7 +1230,7 @@ async fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_
     }
 
     // Shape error also latches false.
-    let pg_shape = new_pg();
+    let pg_shape = offline_pg();
     assert!(
         !pg_shape
             .apply_lean_version_probe(Err(LeanProbeFailure::Shape))
@@ -1553,13 +1528,7 @@ fn issue_1704_w2_uri_resolution_preserves_empty_segments_and_query_only_refs() {
 
 #[tokio::test]
 async fn ttl_cache_clear_detaches_inflight_and_blocks_stale_v1_publish_1663() {
-    let cfg = PgStacConfig::from_lookup(&|k| match k {
-        "PGHOST" => Some("127.0.0.1".into()),
-        _ => None,
-    })
-    .unwrap()
-    .unwrap();
-    let pg = PgStac::new(cfg).unwrap();
+    let pg = offline_pg();
     let snap_v1 = pg.cache_snapshot().unwrap();
     let v1_started = Arc::new(tokio::sync::Notify::new());
     let v1_release = Arc::new(tokio::sync::Notify::new());
