@@ -219,8 +219,8 @@ pub(super) async fn load_mosaicjson_with_hash(
             fetched_at: std::time::Instant::now(),
         },
     };
-    engine.mosaicjson_cache.insert(
-        uri.to_string(),
+    engine.mosaicjson_cache.put(
+        Arc::from(uri),
         crate::engine::MosaicJsonCacheEntry {
             catalog: Arc::clone(&cat),
             validator,

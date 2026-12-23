@@ -25,13 +25,13 @@ fn dummy_mosaicjson() -> Arc<MosaicJsonCatalog> {
 }
 
 #[test]
-fn bounded_doc_cache_evicts_cold_entries_without_wiping_hot_entries() {
-    let cache = BoundedDocCache::<u32>::new(400);
+fn mosaicjson_cache_evicts_cold_entries_without_wiping_hot_entries() {
+    let cache = SingleflightLruCache::<u32>::new(400);
 
-    cache.insert("k1".into(), 1, 100);
-    cache.insert("k2".into(), 2, 100);
-    cache.insert("k3".into(), 3, 100);
-    cache.insert("k4".into(), 4, 100);
+    cache.put("k1".into(), 1, 100);
+    cache.put("k2".into(), 2, 100);
+    cache.put("k3".into(), 3, 100);
+    cache.put("k4".into(), 4, 100);
     assert_eq!(cache.len(), 4);
     assert_eq!(cache.current_bytes(), 400);
 
@@ -39,7 +39,7 @@ fn bounded_doc_cache_evicts_cold_entries_without_wiping_hot_entries() {
     assert_eq!(cache.get("k1"), Some(1));
 
     // Inserting k5 exceeds the 400-byte budget and must evict cold entries (not wipe all).
-    cache.insert("k5".into(), 5, 100);
+    cache.put("k5".into(), 5, 100);
     assert!(
         cache.current_bytes() <= cache.max_bytes(),
         "cache exceeded budget: {} > {}",
@@ -61,13 +61,13 @@ fn bounded_doc_cache_evicts_cold_entries_without_wiping_hot_entries() {
 
     // Overwriting an existing key adjusts byte accounting cleanly.
     let bytes_before = cache.current_bytes();
-    cache.insert("k1".into(), 11, 150);
+    cache.put("k1".into(), 11, 150);
     assert_eq!(cache.get("k1"), Some(11));
     assert!(cache.current_bytes() <= cache.max_bytes());
     assert_ne!(bytes_before, 0);
 
     // Inserting a single entry larger than max_bytes removes stale key and keeps accounting valid.
-    cache.insert("k1".into(), 99, 500);
+    cache.put("k1".into(), 99, 500);
     assert_eq!(cache.get("k1"), None);
     assert!(cache.current_bytes() <= cache.max_bytes());
 
@@ -97,7 +97,7 @@ fn tile_engine_clear_caches_clears_all_caches_including_zarr_and_resets_accounti
         .catalog_caches
         .mosaicjson_cache
         .insert("tiler-mj-1".into(), Arc::clone(&mj));
-    engine.mosaicjson_cache.insert(
+    engine.mosaicjson_cache.put(
         mj_uri.into(),
         MosaicJsonCacheEntry {
             catalog: Arc::clone(&mj),
