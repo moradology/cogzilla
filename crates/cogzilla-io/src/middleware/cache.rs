@@ -8,7 +8,7 @@ use crate::ConditionalBytes;
 use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq};
 use crate::budget::{SingleflightLruCache, SourceEpochGate, SourceFetchHandle};
 use crate::byte_store::{
-    ByteStore, MaybeSend, check_bytes_capped, forward_byte_store, get_range_pinned, index_tile_reqs,
+    ByteStore, MaybeSend, check_bytes_capped, get_range_pinned, index_tile_reqs,
 };
 
 #[derive(Clone)]
@@ -284,7 +284,7 @@ impl<S: ByteStore> CachedStore<S> {
 }
 
 impl<S: ByteStore> ByteStore for CachedStore<S> {
-    forward_byte_store!(
+    crate::forward_byte_store!(
         inner;
         unpinned, get_size, list_prefix, head_validator, head_validator_probe, is_unchanged,
         properties,

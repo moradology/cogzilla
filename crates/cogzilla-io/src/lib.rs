@@ -207,6 +207,7 @@ pub mod internal {
     pub use crate::error::{find_forbidden_source, io_error_from_reqwest};
     pub use crate::error::{parse_content_range_total_str, validate_content_range_headers};
     pub use crate::store::{heavy_lane_permits, next_dataset_id};
+    pub use cogzilla_rt::WorkingMemoryBudget;
 }
 pub use budget::{
     ByteBudget, EntryBudget, EpochFlight, EpochGate, EvictTarget, FlightLockGuard,

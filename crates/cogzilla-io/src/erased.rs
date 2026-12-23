@@ -14,7 +14,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq};
-use crate::byte_store::{ByteStore, MaybeSend, MaybeSync, forward_byte_store};
+use crate::byte_store::{ByteStore, MaybeSend, MaybeSync};
 use crate::store::ConditionalBytes;
 
 /// Target-portable boxed future (`+ Send` on native, single-threaded on `wasm32`).
@@ -313,7 +313,7 @@ impl std::fmt::Debug for DynByteStore {
 }
 
 impl ByteStore for DynByteStore {
-    forward_byte_store!(as_erased; properties, invalidation);
+    crate::forward_byte_store!(as_erased; properties, invalidation);
 
     fn get_range(
         &self,

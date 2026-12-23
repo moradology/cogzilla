@@ -21,9 +21,11 @@ use crate::backend::{
 /// covers the synchronous getters except `store_id`, and `invalidation` both invalidation methods.
 /// `unpinned` instead routes the range methods that take no validator to this store's own
 /// validated ones.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! forward_byte_store {
     ($inner:ident; $($method:ident),+ $(,)?) => {
-        $(forward_byte_store!(@ $method $inner);)+
+        $($crate::forward_byte_store!(@ $method $inner);)+
     };
     (@fn $inner:ident $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty) => {
         fn $name(&self, $($arg: $ty),*) -> $ret { self.$inner().$name($($arg),*) }
@@ -32,76 +34,76 @@ macro_rules! forward_byte_store {
         fn $name(
             &self,
             $($arg: $ty),*
-        ) -> impl std::future::Future<Output = $ret> + crate::MaybeSend {
+        ) -> impl std::future::Future<Output = $ret> + $crate::MaybeSend {
             self.$inner().$name($($arg),*)
         }
     };
     (@io $inner:ident $name:ident $args:tt -> $ok:ty) => {
-        forward_byte_store!(@async $inner $name $args -> Result<$ok, crate::IoError>);
+        $crate::forward_byte_store!(@async $inner $name $args -> Result<$ok, $crate::IoError>);
     };
     (@ get_range $inner:ident) => {
-        forward_byte_store!(
-            @io $inner get_range(uri: &str, offset: u64, len: u64) -> crate::RangeResponse
+        $crate::forward_byte_store!(
+            @io $inner get_range(uri: &str, offset: u64, len: u64) -> $crate::RangeResponse
         );
     };
     (@ get_range_validated $inner:ident) => {
-        forward_byte_store!(@io $inner get_range_validated(
-            uri: &str, offset: u64, len: u64, validator: Option<&crate::RemoteValidator>
-        ) -> crate::RangeResponse);
+        $crate::forward_byte_store!(@io $inner get_range_validated(
+            uri: &str, offset: u64, len: u64, validator: Option<&$crate::RemoteValidator>
+        ) -> $crate::RangeResponse);
     };
     (@ get_byte_range $inner:ident) => {
-        forward_byte_store!(
-            @io $inner get_byte_range(uri: &str, range: crate::ByteRange) -> crate::RangeResponse
+        $crate::forward_byte_store!(
+            @io $inner get_byte_range(uri: &str, range: $crate::ByteRange) -> $crate::RangeResponse
         );
     };
     (@ get_byte_range_validated $inner:ident) => {
-        forward_byte_store!(@io $inner get_byte_range_validated(
-            uri: &str, range: crate::ByteRange, validator: Option<&crate::RemoteValidator>
-        ) -> crate::RangeResponse);
+        $crate::forward_byte_store!(@io $inner get_byte_range_validated(
+            uri: &str, range: $crate::ByteRange, validator: Option<&$crate::RemoteValidator>
+        ) -> $crate::RangeResponse);
     };
     (@ get_suffix $inner:ident) => {
-        forward_byte_store!(
-            @io $inner get_suffix(uri: &str, suffix_len: u64) -> Option<crate::RangeResponse>
+        $crate::forward_byte_store!(
+            @io $inner get_suffix(uri: &str, suffix_len: u64) -> Option<$crate::RangeResponse>
         );
     };
     (@ get_size $inner:ident) => {
-        forward_byte_store!(@io $inner get_size(uri: &str) -> Option<u64>);
+        $crate::forward_byte_store!(@io $inner get_size(uri: &str) -> Option<u64>);
     };
     (@ get_ranges $inner:ident) => {
-        forward_byte_store!(@io $inner get_ranges(
-            uri: &str, reqs: &[crate::TileByteReq], max_concurrency: usize
-        ) -> Vec<crate::Bytes>);
+        $crate::forward_byte_store!(@io $inner get_ranges(
+            uri: &str, reqs: &[$crate::TileByteReq], max_concurrency: usize
+        ) -> Vec<$crate::Bytes>);
     };
     (@ get_ranges_validated $inner:ident) => {
-        forward_byte_store!(@io $inner get_ranges_validated(
-            uri: &str, reqs: &[crate::TileByteReq], max_concurrency: usize,
-            validator: Option<&crate::RemoteValidator>
-        ) -> Vec<crate::Bytes>);
+        $crate::forward_byte_store!(@io $inner get_ranges_validated(
+            uri: &str, reqs: &[$crate::TileByteReq], max_concurrency: usize,
+            validator: Option<&$crate::RemoteValidator>
+        ) -> Vec<$crate::Bytes>);
     };
     (@ get_bytes_capped $inner:ident) => {
-        forward_byte_store!(
-            @io $inner get_bytes_capped(uri: &str, max_bytes: usize) -> crate::Bytes
+        $crate::forward_byte_store!(
+            @io $inner get_bytes_capped(uri: &str, max_bytes: usize) -> $crate::Bytes
         );
     };
     (@ list_prefix $inner:ident) => {
-        forward_byte_store!(
+        $crate::forward_byte_store!(
             @io $inner list_prefix(uri_prefix: &str, max_keys: usize) -> Vec<String>
         );
     };
     (@ head_validator $inner:ident) => {
-        forward_byte_store!(@async $inner head_validator(uri: &str) -> Option<String>);
+        $crate::forward_byte_store!(@async $inner head_validator(uri: &str) -> Option<String>);
     };
     (@ head_validator_probe $inner:ident) => {
-        forward_byte_store!(@io $inner head_validator_probe(uri: &str) -> crate::HeadProbe);
+        $crate::forward_byte_store!(@io $inner head_validator_probe(uri: &str) -> $crate::HeadProbe);
     };
     (@ get_object_conditional $inner:ident) => {
-        forward_byte_store!(@io $inner get_object_conditional(
-            uri: &str, max_bytes: usize, validator: Option<&crate::RemoteValidator>
-        ) -> crate::ConditionalBytes);
+        $crate::forward_byte_store!(@io $inner get_object_conditional(
+            uri: &str, max_bytes: usize, validator: Option<&$crate::RemoteValidator>
+        ) -> $crate::ConditionalBytes);
     };
     (@ is_unchanged $inner:ident) => {
-        forward_byte_store!(
-            @async $inner is_unchanged(uri: &str, validator: &crate::RemoteValidator) -> bool
+        $crate::forward_byte_store!(
+            @async $inner is_unchanged(uri: &str, validator: &$crate::RemoteValidator) -> bool
         );
     };
     (@ unpinned $inner:ident) => {
@@ -110,17 +112,17 @@ macro_rules! forward_byte_store {
             uri: &str,
             offset: u64,
             len: u64,
-        ) -> impl std::future::Future<Output = Result<crate::RangeResponse, crate::IoError>>
-        + crate::MaybeSend {
+        ) -> impl std::future::Future<Output = Result<$crate::RangeResponse, $crate::IoError>>
+        + $crate::MaybeSend {
             self.get_range_validated(uri, offset, len, None)
         }
         fn get_ranges(
             &self,
             uri: &str,
-            reqs: &[crate::TileByteReq],
+            reqs: &[$crate::TileByteReq],
             max_concurrency: usize,
-        ) -> impl std::future::Future<Output = Result<Vec<crate::Bytes>, crate::IoError>>
-        + crate::MaybeSend {
+        ) -> impl std::future::Future<Output = Result<Vec<$crate::Bytes>, $crate::IoError>>
+        + $crate::MaybeSend {
             self.get_ranges_validated(uri, reqs, max_concurrency, None)
         }
     };
@@ -133,18 +135,17 @@ macro_rules! forward_byte_store {
         }
     };
     (@ properties $inner:ident) => {
-        forward_byte_store!(
+        $crate::forward_byte_store!(
             @fn $inner decode_working_memory()
-            -> Option<&std::sync::Arc<cogzilla_rt::WorkingMemoryBudget>>
+            -> Option<&std::sync::Arc<$crate::internal::WorkingMemoryBudget>>
         );
-        forward_byte_store!(@fn $inner provider_mount_id(uri: &str) -> Option<u64>);
-        forward_byte_store!(@fn $inner remote_cache_ttl() -> std::time::Duration);
-        forward_byte_store!(@fn $inner max_open_uris() -> usize);
-        forward_byte_store!(@fn $inner is_local_fs() -> bool);
-        forward_byte_store!(@fn $inner handles_custom_uri(uri: &str) -> bool);
+        $crate::forward_byte_store!(@fn $inner provider_mount_id(uri: &str) -> Option<u64>);
+        $crate::forward_byte_store!(@fn $inner remote_cache_ttl() -> std::time::Duration);
+        $crate::forward_byte_store!(@fn $inner max_open_uris() -> usize);
+        $crate::forward_byte_store!(@fn $inner is_local_fs() -> bool);
+        $crate::forward_byte_store!(@fn $inner handles_custom_uri(uri: &str) -> bool);
     };
 }
-pub(crate) use forward_byte_store;
 
 pub(crate) fn checked_range_end(offset: u64, len: u64) -> Result<u64, IoError> {
     offset

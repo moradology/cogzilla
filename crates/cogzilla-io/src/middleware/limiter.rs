@@ -4,7 +4,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq};
-use crate::byte_store::{ByteStore, MaybeSend, forward_byte_store};
+use crate::byte_store::{ByteStore, MaybeSend};
 use crate::limiter::{AimdPermit, OriginLimiterPool, upstream_origin_key};
 
 /// [`ByteStore`] middleware that enforces per-origin AIMD concurrency limits using
@@ -156,7 +156,7 @@ fn classify_permit_error(permit: AimdPermit<'_>, err: &IoError) {
 }
 
 impl<S: ByteStore> ByteStore for LimitedStore<S> {
-    forward_byte_store!(inner; properties, invalidation);
+    crate::forward_byte_store!(inner; properties, invalidation);
 
     fn get_range(
         &self,

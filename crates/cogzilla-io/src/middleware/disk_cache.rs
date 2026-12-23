@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq};
-use crate::byte_store::{ByteStore, forward_byte_store};
+use crate::byte_store::ByteStore;
 use crate::disk_cache::{DiskBlockCache, DiskCacheStats};
 
 /// A source revision expressed by the origin's ETag or Last-Modified validator.
@@ -286,7 +286,7 @@ impl<S: ByteStore> DiskCachedStore<S> {
 }
 
 impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
-    forward_byte_store!(
+    crate::forward_byte_store!(
         inner;
         unpinned, get_suffix, get_size, get_bytes_capped, list_prefix, head_validator,
         head_validator_probe, get_object_conditional, is_unchanged, properties, invalidation,
