@@ -83,7 +83,7 @@ fn heterogeneous_concurrent_burst_coalesces_and_matches_serial() {
         .unwrap();
     let ref_dem = serial_coalescer
         .submit(CoalescedJob::Terrain {
-            slab: Arc::clone(&slab_a),
+            source: TerrainSource::Direct(Arc::clone(&slab_a)),
             plan: OwnedCoordPlan::Separable1D {
                 u: u.clone(),
                 v: v.clone(),
@@ -136,7 +136,7 @@ fn heterogeneous_concurrent_burst_coalesces_and_matches_serial() {
                     output: CoalescedOutput::RawF32,
                 },
                 _ => CoalescedJob::Terrain {
-                    slab: sa,
+                    source: TerrainSource::Direct(sa),
                     plan: OwnedCoordPlan::Separable1D { u: uu, v: vv },
                     mode: GpuColormapMode::Lanczos3,
                     alg: DemAlgorithm::Hillshade {
@@ -250,7 +250,7 @@ fn five_family_multiband_burst_matches_serial() {
         .unwrap();
     let ref_dem = serial
         .submit(CoalescedJob::Terrain {
-            slab: Arc::clone(&single_slab),
+            source: TerrainSource::Direct(Arc::clone(&single_slab)),
             plan: plan_ref(),
             mode: GpuColormapMode::Cubic,
             alg: DemAlgorithm::Hillshade {
@@ -330,7 +330,7 @@ fn five_family_multiband_burst_matches_serial() {
                     output: CoalescedOutput::IndexedU8,
                 },
                 1 => CoalescedJob::Terrain {
-                    slab: s1,
+                    source: TerrainSource::Direct(s1),
                     plan,
                     mode: GpuColormapMode::Cubic,
                     alg: DemAlgorithm::Hillshade {
@@ -609,7 +609,7 @@ fn unsupported_mode_returns_unsupported_distinct_from_invalid_dimensions() {
     let dem = Arc::new(GpuSlab::upload(&ctx.device, &plane, 4, 4, 4).unwrap());
     let err_hz = coalescer
         .submit(CoalescedJob::Terrain {
-            slab: dem,
+            source: TerrainSource::Direct(dem),
             plan: plan4(),
             mode: GpuColormapMode::Nearest,
             alg: DemAlgorithm::ShadedRelief {
