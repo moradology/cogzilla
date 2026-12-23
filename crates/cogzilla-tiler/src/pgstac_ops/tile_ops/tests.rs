@@ -73,50 +73,59 @@ fn with_dim(p: &mut WebMercatorTileParams<'_>, dim: u32) {
     p.tile_inputs.has_explicit_tile_size = true;
 }
 
-#[tokio::test]
-async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
-    let tile = TileCoord::new(2, 1, 1);
-    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
-    let store = MemoryByteStore::new();
-    let uri = "mem://tile_ops_planes_3857.tif";
-    store.insert(
-        uri,
-        make_cog(
-            1,
-            16,
-            16,
-            [w, s, e, n],
-            3857,
-            SampleType::Uint8,
-            None,
-            |_, _, _| 120.0,
-        ),
-    );
-    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
-    let scenes = vec![vec![uri.to_string()]];
-    let specs = vec![AssetSpec {
+/// One asset read whole.
+fn data_specs() -> Vec<AssetSpec> {
+    vec![AssetSpec {
         name: "data".into(),
         indexes: None,
         expression: None,
-    }];
+    }]
+}
+
+/// A store of 16x16 constant COGs, each `(uri, bands, sample type, value)`, that fill `tile`.
+fn tile_store(tile: TileCoord, cogs: &[(&str, usize, SampleType, f64)]) -> MemoryByteStore {
+    let bbox = tile_bounds_3857(tile).to_array();
+    let store = MemoryByteStore::new();
+    for &(uri, bands, kind, value) in cogs {
+        store.insert(
+            uri,
+            make_cog(bands, 16, 16, bbox, 3857, kind, None, |_, _, _| value),
+        );
+    }
+    store
+}
+
+async fn expect_bad_request(
+    tiler: &TilerContext<MemoryByteStore>,
+    p: &WebMercatorTileParams<'_>,
+    why: &str,
+) {
+    let err = render_web_mercator_mosaic_tile(tiler, p)
+        .await
+        .expect_err(why);
+    assert!(matches!(err, TilerError::BadRequest(_)));
+}
+
+#[tokio::test]
+async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
+    let tile = TileCoord::new(2, 1, 1);
+    let uri = "mem://tile_ops_planes_3857.tif";
+    let store = tile_store(tile, &[(uri, 1, SampleType::Uint8, 120.0)]);
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let scenes = vec![vec![uri.to_string()]];
+    let specs = data_specs();
 
     // has_algorithm rejected in planes branch
     let mut p = base_params(&scenes, &specs, tile);
     p.planes_wanted = true;
     p.has_algorithm = true;
-    let err = render_web_mercator_mosaic_tile(&tiler, &p)
-        .await
-        .expect_err("algorithm in planes branch must fail");
-    assert!(matches!(err, TilerError::BadRequest(_)));
+    expect_bad_request(&tiler, &p, "algorithm in planes branch must fail").await;
 
     // RawF32 rejected in planes branch
     let mut p = base_params(&scenes, &specs, tile);
     p.planes_wanted = true;
     p.explicit = "f32";
-    let err = render_web_mercator_mosaic_tile(&tiler, &p)
-        .await
-        .expect_err("raw format in planes branch must fail");
-    assert!(matches!(err, TilerError::BadRequest(_)));
+    expect_bad_request(&tiler, &p, "raw format in planes branch must fail").await;
 
     // PNG render via planes branch
     let mut p = base_params(&scenes, &specs, tile);
@@ -167,115 +176,57 @@ async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
 #[tokio::test]
 async fn mosaic_branch_validation_errors() {
     let tile = TileCoord::new(2, 1, 1);
-    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
-    let store = MemoryByteStore::new();
     let uri_3b = "mem://tile_ops_val_3b.tif";
     let uri_1b = "mem://tile_ops_val_1b.tif";
-    store.insert(
-        uri_3b,
-        make_cog(
-            3,
-            16,
-            16,
-            [w, s, e, n],
-            3857,
-            SampleType::Uint8,
-            None,
-            |_, _, _| 100.0,
-        ),
-    );
-    store.insert(
-        uri_1b,
-        make_cog(
-            1,
-            16,
-            16,
-            [w, s, e, n],
-            3857,
-            SampleType::Uint8,
-            None,
-            |_, _, _| 100.0,
-        ),
+    let store = tile_store(
+        tile,
+        &[
+            (uri_3b, 3, SampleType::Uint8, 100.0),
+            (uri_1b, 1, SampleType::Uint8, 100.0),
+        ],
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let scenes_3b = vec![vec![uri_3b.to_string()]];
     let scenes_1b = vec![vec![uri_1b.to_string()]];
-    let specs = vec![AssetSpec {
-        name: "data".into(),
-        indexes: None,
-        expression: None,
-    }];
+    let specs = data_specs();
 
     // Invalid color_formula
     let mut p = base_params(&scenes_1b, &specs, tile);
     p.color_formula = Some("BogusFormula ???");
-    let err = render_web_mercator_mosaic_tile(&tiler, &p)
-        .await
-        .expect_err("invalid color_formula must fail");
-    assert!(matches!(err, TilerError::BadRequest(_)));
+    expect_bad_request(&tiler, &p, "invalid color_formula must fail").await;
 
     // asset_as_band on multiband COG
     let mut p = base_params(&scenes_3b, &specs, tile);
     p.asset_as_band = true;
-    let err = render_web_mercator_mosaic_tile(&tiler, &p)
-        .await
-        .expect_err("asset_as_band on 3-band COG must fail");
-    assert!(matches!(err, TilerError::BadRequest(_)));
+    expect_bad_request(&tiler, &p, "asset_as_band on 3-band COG must fail").await;
 
     // Non-256/512 tile size when planes_can is false
     let mut p = base_params(&scenes_1b, &specs, tile);
     with_dim(&mut p, 128);
     p.planes_can = false;
-    let err = render_web_mercator_mosaic_tile(&tiler, &p)
-        .await
-        .expect_err("dim=128 without planes_can must fail");
-    assert!(matches!(err, TilerError::BadRequest(_)));
+    expect_bad_request(&tiler, &p, "dim=128 without planes_can must fail").await;
 
     // Terrain guard when selection is Some and paint_selected returns None
     let mut p = base_params(&scenes_1b, &specs, tile);
     p.selection = Some(Selection::Mean);
     p.tile_inputs.style.algorithm = Some("terrarium");
-    let err = render_web_mercator_mosaic_tile(&tiler, &p)
-        .await
-        .expect_err("selection with non-paintable terrain must fail");
-    assert!(matches!(err, TilerError::BadRequest(_)));
+    expect_bad_request(&tiler, &p, "selection with non-paintable terrain must fail").await;
 
     // RawF32 with selection != None is rejected
     let mut p = base_params(&scenes_1b, &specs, tile);
     p.selection = Some(Selection::Mean);
     p.explicit = "f32";
-    let err = render_web_mercator_mosaic_tile(&tiler, &p)
-        .await
-        .expect_err("raw f32 with selection must fail");
-    assert!(matches!(err, TilerError::BadRequest(_)));
+    expect_bad_request(&tiler, &p, "raw f32 with selection must fail").await;
 }
 
 #[tokio::test]
 async fn mosaic_branch_renders_png_geotiff_and_npy_paths() {
     let tile = TileCoord::new(2, 1, 1);
-    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
-    let store = MemoryByteStore::new();
     let uri_u16 = "mem://tile_ops_mosaic_u16.tif";
-    store.insert(
-        uri_u16,
-        make_cog(
-            1,
-            16,
-            16,
-            [w, s, e, n],
-            3857,
-            SampleType::Uint16,
-            None,
-            |_, _, _| 100.0,
-        ),
-    );
+    let store = tile_store(tile, &[(uri_u16, 1, SampleType::Uint16, 100.0)]);
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let scenes = vec![vec![uri_u16.to_string()]];
-    let specs = vec![AssetSpec {
-        name: "data".into(),
-        indexes: None,
-        expression: None,
-    }];
+    let specs = data_specs();
 
     // Standard PNG
     let p_png = base_params(&scenes, &specs, tile);
@@ -380,11 +331,7 @@ async fn mosaic_branch_rounds_resampled_uint8_scenes_2059() {
     }
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let scenes: Vec<Vec<String>> = uris.iter().map(|u| vec![u.to_string()]).collect();
-    let specs = vec![AssetSpec {
-        name: "data".into(),
-        indexes: None,
-        expression: None,
-    }];
+    let specs = data_specs();
     let mut p = base_params(&scenes, &specs, tile);
     p.selection = Some(Selection::Mean);
     p.resampling = ResampleMode::Bilinear;
@@ -413,43 +360,18 @@ async fn mosaic_branch_rounds_resampled_uint8_scenes_2059() {
 #[tokio::test]
 async fn mosaic_branch_selection_and_exact_formula() {
     let tile = TileCoord::new(2, 1, 1);
-    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
-    let store = MemoryByteStore::new();
     let uri_a = "mem://tile_ops_sel_a.tif";
     let uri_b = "mem://tile_ops_sel_b.tif";
-    store.insert(
-        uri_a,
-        make_cog(
-            1,
-            16,
-            16,
-            [w, s, e, n],
-            3857,
-            SampleType::Uint8,
-            None,
-            |_, _, _| 40.0,
-        ),
-    );
-    store.insert(
-        uri_b,
-        make_cog(
-            1,
-            16,
-            16,
-            [w, s, e, n],
-            3857,
-            SampleType::Uint8,
-            None,
-            |_, _, _| 80.0,
-        ),
+    let store = tile_store(
+        tile,
+        &[
+            (uri_a, 1, SampleType::Uint8, 40.0),
+            (uri_b, 1, SampleType::Uint8, 80.0),
+        ],
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let scenes = vec![vec![uri_a.to_string()], vec![uri_b.to_string()]];
-    let specs = vec![AssetSpec {
-        name: "data".into(),
-        indexes: None,
-        expression: None,
-    }];
+    let specs = data_specs();
 
     // Selection::Mean -> PNG
     let mut p_mean = base_params(&scenes, &specs, tile);
@@ -512,11 +434,7 @@ async fn highest_npy_preserves_later_uint16_values() {
         );
     }
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
-    let specs = [AssetSpec {
-        name: "data".into(),
-        indexes: None,
-        expression: None,
-    }];
+    let specs = data_specs();
     let mut p = base_params(&scenes, &specs, tile);
     p.explicit = "npy";
     p.selection = Some(Selection::Highest);
@@ -564,11 +482,7 @@ async fn mixed_crs_mosaic_resamples_each_scene_on_its_own_grid() {
         vec!["mem://empty.tif".into()],
         vec!["mem://stripe.tif".into()],
     ];
-    let specs = [AssetSpec {
-        name: "data".into(),
-        indexes: None,
-        expression: None,
-    }];
+    let specs = data_specs();
     let mut p = base_params(&scenes, &specs, tile);
     p.resampling = ResampleMode::Bilinear;
     p.return_mask = false;
