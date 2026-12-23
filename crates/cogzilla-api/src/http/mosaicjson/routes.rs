@@ -33,7 +33,7 @@ use crate::http::responses::{
     to_http_response, to_http_response_cached,
 };
 use crate::http::stac::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
-use crate::stats::{PolygonMask, build_wmts_capabilities_multi};
+use crate::stats::{PolygonMask, build_wmts_capabilities, build_wmts_capabilities_multi};
 use bytes::Bytes;
 use cogzilla_tiler::TileCoord;
 use cogzilla_tiler::TilerError;
@@ -879,40 +879,25 @@ pub(super) async fn handle_mosaic_get(
                 info.bounds_wgs84,
                 resolve_zoom_range(info.minzoom, info.maxzoom, pq.minzoom, pq.maxzoom),
             );
-            let (fmt, scale, title) = (
+            let wmts_params = build_wmts_params(
+                host,
+                &prefix,
+                endpoint.wmts_title(),
+                bounds,
+                pq,
                 pq.tile_format
                     .as_deref()
                     .unwrap_or(crate::api::representation::PNG.ext),
-                pq.tile_scale.unwrap_or(1),
-                endpoint.wmts_title(),
+                raw_query,
             );
             let xml = if let Some(tms) = explicit_tms {
-                crate::http::dataset::serve_dataset_wmts_with_zooms(
-                    &reader,
-                    &crate::http::dataset::DatasetWmtsRequest {
-                        host,
-                        prefix: &prefix,
-                        tms_id: tms,
-                        layer_title: title,
-                        minzoom: Some(minz),
-                        maxzoom: Some(maxz),
-                        tile_format: fmt,
-                        tile_scale: scale,
-                        tile_query: raw_query,
-                        capabilities_query: raw_query,
-                        use_epsg: pq.use_epsg,
-                    },
-                )
+                build_wmts_capabilities(tms, minz, maxz, &wmts_params)
             } else {
                 let entries: Vec<(&str, u8, u8)> = cogzilla_tiler::ALL_TMS
                     .iter()
                     .map(|t| (t.id, minz, maxz))
                     .collect();
-                build_wmts_capabilities_multi(
-                    &entries,
-                    None,
-                    &build_wmts_params(host, &prefix, title, bounds, pq, fmt, raw_query),
-                )
+                build_wmts_capabilities_multi(&entries, None, &wmts_params)
             };
             Ok((Bytes::from(xml), "application/xml"))
         }

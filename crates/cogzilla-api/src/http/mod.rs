@@ -20,7 +20,6 @@ mod conformance;
 mod contours;
 mod coverages;
 mod custom_dataset;
-pub mod dataset;
 #[cfg(test)]
 mod discovery_tests;
 mod dispatch;

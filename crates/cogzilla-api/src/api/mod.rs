@@ -1,6 +1,5 @@
 //! Transport-agnostic HTTP/OGC/HTML/WMS/parsing API helpers for `cogzilla-server`.
 
-pub mod dataset;
 pub mod html;
 pub mod metadata;
 pub mod ogc;
