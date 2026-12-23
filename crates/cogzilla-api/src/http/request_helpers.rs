@@ -6,7 +6,6 @@ use crate::tile_cache::{CachedTile, RenderedTile, SourceValidator};
 use bytes::Bytes;
 use cogzilla_tiler::CustomColormapLookup;
 use cogzilla_tiler::MosaicJsonCatalog;
-use cogzilla_tiler::PolygonMaskCrsExt;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::TileCoord;
 use cogzilla_tiler::TilerError;

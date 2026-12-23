@@ -2,7 +2,6 @@ use super::*;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
-use cogzilla_zonal::PolygonMaskCrsExt;
 
 fn test_zarr_geo(
     crs: CrsModel,

@@ -15,10 +15,9 @@ use cogzilla_zarr::{
 };
 use cogzilla_zonal::{
     AreaWeights, COV_EPS, CellAreas, CellAreasView, Coverage, CoveredAreas, GeomKind, GridDesc,
-    GroundMapping, HistDtype, PIXEL_SET_EPS, PolygonMask, PolygonMaskCrsExt, StatsOptions, Window,
-    ZonalError, ZonalGeom, ZonalGeomParts, ZonalWeights, ZoneGeometry, ec_grid,
-    lonlat_to_dataset_crs, project_mask_to_grid, ring_lon_shifts, snap_near_int,
-    visit_densified_lonlat,
+    GroundMapping, HistDtype, PIXEL_SET_EPS, PolygonMask, StatsOptions, Window, ZonalError,
+    ZonalGeom, ZonalGeomParts, ZonalWeights, ZoneGeometry, ec_grid, lonlat_to_dataset_crs,
+    project_mask_to_grid, ring_lon_shifts, snap_near_int, visit_densified_lonlat,
 };
 use serde_json::Value;
 

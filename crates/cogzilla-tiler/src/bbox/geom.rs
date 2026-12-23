@@ -1,8 +1,5 @@
 //! Coordinate grid geometry construction for bbox and preview renders.
 
-#[cfg(feature = "zonal")]
-#[allow(unused_imports)]
-use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use crate::PolygonMask;

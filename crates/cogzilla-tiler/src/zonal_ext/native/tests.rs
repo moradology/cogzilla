@@ -2,7 +2,6 @@ use super::*;
 use crate::ExprProgram;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use cogzilla_zonal::PolygonMaskCrsExt;
 use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneValue};
 use std::collections::BTreeMap;
 

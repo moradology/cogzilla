@@ -362,46 +362,6 @@ pub fn geom_kind_for_mask(pm: &PolygonMask) -> GeomKind {
     pm.geom_kind()
 }
 
-/// [`PolygonMask`] constructors and projections that take a [`CrsModel`].
-pub trait PolygonMaskCrsExt: Sized {
-    /// Parse GeoJSON whose coordinates are in `coord_crs` (or, when `None`, in the object's own
-    /// legacy `"crs"` member, falling back to WGS84 degrees).
-    fn from_geojson_in_crs(
-        val: &serde_json::Value,
-        coord_crs: Option<&CrsModel>,
-    ) -> Result<(Self, [f64; 4]), ZonalError>;
-
-    /// Build a mask directly from a cloud-native [`ZoneGeometry`] without a JSON round-trip.
-    fn from_zone_geometry_in_crs(
-        geom: &ZoneGeometry,
-        effective_crs: Option<&CrsModel>,
-    ) -> Result<(Self, [f64; 4]), ZonalError>;
-
-    /// Exact tight bounding box of this feature's vertices directly in `dst_crs` (avoiding the
-    /// area expansion caused by reprojecting an axis-aligned WGS84 envelope).
-    fn bbox_in_crs(&self, dst_crs: &CrsModel) -> Option<[f64; 4]>;
-
-    /// Rasterize onto a `(w, h)` grid covering `bbox` in `dst_crs` with GDAL `ALL_TOUCHED=TRUE`
-    /// semantics.
-    fn rasterize_all_touched_in_crs(
-        &self,
-        w: usize,
-        h: usize,
-        bbox: [f64; 4],
-        dst_crs: &CrsModel,
-    ) -> Vec<bool>;
-
-    /// [`Self::rasterize_all_touched_in_crs`] packed into a compact 1-bit-per-pixel `Vec<u32>`
-    /// mask (LSB-first within each word); returns `(mask_bits, covered_pixel_count)`.
-    fn rasterize_all_touched_bits_in_crs(
-        &self,
-        w: usize,
-        h: usize,
-        bbox: [f64; 4],
-        dst_crs: &CrsModel,
-    ) -> (Vec<u32>, usize);
-}
-
 fn finish_crs_mask(
     built: Result<(PolygonMask, [f64; 4]), ZonalError>,
     crs: Option<&CrsModel>,
@@ -415,8 +375,11 @@ fn finish_crs_mask(
     Ok((mask, bbox))
 }
 
-impl PolygonMaskCrsExt for PolygonMask {
-    fn from_geojson_in_crs(
+/// Constructors and projections that take a [`CrsModel`].
+impl PolygonMask {
+    /// Parse GeoJSON whose coordinates are in `coord_crs` (or, when `None`, in the object's own
+    /// legacy `"crs"` member, falling back to WGS84 degrees).
+    pub fn from_geojson_in_crs(
         val: &serde_json::Value,
         coord_crs: Option<&CrsModel>,
     ) -> Result<(Self, [f64; 4]), ZonalError> {
@@ -435,7 +398,8 @@ impl PolygonMaskCrsExt for PolygonMask {
         })
     }
 
-    fn from_zone_geometry_in_crs(
+    /// Build a mask directly from a cloud-native [`ZoneGeometry`] without a JSON round-trip.
+    pub fn from_zone_geometry_in_crs(
         geom: &ZoneGeometry,
         effective_crs: Option<&CrsModel>,
     ) -> Result<(Self, [f64; 4]), ZonalError> {
@@ -450,7 +414,9 @@ impl PolygonMaskCrsExt for PolygonMask {
         })
     }
 
-    fn bbox_in_crs(&self, dst_crs: &CrsModel) -> Option<[f64; 4]> {
+    /// Exact tight bounding box of this feature's vertices directly in `dst_crs` (avoiding the
+    /// area expansion caused by reprojecting an axis-aligned WGS84 envelope).
+    pub fn bbox_in_crs(&self, dst_crs: &CrsModel) -> Option<[f64; 4]> {
         let (src, mask) = self.source();
         if same_crs(src, dst_crs) {
             return mask.bbox();
@@ -458,7 +424,9 @@ impl PolygonMaskCrsExt for PolygonMask {
         mask.bbox_in_grid(transform_between(src, dst_crs))
     }
 
-    fn rasterize_all_touched_in_crs(
+    /// Rasterize onto a `(w, h)` grid covering `bbox` in `dst_crs` with GDAL `ALL_TOUCHED=TRUE`
+    /// semantics.
+    pub fn rasterize_all_touched_in_crs(
         &self,
         w: usize,
         h: usize,
@@ -478,7 +446,9 @@ impl PolygonMaskCrsExt for PolygonMask {
         })
     }
 
-    fn rasterize_all_touched_bits_in_crs(
+    /// [`Self::rasterize_all_touched_in_crs`] packed into a compact 1-bit-per-pixel `Vec<u32>`
+    /// mask (LSB-first within each word); returns `(mask_bits, covered_pixel_count)`.
+    pub fn rasterize_all_touched_bits_in_crs(
         &self,
         w: usize,
         h: usize,

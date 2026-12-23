@@ -1,6 +1,5 @@
 use super::*;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
-use cogzilla_zonal::PolygonMaskCrsExt;
 
 fn make_f64_tile(width: u32, height: u32, values: &[f64]) -> Arc<DecodedTile> {
     Arc::new(DecodedTile {

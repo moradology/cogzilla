@@ -9,7 +9,6 @@ use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
 use cogzilla_zarr::ZarrGrid;
 use cogzilla_zarr::fixture::ZarrFixtureBuilder;
-use cogzilla_zonal::PolygonMaskCrsExt;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::{PolygonMask, StatCount, StatsOptions};
 use serde_json::json;

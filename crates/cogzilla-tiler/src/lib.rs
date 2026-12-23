@@ -372,9 +372,9 @@ pub use cogzilla_zarr::{
 #[cfg(feature = "zonal")]
 pub use cogzilla_zonal::{
     BurnMerge, BurnMode, BurnModeKind, BurnedLabels, COV_EPS, MAX_POLYGON_VERTICES, PolygonMask,
-    PolygonMaskCrsExt, SCALAR_STAT_NAMES, StatsOptions, ZonalError, ZonalErrorExt,
-    burn_zones_to_grid, compute_f32_band_stats, extract_geojson_crs, percentile_key,
-    quantile_linear_type7_f32, zone_value_to_json,
+    SCALAR_STAT_NAMES, StatsOptions, ZonalError, ZonalErrorExt, burn_zones_to_grid,
+    compute_f32_band_stats, extract_geojson_crs, percentile_key, quantile_linear_type7_f32,
+    zone_value_to_json,
 };
 
 pub use crate::algorithms::{

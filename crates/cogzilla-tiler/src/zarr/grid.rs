@@ -7,8 +7,6 @@
 use crate::PolygonMask;
 use cogzilla_proj::{AdaptiveGridConfig, CrsModel, Projection, fill_adaptive_grid};
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
-#[cfg(feature = "zonal")]
-use cogzilla_zonal::PolygonMaskCrsExt;
 
 use super::grid_coords::ZarrRectCoords;
 

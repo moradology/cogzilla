@@ -1,6 +1,5 @@
 //! Mosaic bbox compositing and folded zonal/global statistics helpers.
 
-use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use bytes::Bytes;

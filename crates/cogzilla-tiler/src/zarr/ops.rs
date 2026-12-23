@@ -2,8 +2,6 @@
 //! render-spec validation, CRS/bbox resolution, tile/contours/point/profile orchestration,
 //! and telemetry formatting.
 
-#[cfg(feature = "zonal")]
-use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 #[cfg(feature = "zonal")]

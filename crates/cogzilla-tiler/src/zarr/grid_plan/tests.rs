@@ -1,4 +1,3 @@
-use cogzilla_zonal::PolygonMaskCrsExt;
 use serde_json::json;
 
 use super::*;

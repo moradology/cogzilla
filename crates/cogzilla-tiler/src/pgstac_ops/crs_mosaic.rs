@@ -11,7 +11,7 @@ use cogzilla_kernel::{ColorFormula, CustomColormapLookup, OutputFormat, Resample
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
-use cogzilla_zonal::{PolygonMask, PolygonMaskCrsExt};
+use cogzilla_zonal::PolygonMask;
 
 use crate::array_type::ArrayRule;
 use crate::array_type::{DtypeRule, SceneRounding};

@@ -4,7 +4,6 @@
 //!
 //! Polygon statistics use [`crate::CoverageModel::ExactAreaFraction`].
 
-use cogzilla_zonal::PolygonMaskCrsExt;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;

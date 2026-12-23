@@ -6,7 +6,7 @@
 //! in pixel / grid space. This crate keeps only the Cogzilla-specific glue:
 //!
 //! - **CRS binding** ([`crs`]): [`CrsModel`](cogzilla_proj::CrsModel)-aware polygon masks
-//!   ([`PolygonMask`], [`PolygonMaskCrsExt`]), per-cell ground areas ([`cell_areas_in_crs`]),
+//!   ([`PolygonMask`]), per-cell ground areas ([`cell_areas_in_crs`]),
 //!   mask projection ([`project_mask_to_grid`], with optional GCP warps via [`GridDesc`]),
 //!   prepared zonal geometry ([`ZonalGeom`]), cross-CRS burning ([`burn_zones_to_grid`],
 //!   [`burn_zone_iter_to_grid`]), exact-grid statistics in a CRS
@@ -97,12 +97,12 @@ pub use self::band_stats::{
 };
 pub use self::crs::{
     BurnMerge, BurnMode, BurnModeKind, BurnedLabels, DEFAULT_MAX_BURN_BYTES, GridDesc,
-    GroundMapping, PolygonMask, PolygonMaskCrsExt, ZonalGeom, ZonalGeomParts,
-    burn_zone_iter_to_grid, burn_zones_to_grid, cell_areas_in_crs,
-    compute_exact_grid_polygon_stats, compute_exact_grid_polygon_stats_in_crs,
-    compute_exact_polygon_stats_on_grid, covered_areas_for_with, ec_affine, ec_grid,
-    extract_geojson_crs, geom_kind_for_mask, lon_period_px, lonlat_to_dataset_crs,
-    project_mask_to_grid, zone_geometry_to_geojson, zone_value_to_json,
+    GroundMapping, PolygonMask, ZonalGeom, ZonalGeomParts, burn_zone_iter_to_grid,
+    burn_zones_to_grid, cell_areas_in_crs, compute_exact_grid_polygon_stats,
+    compute_exact_grid_polygon_stats_in_crs, compute_exact_polygon_stats_on_grid,
+    covered_areas_for_with, ec_affine, ec_grid, extract_geojson_crs, geom_kind_for_mask,
+    lon_period_px, lonlat_to_dataset_crs, project_mask_to_grid, zone_geometry_to_geojson,
+    zone_value_to_json,
 };
 pub use self::error::{ErrorKind, ZonalError, ZonalErrorExt};
 pub use self::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};

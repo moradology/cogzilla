@@ -4,8 +4,6 @@ use crate::PolygonMask;
 use cogzilla_proj::{CoordPlan, CrsModel, GRID_DIM, GridPlan, TileCoord};
 use cogzilla_tms::TmsDef;
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
-#[cfg(feature = "zonal")]
-use cogzilla_zonal::PolygonMaskCrsExt;
 
 use super::grid::{
     compact_center, fill_adaptive_uv_grid, is_separable_crs_pair, map_separable_x_val,
