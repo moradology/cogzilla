@@ -1,11 +1,10 @@
 //! `CogReader<S>` implementing [`DatasetReader`] with zero-copy contiguous `(C, H, W)`
 //! `read(&GeoBox, &ReadOpts)` and zero-decode passthrough / fused SIMD+GPU `render(&GeoBox, &RenderPlan)`.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use cogzilla_codec::AlignedF32Slab;
-use cogzilla_io::{MaybeSend, OpenedCog};
+use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat};
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_raster::SampleType;
@@ -797,208 +796,186 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         crate::polygon_stats::reference_grid(self.info_with_ortho(ortho)?)
     }
 
-    fn read(
-        &self,
-        geobox: &GeoBox,
-        opts: &ReadOpts,
-    ) -> impl Future<Output = Result<RasterBuffer, TilerError>> + MaybeSend {
-        let ctx = Arc::clone(&self.ctx);
-        let cog = Arc::clone(&self.cog);
-        let geobox = geobox.clone();
-        let opts = opts.clone();
-        async move {
-            let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
-            let full = cog.index.full_res();
-            let bbox = grid.envelope();
-            let dst_affine = grid.general_affine();
-            let w = grid.width();
-            let h = grid.height();
-            let pixels = grid.pixel_count();
-            let cog = ctx.with_nodata(&cog, opts.nodata_override);
-            let nodata_f32 = normalize_nodata_override(&cog, opts.nodata_override);
+    async fn read(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
+        let ctx = &self.ctx;
+        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
+        let full = self.cog.index.full_res();
+        let bbox = grid.envelope();
+        let dst_affine = grid.general_affine();
+        let w = grid.width();
+        let h = grid.height();
+        let pixels = grid.pixel_count();
+        let cog = ctx.with_nodata(&self.cog, opts.nodata_override);
+        let nodata_f32 = normalize_nodata_override(&cog, opts.nodata_override);
 
-            // Handle raw Complex SAR (re, im) read -> contiguous interleaved `RasterPlanes::ComplexF32`.
-            if let BandSelection::Complex {
-                band_1based,
-                mode: None,
-            } = opts.bands
-                && matches!(
-                    full.sample_type,
-                    SampleType::CInt16
-                        | SampleType::CInt32
-                        | SampleType::CFloat32
-                        | SampleType::CFloat64
-                )
-            {
-                if w > 4096 || h > 4096 {
-                    return Err(TilerError::BadRequest(format!(
-                        "CogReader::read complex output dimensions {w}x{h} exceed 4096x4096 limit"
-                    )));
-                }
-                let req_re = RenderStyle::Complex {
-                    band_1based,
-                    mode: ComplexMode::Real,
-                    rescale: (0.0, 1.0),
-                    colormap: ColormapName::Grayscale,
-                };
-                let req_im = RenderStyle::Complex {
-                    band_1based,
-                    mode: ComplexMode::Imag,
-                    rescale: (0.0, 1.0),
-                    colormap: ColormapName::Grayscale,
-                };
-                let re_req = crate::bbox::BboxRenderRequest {
-                    dst_crs: &geobox.crs,
-                    resample: opts.resample,
-                    nodata_override: nodata_f32,
-                    return_mask: opts.return_mask,
-                    unscale: opts.unscale,
-                    ortho: &opts.ortho,
-                    ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &req_re, OutputFormat::RawF32)
-                };
-                let im_req = crate::bbox::BboxRenderRequest {
-                    style: &req_im,
-                    ..re_req
-                };
-                let cogs = std::slice::from_ref(&cog);
-                let ((slab_re, _), (slab_im, _)) = futures_util::future::try_join(
-                    crate::bbox::core::render_same_grid_slab(&ctx, cogs, &re_req, dst_affine, true),
-                    crate::bbox::core::render_same_grid_slab(&ctx, cogs, &im_req, dst_affine, true),
-                )
-                .await?;
-                let re_slice = slab_re.as_slice();
-                let im_slice = slab_im.as_slice();
-                if re_slice.len() != pixels || im_slice.len() != pixels {
-                    return Err(TilerError::BadRequest(format!(
-                        "complex component sample length mismatch: expected {pixels}, got re={} im={}",
-                        re_slice.len(),
-                        im_slice.len()
-                    )));
-                }
-                let mut pairs = Vec::with_capacity(pixels);
-                let mut alpha: Option<Vec<u8>> = None;
-                for (i, (&re, &im)) in re_slice.iter().zip(im_slice.iter()).enumerate() {
-                    if opts.return_mask && (!re.is_finite() || !im.is_finite()) {
-                        let a = alpha.get_or_insert_with(|| vec![255u8; pixels]);
-                        a[i] = 0;
-                    }
-                    pairs.push([re, im]);
-                }
-                let mask = match alpha {
-                    Some(a) => RasterMask::AlphaU8(a),
-                    None => RasterMask::AllValid,
-                };
-                return RasterBuffer::try_new(
-                    geobox,
-                    RasterStorage::ContiguousChw {
-                        bands: 1,
-                        data: RasterPlanes::ComplexF32(pairs),
-                    },
-                    mask,
-                    vec![cog_band_meta(&cog, band_1based)],
-                );
-            }
-
-            let has_extra_alpha = cogzilla_codec::alpha_channel_index(
-                full.samples_per_pixel as usize,
-                &full.extra_samples,
+        // Handle raw Complex SAR (re, im) read -> contiguous interleaved `RasterPlanes::ComplexF32`.
+        if let BandSelection::Complex {
+            band_1based,
+            mode: None,
+        } = opts.bands
+            && matches!(
+                full.sample_type,
+                SampleType::CInt16
+                    | SampleType::CInt32
+                    | SampleType::CFloat32
+                    | SampleType::CFloat64
             )
-            .is_some();
-            // An alpha band is the mask, not data: `All` reads the data bands, as `point()`,
-            // `statistics()` and rio-tiler do. Naming its index still reads it as a band.
-            let data_bands;
-            let selection = match &opts.bands {
-                BandSelection::All if has_extra_alpha => {
-                    data_bands = BandSelection::Indices(select_default_bands(full, None));
-                    &data_bands
-                }
-                other => other,
-            };
-            let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
-                selection,
-                full.samples_per_pixel.max(1),
-                |indices| indices.iter().map(|&b| cog_band_meta(&cog, b)).collect(),
-            )?;
-            if let Some(bands_1based) = style.direct_band_indices()
-                && opts.return_mask
-                && !has_extra_alpha
-                && nodata_f32.is_none()
-                && opts.ortho == OrthoOptions::default()
-                && let Some(tile) = grid.webmercator_xyz()
-                && let Some((slab, _lease)) = ctx
-                    .read_xyz_bands_to_slab(
-                        &cog,
-                        tile,
-                        w,
-                        bands_1based,
-                        opts.resample,
-                        opts.unscale,
-                    )
-                    .await?
-            {
-                let mask =
-                    derive_slab_finite_mask(slab.as_slice(), out_bands, pixels, opts.return_mask);
-                return Ok(RasterBuffer {
-                    geobox,
-                    storage: RasterStorage::ContiguousChw {
-                        bands: out_bands,
-                        data: RasterPlanes::F32(slab),
-                    },
-                    mask,
-                    band_meta,
-                });
-            }
-
-            let (slab, _) = crate::bbox::core::render_same_grid_slab(
-                &ctx,
-                std::slice::from_ref(&cog),
-                &crate::bbox::BboxRenderRequest {
-                    dst_crs: &geobox.crs,
-                    resample: opts.resample,
-                    nodata_override: nodata_f32,
-                    return_mask: opts.return_mask,
-                    unscale: opts.unscale,
-                    ortho: &opts.ortho,
-                    ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &style, OutputFormat::RawF32)
-                },
-                dst_affine,
-                true,
-            )
-            .await?;
-
-            let expected_vals = out_bands.saturating_mul(pixels);
-            if slab.len() != expected_vals {
+        {
+            if w > 4096 || h > 4096 {
                 return Err(TilerError::BadRequest(format!(
-                    "f32 slab length mismatch: expected {expected_vals} samples ({out_bands}x{pixels}), got {}",
-                    slab.len()
+                    "CogReader::read complex output dimensions {w}x{h} exceed 4096x4096 limit"
                 )));
             }
+            let req_re = RenderStyle::Complex {
+                band_1based,
+                mode: ComplexMode::Real,
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            };
+            let req_im = RenderStyle::Complex {
+                band_1based,
+                mode: ComplexMode::Imag,
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            };
+            let re_req = crate::bbox::BboxRenderRequest {
+                dst_crs: &geobox.crs,
+                resample: opts.resample,
+                nodata_override: nodata_f32,
+                return_mask: opts.return_mask,
+                unscale: opts.unscale,
+                ortho: &opts.ortho,
+                ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &req_re, OutputFormat::RawF32)
+            };
+            let im_req = crate::bbox::BboxRenderRequest {
+                style: &req_im,
+                ..re_req
+            };
+            let cogs = std::slice::from_ref(&cog);
+            let ((slab_re, _), (slab_im, _)) = futures_util::future::try_join(
+                crate::bbox::core::render_same_grid_slab(ctx, cogs, &re_req, dst_affine, true),
+                crate::bbox::core::render_same_grid_slab(ctx, cogs, &im_req, dst_affine, true),
+            )
+            .await?;
+            let re_slice = slab_re.as_slice();
+            let im_slice = slab_im.as_slice();
+            if re_slice.len() != pixels || im_slice.len() != pixels {
+                return Err(TilerError::BadRequest(format!(
+                    "complex component sample length mismatch: expected {pixels}, got re={} im={}",
+                    re_slice.len(),
+                    im_slice.len()
+                )));
+            }
+            let mut pairs = Vec::with_capacity(pixels);
+            let mut alpha: Option<Vec<u8>> = None;
+            for (i, (&re, &im)) in re_slice.iter().zip(im_slice.iter()).enumerate() {
+                if opts.return_mask && (!re.is_finite() || !im.is_finite()) {
+                    let a = alpha.get_or_insert_with(|| vec![255u8; pixels]);
+                    a[i] = 0;
+                }
+                pairs.push([re, im]);
+            }
+            let mask = match alpha {
+                Some(a) => RasterMask::AlphaU8(a),
+                None => RasterMask::AllValid,
+            };
+            return RasterBuffer::try_new(
+                geobox.clone(),
+                RasterStorage::ContiguousChw {
+                    bands: 1,
+                    data: RasterPlanes::ComplexF32(pairs),
+                },
+                mask,
+                vec![cog_band_meta(&cog, band_1based)],
+            );
+        }
+
+        let has_extra_alpha = cogzilla_codec::alpha_channel_index(
+            full.samples_per_pixel as usize,
+            &full.extra_samples,
+        )
+        .is_some();
+        // An alpha band is the mask, not data: `All` reads the data bands, as `point()`,
+        // `statistics()` and rio-tiler do. Naming its index still reads it as a band.
+        let data_bands;
+        let selection = match &opts.bands {
+            BandSelection::All if has_extra_alpha => {
+                data_bands = BandSelection::Indices(select_default_bands(full, None));
+                &data_bands
+            }
+            other => other,
+        };
+        let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
+            selection,
+            full.samples_per_pixel.max(1),
+            |indices| indices.iter().map(|&b| cog_band_meta(&cog, b)).collect(),
+        )?;
+        if let Some(bands_1based) = style.direct_band_indices()
+            && opts.return_mask
+            && !has_extra_alpha
+            && nodata_f32.is_none()
+            && opts.ortho == OrthoOptions::default()
+            && let Some(tile) = grid.webmercator_xyz()
+            && let Some((slab, _lease)) = ctx
+                .read_xyz_bands_to_slab(&cog, tile, w, bands_1based, opts.resample, opts.unscale)
+                .await?
+        {
             let mask =
                 derive_slab_finite_mask(slab.as_slice(), out_bands, pixels, opts.return_mask);
-            Ok(RasterBuffer {
-                geobox,
+            return Ok(RasterBuffer {
+                geobox: geobox.clone(),
                 storage: RasterStorage::ContiguousChw {
                     bands: out_bands,
                     data: RasterPlanes::F32(slab),
                 },
                 mask,
                 band_meta,
-            })
+            });
         }
+
+        let (slab, _) = crate::bbox::core::render_same_grid_slab(
+            ctx,
+            std::slice::from_ref(&cog),
+            &crate::bbox::BboxRenderRequest {
+                dst_crs: &geobox.crs,
+                resample: opts.resample,
+                nodata_override: nodata_f32,
+                return_mask: opts.return_mask,
+                unscale: opts.unscale,
+                ortho: &opts.ortho,
+                ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &style, OutputFormat::RawF32)
+            },
+            dst_affine,
+            true,
+        )
+        .await?;
+
+        let expected_vals = out_bands.saturating_mul(pixels);
+        if slab.len() != expected_vals {
+            return Err(TilerError::BadRequest(format!(
+                "f32 slab length mismatch: expected {expected_vals} samples ({out_bands}x{pixels}), got {}",
+                slab.len()
+            )));
+        }
+        let mask = derive_slab_finite_mask(slab.as_slice(), out_bands, pixels, opts.return_mask);
+        Ok(RasterBuffer {
+            geobox: geobox.clone(),
+            storage: RasterStorage::ContiguousChw {
+                bands: out_bands,
+                data: RasterPlanes::F32(slab),
+            },
+            mask,
+            band_meta,
+        })
     }
 
-    fn render(
+    async fn render(
         &self,
         geobox: &GeoBox,
         plan: &RenderPlan,
-    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
-        let reader = self.clone();
-        let geobox = geobox.clone();
-        let plan = plan.clone();
-        async move {
-            let (out, _receipt) = reader.render_with_receipt(&geobox, &plan).await?;
-            Ok(out)
-        }
+    ) -> Result<EncodedOutput, TilerError> {
+        let (out, _receipt) = self.render_with_receipt(geobox, plan).await?;
+        Ok(out)
     }
 
     async fn render_target(
@@ -1011,52 +988,34 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         self.render(&geobox, plan).await
     }
 
-    fn point(
-        &self,
-        lon: f64,
-        lat: f64,
-        opts: &PointOpts,
-    ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
-        let ctx = Arc::clone(&self.ctx);
-        let cog = Arc::clone(&self.cog);
-        let opts = opts.clone();
-        async move {
-            let cog = ctx.with_nodata(&cog, opts.nodata_override);
-            sample_single_cog_point(
-                &ctx,
-                &cog,
-                (lon, lat),
-                opts.unscale,
-                opts.nodata_override,
-                &opts.ortho,
-            )
-            .await
-        }
+    async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
+        let cog = self.ctx.with_nodata(&self.cog, opts.nodata_override);
+        sample_single_cog_point(
+            &self.ctx,
+            &cog,
+            (lon, lat),
+            opts.unscale,
+            opts.nodata_override,
+            &opts.ortho,
+        )
+        .await
     }
 
     #[cfg(feature = "zonal")]
-    fn statistics(
-        &self,
-        opts: &DatasetStatsOpts,
-    ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend {
-        let ctx = Arc::clone(&self.ctx);
-        let cog = Arc::clone(&self.cog);
-        let opts = opts.clone();
-        async move {
-            let cog = ctx.with_nodata(&cog, opts.nodata_override);
-            let json = compute_statistics_with_options_and_ortho(
-                &ctx,
-                &cog,
-                opts.max_size,
-                None,
-                opts.unscale,
-                normalize_nodata_override(&cog, opts.nodata_override),
-                &opts.stats,
-                &opts.ortho,
-            )
-            .await?;
-            Ok(json_to_dataset_stats(&json))
-        }
+    async fn statistics(&self, opts: &DatasetStatsOpts) -> Result<DatasetStatistics, TilerError> {
+        let cog = self.ctx.with_nodata(&self.cog, opts.nodata_override);
+        let json = compute_statistics_with_options_and_ortho(
+            &self.ctx,
+            &cog,
+            opts.max_size,
+            None,
+            opts.unscale,
+            normalize_nodata_override(&cog, opts.nodata_override),
+            &opts.stats,
+            &opts.ortho,
+        )
+        .await?;
+        Ok(json_to_dataset_stats(&json))
     }
 }
 
