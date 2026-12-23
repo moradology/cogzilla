@@ -155,6 +155,43 @@ fn global_geographic_half_cell_antimeridian_clamps_without_seam() {
     );
 }
 
+/// An `n x n` halo-free grid over a 100x100 source with the jump guard on.
+fn adaptive_cfg(n: usize, check_subcell: bool) -> AdaptiveGridConfig {
+    AdaptiveGridConfig {
+        origin: Default::default(),
+        grid_w: n,
+        grid_h: n,
+        halo: 0,
+        out_w: n,
+        out_h: n,
+        src_w: 100.0,
+        src_h: 100.0,
+        check_subcell,
+        jump_guard: true,
+    }
+}
+
+/// Fill `cfg`'s grid from `project` and require every pixel within `tol` of the exact mapping.
+fn assert_grid_matches(
+    cfg: &AdaptiveGridConfig,
+    project: impl Fn(usize, usize) -> (f32, f32),
+    tol: f32,
+    label: &str,
+) -> AdaptiveGridBounds {
+    let mut u = vec![f32::NAN; cfg.grid_w * cfg.grid_h];
+    let mut v = u.clone();
+    let bounds = fill_adaptive_grid(cfg, &project, |_, _, _, _| false, &mut u, &mut v);
+    for (idx, (&u, &v)) in u.iter().zip(&v).enumerate() {
+        let (px, py) = (idx % cfg.grid_w, idx / cfg.grid_w);
+        let (eu, ev) = project(px, py);
+        assert!(
+            (u - eu).abs() < tol && (v - ev).abs() < tol,
+            "{label} at ({px},{py}): got ({u}, {v}), expected ({eu}, {ev})"
+        );
+    }
+    bounds
+}
+
 #[test]
 fn fill_adaptive_grid_jump_guard_subdivides_branch_cut() {
     // Synthetic antimeridian wrap on a 16x16 cell over a 100x100 source raster:
@@ -170,35 +207,10 @@ fn fill_adaptive_grid_jump_guard_subdivides_branch_cut() {
         };
         (u, py as f32)
     };
-    let cfg = AdaptiveGridConfig {
-        origin: Default::default(),
-        grid_w: 16,
-        grid_h: 16,
-        halo: 0,
-        out_w: 16,
-        out_h: 16,
-        src_w: 100.0,
-        src_h: 100.0,
-        check_subcell: false,
-        jump_guard: true,
-    };
-    let mut u = vec![f32::NAN; 16 * 16];
-    let mut v = vec![f32::NAN; 16 * 16];
-    let bounds = fill_adaptive_grid(&cfg, project, |_, _, _, _| false, &mut u, &mut v);
-    assert!(bounds.any_in);
     // Every pixel must match the true step function rather than being smeared linearly.
-    for py in 0..16 {
-        for px in 0..16 {
-            let (eu, ev) = project(px, py);
-            let idx = py * 16 + px;
-            assert!(
-                (u[idx] - eu).abs() < 1e-3 && (v[idx] - ev).abs() < 1e-3,
-                "pixel ({px},{py}) smeared across branch cut: got ({}, {}), expected ({eu}, {ev})",
-                u[idx],
-                v[idx]
-            );
-        }
-    }
+    let cfg = adaptive_cfg(16, false);
+    let bounds = assert_grid_matches(&cfg, project, 1e-3, "smeared across branch cut");
+    assert!(bounds.any_in);
 }
 
 #[test]
@@ -238,18 +250,7 @@ fn fill_adaptive_grid_check_subcell_catches_quarter_point_bump() {
         let bump = if px == 3 && py == 3 { 2.0 } else { 0.0 };
         (px as f32 + bump, py as f32)
     };
-    let cfg = AdaptiveGridConfig {
-        origin: Default::default(),
-        grid_w: 16,
-        grid_h: 16,
-        halo: 0,
-        out_w: 16,
-        out_h: 16,
-        src_w: 100.0,
-        src_h: 100.0,
-        check_subcell: true,
-        jump_guard: true,
-    };
+    let cfg = adaptive_cfg(16, true);
     let mut u = vec![f32::NAN; 16 * 16];
     let mut v = vec![f32::NAN; 16 * 16];
     fill_adaptive_grid(&cfg, project, |_, _, _, _| false, &mut u, &mut v);
@@ -270,50 +271,14 @@ fn fill_adaptive_grid_catches_5x5_symmetric_equator_inflection_3268() {
         let odd_curve = (t - t * t * t) * 8.45; // 0 at t=-1,0,+1; +/-3.17 at t=+/-0.5
         (px as f32, py as f32 + odd_curve)
     };
-    let cfg = AdaptiveGridConfig {
-        origin: Default::default(),
-        grid_w: 5,
-        grid_h: 5,
-        halo: 0,
-        out_w: 5,
-        out_h: 5,
-        src_w: 100.0,
-        src_h: 100.0,
-        check_subcell: true,
-        jump_guard: true,
-    };
-    let mut u = vec![f32::NAN; 25];
-    let mut v = vec![f32::NAN; 25];
-    fill_adaptive_grid(&cfg, project, |_, _, _, _| false, &mut u, &mut v);
-    for py in 0..5 {
-        for px in 0..5 {
-            let (eu, ev) = project(px, py);
-            let idx = py * 5 + px;
-            assert!(
-                (u[idx] - eu).abs() <= 0.05 && (v[idx] - ev).abs() <= 0.05,
-                "5x5 symmetric inflection missed at ({px},{py}): got ({}, {}), expected ({eu}, {ev})",
-                u[idx],
-                v[idx]
-            );
-        }
-    }
+    let cfg = adaptive_cfg(5, true);
+    assert_grid_matches(&cfg, project, 0.05, "5x5 symmetric inflection missed");
 }
 
 #[test]
 fn fill_adaptive_grid_skips_all_nan_cell() {
     let calls = std::cell::Cell::new(0usize);
-    let cfg = AdaptiveGridConfig {
-        origin: Default::default(),
-        grid_w: 16,
-        grid_h: 16,
-        halo: 0,
-        out_w: 16,
-        out_h: 16,
-        src_w: 100.0,
-        src_h: 100.0,
-        check_subcell: false,
-        jump_guard: true,
-    };
+    let cfg = adaptive_cfg(16, false);
     let mut u = vec![f32::NAN; 16 * 16];
     let mut v = vec![f32::NAN; 16 * 16];
     let bounds = fill_adaptive_grid(
@@ -409,33 +374,7 @@ fn fill_adaptive_grid_jump_guard_catches_single_corner_wrap() {
         let u = if px >= 12 && py >= 12 { 95.0 } else { 5.0 };
         (u, py as f32)
     };
-    let cfg = AdaptiveGridConfig {
-        origin: Default::default(),
-        grid_w: 16,
-        grid_h: 16,
-        halo: 0,
-        out_w: 16,
-        out_h: 16,
-        src_w: 100.0,
-        src_h: 100.0,
-        check_subcell: false,
-        jump_guard: true,
-    };
-    let mut u = vec![f32::NAN; 16 * 16];
-    let mut v = vec![f32::NAN; 16 * 16];
-    fill_adaptive_grid(&cfg, project, |_, _, _, _| false, &mut u, &mut v);
-    for py in 0..16 {
-        for px in 0..16 {
-            let (eu, ev) = project(px, py);
-            let idx = py * 16 + px;
-            assert!(
-                (u[idx] - eu).abs() < 1e-3 && (v[idx] - ev).abs() < 1e-3,
-                "pixel ({px},{py}) smeared: got ({}, {}), expected ({eu}, {ev})",
-                u[idx],
-                v[idx]
-            );
-        }
-    }
+    assert_grid_matches(&adaptive_cfg(16, false), project, 1e-3, "smeared");
 }
 
 struct NodataDem;

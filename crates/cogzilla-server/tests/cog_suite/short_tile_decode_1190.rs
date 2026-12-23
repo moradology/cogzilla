@@ -7,63 +7,14 @@
 //!   final strip must continue to serve HTTP 200 cleanly.
 
 use crate::common;
-use std::collections::HashMap;
 
 use cogzilla_codec::CompressionCodec;
 use common::{GeoTiffBuilder, TempDir, get, test_engine};
 use hyper::StatusCode;
+use tiff_lzw::encode_tiff_lzw;
 
-/// Minimal TIFF MSB-first early-change LZW encoder for test fixtures.
-fn encode_tiff_lzw(data: &[u8]) -> Vec<u8> {
-    const CLEAR: u16 = 256;
-    const EOI: u16 = 257;
-    let mut out = Vec::new();
-    let mut bit_buf: u64 = 0;
-    let mut bit_count: u32 = 0;
-    let push_code = |code: u16, bits: u32, buf: &mut u64, cnt: &mut u32, dst: &mut Vec<u8>| {
-        *buf = (*buf << bits) | u64::from(code);
-        *cnt += bits;
-        while *cnt >= 8 {
-            *cnt -= 8;
-            dst.push((*buf >> *cnt) as u8);
-        }
-    };
-
-    let mut table: HashMap<(u16, u8), u16> = HashMap::new();
-    let mut next_code: u16 = 258;
-    let mut code_bits: u32 = 9;
-    push_code(CLEAR, code_bits, &mut bit_buf, &mut bit_count, &mut out);
-
-    if let Some((&first, rest)) = data.split_first() {
-        let mut prefix = u16::from(first);
-        for &b in rest {
-            if let Some(&entry) = table.get(&(prefix, b)) {
-                prefix = entry;
-            } else {
-                push_code(prefix, code_bits, &mut bit_buf, &mut bit_count, &mut out);
-                if next_code < 4094 {
-                    table.insert((prefix, b), next_code);
-                    next_code += 1;
-                    if next_code == (1u16 << code_bits) && code_bits < 12 {
-                        code_bits += 1;
-                    }
-                } else {
-                    push_code(CLEAR, code_bits, &mut bit_buf, &mut bit_count, &mut out);
-                    table.clear();
-                    next_code = 258;
-                    code_bits = 9;
-                }
-                prefix = u16::from(b);
-            }
-        }
-        push_code(prefix, code_bits, &mut bit_buf, &mut bit_count, &mut out);
-    }
-    push_code(EOI, code_bits, &mut bit_buf, &mut bit_count, &mut out);
-    if bit_count > 0 {
-        out.push((bit_buf << (8 - bit_count)) as u8);
-    }
-    out
-}
+#[path = "../../../cogzilla-codec/src/tests/tiff_lzw.rs"]
+mod tiff_lzw;
 
 /// Build a 512x512 uint8 tiled GeoTIFF (2x2 tiles of 256x256) covering `[0, 0, 10, 10]`
 /// in EPSG:4326, with caller-supplied compressed payloads for the 4 tiles.

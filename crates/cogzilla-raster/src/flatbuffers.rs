@@ -156,30 +156,11 @@ impl<'a> FbTable<'a> {
         }
     }
 
-    /// Read a `u32` scalar field, returning `default` if absent.
-    pub fn get_u32(&self, slot: usize, default: u32) -> Result<u32, FbError> {
-        match self.field_pos(slot)? {
-            Some(p) => read_u32_le(self.buf, p),
-            None => Ok(default),
-        }
-    }
-
     /// Read a `u64` scalar field, returning `default` if absent.
     pub fn get_u64(&self, slot: usize, default: u64) -> Result<u64, FbError> {
         match self.field_pos(slot)? {
             Some(p) => read_u64_le(self.buf, p),
             None => Ok(default),
-        }
-    }
-
-    /// Read an inline fixed-size struct field of `N` bytes, or `None` if absent.
-    pub fn get_bytes_inline<const N: usize>(
-        &self,
-        slot: usize,
-    ) -> Result<Option<[u8; N]>, FbError> {
-        match self.field_pos(slot)? {
-            Some(p) => Ok(Some(read_le_bytes::<N>(self.buf, p, "inline struct")?)),
-            None => Ok(None),
         }
     }
 
@@ -289,23 +270,6 @@ impl<'a> FbTable<'a> {
             out.push(Self::at(self.buf, tbl_pos)?);
         }
         Ok(out)
-    }
-
-    /// Read a vector of fixed-size inline structs as byte slices (empty if absent).
-    pub fn get_struct_vec_slice(
-        &self,
-        slot: usize,
-        elem_size: usize,
-    ) -> Result<Vec<&'a [u8]>, FbError> {
-        if elem_size == 0 {
-            return Err(FbError::new(
-                "FlatBuffers struct elem_size must be non-zero",
-            ));
-        }
-        let Some((_, slice)) = self.follow_vec_bytes(slot, elem_size, "struct vec")? else {
-            return Ok(Vec::new());
-        };
-        Ok(slice.chunks_exact(elem_size).collect())
     }
 }
 

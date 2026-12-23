@@ -22,7 +22,6 @@ use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::expr::{GpuColorFormula, GpuInstr, GpuMultiBandSlab};
 use crate::jpeg::JpegDctPipeline;
 use crate::resample::GpuSlab;
-use crate::stats::StatsPipeline;
 use crate::wgpu_util::{
     BufSpec, IdleShrinkTracker, MapWaitError, ShrinkableBuffer, UnmapGuard, create_buf,
     create_buffer_checked, create_uniform_buf, safe_unmap, with_error_scopes,
@@ -734,21 +733,12 @@ pub enum CoalescedPostPass {
     /// Chains `jpeg_dct.wgsl` directly onto an RGBA8-producing [`CoalescedJob`], returning packed
     /// quantized `i16` MCU coefficients ready for [`crate::jpeg::huffman_encode_coeffs`].
     Jpeg { quality: u8 },
-    /// Chains the 3-stage `stats.wgsl` reducer directly onto a `RawF32`-producing [`CoalescedJob`]
-    /// (`Colormap`, `Terrain`, `Expr`), returning a packed ~12 KB buffer ready for
-    /// [`crate::stats::decode_stats_readback`].
-    Stats {
-        nodata: Option<f32>,
-        num_bins: usize,
-        hist_range: Option<(f64, f64)>,
-    },
 }
 
 /// A coalesced GPU job paired with at most one fused post-processing pass.
 ///
 /// Separating the base render job ([`CoalescedJob`]) from the optional post-pass
-/// ([`CoalescedPostPass`]) makes nested `WithJpeg` / `WithStats` wrappers unconstructible at
-/// compile time.
+/// ([`CoalescedPostPass`]) makes nested post-passes unconstructible at compile time.
 #[derive(Debug)]
 pub struct CoalescedSubmission {
     pub job: CoalescedJob,
@@ -839,24 +829,6 @@ impl CoalescedJob {
         CoalescedSubmission {
             job: self,
             post: CoalescedPostPass::Jpeg { quality },
-        }
-    }
-
-    /// Wrap this base render job with a fused 3-stage GPU statistics reduction pass.
-    #[inline]
-    pub fn with_stats(
-        self,
-        nodata: Option<f32>,
-        num_bins: usize,
-        hist_range: Option<(f64, f64)>,
-    ) -> CoalescedSubmission {
-        CoalescedSubmission {
-            job: self,
-            post: CoalescedPostPass::Stats {
-                nodata,
-                num_bins,
-                hist_range,
-            },
         }
     }
 
@@ -1029,12 +1001,6 @@ impl CoalescedSubmission {
                     .saturating_mul(h.div_ceil(16))
                     .saturating_mul(192 * 4);
                 (jpeg_bytes, base_slot.max(jpeg_bytes))
-            }
-            CoalescedPostPass::Stats { .. } => {
-                let stats_bytes = (std::mem::size_of::<crate::stats::ResolvedStats>()
-                    + 2 * crate::stats::CDF_BINS * 4
-                    + (crate::stats::MAX_WG as usize) * 4) as u64;
-                (stats_bytes, base_slot.max(stats_bytes))
             }
         }
     }
@@ -1360,7 +1326,6 @@ struct JobSlot {
     jpeg_params_buf: wgpu::Buffer,
     jpeg_inv_q_buf: wgpu::Buffer,
     jpeg_out_buf: Option<wgpu::Buffer>,
-    stats_slot: Option<crate::stats::StatsBuffers>,
     shrink_tracker: IdleShrinkTracker,
     used_oversized_this_frame: bool,
 }
@@ -1480,7 +1445,6 @@ impl JobSlot {
                     storage_dst,
                 ),
                 jpeg_out_buf: None,
-                stats_slot: None,
                 shrink_tracker: IdleShrinkTracker::new(),
                 used_oversized_this_frame: false,
             }
@@ -1524,15 +1488,6 @@ impl JobSlot {
     ) -> Result<(), GpuError> {
         self.used_oversized_this_frame |= jpeg_words > MAX_RETAINED_SLOT_JPEG_WORDS;
         grow_lazy_words(device, &mut self.jpeg_out_buf, jpeg_words, COAL_OUT_SPEC)
-    }
-
-    fn ensure_stats_slot(&mut self, device: &wgpu::Device) -> Result<(), GpuError> {
-        if self.stats_slot.is_none() {
-            self.stats_slot = Some(with_error_scopes(device, || {
-                crate::stats::StatsBuffers::new(device, "cogzilla-coal-stats")
-            })?);
-        }
-        Ok(())
     }
 
     fn is_oversized(&self) -> bool {
@@ -1861,17 +1816,9 @@ enum PreparedOutput {
         mcu_h: u32,
         bind_group: wgpu::BindGroup,
     },
-    Stats {
-        num_wg: u32,
-        bind_group: wgpu::BindGroup,
-    },
 }
 
 impl PreparedOutput {
-    const STATS_RESOLVED_WORDS: usize =
-        std::mem::size_of::<crate::stats::ResolvedStats>() / std::mem::size_of::<u32>();
-    const STATS_HIST_WORDS: usize = 2 * crate::stats::CDF_BINS;
-
     #[inline]
     fn pixels(output: CoalescedOutput, dst_w: usize, dst_h: usize, planes: usize) -> Self {
         match output {
@@ -1904,9 +1851,6 @@ impl PreparedOutput {
                 planes,
             } => dst_w * dst_h * planes,
             Self::JpegCoeffs { mcu_w, mcu_h, .. } => (mcu_w as usize) * (mcu_h as usize) * 192,
-            Self::Stats { num_wg, .. } => {
-                Self::STATS_RESOLVED_WORDS + Self::STATS_HIST_WORDS + (num_wg as usize)
-            }
         }
     }
 
@@ -1924,7 +1868,7 @@ impl PreparedOutput {
                 ..
             } => (words_per_row, dst_h),
             Self::Rgba8 { dst_w, dst_h } | Self::RawF32 { dst_w, dst_h, .. } => (dst_w, dst_h),
-            Self::JpegCoeffs { .. } | Self::Stats { .. } => unreachable!("pixel outputs only"),
+            Self::JpegCoeffs { .. } => unreachable!("pixel outputs only"),
         };
         [(w as u32).div_ceil(16), (h as u32).div_ceil(16), wg_z]
     }
@@ -1936,10 +1880,9 @@ impl PreparedOutput {
                 dst_h,
                 words_per_row,
             } => crate::wgpu_util::unpack_indexed_u8(mapped_slice, dst_w, dst_h, words_per_row),
-            Self::Rgba8 { .. }
-            | Self::RawF32 { .. }
-            | Self::JpegCoeffs { .. }
-            | Self::Stats { .. } => mapped_slice.to_vec(),
+            Self::Rgba8 { .. } | Self::RawF32 { .. } | Self::JpegCoeffs { .. } => {
+                mapped_slice.to_vec()
+            }
         }
     }
 }
@@ -2100,7 +2043,6 @@ struct WorkerGpu {
     pan_bgl: wgpu::BindGroupLayout,
     pipelines: [wgpu::ComputePipeline; PipeKind::COUNT],
     jpeg_pipeline: Arc<JpegDctPipeline>,
-    stats_pipeline: Arc<StatsPipeline>,
 }
 
 struct WorkerState {
@@ -2268,11 +2210,7 @@ impl TerrainAlgUniforms {
 }
 
 impl WorkerGpu {
-    fn new(
-        ctx: &GpuContext,
-        jpeg_pipeline: Arc<JpegDctPipeline>,
-        stats_pipeline: Arc<StatsPipeline>,
-    ) -> Self {
+    fn new(ctx: &GpuContext, jpeg_pipeline: Arc<JpegDctPipeline>) -> Self {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
@@ -2365,7 +2303,6 @@ impl WorkerGpu {
             pan_bgl,
             pipelines,
             jpeg_pipeline,
-            stats_pipeline,
         }
     }
 
@@ -3583,47 +3520,6 @@ impl WorkerGpu {
         Ok(())
     }
 
-    fn attach_stats_pass(
-        &self,
-        slot: &mut JobSlot,
-        dispatch: &mut PreparedDispatch,
-        nodata: Option<f32>,
-        num_bins: usize,
-        hist_range: Option<(f64, f64)>,
-    ) -> Result<(), GpuError> {
-        let PreparedOutput::RawF32 {
-            dst_w,
-            dst_h,
-            planes: 1,
-        } = dispatch.output
-        else {
-            return Err(GpuError::Unsupported(
-                "WithStats requires an inner single-band RawF32 job".into(),
-            ));
-        };
-        let len = dst_w * dst_h;
-        let params = crate::stats::StatsParams::new(len, (1, 1), nodata, num_bins, hist_range)?;
-        let num_wg = params.num_wg;
-        slot.ensure_stats_slot(&self.device)?;
-        let sb = slot
-            .stats_slot
-            .as_ref()
-            .ok_or_else(|| GpuError::BufferMap("stats slot buffers not allocated".into()))?;
-        self.queue
-            .write_buffer(&sb.params_buf, 0, bytemuck::bytes_of(&params));
-        let stats_bg = sb.create_bind_group(
-            &self.device,
-            "cogzilla-coal-stats-bg",
-            &self.stats_pipeline.bgl,
-            slot.out_buf.get(),
-        );
-        dispatch.output = PreparedOutput::Stats {
-            num_wg,
-            bind_group: stats_bg,
-        };
-        Ok(())
-    }
-
     fn encode_batch(
         &self,
         slots: &[JobSlot],
@@ -3691,60 +3587,8 @@ impl WorkerGpu {
                 }
             }
         }
-        // Pass 2b (fused VRAM-only): chain 3-stage stats.wgsl directly onto slot.out_buf
-        if prepared
-            .iter()
-            .any(|j| matches!(j.output, PreparedOutput::Stats { .. }))
-        {
-            for job in prepared {
-                if matches!(job.output, PreparedOutput::Stats { .. })
-                    && let Some(sb) = slots[job.slot_idx].stats_slot.as_ref()
-                {
-                    encoder.clear_buffer(&sb.hist_buf, 0, None);
-                }
-            }
-            for (label, pipeline, single_wg) in [
-                (
-                    "cogzilla-coal-stats-pass1",
-                    &self.stats_pipeline.pipe_pass1,
-                    false,
-                ),
-                (
-                    "cogzilla-coal-stats-finalize1",
-                    &self.stats_pipeline.pipe_finalize1,
-                    true,
-                ),
-                (
-                    "cogzilla-coal-stats-pass2",
-                    &self.stats_pipeline.pipe_pass2,
-                    false,
-                ),
-            ] {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(label),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipeline);
-                for job in prepared {
-                    if let PreparedOutput::Stats { num_wg, bind_group } = &job.output {
-                        pass.set_bind_group(0, bind_group, &[]);
-                        pass.dispatch_workgroups(if single_wg { 1 } else { *num_wg }, 1, 1);
-                    }
-                }
-            }
-        }
         for job in prepared {
             match &job.output {
-                PreparedOutput::Stats { num_wg, .. } => {
-                    if let Some(sb) = slots[job.slot_idx].stats_slot.as_ref() {
-                        sb.copy_to_staging(
-                            &mut encoder,
-                            staging_buf,
-                            job.staging_byte_off,
-                            *num_wg,
-                        );
-                    }
-                }
                 PreparedOutput::JpegCoeffs { .. } => {
                     if let Some(jpeg_buf) = slots[job.slot_idx].jpeg_out_buf.as_ref() {
                         let bytes = job.output.staging_bytes() as u64;
@@ -3778,21 +3622,16 @@ impl WorkerGpu {
 impl WorkerState {
     #[cfg(test)]
     fn new(ctx: &GpuContext, ring_depth: usize) -> Self {
-        Self::with_shared_pipelines(
-            ctx,
-            ring_depth,
-            Arc::new(JpegDctPipeline::new(&ctx.device)),
-            Arc::new(StatsPipeline::new(&ctx.device)),
-        )
+        let jpeg_pipeline = Arc::new(JpegDctPipeline::new(&ctx.device));
+        Self::with_jpeg_pipeline(ctx, ring_depth, jpeg_pipeline)
     }
 
-    fn with_shared_pipelines(
+    fn with_jpeg_pipeline(
         ctx: &GpuContext,
         ring_depth: usize,
         jpeg_pipeline: Arc<JpegDctPipeline>,
-        stats_pipeline: Arc<StatsPipeline>,
     ) -> Self {
-        let gpu = WorkerGpu::new(ctx, jpeg_pipeline, stats_pipeline);
+        let gpu = WorkerGpu::new(ctx, jpeg_pipeline);
         let depth = ring_depth.clamp(1, 4);
         let telemetry = Arc::new(CoalescerTelemetry::new());
         let frames: Vec<RingFrame> = (0..depth)
@@ -3901,19 +3740,6 @@ impl WorkerState {
                         CoalescedPostPass::None => {}
                         CoalescedPostPass::Jpeg { quality } => {
                             gpu.attach_jpeg_pass(slot, &mut dispatch, quality)?;
-                        }
-                        CoalescedPostPass::Stats {
-                            nodata,
-                            num_bins,
-                            hist_range,
-                        } => {
-                            gpu.attach_stats_pass(
-                                slot,
-                                &mut dispatch,
-                                nodata,
-                                num_bins,
-                                hist_range,
-                            )?;
                         }
                     }
                     Ok(dispatch)
@@ -4330,7 +4156,6 @@ pub struct GpuCoalescer {
     max_frame_staging_bytes: u64,
     max_slot_storage_bytes: u64,
     jpeg_pipeline: Arc<JpegDctPipeline>,
-    stats_pipeline: Arc<StatsPipeline>,
 }
 
 impl std::fmt::Debug for GpuCoalescer {
@@ -4359,25 +4184,17 @@ impl GpuCoalescer {
     /// (`pending_count == 0` and no recent burst), isolated requests dispatch with **0 µs** wait.
     pub fn new(ctx: &GpuContext, max_batch: usize, coalesce_window_us: u64) -> Self {
         let jpeg_pipeline = Arc::new(JpegDctPipeline::new(&ctx.device));
-        let stats_pipeline = Arc::new(StatsPipeline::new(&ctx.device));
-        Self::with_shared_pipelines(
-            ctx,
-            max_batch,
-            coalesce_window_us,
-            jpeg_pipeline,
-            stats_pipeline,
-        )
+        Self::with_jpeg_pipeline(ctx, max_batch, coalesce_window_us, jpeg_pipeline)
     }
 
-    /// Spawn a new heterogeneous GPU coalescer reusing precompiled [`JpegDctPipeline`] and
-    /// [`StatsPipeline`] handles (shared with standalone [`crate::GpuJpegEncoder`] and
-    /// [`crate::GpuStatsReducer`] so each WGSL shader is compiled once at startup).
-    pub fn with_shared_pipelines(
+    /// Spawn a new heterogeneous GPU coalescer reusing a precompiled [`JpegDctPipeline`]
+    /// (shared with the standalone [`crate::GpuJpegEncoder`] so the WGSL shader is compiled
+    /// once at startup).
+    pub fn with_jpeg_pipeline(
         ctx: &GpuContext,
         max_batch: usize,
         coalesce_window_us: u64,
         jpeg_pipeline: Arc<JpegDctPipeline>,
-        stats_pipeline: Arc<StatsPipeline>,
     ) -> Self {
         let max_batch = max_batch.clamp(1, 64);
         let window = Duration::from_micros(ctx.options.coalesce_us.unwrap_or(coalesce_window_us));
@@ -4408,12 +4225,8 @@ impl GpuCoalescer {
         let health_wake = Some(health.register_wake(move || {
             let _ = wake_tx.send(CoalescerMsg::FrameDone);
         }));
-        let mut state = WorkerState::with_shared_pipelines(
-            ctx,
-            ring_depth,
-            Arc::clone(&jpeg_pipeline),
-            Arc::clone(&stats_pipeline),
-        );
+        let mut state =
+            WorkerState::with_jpeg_pipeline(ctx, ring_depth, Arc::clone(&jpeg_pipeline));
         state.wake_tx = Some(tx.clone());
         let telemetry = Arc::clone(&state.telemetry);
         let w_telemetry = Arc::clone(&telemetry);
@@ -4746,7 +4559,6 @@ impl GpuCoalescer {
             max_frame_staging_bytes,
             max_slot_storage_bytes,
             jpeg_pipeline,
-            stats_pipeline,
         }
     }
 
@@ -4756,38 +4568,15 @@ impl GpuCoalescer {
         &self.jpeg_pipeline
     }
 
-    /// Shared handle to the compiled statistics pipelines used by fused `CoalescedPostPass::Stats` passes.
-    #[inline]
-    pub fn stats_pipeline(&self) -> &Arc<StatsPipeline> {
-        &self.stats_pipeline
-    }
-
-    /// Submit a job asynchronously with a completion callback (non-blocking — ideal for
-    /// Tokio `oneshot::Sender` so async HTTP handlers never block worker threads while
-    /// waiting for the coalesced GPU command buffer).
-    pub fn submit_with_callback(
-        &self,
-        job: impl Into<CoalescedSubmission>,
-        on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
-    ) -> Result<(), GpuError> {
-        self.submit_inner(job.into(), WorkClass::Auto, None, on_done)
-    }
-
-    /// Submit a cancellable job asynchronously. If `cancelled` becomes `true` before the worker
+    /// Submit a cancellable job asynchronously with a completion callback (non-blocking — ideal
+    /// for Tokio `oneshot::Sender` so async HTTP handlers never block worker threads while waiting
+    /// for the coalesced GPU command buffer). If `cancelled` becomes `true` before the worker
     /// encodes the job into a GPU command buffer (e.g. an HTTP client disconnected or timed out),
     /// the job is discarded immediately without consuming GPU work.
-    pub fn submit_cancellable(
-        &self,
-        job: impl Into<CoalescedSubmission>,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-        on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
-    ) -> Result<(), GpuError> {
-        self.submit_inner(job.into(), WorkClass::Auto, Some(cancelled), on_done)
-    }
-
-    /// Like [`Self::submit_cancellable`], propagating an explicit [`WorkClass`] from the parent
-    /// request admission so stripped bulk exports remain `WorkClass::Bulk` even when individual
-    /// strips are smaller than `BULK_STAGING_THRESHOLD_BYTES` (#3356).
+    ///
+    /// `work_class` carries the parent request's admission class so stripped bulk exports remain
+    /// `WorkClass::Bulk` even when individual strips are smaller than
+    /// `BULK_STAGING_THRESHOLD_BYTES` (#3356).
     pub fn submit_cancellable_with_class(
         &self,
         job: impl Into<CoalescedSubmission>,

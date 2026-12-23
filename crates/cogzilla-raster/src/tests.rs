@@ -816,7 +816,7 @@ fn bboxes_intersect_and_sample_type_complex_and_complex_mode() {
     assert_eq!(SampleType::Uint12.row_bytes(usize::MAX / 3 + 1, 1), None);
     assert_eq!(SampleType::CFloat64.row_bytes(4, 2), Some(128));
 
-    // ComplexMode aliases, default, is_coherence, default_rescale
+    // ComplexMode aliases, default, default_rescale
     assert_eq!(ComplexMode::default(), ComplexMode::Amplitude);
     assert_eq!(
         ComplexMode::from_str_opt("amp"),
@@ -850,8 +850,6 @@ fn bboxes_intersect_and_sample_type_complex_and_complex_mode() {
         None
     );
 
-    assert!(ComplexMode::Coherence.is_coherence());
-    assert!(!ComplexMode::Amplitude.is_coherence());
     assert_eq!(ComplexMode::Db.default_rescale(), (-25.0, 0.0));
     assert_eq!(
         ComplexMode::Phase.default_rescale(),

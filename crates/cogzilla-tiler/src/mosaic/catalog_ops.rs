@@ -1,8 +1,6 @@
 //! Native MosaicJSON / `SceneCatalog` / GeoParquet resolution, antimeridian-aware scene queries,
 //! catalog registration, and mosaic point querying.
 
-#[cfg(feature = "zonal")]
-use cogzilla_zonal::PolygonMaskCrsExt;
 use std::collections::HashSet;
 use std::sync::Arc;
 

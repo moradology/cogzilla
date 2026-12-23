@@ -1,5 +1,4 @@
 use super::*;
-use cogzilla_zonal::PolygonMaskCrsExt;
 
 #[test]
 fn zarr_open_opts_defaults_and_pinned() {

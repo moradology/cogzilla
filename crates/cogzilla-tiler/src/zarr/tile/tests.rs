@@ -1,6 +1,5 @@
 use super::*;
 use cogzilla_kernel::ResampleMode;
-use cogzilla_zonal::PolygonMaskCrsExt;
 
 #[test]
 fn parse_dims_ext_valid_and_invalid_cases() {

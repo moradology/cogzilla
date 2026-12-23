@@ -190,8 +190,10 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
     };
 
     // Verify stitch matches BandSource::sample_inbounds at block boundaries
-    let (stitched, bc, br, sw, sh) = stitch_band_source(&src).unwrap();
+    let (bc, br, sw, sh) = stitch_band_source_geom(&src).unwrap();
     assert_eq!((bc, br, sw, sh), (0, 0, 512, 512));
+    let mut stitched = vec![0.0f32; (sw * sh) as usize];
+    stitch_band_source_into(&src, sw, sh, &mut stitched);
     for &(x, y) in &[(0u32, 0u32), (255, 255), (256, 256), (511, 511)] {
         assert_eq!(stitched[(y * sw + x) as usize], src.sample_inbounds(x, y));
     }
@@ -1615,20 +1617,15 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
 }
 
 #[test]
-fn gpu_backend_shares_jpeg_and_stats_pipelines_with_coalescer() {
+fn gpu_backend_shares_jpeg_pipeline_with_coalescer() {
     gpu_or_skip!(
         gpu = GpuBackend::try_init_test(16 * 1024 * 1024),
         "GPU pipeline sharing test"
     );
     let jpeg_guard = gpu.jpeg.lock().expect("jpeg mutex");
-    let stats_guard = gpu.stats.lock().expect("stats mutex");
     assert!(
         Arc::ptr_eq(gpu.coalescer.jpeg_pipeline(), jpeg_guard.pipeline()),
         "GpuBackend must share a single compiled Arc<JpegDctPipeline> between GpuCoalescer and GpuJpegEncoder"
-    );
-    assert!(
-        Arc::ptr_eq(gpu.coalescer.stats_pipeline(), stats_guard.pipeline()),
-        "GpuBackend must share a single compiled Arc<StatsPipeline> between GpuCoalescer and GpuStatsReducer"
     );
 }
 

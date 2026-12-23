@@ -216,18 +216,13 @@ fn grid_sampler_and_uncached_sampler_match_per_pixel_sampling() {
             v_map.push(v);
         }
     }
-    let (gu, gv) = separable_axes(&u_map, &v_map, w, h).expect("separable");
-    assert_eq!((gu.len(), gv.len()), (w, h));
-    let mut skewed = v_map.clone();
-    skewed[w + 3] += 0.25;
-    assert!(separable_axes(&u_map, &skewed, w, h).is_none());
     for mode in [
         ResampleMode::Bilinear,
         ResampleMode::Cubic,
         ResampleMode::CubicSpline,
         ResampleMode::Lanczos,
     ] {
-        let grid = WidenedSampler::with_grid(mode, 1.62, 2.7, gu.clone(), gv.clone()).unwrap();
+        let grid = WidenedSampler::with_grid(mode, 1.62, 2.7, us.clone(), vs.clone()).unwrap();
         let uncached = WidenedSampler::new_uncached(mode, 1.62, 2.7);
         for i in 0..w * h {
             let want = sample_kernel_widened(&src, u_map[i], v_map[i], 1.62, 2.7, mode);

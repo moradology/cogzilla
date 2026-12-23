@@ -2075,40 +2075,8 @@ fn copy_band_data_rect<F: CopyFloat>(
 ///
 /// When `reject_non_finite` is `true`, `±Inf` values are masked to `f32::NAN` (used by zonal
 /// statistics); otherwise `F32` tiles without overrides copy via fast `copy_from_slice`.
-#[allow(clippy::too_many_arguments)]
-pub fn copy_band_data_rect_to_f32(
-    data: &cogzilla_codec::BandData,
-    src_stride: usize,
-    lx0: usize,
-    ly0: usize,
-    copy_w: usize,
-    copy_h: usize,
-    dst: &mut [f32],
-    dst_stride: usize,
-    dst_x0: usize,
-    dst_y0: usize,
-    nodata_override: Option<f64>,
-    scale_offset: Option<(f32, f32)>,
-    reject_non_finite: bool,
-) {
-    copy_band_data_rect_to_f32_with_f64_scale(
-        data,
-        src_stride,
-        lx0,
-        ly0,
-        copy_w,
-        copy_h,
-        dst,
-        dst_stride,
-        dst_x0,
-        dst_y0,
-        nodata_override,
-        scale_offset.map(|(sc, off)| (f64::from(sc), f64::from(off))),
-        reject_non_finite,
-    );
-}
-
-/// Like [`copy_band_data_rect_to_f32`], retaining f64 coefficients until the final cast.
+///
+/// The `f64` scale and offset are kept until the final cast.
 #[allow(clippy::too_many_arguments)]
 pub fn copy_band_data_rect_to_f32_with_f64_scale(
     data: &cogzilla_codec::BandData,

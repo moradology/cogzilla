@@ -88,7 +88,7 @@ pub use self::npy::{
     encode_npy_exact_i64, encode_npy_exact_i64_masked, encode_npy_exact_u64,
     encode_npy_exact_u64_masked, encode_npy_f32_header, encode_npy_header, encode_npy_typed,
     encode_npy_typed_f64, encode_npy_typed_f64_with, encode_npy_typed_f64_with_alpha,
-    f32_npy_shape, is_valid_mask_sample, npy_descr, retype_f32_npy, retype_f32_npy_in_place_with,
+    f32_npy_shape, is_valid_mask_sample, npy_descr, retype_f32_npy_in_place_with,
     retype_f32_npy_with, retype_value_with_mask, wrap_raw_f32_as_npy,
     wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
 };
@@ -122,14 +122,13 @@ use self::widened::{
 };
 pub use self::widened::{
     WidenedSampler, gdal_kernel_scale, kernel_widens, plan_widened_scale,
-    sample_f64_kernel_widened, sample_kernel_widened, separable_axes, widened_kernel_radius,
-    widened_plane, widened_plane_separable,
+    sample_f64_kernel_widened, sample_kernel_widened, widened_kernel_radius, widened_plane,
+    widened_plane_separable,
 };
 pub use self::wind_glyph::{
     BarbShape, DEFAULT_GLYPH_LINE_WIDTH, DEFAULT_GLYPH_SPACING, DEFAULT_QUIVER_SCALE,
     GLYPH_SPACING_RANGE, GlyphKind, GlyphStyle, GlyphVector, KNOTS_PER_MPS, MAX_BARB_KNOTS,
-    MIN_GLYPH_HALO, SpeedUnits, barb_shape, barb_staff_bearing_deg, quiver_bearing_deg,
-    render_wind_glyphs,
+    MIN_GLYPH_HALO, SpeedUnits, barb_shape, render_wind_glyphs,
 };
 
 /// The palette for a colour-mapped tile that may have empty pixels

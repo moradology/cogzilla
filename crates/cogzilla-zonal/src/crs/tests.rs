@@ -420,7 +420,7 @@ fn planar_grid_stats_preserve_coverage() {
     let opts = StatsOptions::default();
     for stats in [
         compute_exact_grid_polygon_stats_in_crs(
-            &[("b", "", &[1.; 224])],
+            &[("b", "", &[1f32; 224])],
             bounds,
             &crs,
             16,
@@ -428,8 +428,8 @@ fn planar_grid_stats_preserve_coverage() {
             &mask,
             &opts,
         ),
-        compute_exact_grid_polygon_stats_in_crs_f64(
-            &[("b", "", &[1.; 224])],
+        compute_exact_grid_polygon_stats_in_crs(
+            &[("b", "", &[1f64; 224])],
             bounds,
             &crs,
             16,
@@ -520,7 +520,7 @@ fn mercator_triangle_curves_over_wgs84_cell() {
         [true]
     );
     let stats = compute_exact_grid_polygon_stats_in_crs(
-        &[("b", "", &[42.])],
+        &[("b", "", &[42f32])],
         bounds,
         &crs,
         1,

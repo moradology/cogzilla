@@ -194,25 +194,16 @@ pub struct GpuBandStats {
 
 /// Immutable compiled WGSL compute pipelines and bind-group layout for 3-stage GPU band
 /// statistics (`stats.wgsl`).
-///
-/// Shared via `Arc` between [`GpuStatsReducer`] and [`crate::GpuCoalescer`] so startup compiles
-/// the shader once instead of twice.
-pub struct StatsPipeline {
-    pub(crate) bgl: wgpu::BindGroupLayout,
-    pub(crate) pipe_pass1: wgpu::ComputePipeline,
-    pub(crate) pipe_finalize1: wgpu::ComputePipeline,
-    pub(crate) pipe_pass2: wgpu::ComputePipeline,
-}
-
-impl std::fmt::Debug for StatsPipeline {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StatsPipeline").finish_non_exhaustive()
-    }
+struct StatsPipeline {
+    bgl: wgpu::BindGroupLayout,
+    pipe_pass1: wgpu::ComputePipeline,
+    pipe_finalize1: wgpu::ComputePipeline,
+    pipe_pass2: wgpu::ComputePipeline,
 }
 
 impl StatsPipeline {
     /// Compile `stats.wgsl` and its 3 reduction/histogram pipelines on `device`.
-    pub fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device) -> Self {
         let (shader, bgl, pl) = crate::wgpu_util::create_shader_and_layouts(
             device,
             [
@@ -238,59 +229,54 @@ impl StatsPipeline {
     }
 }
 
-/// Shared 5-buffer working set for the 3-stage `stats.wgsl` reduction,
-/// reused by both [`GpuStatsReducer`] and the coalescer's `JobSlot`.
-pub(crate) struct StatsBuffers {
-    pub(crate) params_buf: wgpu::Buffer,
-    pub(crate) partials_buf: wgpu::Buffer,
-    pub(crate) resolved_buf: wgpu::Buffer,
-    pub(crate) hist_buf: wgpu::Buffer,
-    pub(crate) var_buf: wgpu::Buffer,
+/// 5-buffer working set for the 3-stage `stats.wgsl` reduction.
+struct StatsBuffers {
+    params_buf: wgpu::Buffer,
+    partials_buf: wgpu::Buffer,
+    resolved_buf: wgpu::Buffer,
+    hist_buf: wgpu::Buffer,
+    var_buf: wgpu::Buffer,
 }
 
 impl StatsBuffers {
-    pub(crate) const RESOLVED_BYTES: u64 = std::mem::size_of::<ResolvedStats>() as u64;
-    pub(crate) const HIST_BYTES: u64 = (2 * CDF_BINS * std::mem::size_of::<u32>()) as u64;
-    pub(crate) const MAX_VAR_BYTES: u64 = (MAX_WG as usize * std::mem::size_of::<f32>()) as u64;
-    pub(crate) const MAX_STAGING_BYTES: u64 =
-        Self::RESOLVED_BYTES + Self::HIST_BYTES + Self::MAX_VAR_BYTES;
+    const RESOLVED_BYTES: u64 = std::mem::size_of::<ResolvedStats>() as u64;
+    const HIST_BYTES: u64 = (2 * CDF_BINS * std::mem::size_of::<u32>()) as u64;
+    const MAX_VAR_BYTES: u64 = (MAX_WG as usize * std::mem::size_of::<f32>()) as u64;
+    const MAX_STAGING_BYTES: u64 = Self::RESOLVED_BYTES + Self::HIST_BYTES + Self::MAX_VAR_BYTES;
 
-    pub(crate) fn new(device: &wgpu::Device, label_prefix: &str) -> Self {
+    fn new(device: &wgpu::Device) -> Self {
         let storage_src = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
         let partials_bytes = (MAX_WG as usize * std::mem::size_of::<PartialStats>()) as u64;
         Self {
-            params_buf: create_uniform_buf::<StatsParams>(
-                device,
-                &format!("{label_prefix}-params"),
-            ),
+            params_buf: create_uniform_buf::<StatsParams>(device, "cogzilla-stats-params"),
             partials_buf: create_buf(
                 device,
-                &format!("{label_prefix}-partials"),
+                "cogzilla-stats-partials",
                 partials_bytes,
                 wgpu::BufferUsages::STORAGE,
             ),
             resolved_buf: create_buf(
                 device,
-                &format!("{label_prefix}-resolved"),
+                "cogzilla-stats-resolved",
                 Self::RESOLVED_BYTES,
                 storage_src,
             ),
             hist_buf: create_buf(
                 device,
-                &format!("{label_prefix}-hist"),
+                "cogzilla-stats-hist",
                 Self::HIST_BYTES,
                 storage_src | wgpu::BufferUsages::COPY_DST,
             ),
             var_buf: create_buf(
                 device,
-                &format!("{label_prefix}-var"),
+                "cogzilla-stats-var",
                 Self::MAX_VAR_BYTES,
                 storage_src,
             ),
         }
     }
 
-    pub(crate) fn create_bind_group(
+    fn create_bind_group(
         &self,
         device: &wgpu::Device,
         label: &str,
@@ -312,35 +298,28 @@ impl StatsBuffers {
         )
     }
 
-    /// Copy `[ResolvedStats | hist_out | var_partials[..num_wg]]` into `staging_buf`
-    /// at `dst_byte_offset`, returning total bytes copied.
-    pub(crate) fn copy_to_staging(
+    /// Copy `[ResolvedStats | hist_out | var_partials[..num_wg]]` into `staging_buf`,
+    /// returning total bytes copied.
+    fn copy_to_staging(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         staging_buf: &wgpu::Buffer,
-        dst_byte_offset: u64,
         num_wg: u32,
     ) -> u64 {
         let var_bytes = (num_wg as usize * std::mem::size_of::<f32>()) as u64;
-        encoder.copy_buffer_to_buffer(
-            &self.resolved_buf,
-            0,
-            staging_buf,
-            dst_byte_offset,
-            Self::RESOLVED_BYTES,
-        );
+        encoder.copy_buffer_to_buffer(&self.resolved_buf, 0, staging_buf, 0, Self::RESOLVED_BYTES);
         encoder.copy_buffer_to_buffer(
             &self.hist_buf,
             0,
             staging_buf,
-            dst_byte_offset + Self::RESOLVED_BYTES,
+            Self::RESOLVED_BYTES,
             Self::HIST_BYTES,
         );
         encoder.copy_buffer_to_buffer(
             &self.var_buf,
             0,
             staging_buf,
-            dst_byte_offset + Self::RESOLVED_BYTES + Self::HIST_BYTES,
+            Self::RESOLVED_BYTES + Self::HIST_BYTES,
             var_bytes,
         );
         Self::RESOLVED_BYTES + Self::HIST_BYTES + var_bytes
@@ -353,7 +332,7 @@ pub struct GpuStatsReducer {
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
     poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
-    pipeline: Arc<StatsPipeline>,
+    pipeline: StatsPipeline,
     bufs: StatsBuffers,
     src_buf: ShrinkableBuffer<wgpu::Buffer>,
     staging_buf: wgpu::Buffer,
@@ -371,18 +350,13 @@ impl std::fmt::Debug for GpuStatsReducer {
 
 impl GpuStatsReducer {
     pub fn new(ctx: &GpuContext) -> Self {
-        let pipeline = Arc::new(StatsPipeline::new(&ctx.device));
-        Self::with_pipeline(ctx, pipeline)
-    }
-
-    /// Construct a `GpuStatsReducer` reusing a precompiled [`StatsPipeline`].
-    pub fn with_pipeline(ctx: &GpuContext, pipeline: Arc<StatsPipeline>) -> Self {
+        let pipeline = StatsPipeline::new(&ctx.device);
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
         let poller = ctx.poller();
 
-        let bufs = StatsBuffers::new(&device, "cogzilla-stats");
+        let bufs = StatsBuffers::new(&device);
         let src_buf = SRC_BUF_SPEC.new_shrinkable(&device);
         // Single packed staging buffer: [ResolvedStats (48 B) | hist_out (8192 B) | var_partials (<=4096 B)]
         let staging_buf = create_buf(
@@ -404,12 +378,6 @@ impl GpuStatsReducer {
             shrink_tracker: IdleShrinkTracker::new(),
             used_oversized_src_this_job: false,
         }
-    }
-
-    /// Shared handle to the compiled statistics pipelines used by this reducer.
-    #[inline]
-    pub fn pipeline(&self) -> &Arc<StatsPipeline> {
-        &self.pipeline
     }
 
     /// Compute full band statistics, histogram, and percentiles from a host `f32` slice
@@ -547,7 +515,7 @@ impl GpuStatsReducer {
         );
         let total_readback = self
             .bufs
-            .copy_to_staging(&mut encoder, &self.staging_buf, 0, num_wg);
+            .copy_to_staging(&mut encoder, &self.staging_buf, num_wg);
         self.queue.submit(Some(encoder.finish()));
 
         let res = self
@@ -564,8 +532,8 @@ impl GpuStatsReducer {
 }
 
 /// Decode the packed 12 KB readback buffer (`[ResolvedStats | hist_out | var_partials]`)
-/// emitted by `GpuStatsReducer` or `CoalescedJob::with_stats` into a `GpuBandStats`.
-pub fn decode_stats_readback(
+/// emitted by `GpuStatsReducer` into a `GpuBandStats`.
+fn decode_stats_readback(
     bytes: &[u8],
     total_pixels: usize,
     num_bins: usize,

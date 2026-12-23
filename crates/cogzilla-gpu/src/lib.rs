@@ -129,7 +129,7 @@ pub use policy::{
     GpuDispatchPolicy, GpuOp, GpuProfile, PolicyOverride,
 };
 pub use resample::GpuSlab;
-pub use stats::{GpuBandStats, GpuStatsReducer, StatsPipeline, decode_stats_readback};
+pub use stats::{GpuBandStats, GpuStatsReducer};
 pub use temporal::{
     GpuTemporalGrid, GpuTemporalReducer, PendingTemporalReadback, TemporalSlotBatch,
 };

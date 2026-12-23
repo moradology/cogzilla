@@ -3,7 +3,6 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
-use cogzilla_zonal::PolygonMaskCrsExt;
 
 /// [`ResampledPlanesParams`] with this suite's usual settings; override fields with struct update syntax.
 fn resampled_params<'a>(cog: &'a Arc<OpenedCog>, bands: &'a [u16]) -> ResampledPlanesParams<'a> {

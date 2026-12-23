@@ -233,33 +233,6 @@ pub struct IfdMeta {
 }
 
 impl IfdMeta {
-    /// Total heap bytes retained by this IFD's variable-length metadata tables (`tile_offsets`,
-    /// `tile_byte_counts`, `extra_samples`, `jpeg_tables`, and their retained copies in `layout`).
-    #[inline]
-    pub fn retained_meta_bytes(&self) -> usize {
-        self.tile_offsets
-            .len()
-            .saturating_mul(std::mem::size_of::<u64>())
-            .saturating_add(
-                self.tile_byte_counts
-                    .len()
-                    .saturating_mul(std::mem::size_of::<u32>()),
-            )
-            .saturating_add(
-                self.extra_samples
-                    .len()
-                    .saturating_mul(std::mem::size_of::<u16>()),
-            )
-            .saturating_add(
-                self.layout
-                    .extra_samples
-                    .len()
-                    .saturating_mul(std::mem::size_of::<u16>()),
-            )
-            .saturating_add(self.jpeg_tables.as_ref().map_or(0, |b| b.len()))
-            .saturating_add(self.layout.jpeg_tables.as_ref().map_or(0, |b| b.len()))
-    }
-
     /// Actual row count stored in block `tile_idx`.
     /// Tiled TIFFs always store `tile_height` rows per tile (padded on the bottom edge),
     /// whereas stripped TIFFs store `min(tile_height, height - strip_row * tile_height)`

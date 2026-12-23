@@ -2,8 +2,6 @@
 //! `timeseries_over_zones`) using `cogzilla_zarr::stream_timeseries_chunks` and
 //! `cogzilla_zonal::StreamingZonalAcc` (#828, #855).
 
-#[cfg(any(test, feature = "zonal"))]
-use cogzilla_zonal::PolygonMaskCrsExt;
 #[allow(unused_imports)]
 use std::borrow::Cow;
 #[cfg(any(feature = "zonal", test))]

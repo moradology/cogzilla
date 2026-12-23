@@ -1004,7 +1004,6 @@ impl<S: ByteStore> ZarrReader<S> {
         if let Some(mask) = poly_mask {
             let (w, h) = (out_w as usize, out_h as usize);
             let rw = w + 2 * halo;
-            use cogzilla_zonal::PolygonMaskCrsExt;
             let touched = mask.rasterize_all_touched_in_crs(w, h, dst_bounds, dst_crs);
             for (i, covered) in touched.into_iter().enumerate() {
                 if !covered {

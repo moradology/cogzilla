@@ -151,15 +151,6 @@ impl Validity<'_> {
             _ => self.is_sample_valid(0, idx),
         }
     }
-
-    /// Constant-time representation check, without scanning mask bytes.
-    pub const fn is_all_valid(self) -> bool {
-        matches!(self, Self::AllValid)
-    }
-    /// Constant-time representation check, without scanning mask bytes.
-    pub const fn is_all_invalid(self) -> bool {
-        matches!(self, Self::AllInvalid)
-    }
 }
 
 /// Pixel alpha in the raster pipeline's 0..=255 units. Missing entries are transparent.
@@ -171,11 +162,6 @@ pub enum Opacity<'a> {
 }
 
 impl Opacity<'_> {
-    /// Constant-time representation check.
-    pub const fn is_opaque(self) -> bool {
-        matches!(self, Self::Opaque)
-    }
-
     #[inline]
     pub fn is_positive(self, idx: usize) -> bool {
         match self {
@@ -333,11 +319,11 @@ mod tests {
     fn uniform_masks_and_opacity() {
         let all = SampleValidity::all_valid();
         assert_eq!(all, SampleValidity::ALL_VALID);
-        assert!(all.valid.is_all_valid() && all.opacity.is_opaque());
+        assert_eq!(all.valid, Validity::AllValid);
+        assert_eq!(all.opacity, Opacity::Opaque);
         assert!(all.is_sample_valid(1, usize::MAX));
         assert_eq!(all.opacity.as_f32(0), 255.0);
         let none = Validity::AllInvalid;
-        assert!(none.is_all_invalid() && !none.is_all_valid());
         assert!(!none.is_pixel_valid(0, Any));
         let alpha = Opacity::F32(&[0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25]);
         for i in 0..7 {

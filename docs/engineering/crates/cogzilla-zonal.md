@@ -21,7 +21,7 @@ paths:
 
 ## Key types and entrypoints
 
-- `compute_exact_grid_polygon_stats` (and `_in_crs` variants) — exact zonal stats per polygon
+- `compute_exact_grid_polygon_stats` (and `_in_crs`) — exact zonal stats per polygon
 - `StreamingZonalAcc` — streaming accumulator for zone-by-zone reduction
 - `BandStats`, `StatsOptions`, `compute_f32_band_stats` / `compute_f64_band_stats` — band summaries
 - `quantile_linear_type7` — percentile computation

@@ -8,8 +8,6 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{AxisTopology, SampleType};
 use cogzilla_zarr::{ZarrExactInt64Window, ZarrGeo};
-#[cfg(feature = "zonal")]
-use cogzilla_zonal::PolygonMaskCrsExt;
 
 use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 

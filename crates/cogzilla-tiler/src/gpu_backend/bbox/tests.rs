@@ -913,7 +913,7 @@ fn render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
         "expected valid PNG header"
     );
 
-    // 3. Fused GPU Stats parity: values 1..=254 (254 valid pixels).
+    // 3. GPU stats parity: values 1..=254 (254 valid pixels).
     let stats = gpu
         .render_bbox_stats(coords, &bands, ResampleMode::Nearest, 10, &[50.0])
         .expect("GPU single-band stats should succeed");

@@ -668,8 +668,6 @@ fn apply_polygon_mask_to_buffer(
     pm: &crate::PolygonMask,
     nodata_override: Option<f64>,
 ) -> Result<(), TilerError> {
-    use cogzilla_zonal::PolygonMaskCrsExt;
-
     let w = buf.width();
     let h = buf.height();
     let n_px = w.saturating_mul(h);

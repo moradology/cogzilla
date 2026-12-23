@@ -321,16 +321,6 @@ pub fn try_encode_jpeg_rgba_as(
     })
 }
 
-/// Fallible counterpart to [`encode_jpeg_rgba`] (auto-detecting grayscale output).
-pub fn try_encode_jpeg_rgba(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    quality: u8,
-) -> Result<Bytes, CodecError> {
-    try_encode_jpeg_rgba_as(width, height, rgba, quality, true)
-}
-
 /// Encode an RGBA8 buffer to JPEG (stripping alpha onto black background, matching TiTiler).
 /// Automatically emits a 1-component `Luma` JPEG when all opaque pixels are grayscale (`r==g==b`),
 /// matching TiTiler's 1-band greyscale JPEG output and reducing size by ~30%.

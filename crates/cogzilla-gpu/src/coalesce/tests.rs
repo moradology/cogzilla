@@ -900,30 +900,18 @@ fn lch_saturation_preserves_clipped_channels_and_truncates_interior() {
 }
 
 #[test]
-fn coalescer_shares_immutable_jpeg_and_stats_pipelines_with_standalone_executors() {
+fn coalescer_shares_immutable_jpeg_pipeline_with_standalone_encoder() {
     let Some(ctx) = crate::context::test_gpu_context(
-        "coalescer_shares_immutable_jpeg_and_stats_pipelines_with_standalone_executors",
+        "coalescer_shares_immutable_jpeg_pipeline_with_standalone_encoder",
     ) else {
         return;
     };
     let jpeg_pipe = Arc::new(JpegDctPipeline::new(&ctx.device));
-    let stats_pipe = Arc::new(StatsPipeline::new(&ctx.device));
-    let coalescer = GpuCoalescer::with_shared_pipelines(
-        &ctx,
-        2,
-        0,
-        Arc::clone(&jpeg_pipe),
-        Arc::clone(&stats_pipe),
-    );
+    let coalescer = GpuCoalescer::with_jpeg_pipeline(&ctx, 2, 0, Arc::clone(&jpeg_pipe));
     let jpeg_enc = crate::jpeg::GpuJpegEncoder::with_pipeline(&ctx, Arc::clone(&jpeg_pipe));
-    let stats_red = crate::stats::GpuStatsReducer::with_pipeline(&ctx, Arc::clone(&stats_pipe));
     assert!(Arc::ptr_eq(coalescer.jpeg_pipeline(), jpeg_enc.pipeline()));
-    assert!(Arc::ptr_eq(
-        coalescer.stats_pipeline(),
-        stats_red.pipeline()
-    ));
 
-    // Exercise fused PreparedOutput::JpegCoeffs and PreparedOutput::Stats readbacks.
+    // Exercise the fused PreparedOutput::JpegCoeffs and the RawF32 readbacks.
     let data: Vec<f32> = (1..=256).map(|i| i as f32).collect();
     let slab = Arc::new(GpuSlab::upload(&ctx.device, &data, 16, 16, 16).unwrap());
     let mk_cm = |output| CoalescedJob::Colormap {
@@ -942,13 +930,12 @@ fn coalescer_shares_immutable_jpeg_and_stats_pipelines_with_standalone_executors
         .submit(mk_cm(CoalescedOutput::Rgba8).with_jpeg(85))
         .unwrap();
     assert_eq!(jpeg_out.len(), 192 * 4);
-    let stats_out = coalescer
-        .submit(mk_cm(CoalescedOutput::RawF32).with_stats(None, 16, None))
-        .unwrap();
-    let decoded = crate::stats::decode_stats_readback(&stats_out, 256, 16, None, &[]);
-    assert_eq!(decoded.valid_pixels, 256);
-    assert!((decoded.min.unwrap() - 1.0).abs() < 1e-5);
-    assert!((decoded.max.unwrap() - 256.0).abs() < 1e-5);
+    let raw = coalescer.submit(mk_cm(CoalescedOutput::RawF32)).unwrap();
+    let raw: Vec<f32> = bytemuck::pod_collect_to_vec(&raw);
+    assert_eq!(raw.len(), data.len());
+    for (got, want) in raw.iter().zip(&data) {
+        assert!((got - want).abs() < 1e-5, "{got} != {want}");
+    }
 }
 
 #[test]
@@ -1259,7 +1246,7 @@ fn coalescer_drop_drains_in_flight_frames_without_hanging() {
     let coalescer = GpuCoalescer::new(&ctx, 4, 0);
     let (tx, rx) = mpsc::channel();
     coalescer
-        .submit_with_callback(
+        .submit_cancellable_with_class(
             CoalescedJob::Colormap {
                 slab,
                 plan: OwnedCoordPlan::Separable1D {
@@ -1272,6 +1259,8 @@ fn coalescer_drop_drains_in_flight_frames_without_hanging() {
                 lut_u32: [0xFF00_00FF; 256],
                 output: CoalescedOutput::Rgba8,
             },
+            WorkClass::Auto,
+            Arc::new(AtomicBool::new(false)),
             move |res| {
                 let _ = tx.send(res);
             },

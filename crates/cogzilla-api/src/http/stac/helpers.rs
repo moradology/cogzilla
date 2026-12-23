@@ -23,7 +23,7 @@ use cogzilla_tiler::stac::server_ops::compute_epochs_wgs84_bounds_native;
 use cogzilla_tiler::stac::server_render::target_grid_asset_index;
 use cogzilla_tiler::stac::tile_helpers;
 use cogzilla_tiler::{CogReader, DatasetReader, RenderPath, RenderPlan, StacReader};
-use cogzilla_tiler::{CrsModel, GeoBox, PolygonMask, PolygonMaskCrsExt};
+use cogzilla_tiler::{CrsModel, GeoBox, PolygonMask};
 use std::sync::Arc;
 
 use crate::http::query::AssetEntry;

@@ -283,43 +283,6 @@ impl PolygonMask {
         }
     }
 
-    /// The engine mask.
-    #[inline]
-    pub fn as_core(&self) -> &exactcover::PolygonMask {
-        &self.inner
-    }
-
-    /// Wrap an engine mask (coordinates in WGS84 degrees).
-    pub fn from_core(inner: exactcover::PolygonMask) -> Self {
-        Self::wrap(inner, None).0
-    }
-
-    /// Build a mask from polygons, polylines and points in WGS84 `(lon, lat)` degrees.
-    pub fn from_parts(
-        polygons: Vec<exactcover::Polygon>,
-        lines: Vec<exactcover::Ring>,
-        points: Vec<[f64; 2]>,
-    ) -> Result<Self, ZonalError> {
-        let mut parts = Vec::new();
-        if !polygons.is_empty() {
-            parts.push(ZoneGeometry::MultiPolygon(polygons));
-        }
-        if !lines.is_empty() {
-            parts.push(ZoneGeometry::MultiLineString(lines));
-        }
-        if !points.is_empty() {
-            parts.push(ZoneGeometry::MultiPoint(points));
-        }
-        let geom = match parts.len() {
-            0 => return Ok(Self::empty()),
-            1 => parts.remove(0),
-            _ => ZoneGeometry::GeometryCollection(parts),
-        };
-        Ok(Self::from_core(
-            exactcover::PolygonMask::from_lonlat_geometry(&geom)?,
-        ))
-    }
-
     /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` in WGS84 degrees. Returns
     /// the mask and its bbox.
     pub fn from_geojson(val: &serde_json::Value) -> Result<(Self, [f64; 4]), ZonalError> {
@@ -371,24 +334,6 @@ impl PolygonMask {
     pub fn geom_kind(&self) -> GeomKind {
         self.inner.kind().unwrap_or(GeomKind::Point)
     }
-
-    /// Rasterize onto a `w × h` north-up grid covering `bbox` (in the mask's coordinates) with
-    /// GDAL `ALL_TOUCHED=TRUE` semantics; antimeridian-aware when `geographic`.
-    pub fn rasterize_all_touched_bbox(
-        &self,
-        w: usize,
-        h: usize,
-        bbox: [f64; 4],
-        geographic: bool,
-    ) -> Vec<bool> {
-        rasterize_on_bbox(w, h, bbox, geographic, |grid| {
-            if let Some((src, mask)) = self.source_geometry.as_deref() {
-                mask.rasterize_all_touched_with(grid, transform_between(src, &WGS84))
-            } else {
-                self.inner.rasterize_all_touched(grid)
-            }
-        })
-    }
 }
 
 /// Run `rasterize` on the `w x h` grid covering `bbox`; an invalid grid covers no pixel.
@@ -417,46 +362,6 @@ pub fn geom_kind_for_mask(pm: &PolygonMask) -> GeomKind {
     pm.geom_kind()
 }
 
-/// [`PolygonMask`] constructors and projections that take a [`CrsModel`].
-pub trait PolygonMaskCrsExt: Sized {
-    /// Parse GeoJSON whose coordinates are in `coord_crs` (or, when `None`, in the object's own
-    /// legacy `"crs"` member, falling back to WGS84 degrees).
-    fn from_geojson_in_crs(
-        val: &serde_json::Value,
-        coord_crs: Option<&CrsModel>,
-    ) -> Result<(Self, [f64; 4]), ZonalError>;
-
-    /// Build a mask directly from a cloud-native [`ZoneGeometry`] without a JSON round-trip.
-    fn from_zone_geometry_in_crs(
-        geom: &ZoneGeometry,
-        effective_crs: Option<&CrsModel>,
-    ) -> Result<(Self, [f64; 4]), ZonalError>;
-
-    /// Exact tight bounding box of this feature's vertices directly in `dst_crs` (avoiding the
-    /// area expansion caused by reprojecting an axis-aligned WGS84 envelope).
-    fn bbox_in_crs(&self, dst_crs: &CrsModel) -> Option<[f64; 4]>;
-
-    /// Rasterize onto a `(w, h)` grid covering `bbox` in `dst_crs` with GDAL `ALL_TOUCHED=TRUE`
-    /// semantics.
-    fn rasterize_all_touched_in_crs(
-        &self,
-        w: usize,
-        h: usize,
-        bbox: [f64; 4],
-        dst_crs: &CrsModel,
-    ) -> Vec<bool>;
-
-    /// [`Self::rasterize_all_touched_in_crs`] packed into a compact 1-bit-per-pixel `Vec<u32>`
-    /// mask (LSB-first within each word); returns `(mask_bits, covered_pixel_count)`.
-    fn rasterize_all_touched_bits_in_crs(
-        &self,
-        w: usize,
-        h: usize,
-        bbox: [f64; 4],
-        dst_crs: &CrsModel,
-    ) -> (Vec<u32>, usize);
-}
-
 fn finish_crs_mask(
     built: Result<(PolygonMask, [f64; 4]), ZonalError>,
     crs: Option<&CrsModel>,
@@ -470,8 +375,11 @@ fn finish_crs_mask(
     Ok((mask, bbox))
 }
 
-impl PolygonMaskCrsExt for PolygonMask {
-    fn from_geojson_in_crs(
+/// Constructors and projections that take a [`CrsModel`].
+impl PolygonMask {
+    /// Parse GeoJSON whose coordinates are in `coord_crs` (or, when `None`, in the object's own
+    /// legacy `"crs"` member, falling back to WGS84 degrees).
+    pub fn from_geojson_in_crs(
         val: &serde_json::Value,
         coord_crs: Option<&CrsModel>,
     ) -> Result<(Self, [f64; 4]), ZonalError> {
@@ -490,7 +398,8 @@ impl PolygonMaskCrsExt for PolygonMask {
         })
     }
 
-    fn from_zone_geometry_in_crs(
+    /// Build a mask directly from a cloud-native [`ZoneGeometry`] without a JSON round-trip.
+    pub fn from_zone_geometry_in_crs(
         geom: &ZoneGeometry,
         effective_crs: Option<&CrsModel>,
     ) -> Result<(Self, [f64; 4]), ZonalError> {
@@ -505,7 +414,9 @@ impl PolygonMaskCrsExt for PolygonMask {
         })
     }
 
-    fn bbox_in_crs(&self, dst_crs: &CrsModel) -> Option<[f64; 4]> {
+    /// Exact tight bounding box of this feature's vertices directly in `dst_crs` (avoiding the
+    /// area expansion caused by reprojecting an axis-aligned WGS84 envelope).
+    pub fn bbox_in_crs(&self, dst_crs: &CrsModel) -> Option<[f64; 4]> {
         let (src, mask) = self.source();
         if same_crs(src, dst_crs) {
             return mask.bbox();
@@ -513,7 +424,9 @@ impl PolygonMaskCrsExt for PolygonMask {
         mask.bbox_in_grid(transform_between(src, dst_crs))
     }
 
-    fn rasterize_all_touched_in_crs(
+    /// Rasterize onto a `(w, h)` grid covering `bbox` in `dst_crs` with GDAL `ALL_TOUCHED=TRUE`
+    /// semantics.
+    pub fn rasterize_all_touched_in_crs(
         &self,
         w: usize,
         h: usize,
@@ -533,7 +446,9 @@ impl PolygonMaskCrsExt for PolygonMask {
         })
     }
 
-    fn rasterize_all_touched_bits_in_crs(
+    /// [`Self::rasterize_all_touched_in_crs`] packed into a compact 1-bit-per-pixel `Vec<u32>`
+    /// mask (LSB-first within each word); returns `(mask_bits, covered_pixel_count)`.
+    pub fn rasterize_all_touched_bits_in_crs(
         &self,
         w: usize,
         h: usize,
@@ -628,20 +543,6 @@ pub fn covered_areas_for_with(
         Err(ZonalError::InvalidInput(_)) => {
             projected.integrate_area_for_with(cells, coverage, to_lonlat)
         }
-        Err(e) => Err(e),
-    }
-}
-
-/// Covered ground areas of a projected polygon mask: closed-form clipping for geographic and
-/// equal-area cells, otherwise measured through `to_lonlat` (grid coordinates to degrees).
-pub fn covered_areas_with(
-    projected: &ProjectedMask,
-    cells: &CellAreas,
-    to_lonlat: impl Fn(f64, f64) -> (f64, f64),
-) -> Result<CoveredAreas, ZonalError> {
-    match projected.integrate_area(cells) {
-        Ok(areas) => Ok(areas),
-        Err(ZonalError::InvalidInput(_)) => projected.integrate_area_with(cells, to_lonlat),
         Err(e) => Err(e),
     }
 }
@@ -829,12 +730,6 @@ impl ZonalGeom {
     #[inline]
     pub fn kind(&self) -> GeomKind {
         self.projected.kind().unwrap_or(GeomKind::Point)
-    }
-
-    /// Covered ground areas (polygon zones).
-    #[inline]
-    pub fn covered_areas(&self) -> Option<&CoveredAreas> {
-        self.covered.as_ref()
     }
 
     /// Full-cell ground areas of a polygon zone whose covered areas are exactly
@@ -1204,7 +1099,9 @@ pub fn burn_zone_iter_to_grid(
 // Exact-grid statistics
 // ---------------------------------------------------------------------------------------------
 
-fn exact_grid_stats<T: exactcover::Sample>(
+/// [`compute_exact_grid_polygon_stats`] on a grid in `grid_crs` covering `grid_bbox`, preserving
+/// metric pixels for cross-UTM / shifted-origin evaluation without degree distortion.
+pub fn compute_exact_grid_polygon_stats_in_crs<T: exactcover::Sample>(
     planes: &[(&str, &str, &[T])],
     grid_bbox: [f64; 4],
     grid_crs: &CrsModel,
@@ -1272,54 +1169,15 @@ pub fn compute_exact_polygon_stats_on_grid<T: exactcover::Sample>(
 /// planes on a WGS84 geographic grid covering `wgs_bbox`. Each `planes` entry is
 /// `(key, description, pixels)` with `pixels.len() == win_w * win_h`; the result is a JSON
 /// object keyed by `key`.
-pub fn compute_exact_grid_polygon_stats(
-    planes: &[(&str, &str, &[f32])],
+pub fn compute_exact_grid_polygon_stats<T: exactcover::Sample>(
+    planes: &[(&str, &str, &[T])],
     wgs_bbox: [f64; 4],
     win_w: usize,
     win_h: usize,
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(planes, wgs_bbox, &WGS84, win_w, win_h, pm, opts)
-}
-
-/// `f64` twin of [`compute_exact_grid_polygon_stats`].
-pub fn compute_exact_grid_polygon_stats_f64(
-    planes: &[(&str, &str, &[f64])],
-    wgs_bbox: [f64; 4],
-    win_w: usize,
-    win_h: usize,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(planes, wgs_bbox, &WGS84, win_w, win_h, pm, opts)
-}
-
-/// [`compute_exact_grid_polygon_stats`] on a grid in `grid_crs` covering `grid_bbox`, preserving
-/// metric pixels for cross-UTM / shifted-origin evaluation without degree distortion.
-pub fn compute_exact_grid_polygon_stats_in_crs(
-    planes: &[(&str, &str, &[f32])],
-    grid_bbox: [f64; 4],
-    grid_crs: &CrsModel,
-    win_w: usize,
-    win_h: usize,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(planes, grid_bbox, grid_crs, win_w, win_h, pm, opts)
-}
-
-/// `f64` twin of [`compute_exact_grid_polygon_stats_in_crs`].
-pub fn compute_exact_grid_polygon_stats_in_crs_f64(
-    planes: &[(&str, &str, &[f64])],
-    grid_bbox: [f64; 4],
-    grid_crs: &CrsModel,
-    win_w: usize,
-    win_h: usize,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(planes, grid_bbox, grid_crs, win_w, win_h, pm, opts)
+    compute_exact_grid_polygon_stats_in_crs(planes, wgs_bbox, &WGS84, win_w, win_h, pm, opts)
 }
 
 /// Serialize a [`ZoneGeometry`] directly to RFC 7946 GeoJSON (reprojected to WGS84 when

@@ -41,10 +41,8 @@ jobs:
           key: miri
       - name: Setup Miri sysroot
         run: cargo miri setup
-      - name: Miri test cogzilla-raster (slab allocator & FFI ABI validators)
-        run: |
-          cargo miri test -p cogzilla-raster --lib --locked slab
-          cargo miri test -p cogzilla-raster --lib --locked ffi_abi
+      - name: Miri test cogzilla-raster (slab allocator)
+        run: cargo miri test -p cogzilla-raster --lib --locked slab
       - name: Miri test cogzilla-codec (--no-default-features)
         run: |
           cargo miri test -p cogzilla-codec --no-default-features --lib --locked -- \

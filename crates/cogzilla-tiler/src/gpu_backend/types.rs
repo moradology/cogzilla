@@ -379,15 +379,6 @@ fn stitch_band_row_strip(src: &BandSource<'_>, w_us: usize, gy: usize, strip: &m
     }
 }
 
-/// Stitch any single- or multi-block `BandSource` into a newly allocated contiguous `Vec<f32>`.
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-pub fn stitch_band_source(src: &BandSource<'_>) -> Option<(Vec<f32>, u32, u32, u32, u32)> {
-    let (base_col, base_row, w, h) = stitch_band_source_geom(src)?;
-    let mut out = vec![0.0f32; (w as usize) * (h as usize)];
-    stitch_band_source_into(src, w, h, &mut out);
-    Some((out, base_col, base_row, w, h))
-}
-
 /// Input planes for `GpuBackend::try_composite_mosaic`.
 #[derive(Debug)]
 pub enum MosaicCompositeInput<'a> {

@@ -37,7 +37,6 @@ fn classification_predicates_and_gpu_wire_codes() {
     let mut harmonic = Vec::new();
     let mut threshold = Vec::new();
     for op in TemporalOp::ALL {
-        assert_eq!(op.requires_cf_time(), op.is_harmonic(), "op={op:?}");
         if op.is_harmonic() {
             harmonic.push(op);
         }

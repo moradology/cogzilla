@@ -740,12 +740,6 @@ impl ComplexMode {
         }
     }
 
-    /// True if this mode evaluates a two-band interferometric coherence pair.
-    #[inline(always)]
-    pub const fn is_coherence(self) -> bool {
-        matches!(self, Self::Coherence)
-    }
-
     /// Sensible default visual rescale range for this projection mode.
     #[inline(always)]
     pub const fn default_rescale(self) -> (f32, f32) {

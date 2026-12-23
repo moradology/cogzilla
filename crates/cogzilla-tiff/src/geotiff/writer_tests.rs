@@ -59,6 +59,7 @@ pub(super) fn test_encode_npy_f32_header(bands: usize, height: u32, width: u32) 
     test_encode_npy_header("<f4", &[bands, height as usize, width as usize])
 }
 
+use super::retype_tests::retype_f32_geotiff;
 use super::*;
 
 const GEO: [f64; 4] = [8.0, 45.0, 9.0, 46.0];
@@ -642,7 +643,7 @@ fn wgs84_3d_antimeridian_scale_and_geokeys() {
         ]
     );
     assert_eq!(parse_cog(&file).unwrap().epsg(), Some(4979));
-    let retyped = super::retype_f32_geotiff(&file, SampleType::Uint16, false).unwrap();
+    let retyped = retype_f32_geotiff(&file, SampleType::Uint16, false).unwrap();
     assert_eq!(read_ifd(&retyped).shorts(34735), ifd.shorts(34735));
 }
 

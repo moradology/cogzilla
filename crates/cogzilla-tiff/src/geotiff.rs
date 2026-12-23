@@ -310,14 +310,6 @@ impl GeoTiffSpec<'_> {
             * self.sample.byte_width()
     }
 
-    /// Total pixel bytes as `u64` without 32-bit overflow.
-    pub fn pixel_bytes_u64(&self) -> u64 {
-        u64::from(self.width)
-            * u64::from(self.height)
-            * u64::from(self.bands)
-            * (self.sample.byte_width() as u64)
-    }
-
     fn pixel_size_and_corner(&self) -> ([f64; 2], [f64; 2]) {
         let is_geographic = cogzilla_raster::is_geographic_epsg(u32::from(self.epsg));
         let bbox = self.bbox;
@@ -685,6 +677,12 @@ enum GeoTiffPlacement {
 }
 
 impl GeoTiffPlacement {
+    /// North-up placement of `spec.bbox`.
+    fn for_spec(spec: &GeoTiffSpec<'_>) -> Self {
+        let (pixel_size, corner) = spec.pixel_size_and_corner();
+        Self::ScaleTiepoint { pixel_size, corner }
+    }
+
     /// Convert a 6-parameter affine `[a, b, c, d, e, f]` into `ScaleTiepoint` when strictly
     /// north-up axis-aligned (`b == 0 && d == 0 && a > 0 && e < 0`), or `Affine` otherwise.
     #[inline]
@@ -1133,11 +1131,12 @@ pub fn try_write_geotiff_with_options(
     options: GeoTiffWriteOptions,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
-    let (pixel_size, corner) = spec.pixel_size_and_corner();
-    try_write_geotiff_placed_with_options(
-        spec,
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+    try_write_geotiff_placed_with_options_and_mask(
+        &TiffValidityPlan::declared(spec),
+        GeoTiffPlacement::for_spec(spec),
         options,
+        OverviewValidity::default(),
+        None,
         write_pixels,
     )
 }
@@ -1193,11 +1192,12 @@ pub fn write_geotiff_with_options(
     options: GeoTiffWriteOptions,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Bytes {
-    let (pixel_size, corner) = spec.pixel_size_and_corner();
-    write_geotiff_placed_with_options(
-        spec,
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+    write_geotiff_placed_with_options_and_mask(
+        &TiffValidityPlan::declared(spec),
+        GeoTiffPlacement::for_spec(spec),
         options,
+        OverviewValidity::default(),
+        None,
         write_pixels,
     )
 }
@@ -1317,24 +1317,6 @@ fn should_use_bigtiff(
     )
 }
 
-/// Write a GeoTIFF using explicit [`GeoTiffPlacement`] georeferencing and [`GeoTiffWriteOptions`],
-/// downgrading codecs this build cannot encode (see [`downgrade_unsupported_compression`]).
-fn write_geotiff_placed_with_options(
-    spec: &GeoTiffSpec<'_>,
-    placement: GeoTiffPlacement,
-    options: GeoTiffWriteOptions,
-    write_pixels: impl FnOnce(&mut BytesMut),
-) -> Bytes {
-    write_geotiff_placed_with_options_and_mask(
-        &TiffValidityPlan::declared(spec),
-        placement,
-        options,
-        OverviewValidity::default(),
-        None,
-        write_pixels,
-    )
-}
-
 /// How internal GeoTIFF write helpers handle pixel callbacks whose byte count differs from
 /// `spec.pixel_bytes()`: fallible `try_write_*` entry points enforce exact length (`Strict`),
 /// while legacy infallible `write_*` / `encode_*` wrappers preserve zero-fill/truncation.
@@ -1344,10 +1326,13 @@ enum PayloadLengthPolicy {
     PadOrTruncate,
 }
 
-/// Like [`write_geotiff_placed_with_options`], accepting an optional per-sample validity mask
-/// (packed band-major, independent of `spec.layout`) for overview downsampling and
-/// an optional per-pixel validity mask (`w * h`, `0` = invalid, non-zero = valid) written as a
-/// TIFF 6.0 §14 internal 1-bit transparency mask IFD (`NewSubfileType = 4` / `5`, `Photometric = 4`).
+/// Write a GeoTIFF using explicit [`GeoTiffPlacement`] georeferencing and [`GeoTiffWriteOptions`],
+/// downgrading codecs this build cannot encode (see [`downgrade_unsupported_compression`]).
+///
+/// Accepts an optional per-sample validity mask (packed band-major, independent of
+/// `spec.layout`) for overview downsampling and an optional per-pixel validity mask
+/// (`w * h`, `0` = invalid, non-zero = valid) written as a TIFF 6.0 §14 internal 1-bit
+/// transparency mask IFD (`NewSubfileType = 4` / `5`, `Photometric = 4`).
 fn write_geotiff_placed_with_options_and_mask(
     plan: &TiffValidityPlan<'_>,
     placement: GeoTiffPlacement,
@@ -1369,23 +1354,6 @@ fn write_geotiff_placed_with_options_and_mask(
         write_pixels,
     )
     .expect("geotiff compression")
-}
-
-/// Fallible GeoTIFF writer using explicit [`GeoTiffPlacement`] georeferencing and [`GeoTiffWriteOptions`].
-fn try_write_geotiff_placed_with_options(
-    spec: &GeoTiffSpec<'_>,
-    placement: GeoTiffPlacement,
-    options: GeoTiffWriteOptions,
-    write_pixels: impl FnOnce(&mut BytesMut),
-) -> Result<Bytes, cogzilla_codec::CodecError> {
-    try_write_geotiff_placed_with_options_and_mask(
-        &TiffValidityPlan::declared(spec),
-        placement,
-        options,
-        OverviewValidity::default(),
-        None,
-        write_pixels,
-    )
 }
 
 /// Fallible GeoTIFF writer with an optional per-sample validity mask (`1` = valid, `0` = invalid)
@@ -1715,7 +1683,6 @@ pub fn try_write_geotiff_tiled_with_options<F>(
 where
     F: FnMut(u32, u32, u16, &mut [u8]),
 {
-    let (pixel_size, corner) = spec.pixel_size_and_corner();
     let ts = validate_tile_size(options.tile_size.unwrap_or(256))?;
     let mut fill = fill_tile;
     if options.overviews && (spec.width > ts || spec.height > ts) {
@@ -1766,7 +1733,7 @@ where
     }
     try_write_geotiff_tiled_levels(
         &TiffValidityPlan::declared(spec),
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+        GeoTiffPlacement::for_spec(spec),
         options,
         &[PyramidLevel {
             width: spec.width,
@@ -2428,36 +2395,6 @@ fn write_typed_sample_stream(
     }
 }
 
-/// A float32 GeoTIFF that [`write_geotiff`] made, rewritten in the sample type of `kind`, or
-/// `None` for unsupported input, including custom CRSs or missing affine georeferencing.
-pub fn retype_f32_geotiff(
-    tif: &[u8],
-    kind: cogzilla_raster::SampleType,
-    mask: bool,
-) -> Option<Bytes> {
-    retype_f32_geotiff_with(tif, kind, mask, None, |v| v)
-}
-
-/// [`retype_f32_geotiff`], each sample (not the mask) passed through `prepare` before it is
-/// cast, as `crate::retype_f32_npy_with` does. `nodata_fill` is substituted for
-/// per-band `NaN`s on pixels whose dataset mask is valid (#636).
-pub fn retype_f32_geotiff_with(
-    tif: &[u8],
-    kind: cogzilla_raster::SampleType,
-    mask: bool,
-    nodata_fill: Option<f64>,
-    prepare: impl Fn(f64) -> f64,
-) -> Option<Bytes> {
-    retype_f32_geotiff_with_options(
-        tif,
-        kind,
-        mask,
-        nodata_fill,
-        prepare,
-        GeoTiffWriteOptions::default(),
-    )
-}
-
 /// Decode a stripped or tiled internal transparency mask IFD into a row-major `width * height`
 /// byte buffer (`0` = invalid, `255` = valid).
 fn decode_mask_ifd_pixels(tif: &[u8], mask_ifd: &crate::MaskIfdMeta) -> Option<Vec<u8>> {
@@ -2661,9 +2598,13 @@ pub fn try_reencode_staged_geotiff_if_needed(
     .map_err(TiffError::from)
 }
 
-/// [`retype_f32_geotiff_with`] supporting Classic/BigTIFF, stripped/tiled, and
-/// uncompressed/DEFLATE/ZSTD + Predictor 1/2/3 source GeoTIFFs, emitting with `options`.
-/// Preserves an absent CRS. Custom CRSs and inputs without an affine transform return `None`.
+/// A float32 GeoTIFF rewritten in the sample type of `kind` and emitted with `options`, each
+/// sample (not the mask) passed through `prepare` before it is cast. `nodata_fill` is
+/// substituted for per-band `NaN`s on pixels whose dataset mask is valid (#636).
+///
+/// Reads Classic/BigTIFF, stripped/tiled, and uncompressed/DEFLATE/ZSTD + Predictor 1/2/3
+/// sources. Preserves an absent CRS. Custom CRSs and inputs without an affine transform return
+/// `None`.
 ///
 /// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
 /// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
@@ -3097,10 +3038,7 @@ pub fn write_geotiff_typed_f64_affine_with_options(
     );
     let placement = affine
         .map(GeoTiffPlacement::from_affine)
-        .unwrap_or_else(|| {
-            let (pixel_size, corner) = plan.spec.pixel_size_and_corner();
-            GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
-        });
+        .unwrap_or_else(|| GeoTiffPlacement::for_spec(&plan.spec));
     let is_mask = |i: usize| mask_placement == MaskPlacement::AlphaBand && i >= bands * pixels;
     write_geotiff_placed_with_options_and_mask(
         &plan,
@@ -3147,9 +3085,12 @@ pub fn write_geotiff_typed_f32_chw_with_options(
     alpha_mask: Option<&[f32]>,
     nodata_fill: Option<f64>,
     prepare: impl Fn(f64) -> f64,
-    grid: GeoTiffGridSpec,
+    mut grid: GeoTiffGridSpec,
 ) -> Bytes {
-    write_geotiff_typed_f32_chw_placed_with_options(
+    grid.options = downgrade_unsupported_compression(grid.options);
+    #[allow(clippy::expect_used)]
+    // documented panicking convenience wrapper; see try_write_geotiff_typed_f32_chw_affine_with_options
+    try_write_geotiff_typed_f32_chw_placed_with_options(
         raw_f32_chw,
         kind,
         alpha_mask,
@@ -3158,6 +3099,7 @@ pub fn write_geotiff_typed_f32_chw_with_options(
         grid,
         None,
     )
+    .expect("geotiff compression")
 }
 
 /// Fallible variant of [`write_geotiff_typed_f32_chw_with_options`] that georeferences the output
@@ -3185,30 +3127,6 @@ pub fn try_write_geotiff_typed_f32_chw_affine_with_options(
         grid,
         Some(GeoTiffPlacement::from_affine(affine)),
     )
-}
-
-fn write_geotiff_typed_f32_chw_placed_with_options(
-    raw_f32_chw: &[u8],
-    kind: cogzilla_raster::SampleType,
-    alpha_mask: Option<&[f32]>,
-    nodata_fill: Option<f64>,
-    prepare: impl Fn(f64) -> f64,
-    mut grid: GeoTiffGridSpec,
-    placement_override: Option<GeoTiffPlacement>,
-) -> Bytes {
-    grid.options = downgrade_unsupported_compression(grid.options);
-    #[allow(clippy::expect_used)]
-    // documented panicking convenience wrapper; see try_write_geotiff_typed_f32_chw_affine_with_options
-    try_write_geotiff_typed_f32_chw_placed_with_options(
-        raw_f32_chw,
-        kind,
-        alpha_mask,
-        nodata_fill,
-        prepare,
-        grid,
-        placement_override,
-    )
-    .expect("geotiff compression")
 }
 
 fn try_write_geotiff_typed_f32_chw_placed_with_options(
@@ -3294,10 +3212,7 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
             || (opacity.is_positive(px)
                 && NumericEligibility::Finite.is_eligible_f64(read_chw_f32(b, px)))
     });
-    let placement = placement_override.unwrap_or_else(|| {
-        let (pixel_size, corner) = plan.spec.pixel_size_and_corner();
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
-    });
+    let placement = placement_override.unwrap_or_else(|| GeoTiffPlacement::for_spec(&plan.spec));
     let is_mask = |i: usize| mask_placement.is_alpha_sample(i % spp_us, spp_us);
     try_write_geotiff_placed_with_options_and_mask_inner(
         &plan,
@@ -3417,10 +3332,9 @@ pub fn encode_geotiff_rgba_with_options(
         OverviewValidity::collect((width, height), options, usize::from(spp), |_, px| {
             return_mask || rgba.get(px * 4 + 3).is_some_and(|&a| a > 0)
         });
-    let (pixel_size, corner) = spec.pixel_size_and_corner();
     write_geotiff_placed_with_options_and_mask(
         &TiffValidityPlan::declared(&spec),
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+        GeoTiffPlacement::for_spec(&spec),
         options,
         overview_validity,
         None,
@@ -3461,7 +3375,15 @@ pub fn encode_geotiff_f32(
     epsg: u16,
     return_mask: bool,
 ) -> Bytes {
-    encode_geotiff_f32_with_alpha_mask(width, height, raw_f32_chw, None, bbox, epsg, return_mask)
+    encode_geotiff_f32_with_options(
+        width,
+        height,
+        raw_f32_chw,
+        bbox,
+        epsg,
+        return_mask,
+        GeoTiffWriteOptions::default(),
+    )
 }
 
 /// Like [`encode_geotiff_f32`] with [`GeoTiffWriteOptions`] and unclamped dimensions.
@@ -3491,31 +3413,9 @@ pub fn encode_geotiff_f32_with_options(
     )
 }
 
-/// Like [`encode_geotiff_f32`], but when `alpha_mask` is `Some(alpha)` (values in `0.0..=255.0`,
-/// length >= `width * height`), preserves continuous opacity separately from dataset validity.
-pub fn encode_geotiff_f32_with_alpha_mask(
-    width: u32,
-    height: u32,
-    raw_f32_chw: &[u8],
-    alpha_mask: Option<&[f32]>,
-    bbox: [f64; 4],
-    epsg: u16,
-    return_mask: bool,
-) -> Bytes {
-    encode_geotiff_f32_with_alpha_mask_options(
-        raw_f32_chw,
-        alpha_mask,
-        GeoTiffGridSpec {
-            width,
-            height,
-            bbox,
-            epsg,
-            return_mask,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-}
-
+/// Like [`encode_geotiff_f32_with_options`], but when `alpha_mask` is `Some(alpha)` (values in
+/// `0.0..=255.0`, length >= `width * height`), preserves continuous opacity separately from
+/// dataset validity.
 ///
 /// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
 /// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
@@ -3595,10 +3495,9 @@ pub fn encode_geotiff_f32_with_alpha_mask_options(
             })
             .collect::<Vec<_>>()
     });
-    let (pixel_size, corner) = spec.pixel_size_and_corner();
     write_geotiff_placed_with_options_and_mask(
         &plan,
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+        GeoTiffPlacement::for_spec(&spec),
         options,
         OverviewValidity::default(),
         mask,
@@ -3756,10 +3655,9 @@ pub fn encode_geotiff_from_npy_with_nodata_and_options(
             .collect::<Vec<u8>>()
     });
     let effective = downgrade_unsupported_compression(options);
-    let (pixel_size, corner) = plan.spec.pixel_size_and_corner();
     try_write_geotiff_placed_with_options_and_mask(
         &plan,
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+        GeoTiffPlacement::for_spec(&plan.spec),
         effective,
         OverviewValidity::default(),
         internal_mask,
