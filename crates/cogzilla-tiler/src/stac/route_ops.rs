@@ -4,11 +4,10 @@
 use std::sync::Arc;
 
 use crate::ExprProgram;
-use cogzilla_io::{ByteStore, OpenedCog};
-use cogzilla_kernel::ResampleMode;
+use cogzilla_io::ByteStore;
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_tms::GeoBox;
-use cogzilla_zonal::{PolygonMask, StatsOptions};
+use cogzilla_zonal::StatsOptions;
 use serde_json::Value;
 
 use crate::bbox::grid::cogs_share_base_grid;
@@ -24,7 +23,7 @@ use crate::stac::server_helpers::{
     expression_parts, merge_per_asset_stats, reproject_wgs84_bounds, substitute_band_tokens,
 };
 use crate::stac::server_ops::{
-    check_epochs_intersect_tile_native, eval_post_dem_polygon_stats_native,
+    PostPolygonStatsParams, check_epochs_intersect_tile_native, eval_post_dem_polygon_stats_native,
     eval_post_expr_polygon_stats_native, fanout_per_asset_stats_native,
 };
 use crate::stac::server_render::preview_scaled_dims;
@@ -302,92 +301,39 @@ pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
     Ok(())
 }
 
-/// Fast-path multi-COG tile render with optional color-formula / `return_mask=false` RGBA pass.
 /// Dispatch POST `/stac/statistics` per-polygon evaluation (DEM alg, compiled expressions, or
-/// per-asset fanout + merge).
+/// per-asset fanout + merge). `dem` is the algorithm's render style and name.
 #[allow(clippy::too_many_arguments)]
 pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore>(
     tiler: &Arc<TilerContext<S>>,
     assets: &[NativeStacAsset<S>],
-    cogs_opt: Option<&[Arc<OpenedCog>]>,
     names: &[String],
     entry_opts: &[(Option<String>, Option<Vec<u16>>)],
-    post_slots: Option<&[u16]>,
-    dem_slots: Option<&[u16]>,
+    dem: Option<(&RenderStyle, &str)>,
     expr_progs: Option<Vec<(String, ExprProgram)>>,
-    dem_bands: Option<&RenderStyle>,
-    alg_name: &str,
-    mask: Arc<PolygonMask>,
-    poly_bbox: [f64; 4],
-    dst_crs: Option<&CrsModel>,
-    coord_crs: Option<&CrsModel>,
-    max_size: u32,
-    width: Option<u32>,
-    height: Option<u32>,
-    resample: ResampleMode,
-    nodata: Option<f64>,
-    unscale: bool,
     area_weighted: bool,
     asset_as_band: bool,
     bidx: &[u16],
-    stats_opts: &StatsOptions,
-    ortho: &OrthoOptions,
+    params: &PostPolygonStatsParams<'_>,
     apply_unscale: impl Fn(&mut RenderStyle),
 ) -> Result<Value, TilerError> {
     let stats_opts = &StatsOptions {
-        dst_crs: dst_crs.cloned(),
-        width,
-        height,
-        resample,
-        ..stats_opts.clone()
+        dst_crs: params.dst_crs.cloned(),
+        width: params.width,
+        height: params.height,
+        resample: params.resample,
+        ..params.stats_opts.clone()
     };
-    if let Some(bands) = dem_bands {
-        return eval_post_dem_polygon_stats_native(
-            tiler,
-            assets,
-            &crate::stac::server_ops::PostDemPolygonStatsParams {
-                cogs_opt,
-                dem_slots,
-                bands,
-                alg_name,
-                mask: &mask,
-                poly_bbox,
-                max_size,
-                width,
-                height,
-                resample,
-                nodata,
-                unscale,
-                stats_opts,
-                ortho,
-            },
-        )
-        .await;
+    let params = &PostPolygonStatsParams {
+        stats_opts,
+        ..*params
+    };
+    if let Some((bands, alg_name)) = dem {
+        return eval_post_dem_polygon_stats_native(tiler, assets, bands, alg_name, params).await;
     }
     if let Some(compiled) = expr_progs {
-        return eval_post_expr_polygon_stats_native(
-            tiler,
-            assets,
-            compiled,
-            &crate::stac::server_ops::PostExprPolygonStatsParams {
-                cogs_opt,
-                slots: post_slots,
-                mask: &mask,
-                poly_bbox,
-                dst_crs,
-                coord_crs,
-                max_size,
-                width,
-                height,
-                resample,
-                nodata,
-                unscale,
-                stats_opts,
-                ortho,
-            },
-            apply_unscale,
-        )
-        .await;
+        return eval_post_expr_polygon_stats_native(tiler, assets, compiled, params, apply_unscale)
+            .await;
     }
     let ordered = fanout_per_asset_stats_native(
         tiler,
@@ -395,12 +341,12 @@ pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore>(
         None,
         entry_opts,
         stats_opts,
-        max_size,
-        Some(mask),
+        params.max_size,
+        Some(Arc::clone(params.mask)),
         area_weighted,
-        unscale,
-        nodata,
-        Some(ortho),
+        params.unscale,
+        params.nodata,
+        Some(params.ortho),
         true,
     )
     .await?;

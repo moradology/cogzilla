@@ -582,21 +582,21 @@ pub async fn eval_compiled_expr_stats_native<S: CogBlockStore>(
     Ok(Value::Object(map))
 }
 
-/// Parameters for [`eval_post_dem_polygon_stats_native`].
+/// Parameters shared by the `POST /stac/statistics` polygon evaluators.
 #[derive(Debug, Clone, Copy)]
-pub struct PostDemPolygonStatsParams<'a> {
-    /// Optional all-COG slice for fast-path stats.
+pub struct PostPolygonStatsParams<'a> {
+    /// Optional all-COG slice for the native-grid fast paths.
     pub cogs_opt: Option<&'a [Arc<OpenedCog>]>,
     /// Optional per-slot 1-based band indices.
-    pub dem_slots: Option<&'a [u16]>,
-    /// DEM/spatial algorithm rendering style.
-    pub bands: &'a RenderStyle,
-    /// Algorithm display name.
-    pub alg_name: &'a str,
+    pub slots: Option<&'a [u16]>,
     /// Target polygon mask.
-    pub mask: &'a PolygonMask,
+    pub mask: &'a Arc<PolygonMask>,
     /// Polygon WGS84 bounding box.
     pub poly_bbox: [f64; 4],
+    /// Optional explicit destination CRS.
+    pub dst_crs: Option<&'a CrsModel>,
+    /// Optional coordinate CRS of the polygon geometry.
+    pub coord_crs: Option<&'a CrsModel>,
     /// Maximum dimension for aspect-preserving sizing.
     pub max_size: u32,
     /// Optional explicit output width.
@@ -638,17 +638,18 @@ fn stats_grid_dims<S: CogBlockStore>(
     ))
 }
 
-/// Evaluate a DEM/spatial algorithm over a polygon mask for `POST /stac/statistics`.
+/// Evaluate the DEM/spatial algorithm `alg_name`, rendered by `bands`, over a polygon mask for
+/// `POST /stac/statistics`. The grid CRS is `params.stats_opts.dst_crs`.
 pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
-    params: &PostDemPolygonStatsParams<'_>,
+    bands: &RenderStyle,
+    alg_name: &str,
+    params: &PostPolygonStatsParams<'_>,
 ) -> Result<Value, TilerError> {
-    let PostDemPolygonStatsParams {
+    let PostPolygonStatsParams {
         cogs_opt,
-        dem_slots,
-        bands,
-        alg_name,
+        slots,
         mask,
         poly_bbox,
         max_size,
@@ -659,6 +660,7 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
         unscale,
         stats_opts,
         ortho,
+        ..
     } = *params;
     if mask.is_empty() {
         return Ok(empty_alg_stats_map(alg_name, stats_opts));
@@ -679,40 +681,7 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
         unscale,
         ortho,
     );
-    eval_spatial_alg_stats_core(ctx, assets, cogs_opt, dem_slots, alg_name, stats_opts, &req).await
-}
-
-/// Parameters for [`eval_post_expr_polygon_stats_native`].
-#[derive(Debug, Clone, Copy)]
-pub struct PostExprPolygonStatsParams<'a> {
-    /// Optional all-COG slice for native-grid exact stats.
-    pub cogs_opt: Option<&'a [Arc<OpenedCog>]>,
-    /// Optional per-slot 1-based band indices.
-    pub slots: Option<&'a [u16]>,
-    /// Target polygon mask.
-    pub mask: &'a PolygonMask,
-    /// Polygon WGS84 bounding box.
-    pub poly_bbox: [f64; 4],
-    /// Optional explicit destination CRS.
-    pub dst_crs: Option<&'a CrsModel>,
-    /// Optional coordinate CRS of the polygon geometry.
-    pub coord_crs: Option<&'a CrsModel>,
-    /// Maximum dimension for aspect-preserving sizing.
-    pub max_size: u32,
-    /// Optional explicit output width.
-    pub width: Option<u32>,
-    /// Optional explicit output height.
-    pub height: Option<u32>,
-    /// Resampling kernel.
-    pub resample: ResampleMode,
-    /// Optional nodata override.
-    pub nodata: Option<f64>,
-    /// Whether to apply band scale/offset unscaling.
-    pub unscale: bool,
-    /// Statistics options.
-    pub stats_opts: &'a StatsOptions,
-    /// Orthorectification options.
-    pub ortho: &'a OrthoOptions,
+    eval_spatial_alg_stats_core(ctx, assets, cogs_opt, slots, alg_name, stats_opts, &req).await
 }
 
 /// Evaluate compiled expressions over a polygon mask for `POST /stac/statistics`.
@@ -720,10 +689,10 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     compiled: Vec<(String, ExprProgram)>,
-    params: &PostExprPolygonStatsParams<'_>,
+    params: &PostPolygonStatsParams<'_>,
     apply_unscale: impl Fn(&mut RenderStyle),
 ) -> Result<Value, TilerError> {
-    let PostExprPolygonStatsParams {
+    let PostPolygonStatsParams {
         cogs_opt,
         slots,
         mask,

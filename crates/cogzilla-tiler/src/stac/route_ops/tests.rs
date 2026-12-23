@@ -1,8 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::{ColormapName, DemAlgorithm};
+use cogzilla_io::{MemoryByteStore, OpenedCog};
+use cogzilla_kernel::{ColormapName, DemAlgorithm, ResampleMode};
 
 use cogzilla_tiff::RpcCoeffs;
 
@@ -1194,103 +1194,52 @@ async fn eval_stac_post_polygon_stats_native_dispatches_dem_expr_and_fanout() {
         colormap: ColormapName::Grayscale,
         math: None,
     };
-    let dem_val = eval_stac_post_polygon_stats_native(
-        &ctx,
-        &assets,
-        Some(&cogs),
-        &["dem".into()],
-        &[(None, None)],
-        None,
-        None,
-        None,
-        Some(&dem_style),
-        "slope",
-        Arc::clone(&mask),
+    let params = PostPolygonStatsParams {
+        cogs_opt: Some(&cogs),
+        slots: None,
+        mask: &mask,
         poly_bbox,
-        None,
-        None,
-        64,
-        None,
-        None,
-        ResampleMode::Nearest,
-        None,
-        false,
-        false,
-        false,
-        &[],
-        &stats_opts,
-        &ortho,
-        |_| {},
-    )
-    .await
-    .expect("dem polygon stats");
+        dst_crs: None,
+        coord_crs: None,
+        max_size: 64,
+        width: None,
+        height: None,
+        resample: ResampleMode::Nearest,
+        nodata: None,
+        unscale: false,
+        stats_opts: &stats_opts,
+        ortho: &ortho,
+    };
+    let eval = async |name: &str, dem, expr_progs| {
+        eval_stac_post_polygon_stats_native(
+            &ctx,
+            &assets,
+            &[name.into()],
+            &[(None, None)],
+            dem,
+            expr_progs,
+            false,
+            false,
+            &[],
+            &params,
+            |_| {},
+        )
+        .await
+    };
+    let dem_val = eval("dem", Some((&dem_style, "slope")), None)
+        .await
+        .expect("dem polygon stats");
     assert!(dem_val.is_object(), "expected JSON object, got {dem_val}");
 
     // 2. Compiled expression dispatch path.
     let prog = ExprProgram::compile("b1 * 2").expect("compile expr");
-    let expr_val = eval_stac_post_polygon_stats_native(
-        &ctx,
-        &assets,
-        Some(&cogs),
-        &["red".into()],
-        &[(None, None)],
-        None,
-        None,
-        Some(vec![("b1 * 2".into(), prog)]),
-        None,
-        "",
-        Arc::clone(&mask),
-        poly_bbox,
-        None,
-        None,
-        64,
-        None,
-        None,
-        ResampleMode::Nearest,
-        None,
-        false,
-        false,
-        false,
-        &[],
-        &stats_opts,
-        &ortho,
-        |_| {},
-    )
-    .await
-    .expect("expr polygon stats");
+    let expr_val = eval("red", None, Some(vec![("b1 * 2".into(), prog)]))
+        .await
+        .expect("expr polygon stats");
     assert_eq!(expr_val["b1"]["description"], "b1 * 2", "got {expr_val}");
 
     // 3. Per-asset fanout + merge path.
-    let fanout_val = eval_stac_post_polygon_stats_native(
-        &ctx,
-        &assets,
-        Some(&cogs),
-        &["red".into()],
-        &[(None, None)],
-        None,
-        None,
-        None,
-        None,
-        "",
-        mask,
-        poly_bbox,
-        None,
-        None,
-        64,
-        None,
-        None,
-        ResampleMode::Nearest,
-        None,
-        false,
-        false,
-        false,
-        &[],
-        &stats_opts,
-        &ortho,
-        |_| {},
-    )
-    .await
-    .expect("fanout polygon stats");
+    let fanout_val = eval("red", None, None).await.expect("fanout polygon stats");
     assert!(
         fanout_val.as_object().is_some_and(|m| !m.is_empty()),
         "got {fanout_val}"
