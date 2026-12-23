@@ -167,3 +167,185 @@ fn cross_utm_map_bounds_do_not_enclose_a_geographic_envelope() {
         assert!((actual - expected).abs() < 0.01, "{bounds:?}");
     }
 }
+
+fn north_up_ifd(
+    (width, height): (u32, u32),
+    (west, north): (f64, f64),
+    res: f64,
+) -> cogzilla_tiff::IfdMeta {
+    cogzilla_tiff::fixture::IfdMetaBuilder::new(width, height)
+        .pixel_to_crs(Affine2D {
+            a: res,
+            b: 0.0,
+            c: west,
+            d: 0.0,
+            e: -res,
+            f: north,
+        })
+        .offsets_and_counts(vec![0u64], vec![1])
+        .build()
+}
+
+/// #3485: a strip can cross a tile between every sampled point.
+#[test]
+fn tile_intersects_thin_projected_strip_between_samples() {
+    let ifd = north_up_ifd((50_000, 200), (600_000.0, 5_200_000.0), 1.0);
+    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+        .epsg(32632)
+        .build();
+    let cog = OpenedCog::from_index(3485, "mem://strip.tif", index);
+    let tiler = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
+    let hits = |x, y| {
+        tile_intersects_cog_with_ortho(
+            &tiler,
+            &cog,
+            "WebMercatorQuad",
+            TileCoord::new(11, x, y),
+            0.0,
+            256,
+            &crate::ortho::OrthoOptions::default(),
+        )
+        .unwrap()
+    };
+    assert!(hits(1085, 720), "tile 11/1085/720 crosses the strip");
+    for (x, y) in [(1085, 719), (1085, 721), (1081, 720), (1089, 720)] {
+        assert!(!hits(x, y), "tile 11/{x}/{y} misses the strip");
+    }
+}
+
+#[test]
+fn tile_box_intersects_vertical_and_diagonal_strips_between_samples() {
+    let utm = CrsModel::from_epsg(32632).unwrap();
+    let (x, y) = utm.from_lonlat_deg_raw(10.0, 47.0);
+    let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg_raw(10.0, 47.0);
+    // 50 km x 20 m strips that cross the box off-centre, with their midpoints outside it.
+    let half = 10_000.0;
+    let (cx, cy) = (mx - 0.3 * half / 8.0, my - 0.4 * half / 8.0);
+    let tb = [cx - half, cy - half, cx + half, cy + half];
+    for degrees in [90.0_f64, 30.0, -60.0] {
+        let (s, c) = degrees.to_radians().sin_cos();
+        let strip = |offset: f64| {
+            let (ox, oy) = (x - offset * s, y + offset * c);
+            cogzilla_tiff::fixture::IfdMetaBuilder::new(50_000, 20)
+                .pixel_to_crs(Affine2D {
+                    a: c,
+                    b: -s,
+                    c: ox - 12_000.0 * c + 10.0 * s,
+                    d: s,
+                    e: c,
+                    f: oy - 12_000.0 * s - 10.0 * c,
+                })
+                .build()
+        };
+        let hits = |ifd| tile_box_intersects_cog(&utm, &ifd, &CrsModel::WEB_MERCATOR, tb);
+        assert!(hits(strip(0.0)), "{degrees} degree strip");
+        assert!(!hits(strip(12_000.0)), "{degrees} degree strip outside");
+    }
+}
+
+/// Edge samples either side of the antimeridian are a world apart in the source plane. The
+/// chord between them crosses a Greenwich raster that the tile never touches.
+#[test]
+fn antimeridian_tile_box_does_not_reach_greenwich() {
+    let dst = CrsModel::from_epsg(32601).unwrap();
+    let (x, y) = dst.from_lonlat_deg_raw(-180.0, 5.0);
+    let tb = [x - 41_000.0, y - 40_000.0, x + 39_000.0, y + 40_000.0];
+    let degrees = north_up_ifd((2000, 1000), (-10.0, 10.0), 0.01);
+    assert!(!tile_box_intersects_cog(
+        &CrsModel::WGS84,
+        &degrees,
+        &dst,
+        tb
+    ));
+    let metres = north_up_ifd((2000, 1000), (-1e6, 1e6), 1000.0);
+    assert!(!tile_box_intersects_cog(
+        &CrsModel::WEB_MERCATOR,
+        &metres,
+        &dst,
+        tb
+    ));
+
+    // A north-south strip beside the seam does cross the same box.
+    let strip = north_up_ifd((10, 40_000), (179.995, 8.2), 0.0001);
+    assert!(tile_box_intersects_cog(&CrsModel::WGS84, &strip, &dst, tb));
+
+    // Same for a thin Web Mercator strip just inside the +180 seam.
+    let wm_strip = north_up_ifd((10, 40_000), (20_037_000.0, 915_000.0), 10.0);
+    assert!(tile_box_intersects_cog(
+        &CrsModel::WEB_MERCATOR,
+        &wm_strip,
+        &dst,
+        tb
+    ));
+}
+
+/// Curved projected edge whose chord misses a thin tangential strip (EPSG:3413 on WorldCRS84Quad).
+#[test]
+fn curved_polar_edge_intersects_tangential_strip() {
+    let polar = CrsModel::from_epsg(3413).unwrap();
+    let tms = cogzilla_tms::lookup_tms("WorldCRS84Quad").unwrap();
+    let tb = tms.tile_bounds(4, 16, 1, 0.0, 256).unwrap();
+    let dst = tms.crs_model().unwrap();
+
+    // Midpoint of the first 1/16th segment (0.3515625°, isotropic 1m x 1m and anisotropic
+    // 200m x 1m pixels) and an off-center tangent in the second 1/16th segment (1.23°, where the
+    // first bisection misses and the intersection is in the right sub-interval) along 67.5°N.
+    for (lon, inward_hit, along_px, along_step) in [
+        (0.3515625_f64, 15.0_f64, 80_000_u32, 1.0_f64),
+        (0.3515625, 15.0, 400, 200.0),
+        (1.23, 1.0, 80_000, 1.0),
+    ] {
+        let (ax, ay) = polar.from_lonlat_deg_raw(lon, 67.5);
+        let r = ax.hypot(ay);
+        // Outward radial unit vector (ux, uy) and tangent unit vector (-uy, ux).
+        let (ux, uy) = (ax / r, ay / r);
+        let (tx, ty) = (-uy, ux);
+        // Place a 10 m-wide tangential strip inward from the arc, extending -20 km to +60 km so
+        // corners and midpoint anchors lie outside the tile.
+        let make_strip = |inward_m: f64| {
+            let (ox, oy) = (ax - inward_m * ux, ay - inward_m * uy);
+            cogzilla_tiff::fixture::IfdMetaBuilder::new(along_px, 10)
+                .pixel_to_crs(Affine2D {
+                    a: along_step * tx,
+                    b: -ux,
+                    c: ox - 20_000.0 * tx,
+                    d: along_step * ty,
+                    e: -uy,
+                    f: oy - 20_000.0 * ty,
+                })
+                .build()
+        };
+        assert!(
+            tile_box_intersects_cog(&polar, &make_strip(inward_hit), &dst, tb),
+            "curved 67.5N arc at lon={lon} (step={along_step}m) crosses strip {inward_hit}m inward"
+        );
+        assert!(
+            !tile_box_intersects_cog(&polar, &make_strip(-500.0), &dst, tb),
+            "strip 500m south of 67.5N arc at lon={lon} (step={along_step}m) must not intersect"
+        );
+    }
+}
+
+/// World Mercator (EPSG:3395) seam crossing on a buffered WorldCRS84Quad tile near +180°.
+#[test]
+fn world_mercator_seam_adjacent_strip_intersects_buffered_tile() {
+    let wm3395 = CrsModel::from_epsg(3395).unwrap();
+    let tms = cogzilla_tms::lookup_tms("WorldCRS84Quad").unwrap();
+    let tb = tms.tile_bounds(4, 31, 7, 1.0, 256).unwrap();
+    let dst = tms.crs_model().unwrap();
+
+    let (x_west, y_north) = wm3395.from_lonlat_deg_raw(179.995, 30.0);
+    // 100 m wide x 3,000 km tall north-south strip near +179.995°, endpoints and midpoint outside tile.
+    let strip = north_up_ifd((10, 300_000), (x_west, y_north), 10.0);
+    assert!(
+        tile_box_intersects_cog(&wm3395, &strip, &dst, tb),
+        "buffered tile crossing +180 must hit EPSG:3395 strip at +179.995°"
+    );
+
+    // Strip near Greenwich must still miss despite the seam jump across the globe.
+    let greenwich = north_up_ifd((10, 300_000), (0.0, y_north), 10.0);
+    assert!(
+        !tile_box_intersects_cog(&wm3395, &greenwich, &dst, tb),
+        "seam chord must not falsely hit Greenwich EPSG:3395 strip"
+    );
+}
