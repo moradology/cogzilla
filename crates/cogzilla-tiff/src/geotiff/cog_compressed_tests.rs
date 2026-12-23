@@ -986,6 +986,7 @@ fn odd_overview_preserves_integer_precision_and_mask_footprint() {
         src_w: 17,
         src_h: 17,
         plan: &plan,
+        alpha: super::AlphaReduction::Mask,
     };
     let (raw, _) = downsample_2x_raw(&source, SampleValidity::ALL_VALID, p);
     let mut mask = [0; 17 * 17];
@@ -1295,6 +1296,88 @@ fn overviews_u8_with_alpha_mask_exclude_transparent_pixels_and_keep_binary_mask(
         );
         assert_eq!((ov2[0][76], ov2[1][76]), (0, 0), "ov2 nodata ({layout:?})");
     }
+}
+
+/// First overview pixels of a 32x32 image that repeats a 2x2 footprint, as one plane per band.
+fn footprint_overview(sample: GeoTiffSample, extra: &[u16], footprint: [&[f64]; 4]) -> Vec<f64> {
+    let bands = footprint[0].len();
+    for layout in [GeoTiffLayout::Chunky, GeoTiffLayout::Planar] {
+        let spec = GeoTiffSpec {
+            extra_samples: extra,
+            ..sizing_spec_2836((32, 32), bands as u16, sample, layout, None)
+        };
+        let file = write_geotiff_with_options(&spec, sizing_options_2836(Some(16), true), |buf| {
+            let at = |x: usize, y: usize, b: usize| footprint[y % 2 * 2 + x % 2][b];
+            let mut put = |v: f64| match sample {
+                GeoTiffSample::U8 => buf.put_u8(v as u8),
+                GeoTiffSample::U16 => buf.put_u16_le(v as u16),
+                _ => buf.put_f32_le(v as f32),
+            };
+            let cells = || (0..32).flat_map(|y| (0..32).map(move |x| (x, y)));
+            if layout == GeoTiffLayout::Planar {
+                (0..bands).for_each(|b| cells().for_each(|(x, y)| put(at(x, y, b))));
+            } else {
+                cells().for_each(|(x, y)| (0..bands).for_each(|b| put(at(x, y, b))));
+            }
+        });
+        let index = parse_cog(&file).unwrap();
+        let planes = decode_ifd_pixels_f64(&file, &index.ifds[1]);
+        let first: Vec<f64> = planes.iter().map(|p| p[0]).collect();
+        assert!(
+            planes
+                .iter()
+                .zip(&first)
+                .all(|(p, v)| p.iter().all(|x| x == v))
+        );
+        if layout == GeoTiffLayout::Planar {
+            return first;
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn translucent_overviews_average_opacity_3340() {
+    use GeoTiffSample::{F32, U8, U16};
+    for (sample, unit) in [(U8, 1.), (U16, 257.), (F32, 1.)] {
+        let px = |c: f64, a: f64| [c * unit, c * unit, c * unit, a * unit];
+        let reduce = |extra: &[u16], footprint: [[f64; 4]; 4]| {
+            let [a, b, c, d] = &footprint;
+            let planes = footprint_overview(sample, extra, [a, b, c, d]);
+            planes.into_iter().map(|v| v / unit).collect::<Vec<_>>()
+        };
+        // Translucent footprints keep their opacity, and never become opaque.
+        let same = [px(200., 100.); 4];
+        assert_eq!(
+            reduce(&[0, 0, 2], same),
+            [200., 200., 200., 100.],
+            "{sample:?}"
+        );
+        // Straight colors are weighted by opacity: (200 * 200 + 50 * 40) / 240 = 175.
+        let mixed = [px(200., 200.), px(50., 40.), px(9., 0.), px(9., 0.)];
+        assert_eq!(
+            reduce(&[0, 0, 2], mixed),
+            [175., 175., 175., 60.],
+            "{sample:?}"
+        );
+        // Premultiplied colors average like alpha, transparent pixels included.
+        let mixed = [px(100., 200.), px(20., 40.), px(0., 0.), px(0., 0.)];
+        assert_eq!(
+            reduce(&[0, 0, 1], mixed),
+            [30., 30., 30., 60.],
+            "{sample:?}"
+        );
+        // Alpha that is only transparent or opaque stays a mask, as in GDAL.
+        let mask = [px(100., 255.), px(20., 255.), px(9., 0.), px(9., 0.)];
+        assert_eq!(
+            reduce(&[0, 0, 2], mask),
+            [60., 60., 60., 255.],
+            "{sample:?}"
+        );
+    }
+    // A faint footprint does not turn into missing data.
+    let faint = footprint_overview(U8, &[2], [&[80., 1.], &[9., 0.], &[9., 0.], &[9., 0.]]);
+    assert_eq!(faint, [80., 1.]);
 }
 
 #[test]
@@ -2744,6 +2827,7 @@ fn palette_overviews_select_first_valid_index() {
             src_w: 4,
             src_h: 4,
             plan: &plan,
+            alpha: super::AlphaReduction::Mask,
         },
     );
     assert_eq!(raw, [2, 200, 200, 2]);

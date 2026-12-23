@@ -34,6 +34,11 @@ use crate::{
     reader::json_to_dataset_stats,
 };
 
+#[cfg(feature = "writer")]
+mod native_crop;
+#[cfg(feature = "writer")]
+pub use native_crop::{NativeCrop, geotiff_mask_placement};
+
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
 /// `MemoryByteStore`, `FetchByteStore`, `CogSource`).
 #[derive(Clone)]

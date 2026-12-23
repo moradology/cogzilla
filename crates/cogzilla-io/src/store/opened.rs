@@ -398,6 +398,76 @@ impl OpenedCog {
         })
     }
 
+    /// Construct a view whose only band is the internal mask of this dataset, zero where invalid,
+    /// on the same grid. Leaves out overviews without a mask. `None` without one at full
+    /// resolution.
+    pub fn mask_view(&self) -> Option<Self> {
+        self.index.ifds.first()?.mask_ifd.as_ref()?;
+        let as_image = |ifd: &cogzilla_tiff::IfdMeta| {
+            let mask = ifd.mask_ifd.as_deref()?;
+            let sample_type = if mask.bits_per_sample == 1 {
+                cogzilla_raster::SampleType::Uint1
+            } else {
+                cogzilla_raster::SampleType::Uint8
+            };
+            let planar_config = cogzilla_tiff::PlanarConfig::Chunky;
+            Some(cogzilla_tiff::IfdMeta {
+                width: mask.width,
+                height: mask.height,
+                tile_width: mask.tile_width,
+                tile_height: mask.tile_height,
+                tiles_across: mask.tiles_across,
+                tiles_down: mask.tiles_down,
+                sample_type,
+                samples_per_pixel: 1,
+                planar_config,
+                compression: mask.compression,
+                predictor: mask.predictor,
+                photometric: 1,
+                extra_samples: Vec::new(),
+                jpeg_tables: None,
+                mask_ifd: None,
+                is_stripped: mask.is_stripped,
+                layout: cogzilla_tiff::BlockLayout {
+                    tile_width: mask.tile_width,
+                    tile_height: mask.tile_height,
+                    sample_type,
+                    samples_per_pixel: 1,
+                    planar_config,
+                    compression: mask.compression,
+                    predictor: mask.predictor,
+                    byte_order: ifd.layout.byte_order,
+                    photometric: 1,
+                    extra_samples: Vec::new(),
+                    jpeg_tables: None,
+                    is_stripped: mask.is_stripped,
+                    ycbcr: None,
+                },
+                pixel_to_crs: ifd.pixel_to_crs,
+                crs_to_pixel: ifd.crs_to_pixel,
+                gcp_poly: ifd.gcp_poly.clone(),
+                tile_offsets: mask.tile_offsets.clone(),
+                tile_byte_counts: mask.tile_byte_counts.clone(),
+            })
+        };
+        let mut index = (*self.index).clone();
+        index.ifds = self.index.ifds.iter().filter_map(as_image).collect();
+        index.nodata = None;
+        index.nodata_f64 = None;
+        index.nodata_i64 = None;
+        index.nodata_u64 = None;
+        index.color_map = None;
+        Some(Self {
+            source_id: self.source_id,
+            validator: self.validator.clone(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            source: self.source.clone(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            freshness: self.freshness.as_ref().map(SourceFreshness::snapshot),
+            ..Self::from_index(next_dataset_id(), self.uri.clone(), index)
+        })
+    }
+
     /// Construct a store-agnostic [`OpenedCog`] from an already-parsed [`CogIndex`].
     pub fn from_index(id: u64, uri: impl Into<String>, index: CogIndex) -> Self {
         let physical_fill = physical_sparse_fill(&index);

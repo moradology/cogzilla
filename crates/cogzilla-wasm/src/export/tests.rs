@@ -213,9 +213,9 @@ async fn encode_cog_buffer_supports_masked_f32_product_with_affine() {
         .await
         .expect("parse masked f32 COG");
     let full = cog.index.full_res();
-    assert_eq!(full.samples_per_pixel, 2, "1 data band + 1 alpha mask band");
-    assert_eq!(full.extra_samples, [2]);
-    assert!(full.mask_ifd.is_none());
+    assert_eq!(full.samples_per_pixel, 1, "the mask is not a band");
+    assert!(full.extra_samples.is_empty());
+    assert!(full.mask_ifd.is_some());
     assert_eq!(full.sample_type, SampleType::Float32);
 
     let reader = CogReader::open(
@@ -398,7 +398,7 @@ async fn crop_budget_counts_padded_overviews_and_alpha_before_reading() {
         },
         ..Default::default()
     };
-    // 4 + 2 + 1 tiles at 2 MiB each. Alpha takes 73 bands to 74.
+    // 4 + 2 + 1 tiles at 2 MiB each. Only the mask takes 73 bands over the limit.
     req.render.bidx = Some(crate::options::BandIndexInput::Multiple(vec![1; 73]));
     let err = engine.export_cog(url, &req).await.unwrap_err();
     assert_eq!(err.code, WasmError::OUTPUT_LIMIT_EXCEEDED);

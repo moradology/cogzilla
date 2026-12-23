@@ -1295,13 +1295,15 @@ impl RasterBuffer {
         false
     }
 
-    /// Reconcile per-band nodata metadata after crop/resample (`unscale` clears packed nodata in
-    /// favor of `NaN` when masked; an explicit `nodata_override` updates band metadata).
+    /// Reconcile per-band metadata after crop/resample (`unscale` clears packed nodata in favor of
+    /// `NaN` when masked and clears the applied scaling; an explicit `nodata_override` updates
+    /// band metadata).
     pub fn reconcile_crop_nodata(&mut self, nodata_override: Option<f64>, unscale: bool) {
         let has_masked = !self.mask.is_all_valid();
         for meta in &mut self.band_meta {
             if unscale {
                 meta.nodata = has_masked.then_some(f64::NAN);
+                (meta.scale, meta.offset) = (1.0, 0.0);
             } else if let Some(ov) = nodata_override {
                 meta.nodata = Some(ov);
             }

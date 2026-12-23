@@ -11,7 +11,7 @@ use cogzilla_raster::SampleType;
 #[cfg(feature = "writer")]
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
-    try_write_geotiff_affine_with_options_and_mask,
+    try_write_geotiff_affine_with_metadata,
 };
 use cogzilla_tms::GeoBox;
 #[cfg(feature = "zonal")]
@@ -1044,6 +1044,7 @@ fn write_raster_planes_le(out: &mut bytes::BytesMut, planes: &RasterPlanes, coun
 
 #[cfg(feature = "writer")]
 fn write_mask_plane_le(out: &mut bytes::BytesMut, alpha: &[u8], sample: GeoTiffSample) {
+    // Byte and UInt16 alpha is opacity. Full opacity is the largest value of the type.
     macro_rules! put {
         ($on:literal, $off:literal) => {
             for &a in alpha {
@@ -1052,9 +1053,13 @@ fn write_mask_plane_le(out: &mut bytes::BytesMut, alpha: &[u8], sample: GeoTiffS
         };
     }
     match sample {
-        GeoTiffSample::U8 => put!(255u8, 0u8),
+        GeoTiffSample::U8 => out.extend_from_slice(alpha),
         GeoTiffSample::I8 => put!(127i8, 0i8),
-        GeoTiffSample::U16 => put!(255u16, 0u16),
+        GeoTiffSample::U16 => {
+            for &a in alpha {
+                out.extend_from_slice(&(u16::from(a) * 257).to_le_bytes());
+            }
+        }
         GeoTiffSample::I16 => put!(255i16, 0i16),
         GeoTiffSample::U32 => put!(255u32, 0u32),
         GeoTiffSample::I32 => put!(255i32, 0i32),
@@ -1070,10 +1075,54 @@ fn write_mask_plane_le(out: &mut bytes::BytesMut, alpha: &[u8], sample: GeoTiffS
 pub enum GeoTiffBufferMask {
     /// Keep the source nodata tag without writing a mask.
     None,
-    /// Append a binary alpha band in the data sample type, as in [`encode_raster_buffer`].
+    /// Append the mask as an alpha band in the data sample type. GDAL reads it as validity only
+    /// in `UInt8` and `UInt16` files with one or three data bands.
     Alpha,
     /// Write a 1-bit dataset mask instead of a nodata tag, preserving the data band count.
     Internal,
+    /// Write a 1-bit dataset mask and keep the nodata tag. No valid sample may equal the nodata.
+    InternalWithNodata,
+}
+
+impl GeoTiffBufferMask {
+    /// Whether GDAL reads alpha beside this many data bands as validity. A nodata tag or a
+    /// dataset mask still takes precedence.
+    #[cfg(feature = "writer")]
+    pub(crate) fn gdal_reads_alpha(sample: SampleType, data_bands: usize) -> bool {
+        let opacity = matches!(
+            sample,
+            SampleType::Bool | SampleType::Uint8 | SampleType::Uint16
+        );
+        opacity && matches!(data_bands, 1 | 3)
+    }
+
+    /// Placement of a requested mask that GDAL reads as dataset validity.
+    #[cfg(feature = "writer")]
+    fn readable_by_gdal(buf: &RasterBuffer) -> Self {
+        let sample = match &buf.storage {
+            RasterStorage::ContiguousChw { data, .. } => Some(data.sample_type()),
+            RasterStorage::Heterogeneous(_) => None,
+        };
+        if sample.is_some_and(|sample| Self::gdal_reads_alpha(sample, buf.bands())) {
+            Self::Alpha
+        } else {
+            Self::Internal
+        }
+    }
+}
+
+/// What [`encode_geotiff_bands`] writes besides the samples of a [`RasterBuffer`].
+#[cfg(feature = "writer")]
+#[derive(Debug, Default)]
+pub(crate) struct GeoTiffBandLayout<'a> {
+    /// Append `buf.mask` as an alpha band.
+    pub(crate) append_alpha: bool,
+    /// The last band already holds alpha of this kind.
+    pub(crate) last_band_alpha: Option<cogzilla_codec::AlphaKind>,
+    /// 1-bit dataset mask, zero = invalid.
+    pub(crate) mask: Option<Vec<u8>>,
+    pub(crate) nodata: Option<f64>,
+    pub(crate) gdal_metadata: Option<&'a str>,
 }
 
 /// Encode all bands of a [`RasterBuffer`] with explicit GeoTIFF mask placement.
@@ -1091,135 +1140,175 @@ pub fn encode_geotiff_from_buffer(
     }
     #[cfg(feature = "writer")]
     {
-        let w = buf.width();
-        let h = buf.height();
-        let n = buf.pixels();
-        let bands = buf.bands();
-        if w == 0 || h == 0 || bands == 0 {
-            return Err(TilerError::BadRequest(format!(
-                "cannot encode empty GeoTIFF ({bands}x{h}x{w})"
-            )));
-        }
-        let epsg = geobox_geotiff_epsg(&buf.geobox)?;
-        let t = buf.geobox.affine;
-        let affine = [t.a, t.b, t.c, t.d, t.e, t.f];
-        let nodata_str = buf.band_meta.first().and_then(|m| m.nodata).map(|nd| {
-            if nd.is_nan() {
-                "nan".to_string()
-            } else {
-                nd.to_string()
-            }
-        });
-
-        let data_bands = u16::try_from(bands)
-            .map_err(|_| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
-
-        let alpha = placement == GeoTiffBufferMask::Alpha;
-        let total_bands = data_bands.checked_add(u16::from(alpha)).ok_or_else(|| {
-            TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}"))
-        })?;
-        let mask = (placement == GeoTiffBufferMask::Internal).then(|| buf.mask.to_alpha_vec(n));
-        let write_with_spec = |sample: GeoTiffSample,
-                               write_data: &mut dyn FnMut(&mut bytes::BytesMut)|
-         -> Result<bytes::Bytes, TilerError> {
-            let is_rgb = data_bands == 3 && sample == GeoTiffSample::U8;
-            let photometric = if is_rgb {
-                GeoTiffPhotometric::Rgb
-            } else {
-                GeoTiffPhotometric::MinIsBlack
-            };
-            let mut extra = vec![0; usize::from(data_bands - if is_rgb { 3 } else { 1 })];
-            if alpha {
-                extra.push(2); // Unassociated alpha.
-            }
-            let spec = GeoTiffSpec {
-                width: w as u32,
-                height: h as u32,
-                bands: total_bands,
-                sample,
-                sample_format_tag: true,
-                layout: GeoTiffLayout::Planar,
-                photometric,
-                extra_samples: &extra,
-                nodata: nodata_str.as_deref(),
-                bbox: buf.geobox.bounds(),
-                epsg,
-            };
-            try_write_geotiff_affine_with_options_and_mask(&spec, affine, opts, mask, |out| {
-                write_data(out);
-                if alpha {
-                    write_mask_plane_le(out, &buf.mask.to_alpha_vec(n), sample);
-                }
-            })
-            .map_err(|e| TilerError::BadRequest(e.to_string()))
+        let internal = matches!(
+            placement,
+            GeoTiffBufferMask::Internal | GeoTiffBufferMask::InternalWithNodata
+        );
+        let layout = GeoTiffBandLayout {
+            append_alpha: placement == GeoTiffBufferMask::Alpha,
+            mask: internal.then(|| buf.mask.to_alpha_vec(buf.pixels())),
+            nodata: buf
+                .band_meta
+                .first()
+                .and_then(|m| m.nodata)
+                .filter(|_| match placement {
+                    GeoTiffBufferMask::None | GeoTiffBufferMask::InternalWithNodata => true,
+                    GeoTiffBufferMask::Internal => false,
+                    // GDAL would read validity from nodata and ignore the alpha band.
+                    GeoTiffBufferMask::Alpha => {
+                        GeoTiffBufferMask::readable_by_gdal(buf) != GeoTiffBufferMask::Alpha
+                    }
+                }),
+            ..GeoTiffBandLayout::default()
         };
+        encode_geotiff_bands(buf, opts, layout)
+    }
+}
 
-        let bytes = match &buf.storage {
-            RasterStorage::ContiguousChw { bands: c, data } => {
-                let expected = c
-                    .checked_mul(n)
-                    .ok_or_else(|| TilerError::BadRequest("raster sample count overflow".into()))?;
-                if data.len() < expected {
-                    return Err(TilerError::BadRequest(format!(
-                        "contiguous raster buffer truncated: expected {expected} samples, got {}",
-                        data.len()
-                    )));
-                }
-                let sample = raster_planes_geotiff_sample(data)?;
+/// Encode all bands of a [`RasterBuffer`] with an explicit band and tag layout.
+#[cfg(feature = "writer")]
+pub(crate) fn encode_geotiff_bands(
+    buf: &RasterBuffer,
+    opts: GeoTiffWriteOptions,
+    layout: GeoTiffBandLayout<'_>,
+) -> Result<EncodedOutput, TilerError> {
+    let w = buf.width();
+    let h = buf.height();
+    let n = buf.pixels();
+    let bands = buf.bands();
+    if w == 0 || h == 0 || bands == 0 {
+        return Err(TilerError::BadRequest(format!(
+            "cannot encode empty GeoTIFF ({bands}x{h}x{w})"
+        )));
+    }
+    let epsg = geobox_geotiff_epsg(&buf.geobox)?;
+    let t = buf.geobox.affine;
+    let affine = [t.a, t.b, t.c, t.d, t.e, t.f];
+    let nodata_str = layout.nodata.map(|nd| {
+        if nd.is_nan() {
+            "nan".to_string()
+        } else {
+            nd.to_string()
+        }
+    });
+
+    let append_alpha = layout.append_alpha;
+    let alpha_code = match layout.last_band_alpha {
+        Some(cogzilla_codec::AlphaKind::Associated) => Some(1),
+        Some(cogzilla_codec::AlphaKind::Unassociated) => Some(2),
+        None => append_alpha.then_some(2),
+    };
+    let total_bands = u16::try_from(bands + usize::from(append_alpha))
+        .map_err(|_| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
+    let data_bands = total_bands - u16::from(alpha_code.is_some());
+    let (mask, gdal_metadata) = (layout.mask, layout.gdal_metadata);
+    let write_with_spec = |sample: GeoTiffSample,
+                           write_data: &mut dyn FnMut(&mut bytes::BytesMut)|
+     -> Result<bytes::Bytes, TilerError> {
+        let is_rgb =
+            data_bands == 3 && (sample == GeoTiffSample::U8 || layout.last_band_alpha.is_some());
+        let photometric = if is_rgb {
+            GeoTiffPhotometric::Rgb
+        } else {
+            GeoTiffPhotometric::MinIsBlack
+        };
+        let mut extra = vec![0; usize::from(data_bands - if is_rgb { 3 } else { 1 })];
+        extra.extend(alpha_code);
+        let spec = GeoTiffSpec {
+            width: w as u32,
+            height: h as u32,
+            bands: total_bands,
+            sample,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Planar,
+            photometric,
+            extra_samples: &extra,
+            nodata: nodata_str.as_deref(),
+            bbox: buf.geobox.bounds(),
+            epsg,
+        };
+        let write_pixels = |out: &mut bytes::BytesMut| {
+            write_data(out);
+            if append_alpha {
+                write_mask_plane_le(out, &buf.mask.to_alpha_vec(n), sample);
+            }
+        };
+        try_write_geotiff_affine_with_metadata(
+            &spec,
+            affine,
+            opts,
+            mask,
+            gdal_metadata,
+            write_pixels,
+        )
+        .map_err(|e| TilerError::BadRequest(e.to_string()))
+    };
+
+    let bytes = match &buf.storage {
+        RasterStorage::ContiguousChw { bands: c, data } => {
+            let expected = c
+                .checked_mul(n)
+                .ok_or_else(|| TilerError::BadRequest("raster sample count overflow".into()))?;
+            if data.len() < expected {
+                return Err(TilerError::BadRequest(format!(
+                    "contiguous raster buffer truncated: expected {expected} samples, got {}",
+                    data.len()
+                )));
+            }
+            let sample = raster_planes_geotiff_sample(data)?;
+            write_with_spec(sample, &mut |out| {
+                write_raster_planes_le(out, data, expected)
+            })?
+        }
+        RasterStorage::Heterogeneous(band_bufs) => {
+            let uniform_sample: Option<GeoTiffSample> = band_bufs
+                .iter()
+                .map(|b| match b {
+                    BandBuffer::Scalar(p) => raster_planes_geotiff_sample(p).ok(),
+                    BandBuffer::ComplexF32 { .. } | BandBuffer::ComplexF64 { .. } => None,
+                })
+                .try_fold(None, |acc, cur| {
+                    let s = cur?;
+                    match acc {
+                        None => Some(Some(s)),
+                        Some(prev) if prev == s => Some(Some(prev)),
+                        Some(_) => None,
+                    }
+                })
+                .flatten();
+
+            if let Some(sample) = uniform_sample {
                 write_with_spec(sample, &mut |out| {
-                    write_raster_planes_le(out, data, expected)
+                    for b in band_bufs {
+                        if let BandBuffer::Scalar(p) = b {
+                            write_raster_planes_le(out, p, n);
+                        }
+                    }
+                })?
+            } else {
+                let mut planes: Vec<Vec<f32>> = Vec::with_capacity(bands);
+                for b in 0..bands {
+                    let p = buf
+                        .band_to_f32(b)
+                        .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
+                    planes.push(p);
+                }
+                write_with_spec(GeoTiffSample::F32, &mut |out| {
+                    for p in &planes {
+                        for &v in p.iter().take(n) {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
                 })?
             }
-            RasterStorage::Heterogeneous(band_bufs) => {
-                let uniform_sample: Option<GeoTiffSample> = band_bufs
-                    .iter()
-                    .map(|b| match b {
-                        BandBuffer::Scalar(p) => raster_planes_geotiff_sample(p).ok(),
-                        BandBuffer::ComplexF32 { .. } | BandBuffer::ComplexF64 { .. } => None,
-                    })
-                    .try_fold(None, |acc, cur| {
-                        let s = cur?;
-                        match acc {
-                            None => Some(Some(s)),
-                            Some(prev) if prev == s => Some(Some(prev)),
-                            Some(_) => None,
-                        }
-                    })
-                    .flatten();
+        }
+    };
 
-                if let Some(sample) = uniform_sample {
-                    write_with_spec(sample, &mut |out| {
-                        for b in band_bufs {
-                            if let BandBuffer::Scalar(p) = b {
-                                write_raster_planes_le(out, p, n);
-                            }
-                        }
-                    })?
-                } else {
-                    let mut planes: Vec<Vec<f32>> = Vec::with_capacity(bands);
-                    for b in 0..bands {
-                        let p = buf.band_to_f32(b).ok_or_else(|| {
-                            TilerError::BadRequest(format!("missing band plane {b}"))
-                        })?;
-                        planes.push(p);
-                    }
-                    write_with_spec(GeoTiffSample::F32, &mut |out| {
-                        for p in &planes {
-                            for &v in p.iter().take(n) {
-                                out.extend_from_slice(&v.to_le_bytes());
-                            }
-                        }
-                    })?
-                }
-            }
-        };
-
-        Ok(EncodedOutput {
-            bytes,
-            content_type: "image/tiff; application=geotiff",
-            path: RenderPath::Generic,
-        })
-    }
+    Ok(EncodedOutput {
+        bytes,
+        content_type: "image/tiff; application=geotiff",
+        path: RenderPath::Generic,
+    })
 }
 
 /// Generic fallback encoder turning a [`RasterBuffer`] into [`EncodedOutput`] according to `plan`.
@@ -1258,8 +1347,12 @@ fn encode_raster_buffer_validated(
             ));
         }
         ValidatedProduct::GeoTiff(opts) => {
+            #[cfg(feature = "writer")]
+            let masked = GeoTiffBufferMask::readable_by_gdal(buf);
+            #[cfg(not(feature = "writer"))]
+            let masked = GeoTiffBufferMask::Internal;
             let placement = if plan.return_mask {
-                GeoTiffBufferMask::Alpha
+                masked
             } else {
                 GeoTiffBufferMask::None
             };

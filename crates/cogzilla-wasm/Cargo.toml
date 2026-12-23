@@ -43,6 +43,7 @@ js-sys.workspace = true
 web-sys.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cogzilla-tiff = { workspace = true, features = ["test-util"] }
 tokio.workspace = true
 
 [lints]

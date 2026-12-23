@@ -8,7 +8,8 @@ use cogzilla_raster::SampleType;
 #[test]
 fn f32_overview_negative_zeros_average_to_positive_zero() {
     use super::{
-        Downsample2xParams, GeoTiffSample, SampleValidity, TiffValidityPlan, downsample_2x_raw,
+        AlphaReduction, Downsample2xParams, GeoTiffSample, SampleValidity, TiffValidityPlan,
+        downsample_2x_raw,
     };
 
     let source = (-0.0f32).to_le_bytes().repeat(4);
@@ -24,6 +25,7 @@ fn f32_overview_negative_zeros_average_to_positive_zero() {
                 GeoTiffPhotometric::MinIsBlack,
                 &[],
             )),
+            alpha: AlphaReduction::Mask,
         },
     );
     assert_eq!(raw, 0.0f32.to_le_bytes());

@@ -391,6 +391,8 @@ pub use crate::buffer::{
 };
 pub use crate::cog::TileRequest;
 pub use crate::cog_reader::CogReader;
+#[cfg(feature = "writer")]
+pub use crate::cog_reader::{NativeCrop, geotiff_mask_placement};
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 pub use crate::context::{BoundedValidatedCache, CatalogCaches};
 pub use crate::context::{

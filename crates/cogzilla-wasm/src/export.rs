@@ -19,9 +19,9 @@ use cogzilla_tiler::geo::cog_native_epsg_and_bounds;
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use cogzilla_tiler::{
     Affine2D, AlignedF32Slab, BandMeta, BandSelection, CogReader, Compression, CrsModel,
-    DatasetReader, GeoBox, MultiCogReader, OpenedCog, OutputFormat, RasterBuffer, RasterMask,
-    RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, ResampleMode, SampleType,
-    TilerOutputFormat, encode_raster_buffer,
+    DatasetReader, GeoBox, GeoTiffBufferMask, MultiCogReader, NativeCrop, OpenedCog, OutputFormat,
+    RasterBuffer, RasterMask, RasterPlanes, RasterStorage, ReadOpts, ResampleMode, SampleType,
+    TilerOutputFormat, encode_geotiff_from_buffer, geotiff_mask_placement,
 };
 use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
@@ -138,8 +138,11 @@ pub struct CogExportRequest {
     /// Maximum allowed output pixels (`width * height`, default [`DEFAULT_MAX_EXPORT_PIXELS`]).
     /// Fails fast with `code = "OUTPUT_LIMIT_EXCEEDED"` before reading any pixels.
     pub max_pixels: Option<u64>,
-    /// Include an explicit alpha/validity mask band when output has masked pixels (`None` = auto:
-    /// include mask iff any pixel is invalid; `Some(true)` = always include; `Some(false)` = omit).
+    /// Include a 1-bit dataset mask (`None` = auto: iff any pixel is invalid; `Some(true)` =
+    /// always; `Some(false)` = omit). Where bands miss different pixels, which one mask cannot
+    /// express, nodata alone marks them. A plain crop of a source with an alpha band keeps that
+    /// band, and `Some(false)` omits it. The mask joins it only where GDAL would not read the
+    /// alpha as validity.
     /// Canonical JSON key is `return_mask`; legacy spelling `include_mask` is accepted as a
     /// backwards-compatible alias (#973).
     #[serde(rename = "return_mask", alias = "include_mask")]
@@ -261,26 +264,31 @@ fn check_export_budget(
     height: u32,
     bands: usize,
     out_bytes_per_sample: usize,
-    derived: bool,
+    double_read: bool,
     options: GeoTiffWriteOptions,
     include_mask: bool,
 ) -> Result<(), WasmError> {
     let pixels = u64::from(width) * u64::from(height);
     let estimate = || {
-        // The planar writer appends alpha at the data sample width. Reserve
-        // it for automatic masks until validity is known after reading.
-        let encoded_bands = u16::try_from(bands)
-            .ok()?
-            .checked_add(u16::from(include_mask))?;
-        let payload = encoded_pixels(width, height, options)?
+        // Reserve the byte mask of every level, and its packed form, for automatic
+        // masks until validity is known after reading.
+        let encoded_bands = u16::try_from(bands).ok()?;
+        let level_pixels = encoded_pixels(width, height, options)?;
+        let payload = level_pixels
             .checked_mul(u64::from(encoded_bands))?
-            .checked_mul(out_bytes_per_sample as u64)?;
+            .checked_mul(out_bytes_per_sample as u64)?
+            .checked_add(if include_mask {
+                level_pixels.checked_add(level_pixels.div_ceil(8))?
+            } else {
+                0
+            })?;
 
-        // F32 read slab, typed output, optional derived RawF32 bytes, plus one
-        // reusable band's worth of f64 scratch and a byte mask per pixel.
+        // F32 read slab, typed output, optional second 4-byte copy (derived RawF32
+        // bytes, f64 reads, or joining alpha to the data bands), plus one reusable
+        // band's worth of f64 scratch and a byte mask per pixel.
         let samples = pixels.checked_mul(bands as u64)?;
         let bytes_per_sample =
-            (out_bytes_per_sample as u64).checked_add(if derived { 8 } else { 4 })?;
+            (out_bytes_per_sample as u64).checked_add(if double_read { 8 } else { 4 })?;
         samples
             .checked_mul(bytes_per_sample)?
             .checked_add(pixels.checked_mul(9)?)?
@@ -558,13 +566,9 @@ pub fn encode_cog_buffer(
         None => RasterMask::AllValid,
     };
 
-    let effective_nodata = spec.nodata.or_else(|| {
-        (return_mask && matches!(sample_type, SampleType::Float32 | SampleType::Float64))
-            .then_some(f64::NAN)
-    });
     let band_meta = (0..bands)
         .map(|_| BandMeta {
-            nodata: effective_nodata,
+            nodata: spec.nodata,
             ..BandMeta::default()
         })
         .collect();
@@ -578,24 +582,12 @@ pub fn encode_cog_buffer(
         band_meta,
     )?;
 
-    encode_geotiff_buffer(&buf, gt_opts, return_mask)
-}
-
-fn encode_geotiff_buffer(
-    buf: &RasterBuffer,
-    gt_opts: GeoTiffWriteOptions,
-    return_mask: bool,
-) -> Result<Bytes, WasmError> {
-    let mut plan = RenderPlan::new(
-        RenderStyle::MultiBand {
-            bands_1based: (1..=buf.bands().max(1) as u16).collect(),
-        },
-        TilerOutputFormat::GeoTiff(gt_opts),
-    );
-    plan.return_mask = return_mask;
-    Ok(encode_raster_buffer(buf, &plan)
-        .map_err(WasmError::from)?
-        .bytes)
+    let placement = if return_mask {
+        geotiff_mask_placement(&buf)
+    } else {
+        GeoTiffBufferMask::None
+    };
+    Ok(encode_geotiff_from_buffer(&buf, gt_opts, placement)?.bytes)
 }
 
 fn build_crop_read_opts(
@@ -607,12 +599,16 @@ fn build_crop_read_opts(
     retype_to: Option<SampleType>,
 ) -> Result<ReadOpts, WasmError> {
     let bands = resolve_export_bands(req, cog);
+    let full = cog.index.full_res();
+    let alpha = full
+        .alpha_channel()
+        .is_some_and(|(i, _)| req.include_mask != Some(false) && !bands.contains(&(i as u16 + 1)));
     check_export_budget(
         geobox.width,
         geobox.height,
-        bands.len(),
+        bands.len() + usize::from(alpha),
         retype_to.unwrap_or(SampleType::Float32).bytes_per_sample(),
-        false,
+        alpha || full.sample_type.needs_f64(),
         gt_opts,
         req.include_mask.unwrap_or(true),
     )?;
@@ -632,25 +628,48 @@ fn build_crop_read_opts(
 }
 
 fn finish_crop_export(
-    mut buf: RasterBuffer,
+    mut crop: NativeCrop,
     req: &CogExportRequest,
     gt_opts: GeoTiffWriteOptions,
     retype_to: Option<SampleType>,
     on_progress: &mut impl FnMut(&'static str, f32),
 ) -> Result<Bytes, WasmError> {
-    buf.reconcile_crop_nodata(req.render.nodata, req.render.unscale);
-    let buf = match retype_to {
-        // A crop is resampled as `f32`; write the source's own type (#1872).
-        Some(target) => buf.retype_to_sample_type(target)?,
-        None => buf,
-    };
+    crop.buffer_mut()
+        .reconcile_crop_nodata(req.render.nodata, req.render.unscale);
     on_progress("encoding", 0.85);
-    let return_mask = req
-        .include_mask
-        .unwrap_or_else(|| buf.needs_internal_geotiff_mask());
-    let bytes = encode_geotiff_buffer(&buf, gt_opts, return_mask)?;
+    let out = crop.encode_geotiff(retype_to, req.include_mask, gt_opts)?;
     on_progress("done", 1.0);
-    Ok(bytes)
+    Ok(out.bytes)
+}
+
+/// Nodata and band scaling that every scene of a mosaic agrees on. Mosaic reads return none.
+#[cfg(feature = "mosaic")]
+fn restore_shared_band_meta(
+    buf: &mut RasterBuffer,
+    bands: &BandSelection,
+    cogs: &[Arc<OpenedCog>],
+) {
+    let BandSelection::Indices(bands) = bands else {
+        return;
+    };
+    let Some((first, rest)) = cogs.split_first() else {
+        return;
+    };
+    if buf.bands() != bands.len() {
+        return;
+    }
+    let nodata = first.index.nodata_f64;
+    let same_nodata = rest.iter().all(|c| c.index.nodata_f64 == nodata);
+    for (meta, &band) in buf.band_meta_mut().iter_mut().zip(bands) {
+        let band = usize::from(band - 1);
+        let scaling = |c: &OpenedCog| (c.index.band_scale_f64(band), c.index.band_offset_f64(band));
+        if rest.iter().all(|c| scaling(c) == scaling(first)) {
+            (meta.scale, meta.offset) = scaling(first);
+        }
+        if same_nodata {
+            meta.nodata = nodata;
+        }
+    }
 }
 
 fn resolve_export_bands(req: &CogExportRequest, cog: &OpenedCog) -> Vec<u16> {
@@ -669,7 +688,7 @@ fn resolve_export_bands(req: &CogExportRequest, cog: &OpenedCog) -> Vec<u16> {
 
 /// Wrap raw CHW `f32` bytes (produced by `render(..., OutputFormat::RawF32)` for derived
 /// expressions, DEM algorithms, or SAR filters) into a `RasterBuffer` and encode via the unified
-/// tiled COG encoder (`encode_raster_buffer`).
+/// tiled COG encoder.
 fn encode_derived_raw_f32_cog(
     raw_f32: &[u8],
     geobox: GeoBox,
@@ -729,7 +748,8 @@ fn encode_derived_raw_f32_cog(
         mask,
         band_meta,
     )?;
-    encode_geotiff_buffer(&buf, gt_opts, include_mask.unwrap_or(has_masked))
+    let crop = NativeCrop::from_buffer(buf);
+    Ok(crop.encode_geotiff(None, include_mask, gt_opts)?.bytes)
 }
 
 async fn render_derived_export(
@@ -843,11 +863,16 @@ impl WasmEngine {
             let retype_to = uniform_int_dtype.then_some(primary_st);
             let read_opts =
                 build_crop_read_opts(req, primary, resample, &geobox, gt_opts, retype_to)?;
-            let buf = mosaic
+            let mut buf = mosaic
                 .read(&geobox, &read_opts)
                 .await
                 .map_err(WasmError::from)?;
-            return finish_crop_export(buf, req, gt_opts, retype_to, &mut on_progress);
+            // Raw samples of these methods keep the meaning they have in the scenes.
+            if retype_to.is_some() {
+                restore_shared_band_meta(&mut buf, &read_opts.bands, &opened_cogs);
+            }
+            let crop = NativeCrop::from_buffer(buf);
+            return finish_crop_export(crop, req, gt_opts, retype_to, &mut on_progress);
         }
 
         // 2. Multi-COG derived expression / `sar_rgb` export (`extra_urls` without `pixel_selection`).
@@ -900,13 +925,17 @@ impl WasmEngine {
         let retype_to = (!req.render.unscale).then(|| reader.cog.index.full_res().sample_type);
         let read_opts =
             build_crop_read_opts(req, &reader.cog, resample, &geobox, gt_opts, retype_to)?;
-        let buf = reader
-            .read(&geobox, &read_opts)
+        let explicit = req.render.bidx.clone().map(|bidx| bidx.into_vec());
+        let crop = reader
+            .read_native_crop(&geobox, explicit.as_deref(), req.include_mask, &read_opts)
             .await
             .map_err(WasmError::from)?;
-        finish_crop_export(buf, req, gt_opts, retype_to, &mut on_progress)
+        finish_crop_export(crop, req, gt_opts, retype_to, &mut on_progress)
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fidelity_tests;

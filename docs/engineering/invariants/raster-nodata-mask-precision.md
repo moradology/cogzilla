@@ -5,6 +5,8 @@ crates:
   - cogzilla-kernel
   - cogzilla-tiff
   - cogzilla-raster
+  - cogzilla-tiler
+  - cogzilla-wasm
 paths:
   - crates/cogzilla-kernel/src/render.rs
   - crates/cogzilla-kernel/src/render/dem.rs
@@ -18,6 +20,9 @@ paths:
   - crates/cogzilla-tiff/src/block.rs
   - crates/cogzilla-tiff/src/geotiff.rs
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs
+  - crates/cogzilla-tiler/src/cog_reader/native_crop.rs
+  - crates/cogzilla-tiler/src/reader.rs
+  - crates/cogzilla-wasm/src/export.rs
 enforced_by:
   - crates/cogzilla-kernel/src/source/tests.rs::copy_band_data_rect_to_f64_preserves_wide_values_and_exact_nodata
   - crates/cogzilla-kernel/src/render/single_band/tests.rs::infinite_pixels_encode_like_nan
@@ -31,6 +36,21 @@ enforced_by:
   - crates/cogzilla-raster/src/scalar.rs::scalar_value_preserves_64bit_integers_beyond_2_pow_53_3304
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::a_float32_geotiff_is_rewritten_in_another_type
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::retype_f32_geotiff_replaces_nan_with_zero_on_valid_masked_pixels
+  - crates/cogzilla-tiler/src/reader/tests.rs::encode_raster_buffer_writes_masks_that_gdal_reads
+  - crates/cogzilla-tiff/src/geotiff/cog_compressed_tests.rs::translucent_overviews_average_opacity_3340
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::transparency_reads_as_gdal_validity_for_every_band_count
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::nodata_and_alpha_both_hide_pixels
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::infinite_and_nan_samples_stay_valid_beside_finite_nodata
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::nodata_outside_the_dtype_does_not_leave_missing_pixels_unmarked
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::samples_equal_to_nodata_stay_apart_from_missing_ones
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::nan_samples_that_the_source_mask_shows_stay_valid
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::crops_on_the_source_grid_do_not_interpolate
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::encode_cog_mask_reads_as_gdal_validity_for_every_dtype
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::float_crops_store_the_finite_nodata_value
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::bands_that_miss_different_pixels_keep_their_own_validity
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::rgba_crops_keep_translucent_and_opaque_alpha
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::wide_dtypes_export_bit_exact
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::raw_crops_keep_band_scaling_and_unscaled_crops_drop_it
 ---
 
 # Nodata and validity mask precision across raster, kernel, and GeoTIFF
@@ -46,6 +66,10 @@ Narrowing sample values through `f32` or treating non-zero mask sentinels as val
 5. **Decode-mask bypass uses `DecodeMask::from_validity_need`:** All block-fetch mask-bypass decisions route through `bbox::resolved_grid::decode_mask_for_ifd` → `DecodeMask::from_validity_need` (#3286).
 6. **`BandSource::no_nodata` selects sampling; `BandSource::all_finite` gates opaque images:** Decoders count infinities as valid samples, so `no_nodata` and `clean_interpolation` allow them, and an infinity must not move finite neighborhoods off the clean blend (its f64 intermediates neither round `100.0` nor overflow `f32::MAX`). Single-band images draw `±Inf` transparent: an opaque encoder needs `all_finite` as well as a clean sampler, and masked encoders test finiteness, not `is_nan()` (#3489). The same holds for three-band images: an infinite RGB band takes the nodata fill a NaN band takes, a pixel without a finite band is transparent, and SAR RGB, which needs both polarizations, is transparent if either is infinite, with or without a speckle filter (#3510).
 7. **A tap of zero weight is never read into a blend:** `0 * Inf` is `NaN`, so an infinity would erase the finite pixels beside it at whole-pixel offsets. Checked samplers and the GPU shaders skip such taps. The clean blends of single-band, RGB, SAR and speckle images do not test weights: if the source is not `all_finite` and a clean blend is non-finite, the pixel is sampled again with the checked sampler (#3510).
+8. **An alpha band is validity to GDAL only in `UInt8`/`UInt16` files with one or three data bands:** Full opacity is the type's maximum (`65535`, not `255`). A nodata tag switches it off, so the two are never written together without a mask IFD. Every other mask goes into the internal 1-bit IFD (#3340).
+9. **GDAL ignores nodata beside a mask IFD:** One dataset mask turns a sentinel missing from a single band into data, so bands that miss different pixels rely on the nodata tag alone. If the output type cannot hold the nodata value, or a valid sample equals it, crops pick an unused one, or fail if an integer type has none left. They store a finite nodata value in every missing sample whenever they write its tag (#3340).
+10. **A plain crop is a copy:** `NativeCrop` reads `Int32`, `UInt32` and `Float64` in `f64`, writes source alpha as stored with its `ExtraSamples` code, and records each selected band's scale and offset unless `unscale` applied them. On the source's own pixel grid it never interpolates. `±Inf`, and `NaN` that a mask IFD shows or that stands beside another nodata value, are valid samples, as in GDAL (#3340).
+11. **Overview alpha is a mask or an opacity, never both:** If the full-resolution alpha is only transparent or opaque, an overview pixel is opaque when any source pixel is. Otherwise alpha is averaged over the whole footprint, straight colors are weighted by it, and premultiplied colors are averaged with the transparent pixels (#3340).
 
 ## Verify
 
@@ -53,4 +77,5 @@ Narrowing sample values through `f32` or treating non-zero mask sentinels as val
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-kernel --locked --lib source::tests::copy_band_data_rect_to_f64
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-tiff --locked --lib retype_tests
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-raster --locked --lib mask_validity
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-wasm --locked --lib export::fidelity_tests
 ```

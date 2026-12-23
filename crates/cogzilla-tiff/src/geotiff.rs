@@ -1170,8 +1170,27 @@ pub fn try_write_geotiff_affine_with_options_and_mask(
     if mask.is_some() {
         spec.nodata = None;
     }
+    try_write_geotiff_affine_with_metadata(&spec, affine, options, mask, None, write_pixels)
+}
+
+/// Like [`try_write_geotiff_affine_with_options_and_mask`], with an optional `GDAL_METADATA` XML
+/// document (tag 42112, without a trailing NUL).
+///
+/// Writes `spec.nodata` even beside a mask. GDAL then reads validity from the mask alone, so the
+/// caller must make sure that no valid sample equals the nodata value.
+pub fn try_write_geotiff_affine_with_metadata(
+    spec: &GeoTiffSpec<'_>,
+    affine: [f64; 6],
+    options: GeoTiffWriteOptions,
+    mask: Option<Vec<u8>>,
+    gdal_metadata: Option<&str>,
+    write_pixels: impl FnOnce(&mut BytesMut),
+) -> Result<Bytes, cogzilla_codec::CodecError> {
+    let xml = gdal_metadata.map(|text| [text.as_bytes(), b"\0"].concat());
+    let mut plan = TiffValidityPlan::declared(spec);
+    plan.tags.xml = xml.as_deref();
     try_write_geotiff_placed_with_options_and_mask(
-        &TiffValidityPlan::declared(&spec),
+        &plan,
         GeoTiffPlacement::from_affine(affine),
         options,
         OverviewValidity::default(),
@@ -1504,6 +1523,7 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
         let overview_dims = pyramid_dims(spec.width, spec.height, ts, options.overviews);
         if overview_dims.len() > 1 {
             let mut prev_valid = overview_validity;
+            let alpha = AlphaReduction::for_pixels(&pixels[0], plan);
             for (i, &(next_w, next_h)) in overview_dims[1..].iter().enumerate() {
                 let PyramidLevel {
                     width,
@@ -1517,6 +1537,7 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
                         src_w: *width as usize,
                         src_h: *height as usize,
                         plan,
+                        alpha,
                     },
                 );
                 levels.push(PyramidLevel {
@@ -1959,6 +1980,83 @@ struct Downsample2xParams<'a> {
     src_w: usize,
     src_h: usize,
     plan: &'a TiffValidityPlan<'a>,
+    alpha: AlphaReduction,
+}
+
+/// How an overview pixel combines the alpha of its footprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlphaReduction {
+    /// Alpha is a validity mask: transparent pixels do not count, and any opaque one wins.
+    Mask,
+    /// Alpha is opacity: average it over the footprint, transparent pixels included. Straight
+    /// colors are weighted by it, premultiplied ones already are.
+    Opacity { premultiplied: bool },
+}
+
+impl AlphaReduction {
+    /// Decide from the full-resolution samples, so that every level is reduced alike.
+    fn for_pixels(src: &[u8], plan: &TiffValidityPlan<'_>) -> Self {
+        let spec = &plan.spec;
+        let bands = usize::from(spec.bands);
+        let alpha = cogzilla_codec::alpha_channel(bands, spec.extra_samples);
+        // Palette indices cannot be blended.
+        let Some((band, kind)) = alpha.filter(|_| plan.tags.colors.is_none()) else {
+            return Self::Mask;
+        };
+        let width = spec.sample.byte_width();
+        let (start, step) = if spec.layout == GeoTiffLayout::Planar {
+            (src.len() / width / bands * band, 1)
+        } else {
+            (band, bands)
+        };
+        let end = if step == 1 {
+            start + src.len() / width / bands
+        } else {
+            src.len() / width
+        };
+        let opacities = (start..end).step_by(step).map(|i| {
+            let s = &src[i * width..][..width];
+            match *s {
+                [a] if spec.sample == GeoTiffSample::I8 => f64::from(a as i8),
+                [a] => f64::from(a),
+                [a, b] if spec.sample == GeoTiffSample::I16 => {
+                    f64::from(i16::from_le_bytes([a, b]))
+                }
+                [a, b] => f64::from(u16::from_le_bytes([a, b])),
+                [a, b, c, d] => {
+                    let raw = [a, b, c, d];
+                    match spec.sample {
+                        GeoTiffSample::F32 => f64::from(f32::from_le_bytes(raw)),
+                        GeoTiffSample::I32 => f64::from(i32::from_le_bytes(raw)),
+                        _ => f64::from(u32::from_le_bytes(raw)),
+                    }
+                }
+                _ => {
+                    let mut raw = [0; 8];
+                    raw.copy_from_slice(s);
+                    match spec.sample {
+                        GeoTiffSample::F64 => f64::from_le_bytes(raw),
+                        GeoTiffSample::I64 => i64::from_le_bytes(raw) as f64,
+                        _ => u64::from_le_bytes(raw) as f64,
+                    }
+                }
+            }
+        });
+        // Only these types have an agreed full opacity. Elsewhere one constant is a mask.
+        let mut opaque = match spec.sample {
+            GeoTiffSample::U8 => Some(f64::from(u8::MAX)),
+            GeoTiffSample::U16 => Some(f64::from(u16::MAX)),
+            _ => None,
+        };
+        for alpha in opacities.filter(|&a| a > 0.0 && a.is_finite()) {
+            if *opaque.get_or_insert(alpha) != alpha {
+                return Self::Opacity {
+                    premultiplied: kind == cogzilla_codec::AlphaKind::Associated,
+                };
+            }
+        }
+        Self::Mask
+    }
 }
 
 /// Exact integer mean rounded to nearest, with ties away from zero.
@@ -2001,7 +2099,12 @@ fn downsample_2x_raw(
     src_valid: SampleValidity<'_>,
     p: Downsample2xParams<'_>,
 ) -> (Vec<u8>, OverviewValidity) {
-    let Downsample2xParams { src_w, src_h, plan } = p;
+    let Downsample2xParams {
+        src_w,
+        src_h,
+        plan,
+        alpha: alpha_reduction,
+    } = p;
     let sample = plan.spec.sample;
     let bands = usize::from(plan.spec.bands);
     let planar = plan.spec.layout == GeoTiffLayout::Planar;
@@ -2045,6 +2148,8 @@ fn downsample_2x_raw(
     let palette = plan.tags.colors.is_some();
     overview_footprints(src_w, src_h, palette, |pixel, taps| {
         let mut alpha_valid = [true; 9];
+        // Color weights relative to the most opaque pixel, exact for 8- and 16-bit alpha.
+        let mut opacity = [1u64; 9];
         if let Some(ab) = alpha_band {
             for (k, &(i, _)) in taps.iter().enumerate() {
                 let idx = idx_of(i, ab, src_plane_px);
@@ -2055,18 +2160,60 @@ fn downsample_2x_raw(
                     read_int(idx) > 0
                 };
             }
+            if alpha_reduction
+                == (AlphaReduction::Opacity {
+                    premultiplied: false,
+                })
+            {
+                let mut alphas = [0.0f64; 9];
+                for (k, &(i, _)) in taps.iter().enumerate().filter(|&(k, _)| alpha_valid[k]) {
+                    let idx = idx_of(i, ab, src_plane_px);
+                    alphas[k] = if sample.is_float() {
+                        read_float(idx)
+                    } else {
+                        read_int(idx) as f64
+                    };
+                }
+                let peak = alphas.iter().copied().fold(0.0, f64::max);
+                let uniform = alphas.iter().all(|&a| a == 0.0 || a == peak);
+                if !uniform {
+                    let narrow = matches!(sample, GeoTiffSample::U8 | GeoTiffSample::U16);
+                    let scale = if narrow { 1.0 } else { 65_535.0 / peak };
+                    opacity = alphas.map(|a| ((a * scale).round() as u64).max(1));
+                }
+            }
         }
+        // Premultiplied transparent pixels add nothing to the color, but count in its average.
+        let transparent: u64 = match alpha_reduction {
+            AlphaReduction::Opacity {
+                premultiplied: true,
+            } => {
+                let clear = taps.iter().enumerate().filter(|&(k, _)| !alpha_valid[k]);
+                clear.map(|(_, &(_, w))| w).sum()
+            }
+            _ => 0,
+        };
         for b in 0..bands {
             let dst_idx = idx_of(pixel, b, dst_plane_px);
             let mut indices = taps.iter().map(|&(i, w)| (idx_of(i, b, src_plane_px), w));
             let valid = indices.clone().enumerate().filter_map(|(k, (i, w))| {
-                (alpha_valid[k] && src_valid.is_sample_valid(b, taps[k].0)).then_some((i, w))
+                (alpha_valid[k] && src_valid.is_sample_valid(b, taps[k].0))
+                    .then_some((i, w * opacity[k]))
             });
             let is_alpha = alpha_band == Some(b);
             let any_valid;
             let out = &mut dst[dst_idx * bw..][..bw];
             if sample.is_float() {
-                let value = if is_alpha {
+                let value = if is_alpha && alpha_reduction != AlphaReduction::Mask {
+                    let mut values = [(0.0, 0); 9];
+                    for (slot, (i, w)) in values.iter_mut().zip(indices) {
+                        let v = read_float(i);
+                        *slot = (if v.is_finite() { v.max(0.0) } else { 0.0 }, w);
+                    }
+                    let mean = float_mean(&values[..taps.len()]);
+                    any_valid = mean > 0.0;
+                    mean
+                } else if is_alpha {
                     let max = indices
                         .map(|(i, _)| read_float(i))
                         .filter(|v| v.is_finite())
@@ -2074,7 +2221,7 @@ fn downsample_2x_raw(
                     any_valid = max > 0.0;
                     max
                 } else {
-                    let mut values = [(0.0, 0); 9];
+                    let mut values = [(0.0, 0); 10];
                     let mut count = 0;
                     for (i, w) in valid {
                         let v = read_float(i);
@@ -2085,6 +2232,10 @@ fn downsample_2x_raw(
                     }
                     any_valid = count != 0;
                     if any_valid {
+                        if transparent > 0 {
+                            values[count] = (0.0, transparent);
+                            count += 1;
+                        }
                         let mean = float_mean(&values[..count]);
                         // Float32 averages use a positive-zero accumulator.
                         let mean = if sample == GeoTiffSample::F32 {
@@ -2119,14 +2270,26 @@ fn downsample_2x_raw(
                         min = min.min(v);
                     }
                     any_valid = max > 0;
-                    if any_valid { max } else { min }
+                    if any_valid && alpha_reduction != AlphaReduction::Mask {
+                        let alphas = taps
+                            .iter()
+                            .map(|&(i, w)| (read_int(idx_of(i, b, src_plane_px)).max(0), w));
+                        // A faint footprint still holds data.
+                        integer_mean(alphas).map_or(max, |mean| mean.max(1))
+                    } else if any_valid {
+                        max
+                    } else {
+                        min
+                    }
                 } else {
                     let values = valid.map(|(i, w)| (read_int(i), w));
                     let mut values = values.filter(|&(v, _)| Some(v) != int_nodata);
                     let value = if palette {
                         values.next().map(|(v, _)| v)
                     } else {
-                        integer_mean(values)
+                        let mut values = values.peekable();
+                        let clear = values.peek().map(|_| (0, transparent));
+                        integer_mean(values.chain(clear))
                     };
                     any_valid = value.is_some();
                     plan.integer_output(value)

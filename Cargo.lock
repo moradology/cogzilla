@@ -1125,6 +1125,7 @@ name = "cogzilla-wasm"
 version = "0.18.0"
 dependencies = [
  "bytes",
+ "cogzilla-tiff",
  "cogzilla-tiler",
  "futures-util",
  "js-sys",
