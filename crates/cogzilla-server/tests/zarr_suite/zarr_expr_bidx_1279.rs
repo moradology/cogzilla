@@ -8,7 +8,10 @@
 //! - unsupported parameters on Zarr routes return 4xx instead of being silently ignored.
 
 use crate::common;
-use common::{GeoTiffBuilder, TempDir, get, parse_npy as parse_npy_common, post_json, test_engine};
+use common::{
+    GeoTiffBuilder, TempDir, get, get_ok_json, parse_npy as parse_npy_common, post_json,
+    post_ok_json, test_engine,
+};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -100,25 +103,16 @@ async fn issue_1279_zarr_expression_on_point_points_and_statistics() {
     let engine = test_engine();
 
     // 1. /zarr/point?expression=b1*2 -> 77800 (matching /cog/point)
-    let r_zarr_pt = get(
+    let zarr_pt = get_ok_json(
         &engine,
         &format!("/zarr/point/0.5,3.5?url={zurl}&variable=single&expression=b1*2"),
     )
     .await;
-    assert_eq!(
-        r_zarr_pt.status,
-        StatusCode::OK,
-        "body={}",
-        String::from_utf8_lossy(&r_zarr_pt.body)
-    );
-    let zarr_pt: Value = serde_json::from_slice(&r_zarr_pt.body).unwrap();
-    let r_cog_pt = get(
+    let cog_pt = get_ok_json(
         &engine,
         &format!("/cog/point/0.5,3.5?url={cog_single}&expression=b1*2"),
     )
     .await;
-    assert_eq!(r_cog_pt.status, StatusCode::OK);
-    let cog_pt: Value = serde_json::from_slice(&r_cog_pt.body).unwrap();
     assert!((zarr_pt["values"][0].as_f64().unwrap() - 77800.0).abs() < 1e-3);
     assert!(
         (zarr_pt["values"][0].as_f64().unwrap() - cog_pt["values"][0].as_f64().unwrap()).abs()
@@ -127,45 +121,33 @@ async fn issue_1279_zarr_expression_on_point_points_and_statistics() {
 
     // 2. POST /zarr/points?expression=b1*2 -> doubled values
     let pts_body = json!({ "coordinates": [[0.5, 3.5], [1.5, 3.5]] });
-    let (st_pts, zarr_pts) = post_json(
+    let zarr_pts = post_ok_json(
         &engine,
         &format!("/zarr/points?url={zurl}&variable=single&expression=b1*2"),
         &pts_body,
     )
     .await;
-    assert_eq!(st_pts, StatusCode::OK, "zarr points={zarr_pts}");
     assert!((zarr_pts["values"][0][0].as_f64().unwrap() - 77800.0).abs() < 1e-3);
     assert!((zarr_pts["values"][1][0].as_f64().unwrap() - 2000.0).abs() < 1e-3);
 
     // 3. GET /zarr/statistics?expression=b1*2 -> doubled min/max/mean (matching /cog)
-    let r_zarr_raw = get(
+    let zarr_raw = get_ok_json(
         &engine,
         &format!("/zarr/statistics?url={zurl}&variable=single"),
     )
     .await;
-    assert_eq!(r_zarr_raw.status, StatusCode::OK);
-    let zarr_raw: Value = serde_json::from_slice(&r_zarr_raw.body).unwrap();
 
-    let r_zarr_expr = get(
+    let zarr_expr = get_ok_json(
         &engine,
         &format!("/zarr/statistics?url={zurl}&variable=single&expression=b1*2"),
     )
     .await;
-    assert_eq!(
-        r_zarr_expr.status,
-        StatusCode::OK,
-        "body={}",
-        String::from_utf8_lossy(&r_zarr_expr.body)
-    );
-    let zarr_expr: Value = serde_json::from_slice(&r_zarr_expr.body).unwrap();
 
-    let r_cog_expr = get(
+    let cog_expr = get_ok_json(
         &engine,
         &format!("/cog/statistics?url={cog_single}&expression=b1*2"),
     )
     .await;
-    assert_eq!(r_cog_expr.status, StatusCode::OK);
-    let cog_expr: Value = serde_json::from_slice(&r_cog_expr.body).unwrap();
 
     for metric in ["min", "max", "mean"] {
         let raw_v = zarr_raw["b1"][metric].as_f64().unwrap();
@@ -191,20 +173,18 @@ async fn issue_1279_zarr_expression_on_point_points_and_statistics() {
         },
         "properties": {}
     });
-    let (st_post_raw, post_raw) = post_json(
+    let post_raw = post_ok_json(
         &engine,
         &format!("/zarr/statistics?url={zurl}&variable=single"),
         &poly,
     )
     .await;
-    assert_eq!(st_post_raw, StatusCode::OK);
-    let (st_post_expr, post_expr) = post_json(
+    let post_expr = post_ok_json(
         &engine,
         &format!("/zarr/statistics?url={zurl}&variable=single&expression=b1*2"),
         &poly,
     )
     .await;
-    assert_eq!(st_post_expr, StatusCode::OK, "post_expr={post_expr}");
     for metric in ["min", "max", "mean"] {
         let raw_v = post_raw["properties"]["statistics"]["b1"][metric]
             .as_f64()
@@ -221,13 +201,12 @@ async fn issue_1279_zarr_expression_on_point_points_and_statistics() {
 
     // FeatureCollection POST /zarr/statistics?expression=b1*2
     let fc = json!({ "type": "FeatureCollection", "features": [poly] });
-    let (st_fc, post_fc) = post_json(
+    let post_fc = post_ok_json(
         &engine,
         &format!("/zarr/statistics?url={zurl}&variable=single&expression=b1*2"),
         &fc,
     )
     .await;
-    assert_eq!(st_fc, StatusCode::OK);
     let fc_max = post_fc["features"][0]["properties"]["statistics"]["b1"]["max"]
         .as_f64()
         .unwrap();
@@ -268,26 +247,17 @@ async fn issue_1279_zarr_repeated_bidx_on_point_points_and_statistics() {
 
     // 1. /zarr/point?bidx=1&bidx=2&bidx=3 -> 3 values with labels ["b1", "b2", "b3"]
     for bidx_qs in ["bidx=1&bidx=2&bidx=3", "bidx=1,2,3"] {
-        let r_zarr = get(
+        let zarr_pt = get_ok_json(
             &engine,
             &format!("/zarr/point/0.5,3.5?url={zurl}&variable=stack&{bidx_qs}"),
         )
         .await;
-        assert_eq!(
-            r_zarr.status,
-            StatusCode::OK,
-            "body={}",
-            String::from_utf8_lossy(&r_zarr.body)
-        );
-        let zarr_pt: Value = serde_json::from_slice(&r_zarr.body).unwrap();
 
-        let r_cog = get(
+        let cog_pt = get_ok_json(
             &engine,
             &format!("/cog/point/0.5,3.5?url={cog_stack}&{bidx_qs}"),
         )
         .await;
-        assert_eq!(r_cog.status, StatusCode::OK);
-        let cog_pt: Value = serde_json::from_slice(&r_cog.body).unwrap();
 
         assert_eq!(zarr_pt["band_names"], json!(["b1", "b2", "b3"]));
         assert_eq!(zarr_pt["band_names"], cog_pt["band_names"]);
@@ -301,44 +271,37 @@ async fn issue_1279_zarr_repeated_bidx_on_point_points_and_statistics() {
     }
 
     // Reordered bidx=3&bidx=1 preserves order and labels
-    let r_reord = get(
+    let reord = get_ok_json(
         &engine,
         &format!("/zarr/point/0.5,3.5?url={zurl}&variable=stack&bidx=3&bidx=1"),
     )
     .await;
-    assert_eq!(r_reord.status, StatusCode::OK);
-    let reord: Value = serde_json::from_slice(&r_reord.body).unwrap();
     assert_eq!(reord["band_names"], json!(["b3", "b1"]));
     assert_eq!(reord["values"], json!([54321.0, 38900.0]));
 
     // 2. POST /zarr/points?bidx=1&bidx=2&bidx=3 -> 3 bands
     let pts_body = json!({ "coordinates": [[0.5, 3.5]] });
-    let (st_pts, pts_json) = post_json(
+    let pts_json = post_ok_json(
         &engine,
         &format!("/zarr/points?url={zurl}&variable=stack&bidx=1&bidx=2&bidx=3"),
         &pts_body,
     )
     .await;
-    assert_eq!(st_pts, StatusCode::OK, "pts_json={pts_json}");
     assert_eq!(pts_json["band_names"], json!(["b1", "b2", "b3"]));
     assert_eq!(pts_json["values"][0], json!([38900.0, 12345.0, 54321.0]));
 
     // 3. GET /zarr/statistics?bidx=1&bidx=2&bidx=3 -> 3 band objects matching /cog
-    let r_zarr_stats = get(
+    let zarr_stats = get_ok_json(
         &engine,
         &format!("/zarr/statistics?url={zurl}&variable=stack&bidx=1&bidx=2&bidx=3"),
     )
     .await;
-    assert_eq!(r_zarr_stats.status, StatusCode::OK);
-    let zarr_stats: Value = serde_json::from_slice(&r_zarr_stats.body).unwrap();
 
-    let r_cog_stats = get(
+    let cog_stats = get_ok_json(
         &engine,
         &format!("/cog/statistics?url={cog_stack}&bidx=1&bidx=2&bidx=3"),
     )
     .await;
-    assert_eq!(r_cog_stats.status, StatusCode::OK);
-    let cog_stats: Value = serde_json::from_slice(&r_cog_stats.body).unwrap();
 
     for key in ["b1", "b2", "b3"] {
         assert!(
@@ -362,13 +325,12 @@ async fn issue_1279_zarr_repeated_bidx_on_point_points_and_statistics() {
         },
         "properties": {}
     });
-    let (st_post, post_stats) = post_json(
+    let post_stats = post_ok_json(
         &engine,
         &format!("/zarr/statistics?url={zurl}&variable=stack&bidx=1&bidx=2&bidx=3"),
         &poly,
     )
     .await;
-    assert_eq!(st_post, StatusCode::OK);
     for key in ["b1", "b2", "b3"] {
         assert!(
             post_stats["properties"]["statistics"].get(key).is_some(),
@@ -377,13 +339,11 @@ async fn issue_1279_zarr_repeated_bidx_on_point_points_and_statistics() {
     }
 
     // 5. Multi-band expression (b3 - b2) on 3-band Zarr variable
-    let r_mb_pt = get(
+    let mb_pt = get_ok_json(
         &engine,
         &format!("/zarr/point/0.5,3.5?url={zurl}&variable=stack&expression=b3-b2"),
     )
     .await;
-    assert_eq!(r_mb_pt.status, StatusCode::OK);
-    let mb_pt: Value = serde_json::from_slice(&r_mb_pt.body).unwrap();
     assert!((mb_pt["values"][0].as_f64().unwrap() - (54321.0 - 12345.0)).abs() < 1e-2);
 }
 

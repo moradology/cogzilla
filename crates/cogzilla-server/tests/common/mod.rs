@@ -184,6 +184,13 @@ pub async fn post_json(engine: &Arc<TileEngine>, uri: &str, body: &Value) -> (St
     (r.status, r.json())
 }
 
+/// JSON body of a `POST` that must answer 200.
+pub async fn post_ok_json(engine: &Arc<TileEngine>, uri: &str, body: &Value) -> Value {
+    let (st, v) = post_json(engine, uri, body).await;
+    assert_eq!(st, StatusCode::OK, "POST {uri} failed: {v}");
+    v
+}
+
 pub async fn post_json_raw(engine: &Arc<TileEngine>, uri: &str, body: &Value) -> TestResp {
     let bytes = Bytes::from(serde_json::to_vec(body).unwrap());
     send(
