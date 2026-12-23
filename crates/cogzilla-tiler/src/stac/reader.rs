@@ -660,255 +660,243 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
         )?)
     }
 
-    fn read(
-        &self,
-        geobox: &GeoBox,
-        opts: &ReadOpts,
-    ) -> impl std::future::Future<Output = Result<RasterBuffer, TilerError>> + cogzilla_io::MaybeSend
-    {
-        let ctx = Arc::clone(&self.ctx);
-        let geobox = geobox.clone();
+    async fn read(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
         let mut opts = opts.clone();
         if opts.nodata_override.is_none() {
             opts.nodata_override = self.default_nodata;
         }
-        async move {
-            apply_rewritten_expr_selection(self.rewritten_expr(), &mut opts.bands)?;
-            if self.slot_bands.is_none()
-                && let ResolvedAssets::AllCog(ref cogs) = self.assets
-                && cogs.len() == 1
-            {
-                return CogReader::from_opened(Arc::clone(&ctx), Arc::clone(&cogs[0]))
-                    .read(&geobox, &opts)
-                    .await;
-            }
-            let (assets, bands, names) = self.expanded_slots(&self.assets.as_polymorphic());
-            read_mixed_raster_geobox(&ctx, &assets, Some(&bands), &names, &geobox, &opts).await
+        apply_rewritten_expr_selection(self.rewritten_expr(), &mut opts.bands)?;
+        if self.slot_bands.is_none()
+            && let ResolvedAssets::AllCog(ref cogs) = self.assets
+            && cogs.len() == 1
+        {
+            return CogReader::from_opened(Arc::clone(&self.ctx), Arc::clone(&cogs[0]))
+                .read(geobox, &opts)
+                .await;
         }
+        let (assets, bands, names) = self.expanded_slots(&self.assets.as_polymorphic());
+        read_mixed_raster_geobox(&self.ctx, &assets, Some(&bands), &names, geobox, &opts).await
     }
 
-    fn render(
+    async fn render(
         &self,
         geobox: &GeoBox,
         plan: &RenderPlan,
-    ) -> impl std::future::Future<Output = Result<EncodedOutput, TilerError>> + cogzilla_io::MaybeSend
-    {
-        let ctx = Arc::clone(&self.ctx);
-        let geobox = geobox.clone();
+    ) -> Result<EncodedOutput, TilerError> {
         let mut plan = plan.clone();
         if plan.nodata_override.is_none() {
             plan.nodata_override = self.default_nodata;
         }
-        async move {
-            if plan.custom_algorithm.is_some() {
-                return render_via_read(self, &geobox, &plan).await;
+        let ctx = &self.ctx;
+        if plan.custom_algorithm.is_some() {
+            return render_via_read(self, geobox, &plan).await;
+        }
+        use crate::output::product::ValidatedProduct;
+
+        let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+        let caller_grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
+        let poly = self.assets.as_polymorphic();
+        // MultiCogReader treats each asset as one band. Expand multiband stacks
+        // before dispatch so every output and unscale uses the same slots as read().
+        let (poly, slot_bands, asset_names) = if self.slot_bands.is_none()
+            && poly.len() > 1
+            && poly.iter().any(|asset| asset.band_count() > 1)
+        {
+            let (assets, bands, names) = self.expanded_slots(&poly);
+            (assets, Some(bands), names)
+        } else {
+            (poly, self.slot_bands.clone(), self.asset_names.clone())
+        };
+
+        // 1. Direct single-asset or all-COG delegation when no per-slot band remapping is needed:
+        // preserves zero-decode JPEG/WebP passthrough, GPU compute, and fused SIMD/CPU paths.
+        // Pass the original `geobox` and `plan` so padding happens once inside the delegate.
+        if slot_bands.is_none() {
+            if let [StacRasterAsset::Cog(cog)] = poly.as_slice() {
+                return CogReader::from_opened(Arc::clone(ctx), Arc::clone(cog))
+                    .render(geobox, &plan)
+                    .await;
             }
-            use crate::output::product::ValidatedProduct;
-
-            let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
-            let caller_grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
-            let poly = self.assets.as_polymorphic();
-            // MultiCogReader treats each asset as one band. Expand multiband stacks
-            // before dispatch so every output and unscale uses the same slots as read().
-            let (poly, slot_bands, asset_names) = if self.slot_bands.is_none()
-                && poly.len() > 1
-                && poly.iter().any(|asset| asset.band_count() > 1)
-            {
-                let (assets, bands, names) = self.expanded_slots(&poly);
-                (assets, Some(bands), names)
-            } else {
-                (poly, self.slot_bands.clone(), self.asset_names.clone())
-            };
-
-            // 1. Direct single-asset or all-COG delegation when no per-slot band remapping is needed:
-            // preserves zero-decode JPEG/WebP passthrough, GPU compute, and fused SIMD/CPU paths.
-            // Pass the original `geobox` and `plan` so padding happens once inside the delegate.
-            if slot_bands.is_none() {
-                if let [StacRasterAsset::Cog(cog)] = poly.as_slice() {
-                    return CogReader::from_opened(ctx, Arc::clone(cog))
-                        .render(&geobox, &plan)
-                        .await;
-                }
-                if poly.len() > 1 && poly.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
-                    let cogs = poly.iter().filter_map(|a| a.as_cog().cloned()).collect();
-                    return MultiCogReader::new(ctx, cogs).render(&geobox, &plan).await;
-                }
+            if poly.len() > 1 && poly.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
+                let cogs = poly.iter().filter_map(|a| a.as_cog().cloned()).collect();
+                return MultiCogReader::new(Arc::clone(ctx), cogs)
+                    .render(geobox, &plan)
+                    .await;
             }
+        }
 
-            let target_geobox = caller_grid.padded_geobox(plan.buffer_px)?;
-            let target_grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
+        let target_geobox = caller_grid.padded_geobox(plan.buffer_px)?;
+        let target_grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
 
-            if matches!(
-                product,
-                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
-            ) {
-                let (sample_geobox, read_opts) =
-                    crate::reader::prepare_vector_read(&target_geobox, &plan)?;
-                let buf = read_mixed_raster_geobox(
-                    &ctx,
-                    &poly,
-                    slot_bands.as_deref(),
-                    &asset_names,
-                    &sample_geobox,
-                    &read_opts,
-                )
-                .await?;
-                return crate::reader::encode_vector_from_buffer(
-                    &buf,
-                    &target_geobox,
-                    geobox.bounds(),
-                    &sample_geobox,
-                    &plan,
-                );
-            }
-
-            crate::reader::check_geotiff_render_dims(&target_geobox)?;
-            let dst_affine = target_grid.general_affine();
-            let base_req = crate::bbox::BboxRenderRequest {
-                dst_crs: &target_geobox.crs,
-                resample: plan.resample,
-                nodata_override: plan.nodata_override,
-                return_mask: plan.return_mask,
-                unscale: plan.unscale,
-                ortho: &plan.ortho,
-                ..crate::bbox::BboxRenderRequest::new(
-                    target_grid.envelope(),
-                    target_geobox.width,
-                    target_geobox.height,
-                    &plan.style,
-                    cogzilla_kernel::OutputFormat::RawF32,
-                )
-            };
-            let out_fmt = match product {
-                // 2. GeoTIFF output over mixed COG+Zarr or per-slot band remapping via full renderer.
-                ValidatedProduct::GeoTiff(gt_opts) => {
-                    let epsg = crate::reader::geobox_geotiff_epsg(&target_geobox)?;
-                    let all_cogs = poly.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
-                    let raw_style = matches!(
-                        plan.style,
-                        RenderStyle::SingleBand { .. }
-                            | RenderStyle::Rgb { .. }
-                            | RenderStyle::MultiBand { .. }
-                    );
-                    let out_sample_type = if all_cogs && raw_style && !plan.unscale {
-                        poly.iter()
-                            .filter_map(|a| a.as_cog().map(|c| c.index.full_res().sample_type))
-                            .reduce(crate::array_type::wider_type)
-                            .unwrap_or(SampleType::Float32)
-                    } else {
-                        SampleType::Float32
-                    };
-                    // `out_sample_type` is `Float32` unless every slot is a raw-styled COG.
-                    let use_wide_f64 = matches!(
-                        out_sample_type,
-                        SampleType::Uint32
-                            | SampleType::Int32
-                            | SampleType::Uint64
-                            | SampleType::Int64
-                            | SampleType::Float64
-                    );
-                    let raw =
-                        crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
-                            &ctx,
-                            &poly,
-                            &crate::bbox::BboxRenderRequest {
-                                format: if use_wide_f64 {
-                                    cogzilla_kernel::OutputFormat::RawF64
-                                } else {
-                                    cogzilla_kernel::OutputFormat::RawF32
-                                },
-                                ..base_req
-                            },
-                            slot_bands.as_deref(),
-                            dst_affine,
-                        )
-                        .await?;
-                    let nodata = if plan.unscale {
-                        None
-                    } else {
-                        plan.nodata_override.or_else(|| {
-                            poly.first().and_then(|a| match a {
-                                StacRasterAsset::Cog(c) => {
-                                    c.index.nodata_f64.or_else(|| c.index.nodata.map(f64::from))
-                                }
-                                #[cfg(feature = "zarr")]
-                                StacRasterAsset::Zarr(z) => z.meta.effective_nodata(),
-                                #[cfg(not(feature = "zarr"))]
-                                StacRasterAsset::_Phantom(_, never) => match *never {},
-                            })
-                        })
-                    };
-                    let encode = if use_wide_f64 {
-                        crate::reader::encode_geotiff_f64_chw_output
-                    } else {
-                        crate::reader::encode_geotiff_f32_chw_output
-                    };
-                    return encode(
-                        &target_geobox,
-                        target_grid.envelope(),
-                        epsg,
-                        &raw,
-                        out_sample_type,
-                        nodata,
-                        plan.return_mask,
-                        gt_opts,
-                        RenderPath::FusedCpu,
-                    );
-                }
-                ValidatedProduct::AutoVisual => cogzilla_kernel::OutputFormat::Png,
-                ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => f,
-                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson => unreachable!(),
-            };
-            let folded_style = (plan.unscale
-                && !plan.style.needs_source_unscale(out_fmt)
-                && !poly.is_empty())
-            .then(|| {
-                let mut s = Box::new(plan.style.clone());
-                let sb = slot_bands.as_deref();
-                s.fold_unscale(|b1| {
-                    let i = b1.saturating_sub(1) as usize;
-                    let (slot, band) = if let Some(sb) = sb {
-                        let slot = i.min(poly.len() - 1);
-                        let band = sb.get(slot).map_or(0, |b| usize::from(b.saturating_sub(1)));
-                        (slot, band)
-                    } else if poly.len() > 1 {
-                        (i.min(poly.len() - 1), 0)
-                    } else {
-                        (0, i)
-                    };
-                    match &poly[slot] {
-                        StacRasterAsset::Cog(c) => {
-                            (c.index.band_scale_f64(band), c.index.band_offset_f64(band))
-                        }
-                        #[cfg(feature = "zarr")]
-                        StacRasterAsset::Zarr(z) => z.meta.scale_offset_f64().unwrap_or((1.0, 0.0)),
-                        #[cfg(not(feature = "zarr"))]
-                        StacRasterAsset::_Phantom(_, never) => match *never {},
-                    }
-                });
-                s
-            });
-            let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
-            let bytes = crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
-                &ctx,
+        if matches!(
+            product,
+            ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
+        ) {
+            let (sample_geobox, read_opts) =
+                crate::reader::prepare_vector_read(&target_geobox, &plan)?;
+            let buf = read_mixed_raster_geobox(
+                ctx,
                 &poly,
-                &crate::bbox::BboxRenderRequest {
-                    style: eff_style,
-                    format: out_fmt,
-                    custom_lut: plan.custom_colormap.as_ref(),
-                    color_formula: plan.color_formula.as_ref(),
-                    ..base_req
-                },
                 slot_bands.as_deref(),
-                dst_affine,
+                &asset_names,
+                &sample_geobox,
+                &read_opts,
             )
             .await?;
-            Ok(EncodedOutput {
-                bytes,
-                content_type: crate::encode::raster_content_type(out_fmt),
-                path: RenderPath::FusedCpu,
-            })
+            return crate::reader::encode_vector_from_buffer(
+                &buf,
+                &target_geobox,
+                geobox.bounds(),
+                &sample_geobox,
+                &plan,
+            );
         }
+
+        crate::reader::check_geotiff_render_dims(&target_geobox)?;
+        let dst_affine = target_grid.general_affine();
+        let base_req = crate::bbox::BboxRenderRequest {
+            dst_crs: &target_geobox.crs,
+            resample: plan.resample,
+            nodata_override: plan.nodata_override,
+            return_mask: plan.return_mask,
+            unscale: plan.unscale,
+            ortho: &plan.ortho,
+            ..crate::bbox::BboxRenderRequest::new(
+                target_grid.envelope(),
+                target_geobox.width,
+                target_geobox.height,
+                &plan.style,
+                cogzilla_kernel::OutputFormat::RawF32,
+            )
+        };
+        let out_fmt = match product {
+            // 2. GeoTIFF output over mixed COG+Zarr or per-slot band remapping via full renderer.
+            ValidatedProduct::GeoTiff(gt_opts) => {
+                let epsg = crate::reader::geobox_geotiff_epsg(&target_geobox)?;
+                let all_cogs = poly.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
+                let raw_style = matches!(
+                    plan.style,
+                    RenderStyle::SingleBand { .. }
+                        | RenderStyle::Rgb { .. }
+                        | RenderStyle::MultiBand { .. }
+                );
+                let out_sample_type = if all_cogs && raw_style && !plan.unscale {
+                    poly.iter()
+                        .filter_map(|a| a.as_cog().map(|c| c.index.full_res().sample_type))
+                        .reduce(crate::array_type::wider_type)
+                        .unwrap_or(SampleType::Float32)
+                } else {
+                    SampleType::Float32
+                };
+                // `out_sample_type` is `Float32` unless every slot is a raw-styled COG.
+                let use_wide_f64 = matches!(
+                    out_sample_type,
+                    SampleType::Uint32
+                        | SampleType::Int32
+                        | SampleType::Uint64
+                        | SampleType::Int64
+                        | SampleType::Float64
+                );
+                let raw = crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
+                    ctx,
+                    &poly,
+                    &crate::bbox::BboxRenderRequest {
+                        format: if use_wide_f64 {
+                            cogzilla_kernel::OutputFormat::RawF64
+                        } else {
+                            cogzilla_kernel::OutputFormat::RawF32
+                        },
+                        ..base_req
+                    },
+                    slot_bands.as_deref(),
+                    dst_affine,
+                )
+                .await?;
+                let nodata = if plan.unscale {
+                    None
+                } else {
+                    plan.nodata_override.or_else(|| {
+                        poly.first().and_then(|a| match a {
+                            StacRasterAsset::Cog(c) => {
+                                c.index.nodata_f64.or_else(|| c.index.nodata.map(f64::from))
+                            }
+                            #[cfg(feature = "zarr")]
+                            StacRasterAsset::Zarr(z) => z.meta.effective_nodata(),
+                            #[cfg(not(feature = "zarr"))]
+                            StacRasterAsset::_Phantom(_, never) => match *never {},
+                        })
+                    })
+                };
+                let encode = if use_wide_f64 {
+                    crate::reader::encode_geotiff_f64_chw_output
+                } else {
+                    crate::reader::encode_geotiff_f32_chw_output
+                };
+                return encode(
+                    &target_geobox,
+                    target_grid.envelope(),
+                    epsg,
+                    &raw,
+                    out_sample_type,
+                    nodata,
+                    plan.return_mask,
+                    gt_opts,
+                    RenderPath::FusedCpu,
+                );
+            }
+            ValidatedProduct::AutoVisual => cogzilla_kernel::OutputFormat::Png,
+            ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => f,
+            ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson => unreachable!(),
+        };
+        let folded_style = (plan.unscale
+            && !plan.style.needs_source_unscale(out_fmt)
+            && !poly.is_empty())
+        .then(|| {
+            let mut s = Box::new(plan.style.clone());
+            let sb = slot_bands.as_deref();
+            s.fold_unscale(|b1| {
+                let i = b1.saturating_sub(1) as usize;
+                let (slot, band) = if let Some(sb) = sb {
+                    let slot = i.min(poly.len() - 1);
+                    let band = sb.get(slot).map_or(0, |b| usize::from(b.saturating_sub(1)));
+                    (slot, band)
+                } else if poly.len() > 1 {
+                    (i.min(poly.len() - 1), 0)
+                } else {
+                    (0, i)
+                };
+                match &poly[slot] {
+                    StacRasterAsset::Cog(c) => {
+                        (c.index.band_scale_f64(band), c.index.band_offset_f64(band))
+                    }
+                    #[cfg(feature = "zarr")]
+                    StacRasterAsset::Zarr(z) => z.meta.scale_offset_f64().unwrap_or((1.0, 0.0)),
+                    #[cfg(not(feature = "zarr"))]
+                    StacRasterAsset::_Phantom(_, never) => match *never {},
+                }
+            });
+            s
+        });
+        let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
+        let bytes = crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
+            ctx,
+            &poly,
+            &crate::bbox::BboxRenderRequest {
+                style: eff_style,
+                format: out_fmt,
+                custom_lut: plan.custom_colormap.as_ref(),
+                color_formula: plan.color_formula.as_ref(),
+                ..base_req
+            },
+            slot_bands.as_deref(),
+            dst_affine,
+        )
+        .await?;
+        Ok(EncodedOutput {
+            bytes,
+            content_type: crate::encode::raster_content_type(out_fmt),
+            path: RenderPath::FusedCpu,
+        })
     }
 
     async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
@@ -938,62 +926,53 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
     }
 
     #[cfg(feature = "zonal")]
-    fn statistics(
-        &self,
-        opts: &DatasetStatsOpts,
-    ) -> impl std::future::Future<Output = Result<DatasetStatistics, TilerError>> + cogzilla_io::MaybeSend
-    {
-        let ctx = Arc::clone(&self.ctx);
-        let poly = self.assets.as_polymorphic();
-        let names = self.asset_names.clone();
-        let slot_bands = self.slot_bands.clone();
+    async fn statistics(&self, opts: &DatasetStatsOpts) -> Result<DatasetStatistics, TilerError> {
         let mut opts = opts.clone();
         if opts.nodata_override.is_none() {
             opts.nodata_override = self.default_nodata;
         }
-        async move {
-            let mut stats = DatasetStatistics::new();
-            for (idx, asset) in poly.iter().enumerate() {
-                let name = names
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("b{}", idx + 1));
-                let sub = match asset {
-                    StacRasterAsset::Cog(cog) => {
-                        CogReader::from_opened(Arc::clone(&ctx), Arc::clone(cog))
-                            .statistics(&opts)
-                            .await?
-                    }
-                    #[cfg(feature = "zarr")]
-                    StacRasterAsset::Zarr(z) => {
-                        compute_zarr_asset_stats_typed(
-                            ctx.gpu.as_deref(),
-                            Some(&ctx.stats),
-                            z,
-                            &opts,
-                        )
+        let mut stats = DatasetStatistics::new();
+        for (idx, asset) in self.assets.as_polymorphic().iter().enumerate() {
+            let name = self
+                .asset_names
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("b{}", idx + 1));
+            let sub = match asset {
+                StacRasterAsset::Cog(cog) => {
+                    CogReader::from_opened(Arc::clone(&self.ctx), Arc::clone(cog))
+                        .statistics(&opts)
                         .await?
-                    }
-                    #[cfg(not(feature = "zarr"))]
-                    StacRasterAsset::_Phantom(_, never) => match *never {},
-                };
-                if let Some(b1) = slot_bands.as_ref().and_then(|sb| sb.get(idx).copied()) {
-                    let key = format!("b{b1}");
-                    if let Some(band_stat) = sub.bands.get(&key).cloned() {
-                        stats.bands.insert(name, band_stat);
-                    }
-                } else if sub.bands.len() == 1 {
-                    if let Some((_, band_stat)) = sub.bands.into_iter().next() {
-                        stats.bands.insert(name, band_stat);
-                    }
-                } else {
-                    for (band_key, band_stat) in sub.bands {
-                        stats.bands.insert(format!("{name}_{band_key}"), band_stat);
-                    }
+                }
+                #[cfg(feature = "zarr")]
+                StacRasterAsset::Zarr(z) => {
+                    compute_zarr_asset_stats_typed(
+                        self.ctx.gpu.as_deref(),
+                        Some(&self.ctx.stats),
+                        z,
+                        &opts,
+                    )
+                    .await?
+                }
+                #[cfg(not(feature = "zarr"))]
+                StacRasterAsset::_Phantom(_, never) => match *never {},
+            };
+            if let Some(b1) = self.slot_bands.as_ref().and_then(|sb| sb.get(idx).copied()) {
+                let key = format!("b{b1}");
+                if let Some(band_stat) = sub.bands.get(&key).cloned() {
+                    stats.bands.insert(name, band_stat);
+                }
+            } else if sub.bands.len() == 1 {
+                if let Some((_, band_stat)) = sub.bands.into_iter().next() {
+                    stats.bands.insert(name, band_stat);
+                }
+            } else {
+                for (band_key, band_stat) in sub.bands {
+                    stats.bands.insert(format!("{name}_{band_key}"), band_stat);
                 }
             }
-            Ok(stats)
         }
+        Ok(stats)
     }
 }
 
@@ -1136,155 +1115,113 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
         ))
     }
 
-    fn read(
-        &self,
-        geobox: &GeoBox,
-        opts: &ReadOpts,
-    ) -> impl std::future::Future<Output = Result<RasterBuffer, TilerError>> + cogzilla_io::MaybeSend
-    {
-        let ctx = Arc::clone(&self.ctx);
-        let assets = self.assets.clone();
-        let slot_bands = self.slot_bands.clone();
-        let slot_descriptions = self.slot_descriptions.clone();
-        let rewritten_expr = self.rewritten_expr.clone();
-        let geobox = geobox.clone();
+    async fn read(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
         let mut opts = opts.clone();
-        async move {
-            apply_rewritten_expr_selection(rewritten_expr.as_deref(), &mut opts.bands)?;
-            read_mixed_raster_geobox(
-                &ctx,
-                &assets,
-                slot_bands.as_deref(),
-                &slot_descriptions,
-                &geobox,
-                &opts,
-            )
-            .await
-        }
+        apply_rewritten_expr_selection(self.rewritten_expr.as_deref(), &mut opts.bands)?;
+        read_mixed_raster_geobox(
+            &self.ctx,
+            &self.assets,
+            self.slot_bands.as_deref(),
+            &self.slot_descriptions,
+            geobox,
+            &opts,
+        )
+        .await
     }
 
-    fn render(
+    async fn render(
         &self,
         geobox: &GeoBox,
         plan: &RenderPlan,
-    ) -> impl std::future::Future<Output = Result<EncodedOutput, TilerError>> + cogzilla_io::MaybeSend
-    {
+    ) -> Result<EncodedOutput, TilerError> {
         // Multi-epoch (`2..=4` STAC items) change-detection readers rewrite `t1_`..`t4_`
         // expressions across heterogeneous epoch assets with Intersection/Union footprint masking,
         // so rendering delegates through `read` -> `encode_raster_buffer` (`RenderPath::Generic`).
-        let geobox = geobox.clone();
-        let plan = plan.clone();
-        async move { render_via_read(self, &geobox, &plan).await }
+        render_via_read(self, geobox, plan).await
     }
 
-    fn point(
-        &self,
-        lon: f64,
-        lat: f64,
-        opts: &PointOpts,
-    ) -> impl std::future::Future<Output = Result<PointResult, TilerError>> + cogzilla_io::MaybeSend
-    {
-        let ctx = Arc::clone(&self.ctx);
-        let assets = self.assets.clone();
-        let slot_bands = self.slot_bands.clone();
-        let names = self.slot_descriptions.clone();
-        let rewritten_expr = self.rewritten_expr.clone();
-        let opts = opts.clone();
-        async move {
-            let (slot_vals, exact_values): (Vec<_>, Vec<_>) = sample_assets_point_values(
-                &ctx,
-                &assets,
-                slot_bands.as_deref(),
-                lon,
-                lat,
-                &opts,
-                self.footprint_mode(),
-            )
-            .await?
-            .into_iter()
-            .unzip();
-            if let Some(ref expr_str) = rewritten_expr {
-                let (values, band_names) = eval_point_expression(expr_str, &slot_vals)?;
-                return Ok(PointResult {
-                    exact_values: vec![],
-                    coordinates: [lon, lat],
-                    values,
-                    band_names,
-                });
-            }
-            Ok(PointResult {
-                exact_values,
+    async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
+        let (slot_vals, exact_values): (Vec<_>, Vec<_>) = sample_assets_point_values(
+            &self.ctx,
+            &self.assets,
+            self.slot_bands.as_deref(),
+            lon,
+            lat,
+            opts,
+            self.footprint_mode(),
+        )
+        .await?
+        .into_iter()
+        .unzip();
+        if let Some(ref expr_str) = self.rewritten_expr {
+            let (values, band_names) = eval_point_expression(expr_str, &slot_vals)?;
+            return Ok(PointResult {
+                exact_values: vec![],
                 coordinates: [lon, lat],
-                values: slot_vals,
-                band_names: names,
-            })
+                values,
+                band_names,
+            });
         }
+        Ok(PointResult {
+            exact_values,
+            coordinates: [lon, lat],
+            values: slot_vals,
+            band_names: self.slot_descriptions.clone(),
+        })
     }
 
     #[cfg(feature = "zonal")]
-    fn statistics(
-        &self,
-        opts: &DatasetStatsOpts,
-    ) -> impl std::future::Future<Output = Result<DatasetStatistics, TilerError>> + cogzilla_io::MaybeSend
-    {
+    async fn statistics(&self, opts: &DatasetStatsOpts) -> Result<DatasetStatistics, TilerError> {
         let info = self.info();
-        let ctx = Arc::clone(&self.ctx);
-        let assets = self.assets.clone();
-        let slot_bands = self.slot_bands.clone();
-        let slot_descriptions = self.slot_descriptions.clone();
-        let rewritten_expr = self.rewritten_expr.clone();
-        let opts = opts.clone();
-        async move {
-            let geobox = if let (Some(crs), Some(affine)) = (info.crs, info.native_affine)
-                && affine.is_axis_aligned()
-                && affine.a > 0.
-                && affine.e < 0.
+        let geobox = if let (Some(crs), Some(affine)) = (info.crs, info.native_affine)
+            && affine.is_axis_aligned()
+            && affine.a > 0.
+            && affine.e < 0.
+        {
+            let native = GeoBox::new(crs, affine, info.width, info.height)?;
+            super::server_render::scaled_preview_grid(
+                native,
+                None,
+                opts.max_size,
+                opts.stats.width,
+                opts.stats.height,
+            )?
+        } else {
+            let (w, h) = if opts.size() == crate::MaxSize::Native
+                && let Some(first) = self.assets.first()
             {
-                let native = GeoBox::new(crs, affine, info.width, info.height)?;
-                super::server_render::scaled_preview_grid(
-                    native,
-                    None,
-                    opts.max_size,
-                    opts.stats.width,
-                    opts.stats.height,
-                )?
+                let reference = asset_dataset_info_with_ortho(&self.ctx, first, &opts.ortho)?;
+                let (w, h) = crate::plan::dims::native_window_dims(
+                    info.bounds_wgs84,
+                    reference.bounds_wgs84,
+                    reference.width,
+                    reference.height,
+                );
+                crate::plan::dims::resolve_query_dims(w, h, opts.stats.width, opts.stats.height)
             } else {
-                let (w, h) = if opts.size() == crate::MaxSize::Native
-                    && let Some(first) = assets.first()
-                {
-                    let reference = asset_dataset_info_with_ortho(&ctx, first, &opts.ortho)?;
-                    let (w, h) = crate::plan::dims::native_window_dims(
-                        info.bounds_wgs84,
-                        reference.bounds_wgs84,
-                        reference.width,
-                        reference.height,
-                    );
-                    crate::plan::dims::resolve_query_dims(w, h, opts.stats.width, opts.stats.height)
-                } else {
-                    let dim = opts.max_size.clamp(16, 1024);
-                    (dim, dim)
-                };
-                GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?
+                let dim = opts.max_size.clamp(16, 1024);
+                (dim, dim)
             };
-            let mut read_opts = ReadOpts {
-                bands: BandSelection::All,
-                unscale: opts.unscale,
-                nodata_override: opts.nodata_override,
-                ortho: opts.ortho.clone(),
-                ..Default::default()
-            };
-            apply_rewritten_expr_selection(rewritten_expr.as_deref(), &mut read_opts.bands)?;
-            let buf = read_mixed_raster_geobox(
-                &ctx,
-                &assets,
-                slot_bands.as_deref(),
-                &slot_descriptions,
-                &geobox,
-                &read_opts,
-            )
-            .await?;
-            Ok(raster_buffer_to_statistics(&buf, &opts.stats))
-        }
+            GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?
+        };
+        let mut read_opts = ReadOpts {
+            bands: BandSelection::All,
+            unscale: opts.unscale,
+            nodata_override: opts.nodata_override,
+            ortho: opts.ortho.clone(),
+            ..Default::default()
+        };
+        apply_rewritten_expr_selection(self.rewritten_expr.as_deref(), &mut read_opts.bands)?;
+        let buf = read_mixed_raster_geobox(
+            &self.ctx,
+            &self.assets,
+            self.slot_bands.as_deref(),
+            &self.slot_descriptions,
+            &geobox,
+            &read_opts,
+        )
+        .await?;
+        Ok(raster_buffer_to_statistics(&buf, &opts.stats))
     }
 }
 
