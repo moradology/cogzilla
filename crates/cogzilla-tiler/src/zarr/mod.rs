@@ -146,9 +146,8 @@ pub use self::tile::{
 };
 #[cfg(feature = "zonal")]
 pub use self::timeseries::{
-    PreparedFeatureSlots, PreparedZonesTimeseries, ZarrFeatureSlotParams, ZarrMaskSlotParams,
-    ZarrZonesTimeseriesParams, eval_zone_slice_stats, prepare_feature_slots, prepare_mask_slots,
-    timeseries_over_zones,
+    PreparedFeatureSlots, PreparedZonesTimeseries, ZarrZonesTimeseriesParams,
+    eval_zone_slice_stats, timeseries_over_zones,
 };
 #[doc(hidden)]
 pub use self::timeseries::{

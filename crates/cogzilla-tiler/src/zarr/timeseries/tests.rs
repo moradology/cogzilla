@@ -192,19 +192,33 @@ async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_o
     let mut active_map = BTreeMap::new();
     let mut active_chunks = Vec::new();
 
+    let prepare =
+        |(x0, y0, x1, y1), empty_if_outside, active_map: &mut _, active_chunks: &mut _| {
+            let (mask, _) =
+                PolygonMask::from_geojson_in_crs(&poly_geojson(x0, y0, x1, y1), None).unwrap();
+            prepare_mask_slots_into_lease(
+                &ZarrMaskSlotParams {
+                    meta: sel_var.meta,
+                    dims: &sel_var.dims,
+                    geo: &geo,
+                    mask: &mask,
+                    area_weighted: false,
+                    empty_if_outside,
+                    tile_w: 2,
+                    tile_h: 2,
+                },
+                None,
+                &mut cogzilla_rt::WorkingMemoryLease::inert(),
+                &mut 0,
+                active_map,
+                active_chunks,
+            )
+        };
+
     // Two polygons both inside chunk (0, 0) covering [0..2, 2..4]
-    let f1 = prepare_feature_slots(
-        &ZarrFeatureSlotParams {
-            meta: sel_var.meta,
-            sel_var: &sel_var,
-            geo: &geo,
-            geojson: &poly_geojson(0.0, 2.0, 2.0, 4.0),
-            coord_crs_model: None,
-            area_weighted: false,
-            empty_if_outside: false,
-            tile_w: 2,
-            tile_h: 2,
-        },
+    let f1 = prepare(
+        (0.0, 2.0, 2.0, 4.0),
+        false,
         &mut active_map,
         &mut active_chunks,
     )
@@ -212,18 +226,9 @@ async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_o
     assert!(!f1.is_empty);
     assert_eq!(active_chunks, vec![(0, 0)]);
 
-    let f2 = prepare_feature_slots(
-        &ZarrFeatureSlotParams {
-            meta: sel_var.meta,
-            sel_var: &sel_var,
-            geo: &geo,
-            geojson: &poly_geojson(0.0, 3.0, 1.0, 4.0),
-            coord_crs_model: None,
-            area_weighted: false,
-            empty_if_outside: false,
-            tile_w: 2,
-            tile_h: 2,
-        },
+    let f2 = prepare(
+        (0.0, 3.0, 1.0, 4.0),
+        false,
         &mut active_map,
         &mut active_chunks,
     )
@@ -234,60 +239,17 @@ async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_o
     assert_eq!(f2.slots[0].0, 0);
 
     // Outside polygon with empty_if_outside = true -> is_empty: true
-    let outside_ok = prepare_feature_slots(
-        &ZarrFeatureSlotParams {
-            meta: sel_var.meta,
-            sel_var: &sel_var,
-            geo: &geo,
-            geojson: &poly_geojson(50.0, 50.0, 51.0, 51.0),
-            coord_crs_model: None,
-            area_weighted: false,
-            empty_if_outside: true,
-            tile_w: 2,
-            tile_h: 2,
-        },
-        &mut active_map,
-        &mut active_chunks,
-    )
-    .unwrap();
+    let outside = (50.0, 50.0, 51.0, 51.0);
+    let outside_ok = prepare(outside, true, &mut active_map, &mut active_chunks).unwrap();
     assert!(outside_ok.is_empty);
     assert!(outside_ok.slots.is_empty());
 
     // Outside polygon with empty_if_outside = false -> NotFound
-    let outside_err = prepare_feature_slots(
-        &ZarrFeatureSlotParams {
-            meta: sel_var.meta,
-            sel_var: &sel_var,
-            geo: &geo,
-            geojson: &poly_geojson(50.0, 50.0, 51.0, 51.0),
-            coord_crs_model: None,
-            area_weighted: false,
-            empty_if_outside: false,
-            tile_w: 2,
-            tile_h: 2,
-        },
-        &mut active_map,
-        &mut active_chunks,
-    );
+    let outside_err = prepare(outside, false, &mut active_map, &mut active_chunks);
     assert!(matches!(outside_err, Err(TilerError::OutOfBounds(_))));
 
-    // Invalid GeoJSON -> BadRequest
-    let bad_gj = prepare_feature_slots(
-        &ZarrFeatureSlotParams {
-            meta: sel_var.meta,
-            sel_var: &sel_var,
-            geo: &geo,
-            geojson: &json!({"type": "NotAGeometry"}),
-            coord_crs_model: None,
-            area_weighted: false,
-            empty_if_outside: true,
-            tile_w: 2,
-            tile_h: 2,
-        },
-        &mut active_map,
-        &mut active_chunks,
-    );
-    assert!(matches!(bad_gj, Err(TilerError::BadRequest(_))));
+    // Invalid GeoJSON never becomes a mask.
+    assert!(PolygonMask::from_geojson_in_crs(&json!({"type": "NotAGeometry"}), None).is_err());
 
     // Evaluate stats against a synthetic slab with missing chunk (None) vs populated chunk
     let mut acc = StreamingZonalAcc::new(cogzilla_zonal::GeomKind::Polygon);
