@@ -118,7 +118,7 @@ fn compute_contour_grid_dims_validates_and_scales_properly() {
 mod async_tests {
     use super::*;
     use crate::zarr::cache::ZarrCaches;
-    use crate::zarr::tests::{f32_le_bytes, f64_le_bytes, insert_fixture};
+    use crate::zarr::tests::{f32_le_bytes, f64_le_bytes, insert_fixture, insert_v2_time_cube};
     use crate::zarr::{OpenedZarrAsset, ZarrAssetOpenOpts, open_zarr_asset};
     use cogzilla_io::MemoryByteStore;
     use serde_json::json;
@@ -189,25 +189,7 @@ mod async_tests {
     }
 
     fn insert_v2_3d_time_store(mem: &MemoryByteStore, base: &str) {
-        let mut data = Vec::with_capacity(32);
-        // t=0: all 10.0, t=1: all 30.0
-        data.extend(std::iter::repeat_n(10.0f32, 16));
-        data.extend(std::iter::repeat_n(30.0f32, 16));
-        let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
-            .consolidated(true)
-            .coord_f64("time", &[0.0, 1.0], json!({}))
-            .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-            .array_meta(
-                "temp",
-                &[2, 4, 4],
-                &[2, 4, 4],
-                "<f4",
-                &["time", "y", "x"],
-                json!("NaN"),
-                json!({}),
-            )
-            .chunk("temp", &[0, 0, 0], f32_le_bytes(&data));
-        insert_fixture(mem, base, b);
+        insert_v2_time_cube(mem, base, &[0.0, 1.0], json!({}), 2, &[10.0, 30.0]);
     }
 
     async fn open_test_asset(

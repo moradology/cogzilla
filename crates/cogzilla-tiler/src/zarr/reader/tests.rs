@@ -1,30 +1,12 @@
 use super::*;
 use crate::plan::TilerOutputFormat;
-use crate::zarr::tests::{f32_le_bytes, insert_fixture};
+use crate::zarr::tests::{f32_le_bytes, insert_fixture, insert_v2_time_cube};
 use cogzilla_io::MemoryByteStore;
 use serde_json::json;
 
 fn insert_3d_time_store(mem: &MemoryByteStore, base: &str) {
-    // Slice t=0 -> 10.0, t=1 -> 20.0, t=2 -> 30.0
-    let mut data = Vec::with_capacity(3 * 16);
-    for t in 0..3 {
-        data.extend(std::iter::repeat_n((t + 1) as f32 * 10.0, 16));
-    }
-    let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
-        .consolidated(true)
-        .coord_f64("time", &[100.0, 200.0, 300.0], json!({}))
-        .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-        .array_meta(
-            "temp",
-            &[3, 4, 4],
-            &[3, 4, 4],
-            "<f4",
-            &["time", "y", "x"],
-            json!("NaN"),
-            json!({}),
-        )
-        .chunk("temp", &[0, 0, 0], f32_le_bytes(&data));
-    insert_fixture(mem, base, b);
+    let times = [100.0, 200.0, 300.0];
+    insert_v2_time_cube(mem, base, &times, json!({}), 3, &[10.0, 20.0, 30.0]);
 }
 
 #[tokio::test]
