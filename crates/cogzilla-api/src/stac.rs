@@ -55,7 +55,7 @@ impl<'a> StacZarrOpenOpts<'a> {
 }
 pub use crate::api::list_colormaps_json;
 pub(crate) use cogzilla_tiler::stac::finalize_multi_epoch_expr;
-pub use cogzilla_tiler::stac::native_assets::load_stac_item_cached as load_stac_item;
+pub use cogzilla_tiler::stac::item::load_stac_item_with_cache as load_stac_item;
 pub use cogzilla_tiler::stac::{
     AVAILABLE_COLORMAPS, AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode,
     MAX_STAC_EPOCHS, MAX_STAC_EXPR_SLOTS, MAX_STAC_JSON_BYTES, MultiEpochPlan, StacAssetMeta,

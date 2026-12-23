@@ -79,6 +79,10 @@ async fn load_stac_item_revalidates_local_file_on_inplace_modification() {
     let item1 = load_stac_item(&ctx, uri).await.unwrap();
     assert_eq!(item1.id, "stac-v1");
     assert!(item1.asset_href("visual").unwrap().ends_with("a.tif"));
+    assert!(
+        ctx.catalog_caches.stac_cache.has_validator(uri),
+        "cached STAC item must retain a freshness validator"
+    );
 
     let v2 = serde_json::json!({
         "type": "Feature",
@@ -98,6 +102,45 @@ async fn load_stac_item_revalidates_local_file_on_inplace_modification() {
             .unwrap()
             .ends_with("b_updated.tif")
     );
+}
+
+#[tokio::test]
+async fn load_stac_item_with_cache_evicts_lru_without_clearing_warm_entries() {
+    let cache = BoundedStacCache::new(4);
+    let store = cogzilla_io::MemoryByteStore::new();
+    for i in 0..5 {
+        let uri = format!("https://example.com/native/{i}.json");
+        let doc =
+            serde_json::json!({ "type": "Feature", "id": format!("native-{i}"), "assets": {} });
+        store.insert(&uri, doc.to_string().into_bytes());
+    }
+
+    for i in 0..4 {
+        let uri = format!("https://example.com/native/{i}.json");
+        let item = load_stac_item_with_cache(&cache, &store, &uri)
+            .await
+            .unwrap();
+        assert_eq!(item.id, format!("native-{i}"));
+    }
+    assert_eq!(cache.len(), 4);
+
+    // Refresh entry 0 so entry 1 becomes LRU.
+    let hit0 = load_stac_item_with_cache(&cache, &store, "https://example.com/native/0.json")
+        .await
+        .unwrap();
+    assert_eq!(hit0.id, "native-0");
+
+    // Loading the 5th entry must evict only entry 1.
+    let item4 = load_stac_item_with_cache(&cache, &store, "https://example.com/native/4.json")
+        .await
+        .unwrap();
+    assert_eq!(item4.id, "native-4");
+    assert_eq!(cache.len(), 4);
+    assert!(cache.contains_key("https://example.com/native/0.json"));
+    assert!(!cache.contains_key("https://example.com/native/1.json"));
+    assert!(cache.contains_key("https://example.com/native/2.json"));
+    assert!(cache.contains_key("https://example.com/native/3.json"));
+    assert!(cache.contains_key("https://example.com/native/4.json"));
 }
 
 #[test]

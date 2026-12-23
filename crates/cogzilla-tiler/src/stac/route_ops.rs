@@ -626,7 +626,7 @@ pub async fn load_stac_urls_cached<S: ByteStore>(
     }
     futures_util::future::try_join_all(
         urls.iter()
-            .map(|u| crate::stac::native_assets::load_stac_item_cached(cache, store, u)),
+            .map(|u| crate::stac::item::load_stac_item_with_cache(cache, store, u)),
     )
     .await
 }
