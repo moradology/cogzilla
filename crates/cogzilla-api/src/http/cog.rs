@@ -40,7 +40,7 @@ use crate::http::request_helpers::{
 };
 use crate::http::responses::{
     TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response,
-    to_http_response, to_http_response_cached,
+    json_payload_ok, to_http_response, to_http_response_cached,
 };
 use crate::http::stac::helpers::{resolve_bbox_dst_crs, resolve_feature_target};
 use crate::http::wms::handle_cog_wms;
@@ -398,12 +398,9 @@ where
                     }
                     None => bounds,
                 };
-                Ok((
-                    Bytes::from(
-                        crate::http::geo::bounds_document(bounds, pq.bounds_crs.as_ref())
-                            .to_string(),
-                    ),
-                    "application/json",
+                json_payload_ok(crate::http::geo::bounds_document(
+                    bounds,
+                    pq.bounds_crs.as_ref(),
                 ))
             }
             .await
@@ -412,12 +409,7 @@ where
             async {
                 let cogs = open_query_urls(&engine, &pq.urls, None).await?;
                 let url = pq.urls.first().map(String::as_str).unwrap_or("");
-                Ok((
-                    Bytes::from(
-                        build_cog_validate(&engine.tiler, &cogs[0], url, pq.strict)?.to_string(),
-                    ),
-                    "application/json",
-                ))
+                json_payload_ok(build_cog_validate(&engine.tiler, &cogs[0], url, pq.strict)?)
             }
             .await
         }
@@ -486,7 +478,7 @@ where
                     &pq.ortho_options(),
                 )?;
                 apply_tilejson_overrides(&mut json, &pq, host, "cog", tms, raw_query);
-                Ok((Bytes::from(json.to_string()), "application/json"))
+                json_payload_ok(json)
             }
             .await
         }
@@ -1451,7 +1443,7 @@ async fn handle_cog_point(
         ));
     };
     let json = cog_point_json(engine, pq, cogs, (x, y), pq.coord_crs.as_ref()).await?;
-    Ok((Bytes::from(json.to_string()), "application/json"))
+    json_payload_ok(json)
 }
 
 /// The body of `/cog/point` for the point `(x, y)` of `coord_crs` (longitude and latitude when
@@ -1863,7 +1855,7 @@ async fn compute_whole_cog_statistics_json(
         )
         .await?
     };
-    Ok((Bytes::from(json.to_string()), "application/json"))
+    json_payload_ok(json)
 }
 
 async fn handle_cog_statistics<B>(

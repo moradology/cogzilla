@@ -16,7 +16,7 @@ use crate::http::request_helpers::{CogSource, plain_resp};
 #[cfg(feature = "pgstac")]
 use crate::http::responses::pgstac_cacheable;
 use crate::http::responses::{
-    fastapi_detail_resp, json_error_resp, to_http_response, to_http_response_tagged,
+    fastapi_detail_resp, json_error_resp, json_payload_ok, to_http_response, to_http_response_tagged,
 };
 use crate::http::{
     RequestCtx, Resp, build_git_sha, cog, html, metrics, mosaicjson, pmtiles, query, stac, zarr,
@@ -712,10 +712,7 @@ fn handle_catalog_route<B>(
                 }),
             }
         }
-        ["colorMaps2d"] => Ok((
-            Bytes::from(crate::api::list_colormaps_2d_json(req_ctx.host).to_string()),
-            "application/json",
-        )),
+        ["colorMaps2d"] => json_payload_ok(crate::api::list_colormaps_2d_json(req_ctx.host)),
         ["colorMaps2d", id] => id
             .strip_suffix(".png")
             .unwrap_or(id)
@@ -726,13 +723,8 @@ fn handle_catalog_route<B>(
                     .map_err(TilerError::BadRequest)
             })
             .map(|png| (png, "image/png")),
-        ["tileMatrixSets"] => Ok((
-            Bytes::from(list_tms_json(req_ctx.host).to_string()),
-            "application/json",
-        )),
-        ["tileMatrixSets", id] => {
-            get_tms_json(id).map(|v| (Bytes::from(v.to_string()), "application/json"))
-        }
+        ["tileMatrixSets"] => json_payload_ok(list_tms_json(req_ctx.host)),
+        ["tileMatrixSets", id] => get_tms_json(id).and_then(json_payload_ok),
         ["algorithms"] => {
             let mut doc = list_algorithms_json(req_ctx.host);
             let custom_names = req_ctx.engine.custom_algorithm_names();

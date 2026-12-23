@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::api::parsing::{parse_profile_body, parse_profile_params};
 use bytes::Bytes;
 use cogzilla_tiler::SceneCatalog;
 use cogzilla_tiler::mosaic::bitemporal_points::{
@@ -10,20 +9,19 @@ use cogzilla_tiler::mosaic::bitemporal_points::{
     sample_temporal_mosaic_matrix_native,
 };
 use cogzilla_tiler::point_batch::normalize_batch_coords;
-use cogzilla_tiler::profile::normalize_profile_parts;
 
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 
 use super::super::analytics::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
-    parse_points_body,
+    parse_normalized_profile, parse_points_body,
 };
 use super::parse_window_specs;
 use crate::http::geo::coord_to_lonlat;
 use crate::http::parsing::parse_point_coord;
 use crate::http::query::ParsedQuery;
-use crate::http::responses::MosaicResponseMeta;
+use crate::http::responses::{MosaicResponseMeta, json_payload_ok};
 use cogzilla_tiler::lonlat_deg_to_mercator;
 
 pub(super) async fn handle_temporal_mosaic_point(
@@ -62,7 +60,7 @@ pub(super) async fn handle_temporal_mosaic_point(
     )
     .await?;
     (meta.x_assets, meta.failed_assets) = (used, failed);
-    Ok((Bytes::from(body.to_string()), "application/json"))
+    json_payload_ok(body)
 }
 
 pub(super) async fn handle_temporal_mosaic_points(
@@ -102,7 +100,7 @@ pub(super) async fn handle_temporal_mosaic_points(
     let body =
         build_points_response_json(&raw_coords, &apply_batch_expression(mat, Some(&rewritten))?);
     (meta.x_assets, meta.failed_assets) = (used, failed);
-    Ok((Bytes::from(body.to_string()), "application/json"))
+    json_payload_ok(body)
 }
 
 pub(super) async fn handle_temporal_mosaic_profile(
@@ -117,14 +115,7 @@ pub(super) async fn handle_temporal_mosaic_profile(
     let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| {
         TilerError::BadRequest("dual-window mosaic batch sampling requires ?expression=".into())
     })?;
-    let resample_explicit = pq
-        .keys
-        .iter()
-        .any(|k| matches!(k.as_str(), "resample" | "resampling"));
-    let params = parse_profile_params(raw_query, pq.resample, resample_explicit)?;
-    let (raw_parts, is_multi, body_crs) = parse_profile_body(body_bytes)?;
-    let norm_parts =
-        normalize_profile_parts(&raw_parts, pq.coord_crs.as_ref().or(body_crs.as_ref()))?;
+    let (params, norm_parts, is_multi) = parse_normalized_profile(pq, raw_query, body_bytes)?;
     let (prof, ds_m) = discretize_temporal_profile_native(
         &engine.tiler,
         catalog,
@@ -154,5 +145,5 @@ pub(super) async fn handle_temporal_mosaic_profile(
     .await?;
     let body = build_profile_response_json(&prof, &apply_batch_expression(mat, Some(&rewritten))?)?;
     (meta.x_assets, meta.failed_assets) = (used, failed);
-    Ok((Bytes::from(body.to_string()), "application/json"))
+    json_payload_ok(body)
 }
