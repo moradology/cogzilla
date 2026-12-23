@@ -287,6 +287,20 @@ fn batch_render_options_preserves_fields_on_copy() {
     assert!(format!("{copied:?}").contains("BatchRenderOptions"));
 }
 
+fn nearest(
+    lut_rgba_u32: &[u32; 256],
+    (rescale_min, rescale_max): (f32, f32),
+    output: GpuPixelOutput,
+) -> BatchRenderOptions<'_> {
+    BatchRenderOptions {
+        mode: GpuColormapMode::Nearest,
+        rescale_min,
+        rescale_max,
+        lut_rgba_u32,
+        output,
+    }
+}
+
 #[test]
 fn render_batch_empty_tiles_returns_empty_vec() {
     let Some(ctx) = crate::context::test_gpu_context("render_batch_empty_tiles_returns_empty_vec")
@@ -297,17 +311,7 @@ fn render_batch_empty_tiles_returns_empty_vec() {
     let slab = GpuSlab::upload(&ctx.device, &[1.0f32; 16], 4, 4, 4).unwrap();
     let lut = [0xff00_00ffu32; 256];
     let out = batcher
-        .render_batch(
-            &slab,
-            &[],
-            BatchRenderOptions {
-                mode: GpuColormapMode::Nearest,
-                rescale_min: 0.0,
-                rescale_max: 1.0,
-                lut_rgba_u32: &lut,
-                output: GpuPixelOutput::Rgba8,
-            },
-        )
+        .render_batch(&slab, &[], nearest(&lut, (0.0, 1.0), GpuPixelOutput::Rgba8))
         .unwrap();
     assert!(out.is_empty());
 }
@@ -328,13 +332,7 @@ fn render_batch_rejects_zero_tile_width() {
         .render_batch(
             &slab,
             &tiles,
-            BatchRenderOptions {
-                mode: GpuColormapMode::Nearest,
-                rescale_min: 0.0,
-                rescale_max: 1.0,
-                lut_rgba_u32: &lut,
-                output: GpuPixelOutput::IndexedU8,
-            },
+            nearest(&lut, (0.0, 1.0), GpuPixelOutput::IndexedU8),
         )
         .unwrap_err();
     assert!(matches!(err, GpuError::InvalidDimensions(_)));
@@ -357,13 +355,7 @@ fn render_batch_rejects_zero_tile_height() {
         .render_batch(
             &slab,
             &tiles,
-            BatchRenderOptions {
-                mode: GpuColormapMode::Nearest,
-                rescale_min: 0.0,
-                rescale_max: 1.0,
-                lut_rgba_u32: &lut,
-                output: GpuPixelOutput::IndexedU8,
-            },
+            nearest(&lut, (0.0, 1.0), GpuPixelOutput::IndexedU8),
         )
         .unwrap_err();
     assert!(matches!(err, GpuError::InvalidDimensions(_)));
@@ -393,13 +385,7 @@ fn render_batch_rejects_mismatched_tile_dimensions() {
         .render_batch(
             &slab,
             &tiles,
-            BatchRenderOptions {
-                mode: GpuColormapMode::Nearest,
-                rescale_min: 0.0,
-                rescale_max: 1.0,
-                lut_rgba_u32: &lut,
-                output: GpuPixelOutput::Rgba8,
-            },
+            nearest(&lut, (0.0, 1.0), GpuPixelOutput::Rgba8),
         )
         .unwrap_err();
     assert!(matches!(err, GpuError::InvalidDimensions(ref m) if m.contains("mismatched dims")));
@@ -436,13 +422,7 @@ fn render_batch_indexed_u8_unpacks_non_multiple_of_4_width() {
         .render_batch(
             &slab,
             &tiles,
-            BatchRenderOptions {
-                mode: GpuColormapMode::Nearest,
-                rescale_min: 0.0,
-                rescale_max: 255.0,
-                lut_rgba_u32: &lut,
-                output: GpuPixelOutput::IndexedU8,
-            },
+            nearest(&lut, (0.0, 255.0), GpuPixelOutput::IndexedU8),
         )
         .unwrap();
     // 2 tiles * 5 width * 3 height = 30 tightly unpacked bytes (no trailing row padding)
@@ -476,13 +456,7 @@ fn render_batch_rgba8_maps_lut_colors_with_nan_transparent() {
         .render_batch(
             &slab,
             &tiles,
-            BatchRenderOptions {
-                mode: GpuColormapMode::Nearest,
-                rescale_min: 0.0,
-                rescale_max: 255.0,
-                lut_rgba_u32: &lut,
-                output: GpuPixelOutput::Rgba8,
-            },
+            nearest(&lut, (0.0, 255.0), GpuPixelOutput::Rgba8),
         )
         .unwrap();
     assert_eq!(out.len(), 2 * 2 * 4);
@@ -512,13 +486,7 @@ fn render_batch_preserves_ramp_endpoints() {
             .render_batch(
                 &slab,
                 &tiles,
-                BatchRenderOptions {
-                    mode: GpuColormapMode::Nearest,
-                    rescale_min: min,
-                    rescale_max: max,
-                    lut_rgba_u32: &lut,
-                    output: GpuPixelOutput::Rgba8,
-                },
+                nearest(&lut, (min, max), GpuPixelOutput::Rgba8),
             )
             .unwrap();
         assert_eq!(out.len(), src.len() * 4);
@@ -564,10 +532,7 @@ fn render_batch_declines_widened_scale_above_max_limit() {
                 &tiles,
                 BatchRenderOptions {
                     mode,
-                    rescale_min: 0.0,
-                    rescale_max: 2.0,
-                    lut_rgba_u32: &lut,
-                    output: GpuPixelOutput::Rgba8,
+                    ..nearest(&lut, (0.0, 2.0), GpuPixelOutput::Rgba8)
                 },
             )
             .expect_err("batch with >4x widened scale must decline GPU dispatch");
@@ -581,13 +546,7 @@ fn render_batch_declines_widened_scale_above_max_limit() {
     let ok = batcher.render_batch(
         &slab,
         &tiles,
-        BatchRenderOptions {
-            mode: GpuColormapMode::Nearest,
-            rescale_min: 0.0,
-            rescale_max: 2.0,
-            lut_rgba_u32: &lut,
-            output: GpuPixelOutput::Rgba8,
-        },
+        nearest(&lut, (0.0, 2.0), GpuPixelOutput::Rgba8),
     );
     assert!(ok.is_ok(), "Nearest batch at 8x must succeed: {ok:?}");
 }
@@ -672,13 +631,7 @@ fn render_batch_rejects_over_limit_batch_without_poisoning_health() {
         };
         max_z + 1
     ];
-    let opts = BatchRenderOptions {
-        mode: GpuColormapMode::Nearest,
-        rescale_min: 0.0,
-        rescale_max: 1.0,
-        lut_rgba_u32: &lut,
-        output: GpuPixelOutput::Rgba8,
-    };
+    let opts = nearest(&lut, (0.0, 1.0), GpuPixelOutput::Rgba8);
     let err = batcher.render_batch(&slab, &tiles, opts).unwrap_err();
     assert!(matches!(err, GpuError::InvalidDimensions(_)));
     assert!(

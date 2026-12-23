@@ -349,6 +349,21 @@ fn decode_weighted_readback_zero_raw_hist_produces_zero_counts() {
     assert_eq!(stats.hist_counts, vec![0.0; 4]);
 }
 
+/// An unweighted four-bin request over a window 2 pixels wide and 2 rows high.
+fn two_wide_request(covs: &[f32]) -> WeightedStatsRequest<'_> {
+    WeightedStatsRequest {
+        covs,
+        win_w: 2,
+        row_areas: &[1.0, 1.0],
+        area_weighted: false,
+        cov_eps: 1e-12,
+        pixel_set_eps: 1e-12,
+        num_bins: 4,
+        hist_range: None,
+        percentiles: &[],
+    }
+}
+
 #[test]
 fn reduce_weighted_bands_rejects_empty_covs() {
     let Some(ctx) = crate::context::test_gpu_context("reduce_weighted_bands_rejects_empty_covs")
@@ -357,15 +372,9 @@ fn reduce_weighted_bands_rejects_empty_covs() {
     };
     let mut red = GpuWeightedStatsReducer::new(&ctx);
     let req = WeightedStatsRequest {
-        covs: &[],
         win_w: 1,
         row_areas: &[1.0],
-        area_weighted: false,
-        cov_eps: 1e-12,
-        pixel_set_eps: 1e-12,
-        num_bins: 4,
-        hist_range: None,
-        percentiles: &[],
+        ..two_wide_request(&[])
     };
     let err = red.reduce_weighted_bands(&[&[]], req).unwrap_err();
     assert!(matches!(err, GpuError::InvalidDimensions(_)));
@@ -381,15 +390,8 @@ fn reduce_weighted_bands_rejects_zero_win_w() {
     let band = [1.0f32; 4];
     let cov = [1.0f32; 4];
     let req = WeightedStatsRequest {
-        covs: &cov,
         win_w: 0,
-        row_areas: &[1.0, 1.0],
-        area_weighted: false,
-        cov_eps: 1e-12,
-        pixel_set_eps: 1e-12,
-        num_bins: 4,
-        hist_range: None,
-        percentiles: &[],
+        ..two_wide_request(&cov)
     };
     let err = red.reduce_weighted_bands(&[&band], req).unwrap_err();
     assert!(matches!(err, GpuError::InvalidDimensions(_)));
@@ -407,15 +409,8 @@ fn reduce_weighted_bands_rejects_short_row_areas() {
     let cov = [1.0f32; 5];
     // 5 pixels with win_w = 2 needs ceil(5/2) = 3 row_areas; only 2 supplied.
     let req = WeightedStatsRequest {
-        covs: &cov,
-        win_w: 2,
-        row_areas: &[1.0, 1.0],
         area_weighted: true,
-        cov_eps: 1e-12,
-        pixel_set_eps: 1e-12,
-        num_bins: 4,
-        hist_range: None,
-        percentiles: &[],
+        ..two_wide_request(&cov)
     };
     let err = red.reduce_weighted_bands(&[&band], req).unwrap_err();
     assert!(matches!(err, GpuError::InvalidDimensions(_)));
@@ -431,17 +426,7 @@ fn reduce_weighted_bands_rejects_band_length_mismatch() {
     let mut red = GpuWeightedStatsReducer::new(&ctx);
     let band = [1.0f32; 3];
     let cov = [1.0f32; 4];
-    let req = WeightedStatsRequest {
-        covs: &cov,
-        win_w: 2,
-        row_areas: &[1.0, 1.0],
-        area_weighted: false,
-        cov_eps: 1e-12,
-        pixel_set_eps: 1e-12,
-        num_bins: 4,
-        hist_range: None,
-        percentiles: &[],
-    };
+    let req = two_wide_request(&cov);
     let err = red.reduce_weighted_bands(&[&band], req).unwrap_err();
     assert!(matches!(err, GpuError::InvalidDimensions(_)));
 }
@@ -458,17 +443,7 @@ fn reduce_weighted_exprs_rejects_more_than_eight_raw_bands() {
     let cov = [1.0f32; 4];
     let nine_bands: [&[f32]; 9] = [&b; 9];
     let ins = [GpuInstr::load_band(0)];
-    let req = WeightedStatsRequest {
-        covs: &cov,
-        win_w: 2,
-        row_areas: &[1.0, 1.0],
-        area_weighted: false,
-        cov_eps: 1e-12,
-        pixel_set_eps: 1e-12,
-        num_bins: 4,
-        hist_range: None,
-        percentiles: &[],
-    };
+    let req = two_wide_request(&cov);
     let err = red
         .reduce_weighted_exprs(&nine_bands, &[(&ins, 0b1)], req)
         .unwrap_err();
@@ -485,17 +460,7 @@ fn reduce_weighted_exprs_rejects_empty_instructions() {
     let mut red = GpuWeightedStatsReducer::new(&ctx);
     let b = [1.0f32; 4];
     let cov = [1.0f32; 4];
-    let req = WeightedStatsRequest {
-        covs: &cov,
-        win_w: 2,
-        row_areas: &[1.0, 1.0],
-        area_weighted: false,
-        cov_eps: 1e-12,
-        pixel_set_eps: 1e-12,
-        num_bins: 4,
-        hist_range: None,
-        percentiles: &[],
-    };
+    let req = two_wide_request(&cov);
     let err = red
         .reduce_weighted_exprs(&[&b], &[(&[], 0b1)], req)
         .unwrap_err();
