@@ -109,6 +109,10 @@ async fn compute_on_target<S: CogBlockStore>(
     let req = BboxRenderRequest::new(bbox, out_w as u32, out_h as u32, &request, format)
         .resample(opts.resample)
         .nodata(nodata_override);
+    let req = BboxRenderRequest {
+        fractional_average: opts.expressions.is_some(),
+        ..req
+    };
     let req = if grid.is_some() {
         req.dst_crs(crs)
     } else {

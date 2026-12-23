@@ -1,5 +1,7 @@
 //! Source pixel coordinate map representations for bbox and preview renders.
 
+use cogzilla_kernel::ResampleMode;
+
 /// Source pixel coordinate representation for `render_bbox_core`.
 ///
 /// Keeping separable 1D axes compact (`w + h` floats = 32 KB at 4096²) instead of eagerly
@@ -33,6 +35,32 @@ pub enum BboxCoordMap {
 }
 
 impl BboxCoordMap {
+    /// Whether the GPU, which only sees these coordinates, would widen `mode`. Its per-axis
+    /// estimate differs from [`crate::geo::PixelFootprint::kernel_scale`] on rotated grids with
+    /// unequal axes, so callers must not infer this from the CPU's choice (#3337).
+    pub(super) fn widens_on_gpu(&self, mode: ResampleMode, w: usize, h: usize) -> bool {
+        // The other modes have no kernel to widen, so skip the scan over an exact map.
+        if !matches!(
+            mode,
+            ResampleMode::Bilinear
+                | ResampleMode::Cubic
+                | ResampleMode::CubicSpline
+                | ResampleMode::Lanczos
+        ) {
+            return false;
+        }
+        let (sx, sy) = match self {
+            Self::Separable { .. } | Self::SeparableMasked { .. } => return false,
+            Self::Grid2D { grid_u, grid_v } | Self::Grid2DMasked { grid_u, grid_v, .. } => {
+                cogzilla_kernel::grid_coord_scale(grid_u, grid_v, w, h)
+            }
+            Self::Exact2D { u_map, v_map } => {
+                cogzilla_kernel::exact_coord_scale(u_map, v_map, w, h)
+            }
+        };
+        cogzilla_kernel::kernel_widens(mode, sx, sy)
+    }
+
     #[inline]
     pub(super) fn uv(&self, px: usize, py: usize, w: usize, h: usize) -> (f32, f32) {
         match self {

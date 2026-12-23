@@ -101,6 +101,10 @@ pub struct BboxRenderRequest<'a> {
     pub return_mask: bool,
     /// Whether to apply band scale/offset unscaling.
     pub unscale: bool,
+    /// Keep the fraction of an integer band's `average` instead of rounding it to the band's
+    /// type. Set when the samples feed a computation the style does not show, such as one slot
+    /// of band math.
+    pub fractional_average: bool,
     /// Orthorectification options (RPC00B height / DEM).
     pub ortho: &'a crate::ortho::OrthoOptions,
 }
@@ -138,6 +142,7 @@ impl<'a> BboxRenderRequest<'a> {
             color_formula: None,
             return_mask: false,
             unscale: false,
+            fractional_average: false,
             ortho: &NO_ORTHO,
         }
     }
@@ -493,6 +498,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         color_formula,
         return_mask,
         unscale,
+        fractional_average,
         ortho,
     } = req;
     if cogs.is_empty() || cogs.len() > 16 {
@@ -642,7 +648,9 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     if let Some(exact) = exact {
         let b1 = exact.bands_1based;
         let bytes = if cogs.len() == 1 {
-            let mut samples = sample_exact_array_with_expr(engine, &cogs[0], &exact, expr).await?;
+            let mut samples =
+                sample_exact_array_with_expr(engine, &cogs[0], &exact, expr, fractional_average)
+                    .await?;
             if return_mask && bands.requires_all_rgb_valid() {
                 samples.mask_partial_rgb();
             }
@@ -655,7 +663,16 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                         .map(|slot| (slot.as_usize(), 1))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            crate::exact_f64::render_exact_stack(engine, cogs, &slots, exact, false, bands).await?
+            crate::exact_f64::render_exact_stack(
+                engine,
+                cogs,
+                &slots,
+                exact,
+                false,
+                bands,
+                fractional_average,
+            )
+            .await?
         };
         return Ok(BboxRenderOutput::Bytes(
             bytes,

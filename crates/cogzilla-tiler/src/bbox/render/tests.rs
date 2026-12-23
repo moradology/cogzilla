@@ -35,6 +35,7 @@ fn identity_resolved(w: usize, h: usize, crs: CrsModel) -> BboxResolvedRender {
             footprint_sx: 1.0,
             footprint_sy: 1.0,
             oblique: None,
+            integer_average: None,
             widen_kernel: false,
             tx0: 0,
             tx1: 0,

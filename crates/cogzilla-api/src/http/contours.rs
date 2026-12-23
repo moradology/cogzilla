@@ -328,6 +328,7 @@ async fn render_stac_scalar_grid(
             color_formula: None,
             return_mask: true,
             unscale: stac.pq.unscale,
+            fractional_average: true,
             ortho,
         },
     )

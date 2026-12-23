@@ -156,6 +156,7 @@ async fn render_and_finalize(
                 color_formula: style.cf.as_ref(),
                 return_mask: pq.return_mask,
                 unscale: pq.unscale,
+                fractional_average: false,
                 ortho: target.ortho,
             },
         )

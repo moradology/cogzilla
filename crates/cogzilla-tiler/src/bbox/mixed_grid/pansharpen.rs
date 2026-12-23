@@ -189,7 +189,11 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
     let (Some(ms_grid), Some(pan_grid)) = (ms_grid_opt, pan_grid_opt) else {
         return Ok(None);
     };
-    if ms_grid.widen_kernel || pan_grid.widen_kernel {
+    if ms_grid.widen_kernel
+        || pan_grid.widen_kernel
+        || ms_grid.coord_map.widens_on_gpu(ms_resample, w, h)
+        || pan_grid.coord_map.widens_on_gpu(pan_resample, w, h)
+    {
         return Ok(None);
     }
 
@@ -462,6 +466,7 @@ pub(crate) async fn render_pansharpen_strips_with_receipt<S: CogBlockStore>(
                     nodata_override,
                     return_mask,
                     unscale,
+                    fractional_average: true,
                     ortho: if single_cog[0].index.rpc.is_some() {
                         ortho
                     } else {

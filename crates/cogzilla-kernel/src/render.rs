@@ -1895,25 +1895,92 @@ pub fn sample_native_footprint_f32(
     }
 }
 
-// Measure overlaps in units of 1/count source pixels. The common denominator
-// cancels, so even a repeating scale cannot move a half-integer below the tie.
+/// Round the mean of integer samples half away from zero, as GDAL's `RasterIO` does.
+///
+/// Footprint weights such as 1/3 are inexact, so a mean a few rounding steps below a tie counts
+/// as the tie. The margin covers `f64` arithmetic only: `mean` must not come from `f32` weights.
+pub fn round_integer_mean(mean: f64) -> f64 {
+    let magnitude = mean.abs();
+    // Past about 7e9 the bound outgrows any useful margin, and would reach 0.5 near 3.5e13.
+    let margin = (64. * f64::EPSILON * magnitude.max(1.)).min(1e-4);
+    let whole = magnitude.floor();
+    let up = magnitude - whole >= 0.5 - margin;
+    (if up { whole + 1. } else { whole }).copysign(mean)
+}
+
+/// Whole source pixels split evenly among the output pixels of one axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowAxis {
+    /// First source pixel. Negative when the output starts outside the raster.
+    pub start: i64,
+    /// Source pixels covered by the whole output.
+    pub size: u32,
+    /// Output pixels.
+    pub count: usize,
+    /// Whether output pixels run against the source axis.
+    pub flipped: bool,
+}
+
+impl WindowAxis {
+    fn full(size: i32, count: usize) -> Self {
+        Self {
+            start: 0,
+            size: size as u32,
+            count,
+            flipped: false,
+        }
+    }
+
+    /// Source cells under output pixel `i` of a raster `dim` pixels long, with overlaps in units of `1/count` source pixels.
+    /// The common denominator cancels in a mean, so even a repeating scale cannot move a
+    /// half-integer below the tie.
+    fn cells(self, i: usize, dim: i32) -> impl Iterator<Item = (i32, u64)> + Clone {
+        let i = if self.flipped { self.count - 1 - i } else { i };
+        let (unit, size) = (self.count as u64, u64::from(self.size));
+        let start = i as u64 * size;
+        let end = start + size;
+        // A window may be far larger than the raster, so skip the cells outside it.
+        let inside = |edge: i64| (edge - self.start).max(0) as u64;
+        let first = (start / unit).max(inside(0));
+        let last = end.div_ceil(unit).min(inside(dim.into()));
+        (first..last).map(move |cell| {
+            let overlap = end.min((cell + 1) * unit) - start.max(cell * unit);
+            ((self.start + cell as i64) as i32, overlap)
+        })
+    }
+}
+
+/// Mean over output pixel `(px, py)` of an axis-aligned window, weighted by exact overlaps.
+pub fn sample_window_average(
+    src: &BandSource<'_>,
+    (cols, rows): (WindowAxis, WindowAxis),
+    (px, py): (usize, usize),
+) -> f64 {
+    window_average::<f64>(
+        src,
+        cols.cells(px, src.ifd_w()),
+        rows.cells(py, src.ifd_h()),
+    )
+}
+
 fn native_average<T: ResampleFloat>(
     src: &BandSource<'_>,
     index: usize,
     width: usize,
     height: usize,
 ) -> f64 {
-    fn axis(i: usize, size: i32, count: usize) -> impl Iterator<Item = (i32, u64)> + Clone {
-        let unit = count as u64;
-        let start = i as u64 * size as u64;
-        let end = start + size as u64;
-        (start / unit..end.div_ceil(unit)).map(move |cell| {
-            let overlap = end.min((cell + 1) * unit) - start.max(cell * unit);
-            (cell as i32, overlap)
-        })
-    }
-    let cols = axis(index % width, src.ifd_w(), width);
-    let rows = axis(index / width, src.ifd_h(), height);
+    window_average::<T>(
+        src,
+        WindowAxis::full(src.ifd_w(), width).cells(index % width, src.ifd_w()),
+        WindowAxis::full(src.ifd_h(), height).cells(index / width, src.ifd_h()),
+    )
+}
+
+fn window_average<T: ResampleFloat>(
+    src: &BandSource<'_>,
+    cols: impl Iterator<Item = (i32, u64)> + Clone,
+    rows: impl Iterator<Item = (i32, u64)>,
+) -> f64 {
     let mut sum = 0.;
     let mut weight = 0u64;
     for (y, wy) in rows {

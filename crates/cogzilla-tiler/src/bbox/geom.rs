@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::PolygonMask;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
+use cogzilla_kernel::render::WindowAxis;
 use cogzilla_proj::{CrsModel, Projection};
 
 use crate::block_store::CogBlockStore;
@@ -80,6 +81,94 @@ pub(crate) struct FootprintGridParams {
     pub(crate) footprint: Option<crate::geo::PixelFootprint>,
     pub(crate) scale_x_f64: f64,
     pub(crate) scale_y_f64: f64,
+    /// How to average integers into integers. `None` for other modes and for direct grids.
+    pub(crate) integer_average: Option<IntegerAverage>,
+}
+
+/// Rounded averages of integer pixels, shared by the `f32` and exact `f64` renderers so both
+/// round alike (#3337).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IntegerAverage {
+    /// Exact source columns and rows, when no output edge cuts a source pixel.
+    window: Option<(WindowAxis, WindowAxis)>,
+    oblique: Option<crate::geo::PixelFootprint>,
+    /// Source pixels per output pixel.
+    scale: (f64, f64),
+}
+
+impl IntegerAverage {
+    /// Average for output pixel `(px, py)`, whose center is `(u, v)` in the source.
+    pub(crate) fn sample(
+        &self,
+        src: &cogzilla_kernel::BandSource<'_>,
+        at: (usize, usize),
+        (u, v): (f64, f64),
+    ) -> f64 {
+        use cogzilla_kernel::render::{round_integer_mean, sample_window_average};
+        if !u.is_finite() || !v.is_finite() {
+            return f64::NAN;
+        }
+        if let Some(window) = self.window {
+            return sample_window_average(src, window, at).round();
+        }
+        let mode = ResampleMode::Average;
+        round_integer_mean(match self.oblique {
+            Some(fp) => fp.sample(src, u, v, mode),
+            None => cogzilla_kernel::sample_f64_scaled(src, u, v, self.scale.0, self.scale.1, mode),
+        })
+    }
+}
+
+/// [`IntegerAverage`] for the `f32` renderer, whose coordinate map is too coarse for ties. It
+/// projects each output center again in `f64`, as [`project_bbox_uv_f64`] does.
+pub(super) struct IntegerAverageGrid {
+    average: IntegerAverage,
+    bbox: [f64; 4],
+    dst_affine: Option<cogzilla_raster::Affine2D>,
+    dlx: f64,
+    dly: f64,
+    src_crs: CrsModel,
+    dst_crs: CrsModel,
+    lon_domain: cogzilla_proj::LonDomain,
+    crs_to_pixel: cogzilla_raster::Affine2D,
+    /// Raster origin in its own CRS.
+    origin: (f64, f64),
+    gcp_poly: Option<Box<cogzilla_tiff::GcpPoly>>,
+    rpc_ctx: Option<ResolvedCogRpc>,
+    dem: Option<Arc<PrefetchedDem>>,
+    rpc_scale: (f64, f64),
+    /// Both grids share a projected CRS.
+    same_projected: bool,
+}
+
+impl IntegerAverageGrid {
+    pub(super) fn sample(
+        &self,
+        src: &cogzilla_kernel::BandSource<'_>,
+        (px, py): (usize, usize),
+    ) -> f64 {
+        let (col, row) = (px as f64 + 0.5, py as f64 + 0.5);
+        let (corner, step) = match self.dst_affine {
+            Some(a) => ((a.c, a.f), (a.a * col + a.b * row, a.d * col + a.e * row)),
+            None => (
+                (self.bbox[0], self.bbox[3]),
+                (col * self.dlx, -row * self.dly),
+            ),
+        };
+        let ctx = crate::geo::DstToIfdUvContext {
+            dst_crs: &self.dst_crs,
+            src_crs: &self.src_crs,
+            lon_domain: self.lon_domain,
+            crs_to_pixel: &self.crs_to_pixel,
+            gcp_poly: self.gcp_poly.as_deref(),
+            rpc_ctx: self.rpc_ctx.as_ref(),
+            dem: self.dem.as_deref(),
+            rpc_scale_x: self.rpc_scale.0,
+            rpc_scale_y: self.rpc_scale.1,
+        };
+        let uv = output_uv(&ctx, self.origin, self.same_projected, corner, step);
+        self.average.sample(src, (px, py), uv)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -119,16 +208,37 @@ pub(crate) fn resolve_footprint_grid_params(
         && dst_affine.is_none()
         && crate::geo::full_grid_bbox(ifd, bbox);
     let direct_grid = native_preview || native_identity || native_footprint;
-    let footprint = (!direct_grid && rpc_ctx.is_none() && resample.is_footprint())
+    let rotated = (!direct_grid && rpc_ctx.is_none() && resample != ResampleMode::Nearest)
         .then(|| {
-            let (dx, dy) = dst_affine.map_or((dlx, dly), |aff| (aff.a, -aff.e));
-            crate::geo::PixelFootprint::for_rotated_ifd(ifd, crs, dst_crs, bbox, dx, dy)
+            let (col, row) = dst_affine.map_or(((dlx, 0.), (0., -dly)), |aff| {
+                ((aff.a, aff.d), (aff.b, aff.e))
+            });
+            crate::geo::PixelFootprint::for_rotated_grids(ifd, crs, dst_crs, bbox, col, row)
         })
         .flatten();
+    let footprint = rotated.filter(|_| resample.is_footprint());
+    let same_grid = !direct_grid && dst_crs == crs && rpc_ctx.is_none();
+    let window = (same_grid && resample == ResampleMode::Average && footprint.is_none())
+        .then(|| {
+            let (x, y) = dst_affine.map_or(((bbox[0], bbox[2]), (bbox[3], bbox[1])), |aff| {
+                let (left, top) = aff.forward(0., 0.);
+                let (right, bottom) = aff.forward(w as f64, h as f64);
+                ((left, right), (top, bottom))
+            });
+            crate::geo::whole_pixel_window(ifd, x, y, (w, h))
+        })
+        .flatten()
+        // Longitudes outside the raster may wrap around to its other side.
+        .filter(|(cols, _)| {
+            !crs.is_geographic()
+                || (cols.start >= 0 && cols.start + i64::from(cols.size) <= i64::from(ifd.width))
+        });
     let (scale_x_f64, scale_y_f64) = if direct_grid {
         (ifd.width as f64 / w as f64, ifd.height as f64 / h as f64)
     } else if let Some(fp) = footprint {
         fp.extent()
+    } else if let Some(pixel) = rotated {
+        pixel.kernel_scale()
     } else {
         let (ifd_rx, ifd_ry) = if let Some(resolved) = rpc_ctx {
             let full = primary.index.full_res();
@@ -152,11 +262,20 @@ pub(crate) fn resolve_footprint_grid_params(
         };
         (scale(target_rx, ifd_rx), scale(target_ry, ifd_ry))
     };
+    let integer_average = (!direct_grid
+        && resample == ResampleMode::Average
+        && ifd.sample_type.storable_range().is_some())
+    .then(|| IntegerAverage {
+        window,
+        oblique: footprint.filter(|p| p.oblique()),
+        scale: (scale_x_f64, scale_y_f64),
+    });
     FootprintGridParams {
         direct_grid,
         footprint,
         scale_x_f64,
         scale_y_f64,
+        integer_average,
     }
 }
 
@@ -462,15 +581,18 @@ pub(crate) async fn project_bbox_uv_f64<S: CogBlockStore>(
         rpc_scale_x,
         rpc_scale_y,
     };
+    let same_projected = same_projected_crs(&uv_ctx);
+    let origin = (ifd.pixel_to_crs.c, ifd.pixel_to_crs.f);
     for py in 0..h {
-        let y = bbox[3] - (py as f64 + 0.5) * dly;
+        let step_y = -(py as f64 + 0.5) * dly;
         for px in 0..w {
             let idx = py * w + px;
             if touched_mask.as_ref().is_some_and(|mask| !mask[idx]) {
                 continue;
             }
-            let x = bbox[0] + (px as f64 + 0.5) * dlx;
-            let (u, v) = project_dst_to_ifd_uv(&uv_ctx, x, y);
+            let step = ((px as f64 + 0.5) * dlx, step_y);
+            let corner = (bbox[0], bbox[3]);
+            let (u, v) = output_uv(&uv_ctx, origin, same_projected, corner, step);
             if u.is_finite() && v.is_finite() {
                 us[idx] = u;
                 vs[idx] = v;
@@ -506,6 +628,8 @@ pub(super) struct BboxGridGeom {
     pub(super) footprint_sx: f32,
     pub(super) footprint_sy: f32,
     pub(super) oblique: Option<crate::geo::PixelFootprint>,
+    /// Shared on the heap to keep the render futures small.
+    pub(super) integer_average: Option<Arc<IntegerAverageGrid>>,
     pub(super) widen_kernel: bool,
     pub(super) tx0: u32,
     pub(super) tx1: u32,
@@ -860,6 +984,45 @@ fn is_separable_crs(crs: &CrsModel) -> bool {
 
 pub(super) use crate::geo::{dst_to_src_crs, project_dst_to_ifd_uv};
 
+/// Whether both grids share a projected CRS, so no output coordinate needs reprojecting.
+fn same_projected_crs(ctx: &crate::geo::DstToIfdUvContext<'_>) -> bool {
+    ctx.rpc_ctx.is_none() && !ctx.src_crs.is_geographic() && ctx.dst_crs == ctx.src_crs
+}
+
+/// Source center of the output pixel `step` away from the output's `corner`, both in the
+/// destination CRS. Unlike [`project_dst_to_ifd_uv`] it keeps exact ties: when `same_projected`,
+/// there is no round trip through lon/lat, and the raster's `origin` leaves `corner` before
+/// `step` joins it, so no sum is rounded at the size of the coordinates.
+fn output_uv(
+    ctx: &crate::geo::DstToIfdUvContext<'_>,
+    origin: (f64, f64),
+    same_projected: bool,
+    corner: (f64, f64),
+    step: (f64, f64),
+) -> (f64, f64) {
+    let (x, y) = (corner.0 + step.0, corner.1 + step.1);
+    if ctx.rpc_ctx.is_some() || (ctx.gcp_poly.is_some() && !same_projected) {
+        return project_dst_to_ifd_uv(ctx, x, y);
+    }
+    let (dx, dy) = if let Some(poly) = ctx.gcp_poly {
+        let (col, row) = poly.crs_to_pixel(x, y);
+        return (col - 0.5, row - 0.5);
+    } else if same_projected {
+        (
+            (corner.0 - origin.0) + step.0,
+            (corner.1 - origin.1) + step.1,
+        )
+    } else {
+        let (x, y) = dst_to_src_crs(ctx.dst_crs, ctx.src_crs, ctx.lon_domain, x, y);
+        if !x.is_finite() || !y.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        (x - origin.0, y - origin.1)
+    };
+    let a = ctx.crs_to_pixel;
+    (a.a * dx + a.b * dy - 0.5, a.d * dx + a.e * dy - 0.5)
+}
+
 pub(super) struct BboxGridGeomParams<'a> {
     pub crs: &'a CrsModel,
     pub ifd_idx: usize,
@@ -934,6 +1097,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         footprint,
         scale_x_f64,
         scale_y_f64,
+        integer_average,
     } = resolve_footprint_grid_params(
         primary,
         ifd,
@@ -1425,6 +1589,8 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 rpc_scale_x: (full_res.width as f64) / (ifd.width.max(1) as f64),
                 rpc_scale_y: (full_res.height as f64) / (ifd.height.max(1) as f64),
             };
+            let same_projected = self::same_projected_crs(&uv_ctx);
+            let origin = (ifd.pixel_to_crs.c, ifd.pixel_to_crs.f);
             let halo = halo_out_px;
             HaloRingUv::from_fn(w, h, halo, |rx, ry| {
                 let col = rx as f64 - halo as f64 + 0.5;
@@ -1435,19 +1601,11 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                         (row * (ifd.height as f64 / h as f64) - 0.5) as f32,
                     )
                 } else {
-                    let (x, y) = match dst_affine {
-                        Some(aff) => aff.forward(col, row),
-                        None => (bbox[0] + col * dlx, bbox[3] - row * dly),
+                    let (corner, step) = match dst_affine {
+                        Some(a) => ((a.c, a.f), (a.a * col + a.b * row, a.d * col + a.e * row)),
+                        None => ((bbox[0], bbox[3]), (col * dlx, -row * dly)),
                     };
-                    let (u, v) = if same_projected_crs && rpc_ctx.is_none() {
-                        let (col_px, row_px) = match ifd.gcp_poly.as_deref() {
-                            Some(poly) => poly.crs_to_pixel(x, y),
-                            None => ifd.crs_to_pixel.forward(x, y),
-                        };
-                        (col_px - 0.5, row_px - 0.5)
-                    } else {
-                        project_dst_to_ifd_uv(&uv_ctx, x, y)
-                    };
+                    let (u, v) = output_uv(&uv_ctx, origin, same_projected, corner, step);
                     (compact(u), compact(v))
                 }
             })
@@ -1463,9 +1621,35 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         halo_us.push(u);
     }
 
-    let widen_kernel = dst_affine.is_none_or(|a| a.is_axis_aligned())
-        && cogzilla_kernel::kernel_widens(resample, footprint_sx, footprint_sy);
+    let widen_kernel = cogzilla_kernel::kernel_widens(resample, footprint_sx, footprint_sy);
+    let integer_average = integer_average.map(|average| {
+        let full = primary.index.full_res();
+        Arc::new(IntegerAverageGrid {
+            average,
+            bbox,
+            dst_affine,
+            dlx,
+            dly,
+            src_crs: crs.clone(),
+            dst_crs: dst_crs.clone(),
+            same_projected: rpc_ctx.is_none() && same_projected_crs,
+            lon_domain: crs.lon_domain(&ifd.pixel_to_crs, ifd.width),
+            crs_to_pixel: ifd.crs_to_pixel,
+            origin: (ifd.pixel_to_crs.c, ifd.pixel_to_crs.f),
+            gcp_poly: ifd.gcp_poly.clone(),
+            rpc_ctx: rpc_ctx.clone(),
+            dem: dem.clone(),
+            rpc_scale: (
+                f64::from(full.width) / f64::from(ifd.width.max(1)),
+                f64::from(full.height) / f64::from(ifd.height.max(1)),
+            ),
+        })
+    });
+    // The coordinate map may be off by 0.05 pixels (see `accurate_at`), but an integer average
+    // reads at the exact place. Fetch what it may touch there.
+    let pad = if integer_average.is_some() { 0.1 } else { 0. };
     let bounds = |lo: f32, hi: f32, scale: f32, dim| {
+        let (lo, hi) = (lo - pad, hi + pad);
         if empty_but_overlapping {
             (0, 0)
         } else {
@@ -1508,6 +1692,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         footprint_sx,
         footprint_sy,
         oblique: footprint.filter(|p| p.oblique() && is_footprint_mode),
+        integer_average,
         widen_kernel,
         tx0,
         tx1,

@@ -1758,7 +1758,7 @@ async fn exact_stack_restores_each_native_sentinel_in_slot_order() {
     let style = crate::RenderStyle::MultiBand {
         bands_1based: vec![2, 1],
     };
-    let npy = render_exact_stack(&ctx, &cogs, &[(1, 1), (0, 1)], req, false, &style)
+    let npy = render_exact_stack(&ctx, &cogs, &[(1, 1), (0, 1)], req, false, &style, false)
         .await
         .unwrap();
     assert_eq!(

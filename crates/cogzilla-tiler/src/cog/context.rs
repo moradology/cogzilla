@@ -234,7 +234,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 ortho,
             };
             let samples = Box::pin(crate::exact_f64::sample_exact_array_with_expr(
-                self, cog, &exact, expr,
+                self, cog, &exact, expr, false,
             ))
             .await?;
             return Ok((
