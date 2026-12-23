@@ -850,56 +850,24 @@ impl Config {
 
     fn apply_cli_overrides(&self, overrides: &CliOverrides, public_url: Option<String>) -> Self {
         let mut cfg = self.clone();
-        apply_override(
-            &mut cfg.cache_mb,
-            &mut cfg.sources.cache_mb,
-            overrides.cache_mb,
+        macro_rules! apply {
+            ($field:ident, $value:expr) => {
+                apply_override(&mut cfg.$field, &mut cfg.sources.$field, $value)
+            };
+        }
+        apply!(cache_mb, overrides.cache_mb);
+        apply!(tile_cache_mb, overrides.tile_cache_mb);
+        apply!(zarr_cache_mb, overrides.zarr_cache_mb);
+        apply!(pmtiles_cache_mb, overrides.pmtiles_cache_mb);
+        apply!(disk_cache_mb, overrides.disk_cache_mb);
+        apply!(disk_cache_dir, overrides.disk_cache_dir.clone().map(Some));
+        apply!(
+            mosaics,
+            (!overrides.mosaics.is_empty()).then(|| overrides.mosaics.clone())
         );
-        apply_override(
-            &mut cfg.tile_cache_mb,
-            &mut cfg.sources.tile_cache_mb,
-            overrides.tile_cache_mb,
-        );
-        apply_override(
-            &mut cfg.zarr_cache_mb,
-            &mut cfg.sources.zarr_cache_mb,
-            overrides.zarr_cache_mb,
-        );
-        apply_override(
-            &mut cfg.pmtiles_cache_mb,
-            &mut cfg.sources.pmtiles_cache_mb,
-            overrides.pmtiles_cache_mb,
-        );
-        apply_override(
-            &mut cfg.disk_cache_mb,
-            &mut cfg.sources.disk_cache_mb,
-            overrides.disk_cache_mb,
-        );
-        apply_override(
-            &mut cfg.disk_cache_dir,
-            &mut cfg.sources.disk_cache_dir,
-            overrides.disk_cache_dir.clone().map(Some),
-        );
-        apply_override(
-            &mut cfg.mosaics,
-            &mut cfg.sources.mosaics,
-            (!overrides.mosaics.is_empty()).then(|| overrides.mosaics.clone()),
-        );
-        apply_override(
-            &mut cfg.trust_proxy_headers,
-            &mut cfg.sources.trust_proxy_headers,
-            overrides.trust_proxy_headers,
-        );
-        apply_override(
-            &mut cfg.public_url,
-            &mut cfg.sources.public_url,
-            public_url.map(Some),
-        );
-        apply_override(
-            &mut cfg.disable_html_ui,
-            &mut cfg.sources.disable_html_ui,
-            overrides.disable_html_ui,
-        );
+        apply!(trust_proxy_headers, overrides.trust_proxy_headers);
+        apply!(public_url, public_url.map(Some));
+        apply!(disable_html_ui, overrides.disable_html_ui);
         cfg
     }
 
@@ -985,18 +953,15 @@ impl Config {
         ]
     }
 
-    /// Enumerable list of `(ENV_VAR, effective_value)` pairs for diagnostics.
-    pub fn effective_entries(&self) -> Vec<(&'static str, String)> {
-        self.effective_entries_with_sources()
-            .into_iter()
-            .map(|(k, v, _)| (k, v))
-            .collect()
-    }
-
     /// Enumerable list of `(ENV_VAR, effective_value, source)` triples for `--print-config`
     /// and diagnostics.
     pub fn effective_entries_with_sources(&self) -> Vec<(&'static str, String, ConfigSource)> {
         let s = &self.sources;
+        macro_rules! entry {
+            ($env:ident, $field:ident) => {
+                ($env, self.$field.to_string(), s.$field)
+            };
+        }
         let auto_working_mem = || {
             let auto_mb = resolve_working_mem_bytes(
                 None,
@@ -1018,79 +983,27 @@ impl Config {
                 self.zarr_cache_control_max_age_secs.to_string(),
                 s.zarr_cache_control_max_age,
             ),
-            (
-                MAX_STATISTICS_FEATURES_ENV,
-                self.max_statistics_features.to_string(),
-                s.max_statistics_features,
-            ),
-            (
-                MAX_ZONES_BYTES_ENV,
-                self.max_zones_bytes.to_string(),
-                s.max_zones_bytes,
-            ),
-            (
-                MAX_BATCH_POINTS_ENV,
-                self.max_batch_points.to_string(),
-                s.max_batch_points,
-            ),
-            (
-                MAX_BATCH_BLOCKS_ENV,
-                self.max_batch_blocks.to_string(),
-                s.max_batch_blocks,
-            ),
-            (
-                BODY_TIMEOUT_SECS_ENV,
-                self.body_timeout_secs.to_string(),
-                s.body_timeout_secs,
-            ),
-            (
-                SHUTDOWN_TIMEOUT_SECS_ENV,
-                self.shutdown_timeout_secs.to_string(),
-                s.shutdown_timeout_secs,
-            ),
-            (AIMD_ENV, self.aimd_enabled.to_string(), s.aimd_enabled),
-            (
-                AIMD_TARGET_MS_ENV,
-                self.aimd_target_ms.to_string(),
-                s.aimd_target_ms,
-            ),
+            entry!(MAX_STATISTICS_FEATURES_ENV, max_statistics_features),
+            entry!(MAX_ZONES_BYTES_ENV, max_zones_bytes),
+            entry!(MAX_BATCH_POINTS_ENV, max_batch_points),
+            entry!(MAX_BATCH_BLOCKS_ENV, max_batch_blocks),
+            entry!(BODY_TIMEOUT_SECS_ENV, body_timeout_secs),
+            entry!(SHUTDOWN_TIMEOUT_SECS_ENV, shutdown_timeout_secs),
+            entry!(AIMD_ENV, aimd_enabled),
+            entry!(AIMD_TARGET_MS_ENV, aimd_target_ms),
             (
                 AIMD_MIN_LIMIT_ENV,
                 self.aimd_min_limit
                     .map_or_else(|| "auto".into(), |v| v.to_string()),
                 s.aimd_min_limit,
             ),
-            (
-                AIMD_MAX_LIMIT_ENV,
-                self.aimd_max_limit.to_string(),
-                s.aimd_max_limit,
-            ),
-            (
-                MAX_TILESIZE_ENV,
-                self.max_tilesize.to_string(),
-                s.max_tilesize,
-            ),
-            (CACHE_MB_ENV, self.cache_mb.to_string(), s.cache_mb),
-            (
-                TILE_CACHE_MB_ENV,
-                self.tile_cache_mb.to_string(),
-                s.tile_cache_mb,
-            ),
-            (
-                ZARR_CACHE_MB_ENV,
-                self.zarr_cache_mb.to_string(),
-                s.zarr_cache_mb,
-            ),
-            (
-                PMTILES_CACHE_MB_ENV,
-                self.pmtiles_cache_mb.to_string(),
-                s.pmtiles_cache_mb,
-            ),
-            (
-                DISK_CACHE_MB_ENV,
-                self.disk_cache_mb.to_string(),
-                s.disk_cache_mb,
-            ),
+            entry!(AIMD_MAX_LIMIT_ENV, aimd_max_limit),
+            entry!(MAX_TILESIZE_ENV, max_tilesize),
+            entry!(CACHE_MB_ENV, cache_mb),
+            entry!(TILE_CACHE_MB_ENV, tile_cache_mb),
+            entry!(ZARR_CACHE_MB_ENV, zarr_cache_mb),
+            entry!(PMTILES_CACHE_MB_ENV, pmtiles_cache_mb),
+            entry!(DISK_CACHE_MB_ENV, disk_cache_mb),
             (
                 DISK_CACHE_DIR_ENV,
                 self.disk_cache_dir
@@ -1123,36 +1036,16 @@ impl Config {
                 .into(),
                 s.admin_token,
             ),
-            (
-                TRUST_PROXY_HEADERS_ENV,
-                self.trust_proxy_headers.to_string(),
-                s.trust_proxy_headers,
-            ),
+            entry!(TRUST_PROXY_HEADERS_ENV, trust_proxy_headers),
             (
                 PUBLIC_URL_ENV,
                 self.public_url.clone().unwrap_or_else(|| "none".into()),
                 s.public_url,
             ),
-            (
-                DISABLE_HTML_UI_ENV,
-                self.disable_html_ui.to_string(),
-                s.disable_html_ui,
-            ),
-            (
-                ACCEPT_NEGOTIATION_ENV,
-                self.accept_negotiation.to_string(),
-                s.accept_negotiation,
-            ),
-            (
-                RANGE_COALESCE_MS_ENV,
-                self.range_coalesce_ms.to_string(),
-                s.range_coalesce_ms,
-            ),
-            (
-                RANGE_COALESCE_MAX_MS_ENV,
-                self.range_coalesce_max_ms.to_string(),
-                s.range_coalesce_max_ms,
-            ),
+            entry!(DISABLE_HTML_UI_ENV, disable_html_ui),
+            entry!(ACCEPT_NEGOTIATION_ENV, accept_negotiation),
+            entry!(RANGE_COALESCE_MS_ENV, range_coalesce_ms),
+            entry!(RANGE_COALESCE_MAX_MS_ENV, range_coalesce_max_ms),
             (
                 PROJ_DATA_ENV,
                 self.proj_data_dir
@@ -1173,11 +1066,7 @@ impl Config {
                 },
                 s.datum_grids,
             ),
-            (
-                PROJ_NETWORK_ENV,
-                self.proj_network.to_string(),
-                s.proj_network,
-            ),
+            entry!(PROJ_NETWORK_ENV, proj_network),
             (
                 PROJ_NETWORK_URL_ENV,
                 self.proj_network_url
@@ -1185,11 +1074,7 @@ impl Config {
                     .unwrap_or_else(|| "none".into()),
                 s.proj_network_url,
             ),
-            (
-                PROJ_STRICT_GRIDS_ENV,
-                self.proj_strict_grids.to_string(),
-                s.proj_strict_grids,
-            ),
+            entry!(PROJ_STRICT_GRIDS_ENV, proj_strict_grids),
         ]
     }
 }

@@ -1,20 +1,13 @@
 use super::*;
-use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, VARY};
+use crate::http::test_support::send;
+use hyper::header::{CONTENT_ENCODING, CONTENT_LENGTH, VARY};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocking_compression_and_head_content_length_consistency() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
 
     // Uncompressed baseline: /openapi.json is well over BLOCKING_COMPRESS_THRESHOLD (16 KiB).
-    let get_raw = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/openapi.json")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let get_raw = send(&engine, Method::GET, "/openapi.json", &[], "").await;
     assert_eq!(get_raw.status(), StatusCode::OK);
     assert!(
         get_raw.body().len() >= BLOCKING_COMPRESS_THRESHOLD,
@@ -23,15 +16,7 @@ async fn blocking_compression_and_head_content_length_consistency() {
     );
     assert!(get_raw.headers().get(CONTENT_ENCODING).is_none());
 
-    let head_raw = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::HEAD)
-            .uri("/openapi.json")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let head_raw = send(&engine, Method::HEAD, "/openapi.json", &[], "").await;
     assert_eq!(head_raw.status(), StatusCode::OK);
     assert!(head_raw.body().is_empty());
     assert!(head_raw.headers().get(CONTENT_ENCODING).is_none());
@@ -47,14 +32,12 @@ async fn blocking_compression_and_head_content_length_consistency() {
 
     // Negotiated gzip and br: GET and HEAD must agree on Content-Encoding, Vary, and Content-Length.
     for (accept_enc, expected_ce) in [("gzip", "gzip"), ("br", "br")] {
-        let get_enc = handle_bytes_request(
-            Arc::clone(&engine),
-            Request::builder()
-                .method(Method::GET)
-                .uri("/openapi.json")
-                .header(ACCEPT_ENCODING, accept_enc)
-                .body(Bytes::new())
-                .unwrap(),
+        let get_enc = send(
+            &engine,
+            Method::GET,
+            "/openapi.json",
+            &[("accept-encoding", accept_enc)],
+            "",
         )
         .await;
         assert_eq!(get_enc.status(), StatusCode::OK);
@@ -81,14 +64,12 @@ async fn blocking_compression_and_head_content_length_consistency() {
         assert_eq!(get_cl, get_enc.body().len().to_string());
         assert!(get_enc.body().len() < get_raw.body().len());
 
-        let head_enc = handle_bytes_request(
-            Arc::clone(&engine),
-            Request::builder()
-                .method(Method::HEAD)
-                .uri("/openapi.json")
-                .header(ACCEPT_ENCODING, accept_enc)
-                .body(Bytes::new())
-                .unwrap(),
+        let head_enc = send(
+            &engine,
+            Method::HEAD,
+            "/openapi.json",
+            &[("accept-encoding", accept_enc)],
+            "",
         )
         .await;
         assert_eq!(head_enc.status(), StatusCode::OK);
@@ -285,15 +266,12 @@ async fn compress_body_sync_and_async_respect_encoding_and_threshold() {
 #[tokio::test]
 async fn handle_request_attaches_standard_headers_and_skips_small_compression() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
-    let resp = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/healthz")
-            .header(X_REQUEST_ID, "trace-12345")
-            .header(ACCEPT_ENCODING, "gzip")
-            .body(Bytes::new())
-            .unwrap(),
+    let resp = send(
+        &engine,
+        Method::GET,
+        "/healthz",
+        &[("x-request-id", "trace-12345"), ("accept-encoding", "gzip")],
+        "",
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -327,15 +305,7 @@ async fn handle_request_attaches_standard_headers_and_skips_small_compression() 
     assert!(resp.headers().get(CACHE_CONTROL).is_none());
 
     // /openapi.json gets default Cache-Control on GET.
-    let spec = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/openapi.json")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let spec = send(&engine, Method::GET, "/openapi.json", &[], "").await;
     assert_eq!(spec.status(), StatusCode::OK);
     assert!(spec.headers().get(CACHE_CONTROL).is_some());
 }
@@ -363,14 +333,12 @@ async fn handle_request_overload_returns_429_with_aimd_headers_and_bypasses_cont
     );
 
     // Normal metadata route sheds with 429 + AIMD headers.
-    let get_429 = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/openapi.json")
-            .header(X_REQUEST_ID, "overload-get")
-            .body(Bytes::new())
-            .unwrap(),
+    let get_429 = send(
+        &engine,
+        Method::GET,
+        "/openapi.json",
+        &[("x-request-id", "overload-get")],
+        "",
     )
     .await;
     assert_eq!(get_429.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -399,39 +367,15 @@ async fn handle_request_overload_returns_429_with_aimd_headers_and_bypasses_cont
     assert!(!get_429.body().is_empty());
 
     // HEAD 429 returns an empty body.
-    let head_429 = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::HEAD)
-            .uri("/openapi.json")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let head_429 = send(&engine, Method::HEAD, "/openapi.json", &[], "").await;
     assert_eq!(head_429.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(head_429.body().is_empty());
 
     // Control-plane (/healthz) and OPTIONS bypass AIMD admission even while saturated.
-    let health = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/healthz")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let health = send(&engine, Method::GET, "/healthz", &[], "").await;
     assert_eq!(health.status(), StatusCode::OK);
 
-    let opts = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::OPTIONS)
-            .uri("/openapi.json")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let opts = send(&engine, Method::OPTIONS, "/openapi.json", &[], "").await;
     assert_ne!(opts.status(), StatusCode::TOO_MANY_REQUESTS);
 
     drop(held);
@@ -440,15 +384,7 @@ async fn handle_request_overload_returns_429_with_aimd_headers_and_bypasses_cont
 #[tokio::test]
 async fn handle_request_html_security_headers_and_disable_html_ui_policy() {
     let enabled = Arc::new(TileEngine::new(1024 * 1024));
-    let html_resp = handle_bytes_request(
-        Arc::clone(&enabled),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/conformance?f=html")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let html_resp = send(&enabled, Method::GET, "/conformance?f=html", &[], "").await;
     assert_eq!(html_resp.status(), StatusCode::OK);
     assert!(
         html_resp
@@ -480,38 +416,14 @@ async fn handle_request_html_security_headers_and_disable_html_ui_policy() {
     );
 
     let disabled = Arc::new(TileEngine::new(1024 * 1024).with_disable_html_ui(true));
-    let docs_resp = handle_bytes_request(
-        Arc::clone(&disabled),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/docs")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let docs_resp = send(&disabled, Method::GET, "/docs", &[], "").await;
     assert_eq!(docs_resp.status(), StatusCode::NOT_FOUND);
 
     // With HTML UI disabled, ?f=html returns 404 while JSON /conformance remains 200.
-    let conf_html_disabled = handle_bytes_request(
-        Arc::clone(&disabled),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/conformance?f=html")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let conf_html_disabled = send(&disabled, Method::GET, "/conformance?f=html", &[], "").await;
     assert_eq!(conf_html_disabled.status(), StatusCode::NOT_FOUND);
 
-    let conf_json = handle_bytes_request(
-        Arc::clone(&disabled),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/conformance")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let conf_json = send(&disabled, Method::GET, "/conformance", &[], "").await;
     assert_eq!(conf_json.status(), StatusCode::OK);
     assert!(
         conf_json
@@ -548,15 +460,7 @@ async fn search_register_respects_metadata_aimd_while_healthz_stays_exempt_1691(
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 
     // `/healthz` stays exempt.
-    let hz = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/healthz")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let hz = send(&engine, Method::GET, "/healthz", &[], "").await;
     assert_eq!(hz.status(), StatusCode::OK);
 }
 
@@ -635,14 +539,12 @@ async fn handle_request_method_dispatch_405_404_and_options_headers() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
 
     // OPTIONS preflight succeeds with standard router headers.
-    let opts = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::OPTIONS)
-            .uri("/openapi.json")
-            .header(X_REQUEST_ID, "opts-1")
-            .body(Bytes::new())
-            .unwrap(),
+    let opts = send(
+        &engine,
+        Method::OPTIONS,
+        "/openapi.json",
+        &[("x-request-id", "opts-1")],
+        "",
     )
     .await;
     assert_eq!(opts.status(), StatusCode::NO_CONTENT);
@@ -662,15 +564,7 @@ async fn handle_request_method_dispatch_405_404_and_options_headers() {
         (Method::PATCH, "/conformance", "GET, HEAD"),
         (Method::GET, "/mosaicjson/validate", "POST"),
     ] {
-        let resp = handle_bytes_request(
-            Arc::clone(&engine),
-            Request::builder()
-                .method(method.clone())
-                .uri(uri)
-                .body(Bytes::new())
-                .unwrap(),
-        )
-        .await;
+        let resp = send(&engine, method.clone(), uri, &[], "").await;
         assert_eq!(
             resp.status(),
             StatusCode::METHOD_NOT_ALLOWED,
@@ -690,28 +584,12 @@ async fn handle_request_method_dispatch_405_404_and_options_headers() {
     }
 
     // Unknown path returns 404 for GET and HEAD; HEAD has empty body and matching Content-Length.
-    let get_404 = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/definitely/not/a/route")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let get_404 = send(&engine, Method::GET, "/definitely/not/a/route", &[], "").await;
     assert_eq!(get_404.status(), StatusCode::NOT_FOUND);
     assert!(get_404.headers().get(CACHE_CONTROL).is_none());
     assert!(!get_404.body().is_empty());
 
-    let head_404 = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::HEAD)
-            .uri("/definitely/not/a/route")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let head_404 = send(&engine, Method::HEAD, "/definitely/not/a/route", &[], "").await;
     assert_eq!(head_404.status(), StatusCode::NOT_FOUND);
     assert!(head_404.body().is_empty());
     assert_eq!(
@@ -729,14 +607,12 @@ async fn handle_request_method_dispatch_405_404_and_options_headers() {
 async fn handle_request_post_strips_cache_control_and_etag() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
 
-    let clear = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::POST)
-            .uri("/admin/clear-cache")
-            .header(X_REQUEST_ID, "post-clear")
-            .body(Bytes::new())
-            .unwrap(),
+    let clear = send(
+        &engine,
+        Method::POST,
+        "/admin/clear-cache",
+        &[("x-request-id", "post-clear")],
+        "",
     )
     .await;
     assert_eq!(clear.status(), StatusCode::OK);
@@ -773,15 +649,7 @@ async fn handle_request_colormap_negotiation_and_etag_304_semantics() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
 
     // 1. Default JSON response on /colorMaps/viridis carries Vary: Accept.
-    let json_resp = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/colorMaps/viridis")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let json_resp = send(&engine, Method::GET, "/colorMaps/viridis", &[], "").await;
     assert_eq!(json_resp.status(), StatusCode::OK);
     assert!(
         json_resp
@@ -804,15 +672,12 @@ async fn handle_request_colormap_negotiation_and_etag_304_semantics() {
     );
 
     // 2. Accept: image/png on /colorMaps/{id} prefers image over HTML wrapper, skips compression, and sets ETag.
-    let png_resp = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/colorMaps/viridis")
-            .header(hyper::header::ACCEPT, "image/png")
-            .header(ACCEPT_ENCODING, "gzip")
-            .body(Bytes::new())
-            .unwrap(),
+    let png_resp = send(
+        &engine,
+        Method::GET,
+        "/colorMaps/viridis",
+        &[("accept", "image/png"), ("accept-encoding", "gzip")],
+        "",
     )
     .await;
     assert_eq!(png_resp.status(), StatusCode::OK);
@@ -835,15 +700,12 @@ async fn handle_request_colormap_negotiation_and_etag_304_semantics() {
         .to_string();
 
     // 3. Re-requesting with matching If-None-Match yields 304 without body; HEAD 304 omits Content-Length.
-    let not_mod = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/colorMaps/viridis")
-            .header(hyper::header::ACCEPT, "image/png")
-            .header(IF_NONE_MATCH, &etag)
-            .body(Bytes::new())
-            .unwrap(),
+    let not_mod = send(
+        &engine,
+        Method::GET,
+        "/colorMaps/viridis",
+        &[("accept", "image/png"), ("if-none-match", &etag)],
+        "",
     )
     .await;
     assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
@@ -856,15 +718,12 @@ async fn handle_request_colormap_negotiation_and_etag_304_semantics() {
         Some("X-Request-Id, ETag")
     );
 
-    let head_not_mod = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::HEAD)
-            .uri("/colorMaps/viridis")
-            .header(hyper::header::ACCEPT, "image/png")
-            .header(IF_NONE_MATCH, &etag)
-            .body(Bytes::new())
-            .unwrap(),
+    let head_not_mod = send(
+        &engine,
+        Method::HEAD,
+        "/colorMaps/viridis",
+        &[("accept", "image/png"), ("if-none-match", &etag)],
+        "",
     )
     .await;
     assert_eq!(head_not_mod.status(), StatusCode::NOT_MODIFIED);
@@ -872,15 +731,12 @@ async fn handle_request_colormap_negotiation_and_etag_304_semantics() {
     assert!(head_not_mod.headers().get(CONTENT_LENGTH).is_none());
 
     // 4. Explicit ?f=html overrides Accept: image/png and strips If-None-Match so HTML is rendered fresh.
-    let html_resp = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/colorMaps/viridis?f=html")
-            .header(hyper::header::ACCEPT, "image/png")
-            .header(IF_NONE_MATCH, &etag)
-            .body(Bytes::new())
-            .unwrap(),
+    let html_resp = send(
+        &engine,
+        Method::GET,
+        "/colorMaps/viridis?f=html",
+        &[("accept", "image/png"), ("if-none-match", &etag)],
+        "",
     )
     .await;
     assert_eq!(html_resp.status(), StatusCode::OK);
@@ -903,15 +759,7 @@ async fn handle_request_control_plane_routes_omit_default_cache_control_and_norm
     let engine = Arc::new(TileEngine::new(1024 * 1024));
 
     for path in ["/healthz", "/metrics", "/stats"] {
-        let resp = handle_bytes_request(
-            Arc::clone(&engine),
-            Request::builder()
-                .method(Method::GET)
-                .uri(path)
-                .body(Bytes::new())
-                .unwrap(),
-        )
-        .await;
+        let resp = send(&engine, Method::GET, path, &[], "").await;
         assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {path}");
         assert!(
             resp.headers().get(CACHE_CONTROL).is_none(),
@@ -920,24 +768,8 @@ async fn handle_request_control_plane_routes_omit_default_cache_control_and_norm
     }
 
     // Trailing slash on /conformance/ matches /conformance.
-    let no_slash = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/conformance")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
-    let with_slash = handle_bytes_request(
-        Arc::clone(&engine),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/conformance/")
-            .body(Bytes::new())
-            .unwrap(),
-    )
-    .await;
+    let no_slash = send(&engine, Method::GET, "/conformance", &[], "").await;
+    let with_slash = send(&engine, Method::GET, "/conformance/", &[], "").await;
     assert_eq!(no_slash.status(), StatusCode::OK);
     assert_eq!(with_slash.status(), StatusCode::OK);
     assert_eq!(no_slash.body(), with_slash.body());
@@ -1127,14 +959,12 @@ async fn colormap_varies_on_accept_without_html_ui() {
 
 #[tokio::test]
 async fn colormap_png_rejects_forbidden_identity() {
-    let resp = handle_bytes_request(
-        Arc::new(TileEngine::new(1024 * 1024)),
-        Request::builder()
-            .method(Method::GET)
-            .uri("/colorMaps/viridis?format=png")
-            .header(ACCEPT_ENCODING, "gzip, identity;q=0")
-            .body(Bytes::new())
-            .unwrap(),
+    let resp = send(
+        &Arc::new(TileEngine::new(1024 * 1024)),
+        Method::GET,
+        "/colorMaps/viridis?format=png",
+        &[("accept-encoding", "gzip, identity;q=0")],
+        "",
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);

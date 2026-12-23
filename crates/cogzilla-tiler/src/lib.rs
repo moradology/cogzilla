@@ -289,10 +289,10 @@ pub use cogzilla_io::{
     ByteBudget, ByteRange, ByteStore, CoalescedSpan, CoarseBlockSample, ConditionalBytes,
     EofOutcome, INITIAL_HEADER_FETCH_BYTES, IoError, MaybeSend, MemoryByteStore, OpenedCog,
     PinPolicy, PublishHistory, RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec,
-    RemoteValidator, SingleflightBlockCache, SourceEpochGate, SourceFetchHandle, SpanExtent,
-    SpanPhase, SpanProtocol, TileByteReq, check_bytes_capped, classify_read, open_cog_from_header,
-    open_cog_with_store, redact_http_url, redact_urls_in_text, resolve_span_extent,
-    slice_bytes_range, slice_bytes_suffix,
+    RemoteValidator, SingleflightBlockCache, SingleflightLruCache, SourceEpochGate,
+    SourceFetchHandle, SpanExtent, SpanPhase, SpanProtocol, TileByteReq, check_bytes_capped,
+    classify_read, open_cog_from_header, open_cog_with_store, redact_http_url, redact_urls_in_text,
+    resolve_span_extent, slice_bytes_range, slice_bytes_suffix,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{CogSource, CogStore, DiskBlockCache};

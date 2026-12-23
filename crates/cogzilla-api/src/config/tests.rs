@@ -46,7 +46,7 @@ fn defaults_and_zarr_cache_control_fallback() {
     assert_eq!(cfg.range_coalesce_ms, DEFAULT_RANGE_COALESCE_MS);
     assert_eq!(cfg.range_coalesce_max_ms, DEFAULT_RANGE_COALESCE_MAX_MS);
     assert!(!cfg.proj_network && !cfg.proj_strict_grids && cfg.proj_network_url.is_none());
-    assert_eq!(cfg.effective_entries().len(), 33);
+    assert_eq!(cfg.effective_entries_with_sources().len(), 33);
 }
 
 #[test]
@@ -193,7 +193,10 @@ fn no_duplicate_cogzilla_env_var_readers_in_workspace() {
     let mut readers: HashMap<String, Vec<String>> = HashMap::new();
     // Seed every variable owned by `Config::from_lookup` (declared via `pub const *_ENV`
     // rather than inline `env::var("COGZILLA_...")`) so duplicates elsewhere are caught.
-    for (var, _) in Config::from_lookup(&|_| None).0.effective_entries() {
+    for (var, _, _) in Config::from_lookup(&|_| None)
+        .0
+        .effective_entries_with_sources()
+    {
         readers
             .entry(var.to_string())
             .or_default()

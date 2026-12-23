@@ -3,6 +3,37 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
+/// Serve a 4 MiB engine on a free local port until the sender fires.
+async fn spawn_server(
+    limits: ServerLimits,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+    let srv = tokio::spawn(async move {
+        serve_listener_with_limits_and_shutdown(engine, listener, limits, async move {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    (addr, tx, srv)
+}
+
+async fn drain(tx: tokio::sync::oneshot::Sender<()>, srv: tokio::task::JoinHandle<()>) {
+    let _ = tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), srv)
+        .await
+        .expect("server should drain")
+        .unwrap();
+}
+
 #[tokio::test]
 async fn serve_listener_with_shutdown_serves_readyz_and_drains() {
     let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
@@ -132,22 +163,11 @@ async fn serve_listener_immediate_shutdown_closes_socket() {
 
 #[tokio::test]
 async fn serve_listener_with_limits_clamps_zero_max_connections_to_one() {
-    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let limits = ServerLimits {
         max_connections: 0,
         ..ServerLimits::default()
     };
-
-    let srv = tokio::spawn(async move {
-        serve_listener_with_limits_and_shutdown(engine, listener, limits, async move {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap();
-    });
+    let (addr, tx, srv) = spawn_server(limits).await;
 
     let resp = reqwest::Client::new()
         .get(format!("http://{addr}/readyz"))
@@ -157,31 +177,16 @@ async fn serve_listener_with_limits_clamps_zero_max_connections_to_one() {
     assert_eq!(resp.status().as_u16(), 200);
     assert_eq!(resp.text().await.unwrap(), "ok");
 
-    let _ = tx.send(());
-    tokio::time::timeout(Duration::from_secs(5), srv)
-        .await
-        .expect("server should drain")
-        .unwrap();
+    drain(tx, srv).await;
 }
 
 #[tokio::test]
 async fn serve_listener_drops_silent_connection_after_header_read_timeout() {
-    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let limits = ServerLimits {
         header_read_timeout: Duration::from_millis(80),
         ..ServerLimits::default()
     };
-
-    let srv = tokio::spawn(async move {
-        serve_listener_with_limits_and_shutdown(engine, listener, limits, async move {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap();
-    });
+    let (addr, tx, srv) = spawn_server(limits).await;
 
     // Open a TCP connection and send zero bytes; server should close it after header_read_timeout.
     let mut silent = TcpStream::connect(addr).await.unwrap();
@@ -202,31 +207,16 @@ async fn serve_listener_drops_silent_connection_after_header_read_timeout() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 200);
 
-    let _ = tx.send(());
-    tokio::time::timeout(Duration::from_secs(5), srv)
-        .await
-        .expect("server should drain")
-        .unwrap();
+    drain(tx, srv).await;
 }
 
 #[tokio::test]
 async fn serve_listener_wakes_silent_connection_on_shutdown() {
-    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let limits = ServerLimits {
         header_read_timeout: Duration::from_secs(30),
         ..ServerLimits::default()
     };
-
-    let srv = tokio::spawn(async move {
-        serve_listener_with_limits_and_shutdown(engine, listener, limits, async move {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap();
-    });
+    let (addr, tx, srv) = spawn_server(limits).await;
 
     let mut silent = TcpStream::connect(addr).await.unwrap();
     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -250,22 +240,11 @@ async fn serve_listener_wakes_silent_connection_on_shutdown() {
 
 #[tokio::test]
 async fn serve_listener_drops_incomplete_http1_headers_after_timeout() {
-    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let limits = ServerLimits {
         header_read_timeout: Duration::from_millis(80),
         ..ServerLimits::default()
     };
-
-    let srv = tokio::spawn(async move {
-        serve_listener_with_limits_and_shutdown(engine, listener, limits, async move {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap();
-    });
+    let (addr, tx, srv) = spawn_server(limits).await;
 
     let mut partial = TcpStream::connect(addr).await.unwrap();
     partial
@@ -281,32 +260,17 @@ async fn serve_listener_drops_incomplete_http1_headers_after_timeout() {
         "expected connection close, got {read_res:?}"
     );
 
-    let _ = tx.send(());
-    tokio::time::timeout(Duration::from_secs(5), srv)
-        .await
-        .expect("server should drain")
-        .unwrap();
+    drain(tx, srv).await;
 }
 
 #[tokio::test]
 async fn serve_listener_enforces_max_connections_cap() {
-    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let limits = ServerLimits {
         header_read_timeout: Duration::from_secs(5),
         max_connections: 1,
         ..ServerLimits::default()
     };
-
-    let srv = tokio::spawn(async move {
-        serve_listener_with_limits_and_shutdown(engine, listener, limits, async move {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap();
-    });
+    let (addr, tx, srv) = spawn_server(limits).await;
 
     // Hold the sole connection permit with a silent socket.
     let held = TcpStream::connect(addr).await.unwrap();
@@ -335,32 +299,12 @@ async fn serve_listener_enforces_max_connections_cap() {
     assert_eq!(resp.status().as_u16(), 200);
     assert_eq!(resp.text().await.unwrap(), "ok");
 
-    let _ = tx.send(());
-    tokio::time::timeout(Duration::from_secs(5), srv)
-        .await
-        .expect("server should drain")
-        .unwrap();
+    drain(tx, srv).await;
 }
 
 #[tokio::test]
 async fn serve_listener_serves_http2_prior_knowledge_requests() {
-    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-
-    let srv = tokio::spawn(async move {
-        serve_listener_with_limits_and_shutdown(
-            engine,
-            listener,
-            ServerLimits::default(),
-            async move {
-                let _ = rx.await;
-            },
-        )
-        .await
-        .unwrap();
-    });
+    let (addr, tx, srv) = spawn_server(ServerLimits::default()).await;
 
     let client = reqwest::Client::builder()
         .http2_prior_knowledge()
@@ -375,32 +319,12 @@ async fn serve_listener_serves_http2_prior_knowledge_requests() {
     assert_eq!(resp.status().as_u16(), 200);
     assert_eq!(resp.text().await.unwrap(), "ok");
 
-    let _ = tx.send(());
-    tokio::time::timeout(Duration::from_secs(5), srv)
-        .await
-        .expect("server should drain")
-        .unwrap();
+    drain(tx, srv).await;
 }
 
 #[tokio::test]
 async fn serve_listener_reuses_http1_keep_alive_connection() {
-    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-
-    let srv = tokio::spawn(async move {
-        serve_listener_with_limits_and_shutdown(
-            engine,
-            listener,
-            ServerLimits::default(),
-            async move {
-                let _ = rx.await;
-            },
-        )
-        .await
-        .unwrap();
-    });
+    let (addr, tx, srv) = spawn_server(ServerLimits::default()).await;
 
     let client = reqwest::Client::builder().http1_only().build().unwrap();
     for _ in 0..3 {
@@ -414,11 +338,7 @@ async fn serve_listener_reuses_http1_keep_alive_connection() {
         assert_eq!(resp.text().await.unwrap(), "ok");
     }
 
-    let _ = tx.send(());
-    tokio::time::timeout(Duration::from_secs(5), srv)
-        .await
-        .expect("server should drain")
-        .unwrap();
+    drain(tx, srv).await;
 }
 
 #[tokio::test]

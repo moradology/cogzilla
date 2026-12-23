@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime};
 use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::TilerContext;
 use cogzilla_tiler::env_truthy;
-use cogzilla_tiler::{ByteBudget, CogStore, EvictTarget, OpenedCog};
+use cogzilla_tiler::{CogStore, OpenedCog, SingleflightLruCache};
 use dashmap::DashMap;
 
 pub use cogzilla_tiler::cog::{
@@ -107,134 +107,6 @@ pub enum RegisterCatalogError {
         current_bytes: u64,
         max_bytes: u64,
     },
-}
-
-struct DocCacheEntry<V> {
-    value: V,
-    bytes: u64,
-    last_used: AtomicU64,
-}
-
-/// Byte-budgeted concurrent LRU document cache backed by [`ByteBudget`] (#1022).
-///
-/// Replaces clear-everything-at-N `DashMap`s: hot hits update recency lock-free via
-/// [`ByteBudget::touch_hit`], and inserts past `max_bytes` evict only cold entries.
-pub struct BoundedDocCache<V> {
-    entries: DashMap<String, DocCacheEntry<V>, ahash::RandomState>,
-    budget: ByteBudget,
-}
-
-impl<V> std::fmt::Debug for BoundedDocCache<V> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BoundedDocCache")
-            .field("entries", &self.entries.len())
-            .field("current_bytes", &self.budget.current_bytes())
-            .field("max_bytes", &self.budget.max_bytes())
-            .finish()
-    }
-}
-
-impl<V> BoundedDocCache<V> {
-    pub fn new(max_bytes: u64) -> Self {
-        Self {
-            entries: DashMap::with_hasher(ahash::RandomState::new()),
-            budget: ByteBudget::new(max_bytes),
-        }
-    }
-
-    #[inline]
-    pub fn get(&self, key: &str) -> Option<V>
-    where
-        V: Clone,
-    {
-        self.entries.get(key).map(|r| {
-            self.budget.touch_hit(&r.value().last_used);
-            r.value().value.clone()
-        })
-    }
-
-    pub fn insert(&self, key: String, value: V, bytes: u64) {
-        let bytes = bytes.max(1);
-        if bytes > self.budget.max_bytes() {
-            self.remove(&key);
-            return;
-        }
-        let reservation = self.budget.reserve(bytes);
-        let stamp = reservation.stamp();
-        let replaced = self.entries.insert(
-            key,
-            DocCacheEntry {
-                value,
-                bytes,
-                last_used: AtomicU64::new(stamp),
-            },
-        );
-        if reservation.commit(replaced.map_or(0, |entry| entry.bytes)) > self.budget.max_bytes() {
-            self.budget
-                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
-        }
-    }
-
-    pub fn remove(&self, key: &str) -> Option<V> {
-        self.entries.remove(key).map(|(_, entry)| {
-            self.budget.sub(entry.bytes);
-            entry.value
-        })
-    }
-
-    pub fn clear(&self) {
-        let mut removed = 0u64;
-        self.entries.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[inline]
-    pub fn current_bytes(&self) -> u64 {
-        self.budget.current_bytes_acquire()
-    }
-
-    #[inline]
-    pub fn max_bytes(&self) -> u64 {
-        self.budget.max_bytes()
-    }
-}
-
-impl<V> EvictTarget for BoundedDocCache<V> {
-    type Key = String;
-
-    fn candidates(&self) -> Vec<(u64, String)> {
-        self.entries
-            .iter()
-            .map(|r| (r.value().last_used.load(Ordering::Relaxed), r.key().clone()))
-            .collect()
-    }
-
-    fn remove_if_cold(&self, key: &String, expected_stamp: u64) -> Option<u64> {
-        self.entries
-            .remove_if(key, |_, v| {
-                v.last_used.load(Ordering::Relaxed) == expected_stamp
-            })
-            .map(|(_, v)| v.bytes)
-    }
-
-    fn remove_now(&self, key: &String) -> Option<u64> {
-        self.entries.remove(key).map(|(_, v)| v.bytes)
-    }
 }
 
 /// Local file stamp for in-place MosaicJSON and startup catalog revalidation.
@@ -343,7 +215,7 @@ pub enum MosaicJsonValidator {
 }
 
 /// Unified MosaicJSON cache entry holding the parsed catalog, freshness validator, and content hash
-/// in a single per-engine [`BoundedDocCache`] (eliminating the separate static validator map).
+/// in a single per-engine [`SingleflightLruCache`] (eliminating the separate static validator map).
 #[derive(Debug, Clone)]
 pub struct MosaicJsonCacheEntry {
     pub catalog: Arc<MosaicJsonCatalog>,
@@ -588,7 +460,7 @@ pub struct TileEngine {
     max_search_register_bytes: usize,
     admin_token: Option<String>,
     pub stac_cache: cogzilla_tiler::stac::BoundedStacCache,
-    pub mosaicjson_cache: Arc<BoundedDocCache<MosaicJsonCacheEntry>>,
+    pub mosaicjson_cache: Arc<SingleflightLruCache<MosaicJsonCacheEntry>>,
     pub geoparquet_cache: cogzilla_tiler::BoundedGeoparquetCache,
     pub tile_cache: Arc<TileCache>,
     pub(crate) metatiles: Option<Arc<cogzilla_tiler::metatile::DynamicMetatileScheduler>>,
@@ -955,7 +827,7 @@ impl TileEngine {
         let has_gpu = gpu_pending || gpu.is_some();
         let auto_rescale_cache = Arc::clone(&tiler.auto_rescale_cache);
         let stats = Arc::clone(&tiler.stats);
-        let mosaicjson_cache = Arc::new(BoundedDocCache::new(DEFAULT_MOSAICJSON_CACHE_BYTES));
+        let mosaicjson_cache = Arc::new(SingleflightLruCache::new(DEFAULT_MOSAICJSON_CACHE_BYTES));
 
         Self {
             tiler,
@@ -1502,21 +1374,8 @@ impl TileEngine {
         self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, None, None)
     }
 
-    /// Register or replace a GeoParquet catalog, retaining its source URL and options so
-    /// subsequent requests revalidate through [`Self::geoparquet_cache`].
-    #[deprecated(note = "not used by any route")]
-    pub fn register_dynamic_geoparquet_catalog(
-        &self,
-        name: String,
-        url: String,
-        opts: cogzilla_tiler::GeoparquetOptions,
-        catalog: Arc<dyn SceneCatalog>,
-        approx_bytes: u64,
-    ) -> Result<bool, RegisterCatalogError> {
-        let source = Some((url, opts));
-        self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, source, None)
-    }
-
+    /// [`Self::register_dynamic_catalog`], keeping the GeoParquet source to revalidate and the
+    /// output type to render in.
     pub(crate) fn register_dynamic_catalog_with_dtype(
         &self,
         name: String,
@@ -1802,10 +1661,6 @@ impl TileEngine {
         self.mosaicjson_cache.get(uri).map(|e| e.content_hash)
     }
 
-    pub fn catalog_count(&self) -> usize {
-        self.catalogs.len()
-    }
-
     /// Pre-register a multi-COG satellite scene.
     pub fn register_local_scene<P: AsRef<Path>>(
         &self,
@@ -1829,10 +1684,6 @@ impl TileEngine {
         drop(scene);
         self.tile_cache.clear();
         Ok(cogs)
-    }
-
-    pub fn get_scene(&self, name: &str) -> Option<Vec<Arc<OpenedCog>>> {
-        self.scenes.get(name).map(|v| v.clone())
     }
 
     /// Look up a registered multi-COG scene and validate each band's local `stat(len, mtime, inode)`

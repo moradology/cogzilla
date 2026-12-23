@@ -62,7 +62,7 @@ fn parse_normalized_points(
     Ok((raw_coords, lonlat_pts))
 }
 
-fn parse_normalized_profile(
+pub(super) fn parse_normalized_profile(
     pq: &ParsedQuery,
     raw_query: &str,
     body_bytes: &[u8],

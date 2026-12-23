@@ -7,29 +7,39 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+async fn send(
+    engine: &Arc<TileEngine>,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> Response<Body> {
+    let mut req = lambda_http::http::Request::builder()
+        .method(method)
+        .uri(uri);
+    for &(name, value) in headers {
+        req = req.header(name, value);
+    }
+    let req = req.body(Body::Empty).unwrap();
+    lambda_handler(engine.clone(), req).await.unwrap()
+}
+
+fn text(resp: &Response<Body>) -> &str {
+    match resp.body() {
+        Body::Text(body) => body,
+        other => panic!("expected Body::Text, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn lambda_handler_serves_healthz_and_metrics() {
     let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
-    let req = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/healthz")
-        .body(Body::Empty)
-        .unwrap();
-    let resp = lambda_handler(engine.clone(), req).await.unwrap();
+    let resp = send(&engine, "GET", "/healthz", &[]).await;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.body(), &Body::Text("ok".to_string()));
 
-    let mreq = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/metrics")
-        .body(Body::Empty)
-        .unwrap();
-    let mresp = lambda_handler(engine, mreq).await.unwrap();
+    let mresp = send(&engine, "GET", "/metrics", &[]).await;
     assert_eq!(mresp.status(), 200);
-    match mresp.body() {
-        Body::Text(s) => assert!(s.contains("cogzilla_tiles_served_total")),
-        other => panic!("expected Body::Text for /metrics, got {other:?}"),
-    }
+    assert!(text(&mresp).contains("cogzilla_tiles_served_total"));
 }
 
 fn require_fixture(name: &str) -> Option<PathBuf> {
@@ -72,12 +82,7 @@ async fn lambda_handler_serves_binary_png_tile_and_304_not_modified() {
     let uri = format!(
         "/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=hillshade&resampling=cubic"
     );
-    let req = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri(&uri)
-        .body(Body::Empty)
-        .unwrap();
-    let resp = lambda_handler(engine.clone(), req).await.unwrap();
+    let resp = send(&engine, "GET", &uri, &[]).await;
     assert_eq!(resp.status(), 200);
     let etag = resp
         .headers()
@@ -95,13 +100,7 @@ async fn lambda_handler_serves_binary_png_tile_and_304_not_modified() {
     }
 
     // Conditional GET with If-None-Match -> 304 Not Modified with Body::Empty
-    let req304 = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri(&uri)
-        .header("if-none-match", etag)
-        .body(Body::Empty)
-        .unwrap();
-    let resp304 = lambda_handler(engine, req304).await.unwrap();
+    let resp304 = send(&engine, "GET", &uri, &[("if-none-match", &etag)]).await;
     assert_eq!(resp304.status(), 304);
     assert_eq!(resp304.body(), &Body::Empty);
 }
@@ -463,15 +462,11 @@ async fn apigw_v2_named_stage_routes_and_restores_landing_links_by_default() {
             .and_then(|v| v.to_str().ok()),
         Some("application/json")
     );
-    match resp.body() {
-        Body::Text(body) => {
-            assert!(
-                body.contains("viridis"),
-                "expected viridis in colorMaps: {body}"
-            );
-        }
-        other => panic!("expected Body::Text for /colorMaps, got {other:?}"),
-    }
+    let body = text(&resp);
+    assert!(
+        body.contains("viridis"),
+        "expected viridis in colorMaps: {body}"
+    );
 
     // Landing links use the public stage even without proxy trust.
     let root_json = apigw_v2_event_json(
@@ -485,15 +480,11 @@ async fn apigw_v2_named_stage_routes_and_restores_landing_links_by_default() {
     let root_req = fixture_request(&root_json);
     let root_resp = lambda_handler(engine, root_req).await.unwrap();
     assert_eq!(root_resp.status(), 200);
-    match root_resp.body() {
-        Body::Text(body) => {
-            assert!(
-                body.contains("https://api.example.com/prod/"),
-                "expected /prod stage prefix in landing links, got: {body}"
-            );
-        }
-        other => panic!("expected Body::Text for landing JSON, got {other:?}"),
-    }
+    let body = text(&root_resp);
+    assert!(
+        body.contains("https://api.example.com/prod/"),
+        "expected /prod stage prefix in landing links, got: {body}"
+    );
 }
 
 #[tokio::test]
@@ -512,13 +503,9 @@ async fn apigw_v2_default_stage_and_custom_domain_do_not_inject_stage_prefix() {
     let req = fixture_request(&default_json);
     let resp = lambda_handler(engine.clone(), req).await.unwrap();
     assert_eq!(resp.status(), 200);
-    match resp.body() {
-        Body::Text(body) => {
-            assert!(body.contains("https://default.example.com/"));
-            assert!(!body.contains("$default"));
-        }
-        other => panic!("expected Body::Text, got {other:?}"),
-    }
+    let body = text(&resp);
+    assert!(body.contains("https://default.example.com/"));
+    assert!(!body.contains("$default"));
 
     // Custom domain mapped to named stage: rawPath is "/" (no /prod), stage is "prod".
     // Handler strips any /prod that lambda_http prepended, but must NOT inject x-forwarded-prefix: /prod.
@@ -533,16 +520,12 @@ async fn apigw_v2_default_stage_and_custom_domain_do_not_inject_stage_prefix() {
     let custom_req = fixture_request(&custom_json);
     let custom_resp = lambda_handler(engine, custom_req).await.unwrap();
     assert_eq!(custom_resp.status(), 200);
-    match custom_resp.body() {
-        Body::Text(body) => {
-            assert!(body.contains("https://maps.example.com/"));
-            assert!(
-                !body.contains("/prod/"),
-                "custom domain must not inject stage prefix, got: {body}"
-            );
-        }
-        other => panic!("expected Body::Text, got {other:?}"),
-    }
+    let body = text(&custom_resp);
+    assert!(body.contains("https://maps.example.com/"));
+    assert!(
+        !body.contains("/prod/"),
+        "custom domain must not inject stage prefix, got: {body}"
+    );
 }
 
 async fn event_text(engine: &Arc<TileEngine>, json: &str) -> String {
@@ -648,10 +631,7 @@ async fn apigw_v2_base64_and_text_post_bodies_forward_to_mosaicjson_validate() {
     assert!(matches!(req_b64.body(), Body::Binary(_)));
     let resp_b64 = lambda_handler(engine.clone(), req_b64).await.unwrap();
     assert_eq!(resp_b64.status(), 200);
-    match resp_b64.body() {
-        Body::Text(s) => assert!(s.contains(r#""mosaicjson":"0.0.3""#)),
-        other => panic!("expected Body::Text for validate response, got {other:?}"),
-    }
+    assert!(text(&resp_b64).contains(r#""mosaicjson":"0.0.3""#));
 
     // Plain text POST body with invalid JSON -> 400 Bad Request
     let ev_bad = apigw_v2_event_json(
@@ -756,15 +736,11 @@ async fn alb_event_forwards_query_headers_and_base64_body() {
     let req = fixture_request(alb_get);
     let resp = lambda_handler(engine.clone(), req).await.unwrap();
     assert_eq!(resp.status(), 200);
-    match resp.body() {
-        Body::Text(body) => {
-            assert!(
-                body.contains("https://public.example.com/tiles/"),
-                "ALB x-forwarded-* headers should be forwarded, got: {body}"
-            );
-        }
-        other => panic!("expected Body::Text for ALB landing JSON, got {other:?}"),
-    }
+    let body = text(&resp);
+    assert!(
+        body.contains("https://public.example.com/tiles/"),
+        "ALB x-forwarded-* headers should be forwarded, got: {body}"
+    );
 
     // ALB base64-encoded POST body
     let alb_post = r#"{
@@ -793,12 +769,7 @@ async fn response_encoding_binary_text_empty_and_gzip_non_utf8_fallback() {
     let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
 
     // image/png -> Body::Binary with PNG signature
-    let png_req = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/colorMaps/viridis?f=png")
-        .body(Body::Empty)
-        .unwrap();
-    let png_resp = lambda_handler(engine.clone(), png_req).await.unwrap();
+    let png_resp = send(&engine, "GET", "/colorMaps/viridis?f=png", &[]).await;
     assert_eq!(png_resp.status(), 200);
     assert_eq!(png_resp.headers().get("content-type").unwrap(), "image/png");
     assert!(matches!(
@@ -807,12 +778,7 @@ async fn response_encoding_binary_text_empty_and_gzip_non_utf8_fallback() {
     ));
 
     // image/jpeg -> Body::Binary with JPEG SOI marker
-    let jpg_req = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/colorMaps/viridis?f=jpeg")
-        .body(Body::Empty)
-        .unwrap();
-    let jpg_resp = lambda_handler(engine.clone(), jpg_req).await.unwrap();
+    let jpg_resp = send(&engine, "GET", "/colorMaps/viridis?f=jpeg", &[]).await;
     assert_eq!(jpg_resp.status(), 200);
     assert_eq!(
         jpg_resp.headers().get("content-type").unwrap(),
@@ -824,12 +790,7 @@ async fn response_encoding_binary_text_empty_and_gzip_non_utf8_fallback() {
     ));
 
     // application/x-binary (npy) -> Body::Binary with NumPy magic
-    let npy_req = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/colorMaps/viridis?f=npy")
-        .body(Body::Empty)
-        .unwrap();
-    let npy_resp = lambda_handler(engine.clone(), npy_req).await.unwrap();
+    let npy_resp = send(&engine, "GET", "/colorMaps/viridis?f=npy", &[]).await;
     assert_eq!(npy_resp.status(), 200);
     assert_eq!(
         npy_resp.headers().get("content-type").unwrap(),
@@ -841,12 +802,7 @@ async fn response_encoding_binary_text_empty_and_gzip_non_utf8_fallback() {
     ));
 
     // application/json -> Body::Text
-    let json_req = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/colorMaps/viridis")
-        .body(Body::Empty)
-        .unwrap();
-    let json_resp = lambda_handler(engine.clone(), json_req).await.unwrap();
+    let json_resp = send(&engine, "GET", "/colorMaps/viridis", &[]).await;
     assert_eq!(json_resp.status(), 200);
     assert_eq!(
         json_resp.headers().get("content-type").unwrap(),
@@ -855,13 +811,7 @@ async fn response_encoding_binary_text_empty_and_gzip_non_utf8_fallback() {
     assert!(matches!(json_resp.body(), Body::Text(s) if s.starts_with('{')));
 
     // text/html -> Body::Text
-    let html_req = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/")
-        .header("accept", "text/html")
-        .body(Body::Empty)
-        .unwrap();
-    let html_resp = lambda_handler(engine.clone(), html_req).await.unwrap();
+    let html_resp = send(&engine, "GET", "/", &[("accept", "text/html")]).await;
     assert_eq!(html_resp.status(), 200);
     assert!(
         html_resp
@@ -873,13 +823,13 @@ async fn response_encoding_binary_text_empty_and_gzip_non_utf8_fallback() {
     assert!(matches!(html_resp.body(), Body::Text(s) if s.contains("<html")));
 
     // Gzip-compressed JSON has a text content-type but non-UTF-8 bytes -> Body::Binary fallback
-    let gzip_req = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/openapi.json")
-        .header("accept-encoding", "gzip")
-        .body(Body::Empty)
-        .unwrap();
-    let gzip_resp = lambda_handler(engine, gzip_req).await.unwrap();
+    let gzip_resp = send(
+        &engine,
+        "GET",
+        "/openapi.json",
+        &[("accept-encoding", "gzip")],
+    )
+    .await;
     assert_eq!(gzip_resp.status(), 200);
     assert_eq!(gzip_resp.headers().get("content-encoding").unwrap(), "gzip");
     assert!(matches!(
@@ -893,12 +843,7 @@ async fn error_status_handling_400_404_405_and_options_head() {
     let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
 
     // 400 Bad Request: /cog/info missing required url query param
-    let req_400_info = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/cog/info")
-        .body(Body::Empty)
-        .unwrap();
-    let resp_400_info = lambda_handler(engine.clone(), req_400_info).await.unwrap();
+    let resp_400_info = send(&engine, "GET", "/cog/info", &[]).await;
     assert_eq!(resp_400_info.status(), 400);
     assert_eq!(
         resp_400_info.headers().get("content-type").unwrap(),
@@ -907,44 +852,22 @@ async fn error_status_handling_400_404_405_and_options_head() {
     assert!(matches!(resp_400_info.body(), Body::Text(s) if s.contains("url")));
 
     // 400 Bad Request: /cog/preview.png missing required url query param
-    let req_400_preview = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/cog/preview.png")
-        .body(Body::Empty)
-        .unwrap();
-    let resp_400_preview = lambda_handler(engine.clone(), req_400_preview)
-        .await
-        .unwrap();
+    let resp_400_preview = send(&engine, "GET", "/cog/preview.png", &[]).await;
     assert_eq!(resp_400_preview.status(), 400);
     assert!(matches!(resp_400_preview.body(), Body::Text(_)));
 
     // 404 Not Found: unknown route
-    let req_404 = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/definitely/not/a/route")
-        .body(Body::Empty)
-        .unwrap();
-    let resp_404 = lambda_handler(engine.clone(), req_404).await.unwrap();
+    let resp_404 = send(&engine, "GET", "/definitely/not/a/route", &[]).await;
     assert_eq!(resp_404.status(), 404);
     assert!(matches!(resp_404.body(), Body::Text(_)));
 
     // 405 Method Not Allowed: DELETE /healthz
-    let req_405 = lambda_http::http::Request::builder()
-        .method("DELETE")
-        .uri("/healthz")
-        .body(Body::Empty)
-        .unwrap();
-    let resp_405 = lambda_handler(engine.clone(), req_405).await.unwrap();
+    let resp_405 = send(&engine, "DELETE", "/healthz", &[]).await;
     assert_eq!(resp_405.status(), 405);
     assert!(resp_405.headers().get("allow").is_some());
 
     // OPTIONS CORS preflight -> 204 No Content with Body::Empty
-    let req_opt = lambda_http::http::Request::builder()
-        .method("OPTIONS")
-        .uri("/cog/info")
-        .body(Body::Empty)
-        .unwrap();
-    let resp_opt = lambda_handler(engine.clone(), req_opt).await.unwrap();
+    let resp_opt = send(&engine, "OPTIONS", "/cog/info", &[]).await;
     assert_eq!(resp_opt.status(), 204);
     assert_eq!(resp_opt.body(), &Body::Empty);
     assert!(
@@ -955,12 +878,7 @@ async fn error_status_handling_400_404_405_and_options_head() {
     );
 
     // HEAD /healthz -> 200 OK with Body::Empty
-    let req_head = lambda_http::http::Request::builder()
-        .method("HEAD")
-        .uri("/healthz")
-        .body(Body::Empty)
-        .unwrap();
-    let resp_head = lambda_handler(engine, req_head).await.unwrap();
+    let resp_head = send(&engine, "HEAD", "/healthz", &[]).await;
     assert_eq!(resp_head.status(), 200);
     assert_eq!(resp_head.body(), &Body::Empty);
 }
@@ -969,15 +887,13 @@ async fn error_status_handling_400_404_405_and_options_head() {
 async fn header_forwarding_accept_if_none_match_cache_control_and_proxy_trust() {
     // 1. Accept header negotiation on /colorMaps/viridis (image/png vs application/json)
     let untrusted = Arc::new(TileEngine::new(8 * 1024 * 1024));
-    let png_via_accept = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/colorMaps/viridis")
-        .header("accept", "image/png")
-        .body(Body::Empty)
-        .unwrap();
-    let png_resp = lambda_handler(untrusted.clone(), png_via_accept)
-        .await
-        .unwrap();
+    let png_resp = send(
+        &untrusted,
+        "GET",
+        "/colorMaps/viridis",
+        &[("accept", "image/png")],
+    )
+    .await;
     assert_eq!(png_resp.status(), 200);
     assert_eq!(png_resp.headers().get("content-type").unwrap(), "image/png");
     assert!(
@@ -994,36 +910,32 @@ async fn header_forwarding_accept_if_none_match_cache_control_and_proxy_trust() 
     assert!(matches!(png_resp.body(), Body::Binary(_)));
 
     // 2. If-None-Match matching -> 304 Not Modified with Body::Empty
-    let req_304 = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/colorMaps/viridis")
-        .header("accept", "image/png")
-        .header("if-none-match", &etag)
-        .body(Body::Empty)
-        .unwrap();
-    let resp_304 = lambda_handler(untrusted.clone(), req_304).await.unwrap();
+    let resp_304 = send(
+        &untrusted,
+        "GET",
+        "/colorMaps/viridis",
+        &[("accept", "image/png"), ("if-none-match", &etag)],
+    )
+    .await;
     assert_eq!(resp_304.status(), 304);
     assert_eq!(resp_304.body(), &Body::Empty);
 
     // 3. If-None-Match mismatch -> 200 OK with Body::Binary
-    let req_miss = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/colorMaps/viridis")
-        .header("accept", "image/png")
-        .header("if-none-match", r#"W/"different-etag""#)
-        .body(Body::Empty)
-        .unwrap();
-    let resp_miss = lambda_handler(untrusted.clone(), req_miss).await.unwrap();
+    let resp_miss = send(
+        &untrusted,
+        "GET",
+        "/colorMaps/viridis",
+        &[
+            ("accept", "image/png"),
+            ("if-none-match", r#"W/"different-etag""#),
+        ],
+    )
+    .await;
     assert_eq!(resp_miss.status(), 200);
     assert!(matches!(resp_miss.body(), Body::Binary(_)));
 
     // 4. Cache-Control: no-store on /readyz
-    let req_readyz = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/readyz")
-        .body(Body::Empty)
-        .unwrap();
-    let resp_readyz = lambda_handler(untrusted.clone(), req_readyz).await.unwrap();
+    let resp_readyz = send(&untrusted, "GET", "/readyz", &[]).await;
     assert_eq!(resp_readyz.status(), 200);
     assert_eq!(
         resp_readyz
@@ -1034,25 +946,23 @@ async fn header_forwarding_accept_if_none_match_cache_control_and_proxy_trust() 
     );
 
     // 5. Untrusted engine ignores x-forwarded-* headers
-    let forged_req = lambda_http::http::Request::builder()
-        .method("GET")
-        .uri("/?f=json")
-        .header("host", "origin.local")
-        .header("x-forwarded-host", "evil.example.com")
-        .header("x-forwarded-proto", "https")
-        .header("x-forwarded-prefix", "/forged")
-        .body(Body::Empty)
-        .unwrap();
-    let forged_resp = lambda_handler(untrusted, forged_req).await.unwrap();
+    let forged_resp = send(
+        &untrusted,
+        "GET",
+        "/?f=json",
+        &[
+            ("host", "origin.local"),
+            ("x-forwarded-host", "evil.example.com"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-prefix", "/forged"),
+        ],
+    )
+    .await;
     assert_eq!(forged_resp.status(), 200);
-    match forged_resp.body() {
-        Body::Text(body) => {
-            assert!(body.contains("http://origin.local/"));
-            assert!(!body.contains("evil.example.com"));
-            assert!(!body.contains("/forged"));
-        }
-        other => panic!("expected Body::Text, got {other:?}"),
-    }
+    let body = text(&forged_resp);
+    assert!(body.contains("http://origin.local/"));
+    assert!(!body.contains("evil.example.com"));
+    assert!(!body.contains("/forged"));
 }
 
 // Run the differential check for every fixture used by the handler and routing tests.

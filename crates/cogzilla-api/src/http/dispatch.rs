@@ -16,7 +16,8 @@ use crate::http::request_helpers::{CogSource, plain_resp};
 #[cfg(feature = "pgstac")]
 use crate::http::responses::pgstac_cacheable;
 use crate::http::responses::{
-    fastapi_detail_resp, json_error_resp, to_http_response, to_http_response_tagged,
+    fastapi_detail_resp, json_error_resp, json_payload_ok, to_http_response,
+    to_http_response_tagged,
 };
 use crate::http::{
     RequestCtx, Resp, build_git_sha, cog, html, metrics, mosaicjson, pmtiles, query, stac, zarr,
@@ -592,6 +593,22 @@ async fn handle_control_plane(
     None
 }
 
+/// Append `entry(name)` to a catalog list for each registered name it does not already have.
+fn append_custom_entries(
+    list: Option<&mut serde_json::Value>,
+    names: &[String],
+    entry: impl Fn(&str) -> serde_json::Value,
+) {
+    let Some(arr) = list.and_then(serde_json::Value::as_array_mut) else {
+        return;
+    };
+    for name in names {
+        if !arr.iter().any(|e| e["id"] == name.as_str()) {
+            arr.push(entry(name));
+        }
+    }
+}
+
 fn handle_catalog_route<B>(
     req_ctx: RequestCtx<'_>,
     segs: &[&str],
@@ -601,31 +618,20 @@ fn handle_catalog_route<B>(
     let res = match segs {
         ["colorMaps"] => {
             let mut doc = list_colormaps_json(req_ctx.host);
-            let custom_names = req_ctx.engine.custom_colormap_names();
-            if !custom_names.is_empty()
-                && let Some(arr) = doc
-                    .get_mut("colormaps")
-                    .and_then(serde_json::Value::as_array_mut)
-            {
-                let origin = crate::api::normalize_http_origin(req_ctx.host);
-                for name in custom_names {
-                    let already = arr
-                        .iter()
-                        .any(|e| e.get("id").and_then(|v| v.as_str()) == Some(name.as_str()));
-                    if !already {
-                        arr.push(serde_json::json!({
-                            "id": name,
-                            "links": [{
-                                "href": format!("{origin}/colorMaps/{name}"),
-                                "rel": "item",
-                                "type": "application/json",
-                                "title": format!("Definition of {name} ColorMap"),
-                            }],
-                        }));
-                    }
-                }
-            }
-            Ok((Bytes::from(doc.to_string()), "application/json"))
+            let origin = crate::api::normalize_http_origin(req_ctx.host);
+            let names = req_ctx.engine.custom_colormap_names();
+            append_custom_entries(doc.get_mut("colormaps"), &names, |name| {
+                serde_json::json!({
+                    "id": name,
+                    "links": [{
+                        "href": format!("{origin}/colorMaps/{name}"),
+                        "rel": "item",
+                        "type": "application/json",
+                        "title": format!("Definition of {name} ColorMap"),
+                    }],
+                })
+            });
+            json_payload_ok(doc)
         }
         ["colorMaps", id] => {
             let fmt = pq.format_param.as_deref().or_else(|| {
@@ -634,23 +640,16 @@ fn handle_catalog_route<B>(
                     .and_then(html::negotiate_colormap_accept)
             });
             match fmt {
-                None | Some("json" | "html") => {
-                    match get_colormap_json(id) {
-                        Ok(v) => Ok((Bytes::from(v.to_string()), "application/json")),
-                        Err(_) if req_ctx.engine.custom_colormap(id).is_some() => {
-                            let Some(cmap) = req_ctx.engine.custom_colormap(id) else {
-                                unreachable!()
-                            };
-                            let lut = cmap.to_rgba_lut();
-                            let mut map = serde_json::Map::with_capacity(256);
-                            for (i, [r, g, b, a]) in lut.iter().enumerate() {
-                                map.insert(i.to_string(), serde_json::json!([r, g, b, a]));
-                            }
-                            Ok((Bytes::from(serde_json::Value::Object(map).to_string()), "application/json"))
+                None | Some("json" | "html") => get_colormap_json(id)
+                    .or_else(|e| {
+                        let lut = req_ctx.engine.custom_colormap(id).ok_or(e)?.to_rgba_lut();
+                        let mut map = serde_json::Map::with_capacity(256);
+                        for (i, [r, g, b, a]) in lut.iter().enumerate() {
+                            map.insert(i.to_string(), serde_json::json!([r, g, b, a]));
                         }
-                        Err(e) => Err(e),
-                    }
-                }
+                        Ok(serde_json::Value::Object(map))
+                    })
+                    .and_then(json_payload_ok),
                 Some(f) => match f {
                     "npy" => Ok((OutputFormat::Npy, crate::api::representation::NPY.media_type)),
                     "png" => Ok((OutputFormat::Png, "image/png")),
@@ -681,13 +680,9 @@ fn handle_catalog_route<B>(
                     ))),
                 }
                 .and_then(|(of, ct)| {
-                    match get_colormap_image(id, of, pq.orientation_vertical, pq.width, pq.height) {
-                        Ok(b) => Ok((b, ct)),
-                        Err(_) if req_ctx.engine.custom_colormap(id).is_some() => {
-                            let Some(cmap) = req_ctx.engine.custom_colormap(id) else {
-                                unreachable!()
-                            };
-                            let lut = cmap.to_rgba_lut();
+                    get_colormap_image(id, of, pq.orientation_vertical, pq.width, pq.height)
+                        .or_else(|e| {
+                            let lut = req_ctx.engine.custom_colormap(id).ok_or(e)?.to_rgba_lut();
                             let (def_w, def_h) = if pq.orientation_vertical { (16, 256) } else { (256, 16) };
                             let (w, h) = (
                                 pq.width.unwrap_or(def_w).clamp(1, 4096) as usize,
@@ -705,17 +700,13 @@ fn handle_catalog_route<B>(
                                     rgba[off..off + 4].copy_from_slice(&lut[idx.min(255)]);
                                 }
                             }
-                            Ok((cogzilla_tiler::encode_rgba_output(w, h, &rgba, of, true), ct))
-                        }
-                        Err(e) => Err(e),
-                    }
+                            Ok(cogzilla_tiler::encode_rgba_output(w, h, &rgba, of, true))
+                        })
+                        .map(|b| (b, ct))
                 }),
             }
         }
-        ["colorMaps2d"] => Ok((
-            Bytes::from(crate::api::list_colormaps_2d_json(req_ctx.host).to_string()),
-            "application/json",
-        )),
+        ["colorMaps2d"] => json_payload_ok(crate::api::list_colormaps_2d_json(req_ctx.host)),
         ["colorMaps2d", id] => id
             .strip_suffix(".png")
             .unwrap_or(id)
@@ -726,63 +717,42 @@ fn handle_catalog_route<B>(
                     .map_err(TilerError::BadRequest)
             })
             .map(|png| (png, "image/png")),
-        ["tileMatrixSets"] => Ok((
-            Bytes::from(list_tms_json(req_ctx.host).to_string()),
-            "application/json",
-        )),
-        ["tileMatrixSets", id] => {
-            get_tms_json(id).map(|v| (Bytes::from(v.to_string()), "application/json"))
-        }
+        ["tileMatrixSets"] => json_payload_ok(list_tms_json(req_ctx.host)),
+        ["tileMatrixSets", id] => get_tms_json(id).and_then(json_payload_ok),
         ["algorithms"] => {
             let mut doc = list_algorithms_json(req_ctx.host);
-            let custom_names = req_ctx.engine.custom_algorithm_names();
-            if !custom_names.is_empty()
-                && let Some(arr) = doc
-                    .get_mut("algorithms")
-                    .and_then(serde_json::Value::as_array_mut)
-            {
-                let origin = crate::api::normalize_http_origin(req_ctx.host);
-                for name in custom_names {
-                    let already = arr
-                        .iter()
-                        .any(|e| e.get("id").and_then(|v| v.as_str()) == Some(name.as_str()));
-                    if !already {
-                        let title = req_ctx
-                            .engine
-                            .custom_algorithm(&name)
-                            .and_then(|a| a.description().map(str::to_string))
-                            .unwrap_or_else(|| name.clone());
-                        arr.push(serde_json::json!({
-                            "id": name,
-                            "title": title,
-                            "links": [{
-                                "href": format!("{origin}/algorithms/{name}"),
-                                "rel": "self",
-                                "type": "application/json",
-                            }],
-                        }));
-                    }
-                }
-            }
-            Ok((Bytes::from(doc.to_string()), "application/json"))
+            let origin = crate::api::normalize_http_origin(req_ctx.host);
+            let names = req_ctx.engine.custom_algorithm_names();
+            append_custom_entries(doc.get_mut("algorithms"), &names, |name| {
+                let title = req_ctx
+                    .engine
+                    .custom_algorithm(name)
+                    .and_then(|a| a.description().map(str::to_string))
+                    .unwrap_or_else(|| name.to_string());
+                serde_json::json!({
+                    "id": name,
+                    "title": title,
+                    "links": [{
+                        "href": format!("{origin}/algorithms/{name}"),
+                        "rel": "self",
+                        "type": "application/json",
+                    }],
+                })
+            });
+            json_payload_ok(doc)
         }
-        ["algorithms", id] => match get_algorithm_json(id) {
-            Ok(v) => Ok((Bytes::from(v.to_string()), "application/json")),
-            Err(_) if req_ctx.engine.custom_algorithm(id).is_some() => {
-                let Some(alg) = req_ctx.engine.custom_algorithm(id) else {
-                    unreachable!()
-                };
-                let doc = serde_json::json!({
+        ["algorithms", id] => get_algorithm_json(id)
+            .or_else(|e| {
+                let alg = req_ctx.engine.custom_algorithm(id).ok_or(e)?;
+                Ok(serde_json::json!({
                     "id": alg.name(),
                     "title": alg.description().unwrap_or_else(|| alg.name()),
                     "inputs": { "nbands": alg.input_nbands() },
                     "outputs": { "nbands": alg.output_nbands(), "dtype": "float32" },
                     "parameters": {},
-                });
-                Ok((Bytes::from(doc.to_string()), "application/json"))
-            }
-            Err(e) => Err(e),
-        },
+                }))
+            })
+            .and_then(json_payload_ok),
         _ => Err(TilerError::NotFound(req_ctx.path.to_string())),
     };
     let mut resp = to_http_response_tagged(res, req_ctx.if_none_match);

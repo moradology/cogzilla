@@ -115,10 +115,7 @@ pub(in crate::http) async fn handle_cog_layer_json(
     let origin = crate::api::normalize_http_origin_with_prefix(host, forwarded_prefix);
     let url =
         format!("{origin}/cog/tiles/{TERRAIN_TMS}/{{z}}/{{x}}/{{y}}.terrain?{query}&scheme=tms");
-    Ok((
-        Bytes::from(terrain_layer_json(bounds, maxz, url).to_string()),
-        "application/json",
-    ))
+    crate::http::responses::json_payload_ok(terrain_layer_json(bounds, maxz, url))
 }
 
 #[cfg(test)]

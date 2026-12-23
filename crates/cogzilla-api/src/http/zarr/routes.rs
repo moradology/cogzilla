@@ -121,83 +121,45 @@ where
             }
 
             let result: Result<Response<Full<Bytes>>, TilerError> = match (method, sub) {
-                (Method::GET, ["info"]) => handle_info(engine, &q, false).await.map_err(Into::into),
-                (Method::GET, ["info.geojson"]) => {
-                    handle_info(engine, &q, true).await.map_err(Into::into)
-                }
-                (Method::GET, ["bounds"]) => handle_bounds(engine, &q).await.map_err(Into::into),
-                (Method::GET, ["validate"]) => {
-                    handle_validate(engine, &q).await.map_err(Into::into)
-                }
+                (Method::GET, ["info"]) => handle_info(engine, &q, false).await,
+                (Method::GET, ["info.geojson"]) => handle_info(engine, &q, true).await,
+                (Method::GET, ["bounds"]) => handle_bounds(engine, &q).await,
+                (Method::GET, ["validate"]) => handle_validate(engine, &q).await,
                 (Method::GET, ["dataset"]) | (Method::GET, ["dataset", "keys"]) => {
-                    handle_dataset_keys(engine, &q).await.map_err(Into::into)
+                    handle_dataset_keys(engine, &q).await
                 }
-                (Method::GET, ["dataset", "dict"]) => {
-                    handle_dataset_dict(engine, &q).await.map_err(Into::into)
+                (Method::GET, ["dataset", "dict"]) => handle_dataset_dict(engine, &q).await,
+                (Method::GET, ["dataset", "dimensions"]) => {
+                    handle_dataset_dimensions(engine, &q).await
                 }
-                (Method::GET, ["dataset", "dimensions"]) => handle_dataset_dimensions(engine, &q)
-                    .await
-                    .map_err(Into::into),
                 (Method::GET, ["dataset", "coordinates", name]) => {
-                    handle_dataset_coordinate(engine, &q, &percent_decode(name))
-                        .await
-                        .map_err(Into::into)
+                    handle_dataset_coordinate(engine, &q, &percent_decode(name)).await
                 }
-                (Method::GET, ["tiles"]) => handle_tileset_list(engine, &q, host, raw_query)
-                    .await
-                    .map_err(Into::into),
-                (Method::GET, ["tiles", tms]) => handle_tileset(engine, &q, tms, host, raw_query)
-                    .await
-                    .map_err(Into::into),
+                (Method::GET, ["tiles"]) => handle_tileset_list(engine, &q, host, raw_query).await,
+                (Method::GET, ["tiles", tms]) => {
+                    handle_tileset(engine, &q, tms, host, raw_query).await
+                }
                 (Method::GET, ["tilejson.json"]) => {
-                    handle_tilejson(engine, &q, "WebMercatorQuad", host, raw_query)
-                        .await
-                        .map_err(Into::into)
+                    handle_tilejson(engine, &q, "WebMercatorQuad", host, raw_query).await
                 }
                 (Method::GET, [tms, "tilejson.json"]) => {
-                    handle_tilejson(engine, &q, tms, host, raw_query)
-                        .await
-                        .map_err(Into::into)
+                    handle_tilejson(engine, &q, tms, host, raw_query).await
                 }
-                (Method::GET, ["map.html"]) => {
-                    handle_map_html("WebMercatorQuad", host, raw_query).map_err(Into::into)
-                }
-                (Method::GET, [tms, "map.html"]) => {
-                    handle_map_html(tms, host, raw_query).map_err(Into::into)
-                }
+                (Method::GET, ["map.html"]) => handle_map_html("WebMercatorQuad", host, raw_query),
+                (Method::GET, [tms, "map.html"]) => handle_map_html(tms, host, raw_query),
                 (Method::GET, ["WMTSCapabilities.xml"]) => {
-                    handle_wmts(engine, &q, "WebMercatorQuad", host, raw_query)
-                        .await
-                        .map_err(Into::into)
+                    handle_wmts(engine, &q, "WebMercatorQuad", host, raw_query).await
                 }
                 (Method::GET, [tms, "WMTSCapabilities.xml"]) => {
-                    handle_wmts(engine, &q, tms, host, raw_query)
-                        .await
-                        .map_err(Into::into)
+                    handle_wmts(engine, &q, tms, host, raw_query).await
                 }
-                (Method::GET, ["tiles", tms, zs, xs, ys]) => {
+                (Method::GET, ["tiles", tms @ .., zs, xs, ys]) if tms.len() <= 1 => {
                     handle_tile(
                         engine,
                         &q,
                         &ZarrTileReq {
                             path,
-                            tms_id: tms,
-                            zs,
-                            xs,
-                            ys,
-                            raw_query,
-                            if_none_match,
-                        },
-                    )
-                    .await
-                }
-                (Method::GET, ["tiles", zs, xs, ys]) => {
-                    handle_tile(
-                        engine,
-                        &q,
-                        &ZarrTileReq {
-                            path,
-                            tms_id: "WebMercatorQuad",
+                            tms_id: tms.first().copied().unwrap_or("WebMercatorQuad"),
                             zs,
                             xs,
                             ys,
@@ -208,9 +170,7 @@ where
                     .await
                 }
                 (Method::GET, ["point", coords]) => {
-                    handle_point(engine, &q, &percent_decode(coords))
-                        .await
-                        .map_err(Into::into)
+                    handle_point(engine, &q, &percent_decode(coords)).await
                 }
                 (Method::GET, ["preview"]) => {
                     handle_preview(engine, &q, None, None, raw_query, if_none_match).await

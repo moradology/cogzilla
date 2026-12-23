@@ -91,11 +91,11 @@ fn origin_normalization_with_forwarded_prefix() {
 #[test]
 fn wms_and_renders_use_normalized_origin() {
     assert_eq!(
-        wms::wms_online_resource("example.com:8080/", "url=a.tif&SERVICE=WMS"),
+        wms::wms_online_resource_at("example.com:8080/", "/cog/wms", "url=a.tif&SERVICE=WMS"),
         "http://example.com:8080/cog/wms?url=a.tif&"
     );
     assert_eq!(
-        wms::wms_online_resource("https://tiles.example.com/prefix/", ""),
+        wms::wms_online_resource_at("https://tiles.example.com/prefix/", "/cog/wms", ""),
         "https://tiles.example.com/prefix/cog/wms?"
     );
     let doc = ogc::build_renders_collection_json(

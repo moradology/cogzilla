@@ -13,6 +13,7 @@ use cogzilla_tiler::{IcechunkRef, SelectedVariable, ZarrError, ZarrHierarchy};
 use crate::engine::TileEngine;
 
 use super::super::query::{RequestParams, RescaleSpec, ZarrParams};
+use super::vector_field::invalid;
 use super::{ServerZarrReader, ServerZarrStore};
 
 #[derive(Clone)]
@@ -313,9 +314,7 @@ pub(super) fn zarr_contour_spec(
         q.common.contour_minz_f64,
         q.common.contour_maxz_f64,
     )
-    .map_err(|e| ZarrError::InvalidSelection {
-        detail: e.to_string(),
-    })
+    .map_err(|e| invalid(e.to_string()))
 }
 
 pub(super) fn parse_output_format(
@@ -342,11 +341,8 @@ pub(super) fn parse_output_format(
             OutputFormat::RawF32,
             crate::api::representation::TIFF.media_type,
         )),
-        other => crate::http::parsing::parse_pq_ext_format(other, &q.common).map_err(|e| {
-            ZarrError::InvalidSelection {
-                detail: e.to_string(),
-            }
-        }),
+        other => crate::http::parsing::parse_pq_ext_format(other, &q.common)
+            .map_err(|e| invalid(e.to_string())),
     }
 }
 

@@ -79,7 +79,7 @@ fn build_wmts_capabilities_multi_advertises_root_and_per_tms_layers() {
 
 #[test]
 fn build_stac_zarr_tilejson_formats_url_with_and_without_query() {
-    let with_q = build_stac_zarr_tilejson(&StacZarrTileJsonParams {
+    let with_q = build_tilejson_3(stac_zarr_tilejson_spec(&StacZarrTileJsonParams {
         item_id: "item-1",
         host: "https://api.example.com/",
         stac_prefix: "stac",
@@ -88,7 +88,7 @@ fn build_stac_zarr_tilejson_formats_url_with_and_without_query() {
         minz: 1,
         maxz: 9,
         wgs: [-10.0, 40.0, 10.0, 50.0],
-    });
+    }));
     assert_eq!(with_q["tilejson"], "3.0.0");
     assert_eq!(with_q["name"], "item-1");
     assert_eq!(with_q["minzoom"], 1);
@@ -99,7 +99,7 @@ fn build_stac_zarr_tilejson_formats_url_with_and_without_query() {
         "https://api.example.com/stac/tiles/WebMercatorQuad/{z}/{x}/{y}?url=https://s/item.json&assets=data"
     );
 
-    let no_q = build_stac_zarr_tilejson(&StacZarrTileJsonParams {
+    let no_q = build_tilejson_3(stac_zarr_tilejson_spec(&StacZarrTileJsonParams {
         item_id: "item-2",
         host: "localhost:8080",
         stac_prefix: "collections/c1/items/i2",
@@ -108,7 +108,7 @@ fn build_stac_zarr_tilejson_formats_url_with_and_without_query() {
         minz: 0,
         maxz: 5,
         wgs: [0.0, 0.0, 10.0, 10.0],
-    });
+    }));
     assert_eq!(
         no_q["tiles"][0],
         "http://localhost:8080/collections/c1/items/i2/tiles/WorldCRS84Quad/{z}/{x}/{y}"
@@ -172,7 +172,7 @@ fn build_zarr_tilejson_and_wmts_xml_honor_defaults_clamping_and_query_filtering(
         "https://zarr.example.com/zarr/tiles/WebMercatorQuad/{z}/{x}/{y}?variable=temperature"
     );
 
-    let xml = build_zarr_wmts_xml(
+    let xml = build_zarr_wmts_xml_with_zoom(
         tms,
         &geo,
         "temperature",
@@ -183,6 +183,8 @@ fn build_zarr_tilejson_and_wmts_xml_honor_defaults_clamping_and_query_filtering(
             tile_scale: 8,
             use_epsg: false,
         },
+        None,
+        None,
     );
     // Empty tile_format defaults to png; tile_scale 8 clamps to 4 (@4x); identifier uses var_name
     assert!(xml.contains("<ows:Identifier>temperature</ows:Identifier>"));
@@ -192,7 +194,7 @@ fn build_zarr_tilejson_and_wmts_xml_honor_defaults_clamping_and_query_filtering(
     // Tile template strips WMTS-only tile_format/tile_scale params via filter_tile_template_query
     assert!(xml.contains("/zarr/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}@4x.png?url=s3://b/z&amp;variable=temperature\""));
 
-    let xml_min_scale = build_zarr_wmts_xml(
+    let xml_min_scale = build_zarr_wmts_xml_with_zoom(
         tms,
         &geo,
         "temp",
@@ -203,6 +205,8 @@ fn build_zarr_tilejson_and_wmts_xml_honor_defaults_clamping_and_query_filtering(
             tile_scale: 0,
             use_epsg: true,
         },
+        None,
+        None,
     );
     assert!(xml_min_scale.contains(
         r#"<ResourceURL format="image/webp" resourceType="tile" template="http://localhost:8000/zarr/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.webp"/>"#

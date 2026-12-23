@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::engine::TileEngine;
 use crate::stats::build_map_html;
-use cogzilla_tiler::{TmsDef, lookup_tms};
+use cogzilla_tiler::{TilerError, TmsDef, lookup_tms};
 
 use super::query::{ZarrQuery, open_store_and_hierarchy, open_zarr_reader};
 use crate::http::responses::json_full_ok as json_ok;
@@ -37,7 +37,7 @@ pub(super) async fn handle_info(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     as_geojson: bool,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let reader = open_zarr_reader(engine, q, false, false).await?;
     let (sel_var, group) = (reader.asset.selected_variable(), reader.group()?);
     let (mut info, wgs84) = cogzilla_tiler::zarr::build_zarr_info_json(
@@ -91,7 +91,7 @@ fn project_zarr_bounds(
 pub(super) async fn handle_bounds(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let reader = open_zarr_reader(engine, q, false, false).await?;
     let asked = q.common.bounds_crs.as_ref();
     let wgs84 = reader.info().bounds_wgs84;
@@ -109,7 +109,7 @@ pub(super) async fn handle_bounds(
 pub(super) async fn handle_validate(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let (store, mut hierarchy, revision) = open_store_and_hierarchy(engine, q).await?;
     if hierarchy.is_unlistable()
         && let Some(var_name) =
@@ -164,7 +164,7 @@ fn require_listable_group<'a>(
 pub(super) async fn handle_dataset_keys(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
     let group = require_listable_group(&hierarchy, q.zp.group.as_deref())?;
     Ok(json_ok(&json!(group.data_variables()), "application/json"))
@@ -173,7 +173,7 @@ pub(super) async fn handle_dataset_keys(
 pub(super) async fn handle_dataset_dimensions(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
     let group = require_listable_group(&hierarchy, q.zp.group.as_deref())?;
     Ok(json_ok(&json!(group.dimensions()), "application/json"))
@@ -182,7 +182,7 @@ pub(super) async fn handle_dataset_dimensions(
 pub(super) async fn handle_dataset_dict(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
     let group = require_listable_group(&hierarchy, q.zp.group.as_deref())?;
     Ok(json_ok(
@@ -195,7 +195,7 @@ pub(super) async fn handle_dataset_coordinate(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     coord_name: &str,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let (store, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
     let group = hierarchy.group(q.zp.group.as_deref())?;
     let body = cogzilla_tiler::zarr::build_zarr_coordinate_json(
@@ -213,7 +213,7 @@ pub(super) async fn handle_tileset_list(
     q: &ZarrQuery,
     host: &str,
     raw_query: &str,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let reader = open_zarr_reader(engine, q, false, false).await?;
     Ok(json_ok(
         &crate::api::metadata::build_zarr_tileset_list_json(&reader.asset.geo, host, raw_query),
@@ -227,7 +227,7 @@ pub(super) async fn handle_tileset(
     tms_id: &str,
     host: &str,
     raw_query: &str,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let (tms, reader) = (
         require_tms(tms_id)?,
         open_zarr_reader(engine, q, false, false).await?,
@@ -251,7 +251,7 @@ pub(super) async fn handle_tilejson(
     tms_id: &str,
     host: &str,
     raw_query: &str,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let (tms, reader) = (
         require_tms(tms_id)?,
         open_zarr_reader(engine, q, false, false).await?,
@@ -273,7 +273,7 @@ pub(super) fn handle_map_html(
     tms_id: &str,
     host: &str,
     raw_query: &str,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let tms = require_tms(tms_id)?;
     let origin = crate::api::normalize_http_origin(host);
     let qs = crate::api::representation::query_suffix(raw_query);
@@ -289,7 +289,7 @@ pub(super) async fn handle_wmts(
     tms_id: &str,
     host: &str,
     raw_query: &str,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let (tms, reader) = (
         require_tms(tms_id)?,
         open_zarr_reader(engine, q, false, false).await?,

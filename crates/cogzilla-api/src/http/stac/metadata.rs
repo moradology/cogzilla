@@ -12,8 +12,9 @@ use crate::http::ogc::{
 };
 use crate::http::parsing::{apply_tilejson_overrides, percent_decode_opts, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
+use crate::http::responses::json_payload_ok;
 use crate::http::stac::helpers::{
-    asset_info_json, compute_epochs_wgs84_bounds, resolve_stac_epochs_raw,
+    asset_info_json, compute_epochs_wgs84_bounds, raw_epochs_wgs84_bounds, resolve_stac_epochs_raw,
 };
 use crate::stac::StacRasterAsset;
 use crate::stac::StacSource;
@@ -45,10 +46,7 @@ pub(super) async fn handle_assets(
     stac_source: &StacSource,
 ) -> Result<(Bytes, &'static str), TilerError> {
     let items = stac_source.load_epochs(engine).await?;
-    Ok((
-        Bytes::from(serde_json::json!(list_item_asset_keys(&items)).to_string()),
-        "application/json",
-    ))
+    json_payload_ok(serde_json::json!(list_item_asset_keys(&items)))
 }
 
 pub(super) async fn handle_bounds(
@@ -61,9 +59,9 @@ pub(super) async fn handle_bounds(
     if let Some((ref dst, _)) = pq.bounds_crs {
         bounds = reproject_wgs84_bounds(bounds, dst)?;
     }
-    Ok((
-        Bytes::from(crate::http::geo::bounds_document(bounds, pq.bounds_crs.as_ref()).to_string()),
-        "application/json",
+    json_payload_ok(crate::http::geo::bounds_document(
+        bounds,
+        pq.bounds_crs.as_ref(),
     ))
 }
 
@@ -84,28 +82,11 @@ pub(super) async fn handle_info(
         );
     }
     if !as_geojson {
-        return Ok((
-            Bytes::from(serde_json::Value::Object(map).to_string()),
-            "application/json",
-        ));
+        return json_payload_ok(serde_json::Value::Object(map));
     }
     let multi_bounds = match &raw {
-        ResolvedStacRaw::Multi(m) => {
-            let slot_epochs = m.slot_epochs();
-            Some(
-                compute_epochs_wgs84_bounds(
-                    engine,
-                    &m.items,
-                    Some((
-                        &assets,
-                        &slot_epochs,
-                        &m.plan.referenced_epochs,
-                        m.plan.footprint_mode,
-                    )),
-                    pq,
-                )
-                .await?,
-            )
+        ResolvedStacRaw::Multi(_) => {
+            Some(raw_epochs_wgs84_bounds(engine, &raw, &assets, pq).await?)
         }
         ResolvedStacRaw::Single { .. } => None,
     };
@@ -189,21 +170,8 @@ pub(super) async fn handle_tilejson(
             })
         }
     };
-    if let ResolvedStacRaw::Multi(m) = &raw {
-        let slot_epochs = m.slot_epochs();
-        let bounds = compute_epochs_wgs84_bounds(
-            engine,
-            &m.items,
-            Some((
-                &assets,
-                &slot_epochs,
-                &m.plan.referenced_epochs,
-                m.plan.footprint_mode,
-            )),
-            pq,
-        )
-        .await?;
-        spec.bounds = bounds;
+    if let ResolvedStacRaw::Multi(_) = &raw {
+        spec.bounds = raw_epochs_wgs84_bounds(engine, &raw, &assets, pq).await?;
     }
     let name = combined_item_id(items);
     spec.name = Some(&name);
@@ -215,7 +183,7 @@ pub(super) async fn handle_tilejson(
     }
     let mut tj = build_tilejson_3(spec);
     apply_tilejson_overrides(&mut tj, pq, host, stac_prefix, tms, raw_query);
-    Ok((Bytes::from(tj.to_string()), "application/json"))
+    json_payload_ok(tj)
 }
 
 pub(super) async fn handle_renders(
@@ -242,12 +210,8 @@ pub(super) async fn handle_renders(
             .get(&dec_id)
             .or_else(|| item.renders.get(rid))
             .ok_or_else(|| TilerError::NotFound(format!("render '{dec_id}' not found")))?;
-        return Ok((
-            Bytes::from(
-                build_stac_render_entry(host, forwarded_prefix, &u, &dec_id, render).to_string(),
-            ),
-            "application/json",
-        ));
+        let entry = build_stac_render_entry(host, forwarded_prefix, &u, &dec_id, render);
+        return json_payload_ok(entry);
     }
     let renders_map: serde_json::Map<_, _> = item
         .renders
@@ -265,7 +229,7 @@ pub(super) async fn handle_renders(
         &percent_encode_component(&u),
         renders_map,
     );
-    Ok((Bytes::from(out.to_string()), "application/json"))
+    json_payload_ok(out)
 }
 
 pub(super) async fn handle_wmts(
@@ -284,19 +248,7 @@ pub(super) async fn handle_wmts(
         .await?;
     let assets = raw.resolved().as_polymorphic();
     let _ = assets[0].crs_and_bounds_with_ortho(&engine.tiler, &ortho)?;
-    let slot_epochs = raw.slot_epochs();
-    let bounds = compute_epochs_wgs84_bounds(
-        engine,
-        raw.items(),
-        Some((
-            &assets,
-            &slot_epochs,
-            raw.referenced_epochs(),
-            raw.footprint_mode(),
-        )),
-        pq,
-    )
-    .await?;
+    let bounds = raw_epochs_wgs84_bounds(engine, &raw, &assets, pq).await?;
     let item_id = combined_item_id(raw.items());
     let wmts_params = build_wmts_params(
         host,
