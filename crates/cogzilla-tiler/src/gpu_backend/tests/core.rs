@@ -190,8 +190,10 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
     };
 
     // Verify stitch matches BandSource::sample_inbounds at block boundaries
-    let (stitched, bc, br, sw, sh) = stitch_band_source(&src).unwrap();
+    let (bc, br, sw, sh) = stitch_band_source_geom(&src).unwrap();
     assert_eq!((bc, br, sw, sh), (0, 0, 512, 512));
+    let mut stitched = vec![0.0f32; (sw * sh) as usize];
+    stitch_band_source_into(&src, sw, sh, &mut stitched);
     for &(x, y) in &[(0u32, 0u32), (255, 255), (256, 256), (511, 511)] {
         assert_eq!(stitched[(y * sw + x) as usize], src.sample_inbounds(x, y));
     }

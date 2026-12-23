@@ -660,23 +660,6 @@ impl GpuJpegEncoder {
         )
     }
 
-    /// Encode an RGBA8 image already resident in a GPU `STORAGE` buffer (zero CPU→GPU upload).
-    pub fn encode_rgba8_from_buffer(
-        &mut self,
-        src_buf: &wgpu::Buffer,
-        width: u32,
-        height: u32,
-        quality: u8,
-    ) -> Result<Vec<u8>, GpuError> {
-        self.health.check()?;
-        if !jpeg_dimensions_supported(width as usize, height as usize) {
-            return Err(GpuError::InvalidDimensions(
-                "invalid RGBA8 dimensions for GPU JPEG".into(),
-            ));
-        }
-        self.encode_rgba8_from_buffer_inner(src_buf, width, height, quality, false)
-    }
-
     /// Record the GPU 4:2:0 YCbCr + 8×8 FDCT + Quantize + Zigzag compute pass and staging copy
     /// directly into an existing `CommandEncoder` reading from a GPU-resident RGBA8 `STORAGE`
     /// buffer. Returns a consumable [`JpegReadbackTicket`] to pass to [`Self::readback_jpeg`]

@@ -1248,7 +1248,7 @@ fn coalescer_drop_drains_in_flight_frames_without_hanging() {
     let coalescer = GpuCoalescer::new(&ctx, 4, 0);
     let (tx, rx) = mpsc::channel();
     coalescer
-        .submit_with_callback(
+        .submit_cancellable_with_class(
             CoalescedJob::Colormap {
                 slab,
                 plan: OwnedCoordPlan::Separable1D {
@@ -1261,6 +1261,8 @@ fn coalescer_drop_drains_in_flight_frames_without_hanging() {
                 lut_u32: [0xFF00_00FF; 256],
                 output: CoalescedOutput::Rgba8,
             },
+            WorkClass::Auto,
+            Arc::new(AtomicBool::new(false)),
             move |res| {
                 let _ = tx.send(res);
             },

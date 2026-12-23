@@ -4568,32 +4568,15 @@ impl GpuCoalescer {
         &self.jpeg_pipeline
     }
 
-    /// Submit a job asynchronously with a completion callback (non-blocking — ideal for
-    /// Tokio `oneshot::Sender` so async HTTP handlers never block worker threads while
-    /// waiting for the coalesced GPU command buffer).
-    pub fn submit_with_callback(
-        &self,
-        job: impl Into<CoalescedSubmission>,
-        on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
-    ) -> Result<(), GpuError> {
-        self.submit_inner(job.into(), WorkClass::Auto, None, on_done)
-    }
-
-    /// Submit a cancellable job asynchronously. If `cancelled` becomes `true` before the worker
+    /// Submit a cancellable job asynchronously with a completion callback (non-blocking — ideal
+    /// for Tokio `oneshot::Sender` so async HTTP handlers never block worker threads while waiting
+    /// for the coalesced GPU command buffer). If `cancelled` becomes `true` before the worker
     /// encodes the job into a GPU command buffer (e.g. an HTTP client disconnected or timed out),
     /// the job is discarded immediately without consuming GPU work.
-    pub fn submit_cancellable(
-        &self,
-        job: impl Into<CoalescedSubmission>,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-        on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
-    ) -> Result<(), GpuError> {
-        self.submit_inner(job.into(), WorkClass::Auto, Some(cancelled), on_done)
-    }
-
-    /// Like [`Self::submit_cancellable`], propagating an explicit [`WorkClass`] from the parent
-    /// request admission so stripped bulk exports remain `WorkClass::Bulk` even when individual
-    /// strips are smaller than `BULK_STAGING_THRESHOLD_BYTES` (#3356).
+    ///
+    /// `work_class` carries the parent request's admission class so stripped bulk exports remain
+    /// `WorkClass::Bulk` even when individual strips are smaller than
+    /// `BULK_STAGING_THRESHOLD_BYTES` (#3356).
     pub fn submit_cancellable_with_class(
         &self,
         job: impl Into<CoalescedSubmission>,
