@@ -133,6 +133,89 @@ fn summarize_sorted_us(samples: &[f64]) -> (f64, f64) {
     (median, p99)
 }
 
+/// Append the `-cold` and `-warm` results of one tile case, each given as `(median, p99, extra)`.
+fn push_cold_warm(
+    results: &mut Vec<BenchResult>,
+    id: &str,
+    name: &str,
+    cold: (f64, f64, serde_json::Value),
+    warm: (f64, f64, serde_json::Value),
+) {
+    for (run, (median_us, p99_us, extra)) in [("cold", cold), ("warm", warm)] {
+        results.push(BenchResult {
+            id: format!("{id}-{run}"),
+            name: format!("{name} ({run})"),
+            median_us,
+            p99_us,
+            throughput_note: format!("{:.0} tiles/s/core", 1e6 / median_us),
+            extra,
+        });
+    }
+}
+
+fn viridis_style(max: f32) -> RenderStyle {
+    RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0.0, max),
+        colormap: ColormapName::Viridis,
+    }
+}
+
+fn rgb_style(min: f32, max: f32) -> RenderStyle {
+    RenderStyle::Rgb {
+        require_all_valid: false,
+        bands_1based: [1, 2, 3],
+        rescale_min: [min; 3],
+        rescale_max: [max; 3],
+    }
+}
+
+/// The absolute path of a fixture as a `url=` value.
+fn canonical_uri(path: PathBuf) -> String {
+    std::fs::canonicalize(&path)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// GET 32 tiles at once with a cold block cache, then `rounds` more times warm. Returns the cold
+/// burst in ms, the mean warm burst in ms and the warm tiles per second.
+async fn burst32(
+    engine: &TileEngine,
+    client: &reqwest::Client,
+    urls: &[String],
+    rounds: usize,
+) -> (f64, f64, f64) {
+    let burst = async || {
+        let mut js = tokio::task::JoinSet::new();
+        for u in urls {
+            let c = client.clone();
+            let u = u.clone();
+            js.spawn(async move {
+                let r = c.get(&u).send().await.unwrap();
+                assert_eq!(r.status().as_u16(), 200, "GET {u} failed");
+                let body = r.bytes().await.unwrap();
+                assert!(!body.is_empty(), "empty body for {u}");
+                body.len()
+            });
+        }
+        while js.join_next().await.is_some() {}
+    };
+    // The cold burst tests singleflight deduplication and parallel decode.
+    engine.store.cache.clear();
+    let t0 = Instant::now();
+    burst().await;
+    let cold_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let t_start = Instant::now();
+    for _ in 0..rounds {
+        burst().await;
+    }
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+    let qps = ((rounds * 32) as f64) / elapsed_s;
+    (cold_ms, (elapsed_s * 1e3) / (rounds as f64), qps)
+}
+
 #[derive(Clone)]
 struct BenchTile {
     tile: TileCoord,
@@ -551,11 +634,7 @@ async fn main() {
                     BenchTile::new(
                         TileCoord::new(12, 657, 1582),
                         256,
-                        RenderStyle::SingleBand {
-                            band_1based: 1,
-                            rescale: (0.0, 1000.0),
-                            colormap: ColormapName::Viridis,
-                        },
+                        viridis_style(1000.0),
                         ResampleMode::Bilinear,
                         OutputFormat::RawF32,
                     ),
@@ -566,11 +645,7 @@ async fn main() {
                     BenchTile::new(
                         TileCoord::new(12, 657, 1582),
                         256,
-                        RenderStyle::SingleBand {
-                            band_1based: 1,
-                            rescale: (0.0, 1000.0),
-                            colormap: ColormapName::Viridis,
-                        },
+                        viridis_style(1000.0),
                         ResampleMode::Bilinear,
                         OutputFormat::Png,
                     ),
@@ -581,11 +656,7 @@ async fn main() {
                     BenchTile::new(
                         TileCoord::new(12, 657, 1583),
                         256,
-                        RenderStyle::SingleBand {
-                            band_1based: 1,
-                            rescale: (0.0, 1000.0),
-                            colormap: ColormapName::Viridis,
-                        },
+                        viridis_style(1000.0),
                         ResampleMode::Bilinear,
                         OutputFormat::RawF32,
                     ),
@@ -596,12 +667,7 @@ async fn main() {
                     BenchTile::new(
                         TileCoord::new(12, 652, 1583),
                         256,
-                        RenderStyle::Rgb {
-                            require_all_valid: false,
-                            bands_1based: [1, 2, 3],
-                            rescale_min: [0.0; 3],
-                            rescale_max: [0.35; 3],
-                        },
+                        rgb_style(0.0, 0.35),
                         ResampleMode::Bilinear,
                         OutputFormat::RawF32,
                     ),
@@ -628,11 +694,7 @@ async fn main() {
                     BenchTile::new(
                         TileCoord::new(12, 662, 1595),
                         256,
-                        RenderStyle::SingleBand {
-                            band_1based: 1,
-                            rescale: (0.0, 1000.0),
-                            colormap: ColormapName::Viridis,
-                        },
+                        viridis_style(1000.0),
                         ResampleMode::Bilinear,
                         OutputFormat::RawF32,
                     ),
@@ -664,11 +726,7 @@ async fn main() {
                 let req = BenchTile::new(
                     merc_tile,
                     256,
-                    RenderStyle::SingleBand {
-                        band_1based: 1,
-                        rescale: (0.0, 1000.0),
-                        colormap: ColormapName::Viridis,
-                    },
+                    viridis_style(1000.0),
                     ResampleMode::Bilinear,
                     fmt,
                 );
@@ -679,22 +737,13 @@ async fn main() {
                 println!(
                     "BM-03 NativeMercator [{label:13}]: cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={bytes_len} B)"
                 );
-                results.push(BenchResult {
-                    id: format!("BM-03-{label}-cold"),
-                    name: format!("NativeMercator {label} (cold)"),
-                    median_us: med_cold,
-                    p99_us: p99_cold,
-                    throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
-                    extra: serde_json::json!({"bytes": bytes_len}),
-                });
-                results.push(BenchResult {
-                    id: format!("BM-03-{label}-warm"),
-                    name: format!("NativeMercator {label} (warm)"),
-                    median_us: med_warm,
-                    p99_us: p99_warm,
-                    throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_warm),
-                    extra: serde_json::json!({"bytes": bytes_len}),
-                });
+                push_cold_warm(
+                    &mut results,
+                    &format!("BM-03-{label}"),
+                    &format!("NativeMercator {label}"),
+                    (med_cold, p99_cold, serde_json::json!({"bytes": bytes_len})),
+                    (med_warm, p99_warm, serde_json::json!({"bytes": bytes_len})),
+                );
             }
         }
 
@@ -705,11 +754,7 @@ async fn main() {
             let req = BenchTile::new(
                 TileCoord::new(12, 657, 1583),
                 256,
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 1000.0),
-                    colormap: ColormapName::Viridis,
-                },
+                viridis_style(1000.0),
                 ResampleMode::Bilinear,
                 OutputFormat::Png,
             );
@@ -720,22 +765,13 @@ async fn main() {
             println!(
                 "BM-04 Reproj4326 [PNG]: cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={sz} B)"
             );
-            results.push(BenchResult {
-                id: "BM-04-cold".into(),
-                name: "Reproj4326 PNG (cold)".into(),
-                median_us: med_cold,
-                p99_us: p99_cold,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
-                extra: serde_json::json!({"bytes": sz}),
-            });
-            results.push(BenchResult {
-                id: "BM-04-warm".into(),
-                name: "Reproj4326 PNG (warm)".into(),
-                median_us: med_warm,
-                p99_us: p99_warm,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_warm),
-                extra: serde_json::json!({"bytes": sz}),
-            });
+            push_cold_warm(
+                &mut results,
+                "BM-04",
+                "Reproj4326 PNG",
+                (med_cold, p99_cold, serde_json::json!({"bytes": sz})),
+                (med_warm, p99_warm, serde_json::json!({"bytes": sz})),
+            );
         }
 
         // ------------------------------------------------------------------------
@@ -745,12 +781,7 @@ async fn main() {
             let req_sat_png = BenchTile::new(
                 TileCoord::new(12, 652, 1583),
                 256,
-                RenderStyle::Rgb {
-                    require_all_valid: false,
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [0.0; 3],
-                    rescale_max: [0.35; 3],
-                },
+                rgb_style(0.0, 0.35),
                 ResampleMode::Bilinear,
                 OutputFormat::Png,
             );
@@ -759,31 +790,18 @@ async fn main() {
             println!(
                 "BM-05a Satellite UTM10N 3-band RGB [PNG]: cold={mc:7.1} us  warm={mw:6.1} us  (size={sz} B)"
             );
-            results.push(BenchResult {
-                id: "BM-05a-SatRGB-PNG-cold".into(),
-                name: "Satellite UTM10N RGB PNG (cold)".into(),
-                median_us: mc,
-                p99_us: pc,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / mc),
-                extra: serde_json::json!({"bytes": sz}),
-            });
-            results.push(BenchResult {
-                id: "BM-05a-SatRGB-PNG-warm".into(),
-                name: "Satellite UTM10N RGB PNG (warm)".into(),
-                median_us: mw,
-                p99_us: pw,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / mw),
-                extra: serde_json::json!({"bytes": sz}),
-            });
+            push_cold_warm(
+                &mut results,
+                "BM-05a-SatRGB-PNG",
+                "Satellite UTM10N RGB PNG",
+                (mc, pc, serde_json::json!({"bytes": sz})),
+                (mw, pw, serde_json::json!({"bytes": sz})),
+            );
 
             let req_utm_lzw = BenchTile::new(
                 TileCoord::new(12, 652, 1583),
                 256,
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 0.35),
-                    colormap: ColormapName::Viridis,
-                },
+                viridis_style(0.35),
                 ResampleMode::Bilinear,
                 OutputFormat::Png,
             );
@@ -793,31 +811,18 @@ async fn main() {
             println!(
                 "BM-05b UTM10N LZW+Pred3 [PNG]:            cold={mc:7.1} us  warm={mw:6.1} us  (size={sz} B)"
             );
-            results.push(BenchResult {
-                id: "BM-05b-UTM-LZW-cold".into(),
-                name: "UTM10N LZW+Pred3 PNG (cold)".into(),
-                median_us: mc,
-                p99_us: pc,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / mc),
-                extra: serde_json::json!({"bytes": sz}),
-            });
-            results.push(BenchResult {
-                id: "BM-05b-UTM-LZW-warm".into(),
-                name: "UTM10N LZW+Pred3 PNG (warm)".into(),
-                median_us: mw,
-                p99_us: pw,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / mw),
-                extra: serde_json::json!({"bytes": sz}),
-            });
+            push_cold_warm(
+                &mut results,
+                "BM-05b-UTM-LZW",
+                "UTM10N LZW+Pred3 PNG",
+                (mc, pc, serde_json::json!({"bytes": sz})),
+                (mw, pw, serde_json::json!({"bytes": sz})),
+            );
 
             let req_alb = BenchTile::new(
                 TileCoord::new(12, 662, 1595),
                 256,
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 1000.0),
-                    colormap: ColormapName::Viridis,
-                },
+                viridis_style(1000.0),
                 ResampleMode::Bilinear,
                 OutputFormat::Png,
             );
@@ -826,22 +831,13 @@ async fn main() {
             println!(
                 "BM-05c Albers EPSG:5070 [PNG]:            cold={mc:7.1} us  warm={mw:6.1} us  (size={sz} B)"
             );
-            results.push(BenchResult {
-                id: "BM-05c-Albers-cold".into(),
-                name: "Albers 5070 PNG (cold)".into(),
-                median_us: mc,
-                p99_us: pc,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / mc),
-                extra: serde_json::json!({"bytes": sz}),
-            });
-            results.push(BenchResult {
-                id: "BM-05c-Albers-warm".into(),
-                name: "Albers 5070 PNG (warm)".into(),
-                median_us: mw,
-                p99_us: pw,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / mw),
-                extra: serde_json::json!({"bytes": sz}),
-            });
+            push_cold_warm(
+                &mut results,
+                "BM-05c-Albers",
+                "Albers 5070 PNG",
+                (mc, pc, serde_json::json!({"bytes": sz})),
+                (mw, pw, serde_json::json!({"bytes": sz})),
+            );
 
             let req_ndvi = BenchTile::new(
                 TileCoord::new(12, 652, 1583),
@@ -860,22 +856,13 @@ async fn main() {
             println!(
                 "BM-05d Satellite Fused NDVI [PNG]:        cold={mc:7.1} us  warm={mw:6.1} us  (size={sz} B)"
             );
-            results.push(BenchResult {
-                id: "BM-05d-FusedNDVI-cold".into(),
-                name: "Satellite Fused NDVI PNG (cold)".into(),
-                median_us: mc,
-                p99_us: pc,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / mc),
-                extra: serde_json::json!({"bytes": sz}),
-            });
-            results.push(BenchResult {
-                id: "BM-05d-FusedNDVI-warm".into(),
-                name: "Satellite Fused NDVI PNG (warm)".into(),
-                median_us: mw,
-                p99_us: pw,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / mw),
-                extra: serde_json::json!({"bytes": sz}),
-            });
+            push_cold_warm(
+                &mut results,
+                "BM-05d-FusedNDVI",
+                "Satellite Fused NDVI PNG",
+                (mc, pc, serde_json::json!({"bytes": sz})),
+                (mw, pw, serde_json::json!({"bytes": sz})),
+            );
         }
 
         // ------------------------------------------------------------------------
@@ -892,11 +879,7 @@ async fn main() {
             let coast_reader =
                 CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cog_coast));
             let coast_plan = RenderPlan::new(
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 1000.0),
-                    colormap: ColormapName::Viridis,
-                },
+                viridis_style(1000.0),
                 TilerOutputFormat::Raster(OutputFormat::Png),
             );
             let tms = lookup_tms("WebMercatorQuad").unwrap();
@@ -958,39 +941,8 @@ async fn main() {
             }
 
             // Cold burst (tests singleflight deduplication + parallel decode!)
-            engine.store.cache.clear();
-            let t0 = Instant::now();
-            let mut js = tokio::task::JoinSet::new();
-            for u in &urls_merc {
-                let c = client.clone();
-                let u = u.clone();
-                js.spawn(async move {
-                    let r = c.get(&u).send().await.unwrap();
-                    assert_eq!(r.status().as_u16(), 200);
-                    r.bytes().await.unwrap().len()
-                });
-            }
-            while js.join_next().await.is_some() {}
-            let cold_burst_ms = t0.elapsed().as_secs_f64() * 1e3;
-
-            // Warm sustained HTTP burst: 50 rounds of 32 concurrent requests = 1,600 tiles
-            let rounds = 50usize;
-            let t_start = Instant::now();
-            for _ in 0..rounds {
-                let mut js = tokio::task::JoinSet::new();
-                for u in &urls_merc {
-                    let c = client.clone();
-                    let u = u.clone();
-                    js.spawn(async move {
-                        let r = c.get(&u).send().await.unwrap();
-                        r.bytes().await.unwrap().len()
-                    });
-                }
-                while js.join_next().await.is_some() {}
-            }
-            let elapsed_s = t_start.elapsed().as_secs_f64();
-            let qps = ((rounds * 32) as f64) / elapsed_s;
-            let avg_burst_ms = (elapsed_s * 1e3) / (rounds as f64);
+            let (cold_burst_ms, avg_burst_ms, qps) =
+                burst32(&engine, &client, &urls_merc, 50).await;
             println!(
                 "BM-07 PanBurst32 HTTP [Mercator PNG]: cold_32={cold_burst_ms:.2} ms  warm_32={avg_burst_ms:.2} ms  ({qps:.0} tiles/sec)"
             );
@@ -1012,38 +964,8 @@ async fn main() {
                 ));
                 }
             }
-            engine.store.cache.clear();
-            let t0 = Instant::now();
-            let mut js = tokio::task::JoinSet::new();
-            for u in &urls_sat {
-                let c = client.clone();
-                let u = u.clone();
-                js.spawn(async move {
-                    let r = c.get(&u).send().await.unwrap();
-                    assert_eq!(r.status().as_u16(), 200);
-                    r.bytes().await.unwrap().len()
-                });
-            }
-            while js.join_next().await.is_some() {}
-            let sat_cold_ms = t0.elapsed().as_secs_f64() * 1e3;
-
-            let rounds_sat = 30usize;
-            let t_start = Instant::now();
-            for _ in 0..rounds_sat {
-                let mut js = tokio::task::JoinSet::new();
-                for u in &urls_sat {
-                    let c = client.clone();
-                    let u = u.clone();
-                    js.spawn(async move {
-                        let r = c.get(&u).send().await.unwrap();
-                        r.bytes().await.unwrap().len()
-                    });
-                }
-                while js.join_next().await.is_some() {}
-            }
-            let elapsed_s = t_start.elapsed().as_secs_f64();
-            let sat_qps = ((rounds_sat * 32) as f64) / elapsed_s;
-            let sat_warm_ms = (elapsed_s * 1e3) / (rounds_sat as f64);
+            let (sat_cold_ms, sat_warm_ms, sat_qps) =
+                burst32(&engine, &client, &urls_sat, 30).await;
             println!(
                 "BM-07 PanBurst32 HTTP [Sat RGB PNG]:  cold_32={sat_cold_ms:.2} ms  warm_32={sat_warm_ms:.2} ms  ({sat_qps:.0} tiles/sec)"
             );
@@ -1076,11 +998,7 @@ async fn main() {
         let req = BenchTile::new(
             TileCoord::new(12, 657, 1582),
             256,
-            RenderStyle::SingleBand {
-                band_1based: 1,
-                rescale: (0.0, 1000.0),
-                colormap: ColormapName::Viridis,
-            },
+            viridis_style(1000.0),
             ResampleMode::Bilinear,
             OutputFormat::Png,
         );
@@ -1156,12 +1074,7 @@ async fn main() {
             let lsat_req = BenchTile::new(
                 TileCoord::new(12, 652, 1583),
                 256,
-                RenderStyle::Rgb {
-                    require_all_valid: false,
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [7500.0; 3],
-                    rescale_max: [22500.0; 3],
-                },
+                rgb_style(7500.0, 22500.0),
                 ResampleMode::Bilinear,
                 OutputFormat::Png,
             );
@@ -1196,22 +1109,13 @@ async fn main() {
                 println!(
                     "BM-09 Landsat C2 3-File uint16 RGB [PNG]: cold={mc:7.1} us  warm={mw:6.1} us  (size={lsat_sz} B)"
                 );
-                results.push(BenchResult {
-                    id: "BM-09-LandsatC2-cold".into(),
-                    name: "Landsat C2 3-File uint16 RGB PNG (cold)".into(),
-                    median_us: mc,
-                    p99_us: pc,
-                    throughput_note: format!("{:.0} tiles/s/core", 1e6 / mc),
-                    extra: serde_json::json!({"bytes": lsat_sz}),
-                });
-                results.push(BenchResult {
-                    id: "BM-09-LandsatC2-warm".into(),
-                    name: "Landsat C2 3-File uint16 RGB PNG (warm)".into(),
-                    median_us: mw,
-                    p99_us: pw,
-                    throughput_note: format!("{:.0} tiles/s/core", 1e6 / mw),
-                    extra: serde_json::json!({"bytes": lsat_sz}),
-                });
+                push_cold_warm(
+                    &mut results,
+                    "BM-09-LandsatC2",
+                    "Landsat C2 3-File uint16 RGB PNG",
+                    (mc, pc, serde_json::json!({"bytes": lsat_sz})),
+                    (mw, pw, serde_json::json!({"bytes": lsat_sz})),
+                );
             }
 
             // BM-10: OPERA RTC-S1 Dual-Pol SAR False-Color RGB ([VV_dB, VH_dB, VV_dB - VH_dB])
@@ -1250,22 +1154,13 @@ async fn main() {
                 println!(
                     "BM-10 OPERA RTC-S1 Dual-Pol SAR-RGB [PNG]: cold={mc:7.1} us  warm={mw:6.1} us  (size={sar_sz} B)"
                 );
-                results.push(BenchResult {
-                    id: "BM-10-OperaSAR-RGB-cold".into(),
-                    name: "OPERA RTC-S1 Dual-Pol SAR-RGB PNG (cold)".into(),
-                    median_us: mc,
-                    p99_us: pc,
-                    throughput_note: format!("{:.0} tiles/s/core", 1e6 / mc),
-                    extra: serde_json::json!({"bytes": sar_sz}),
-                });
-                results.push(BenchResult {
-                    id: "BM-10-OperaSAR-RGB-warm".into(),
-                    name: "OPERA RTC-S1 Dual-Pol SAR-RGB PNG (warm)".into(),
-                    median_us: mw,
-                    p99_us: pw,
-                    throughput_note: format!("{:.0} tiles/s/core", 1e6 / mw),
-                    extra: serde_json::json!({"bytes": sar_sz}),
-                });
+                push_cold_warm(
+                    &mut results,
+                    "BM-10-OperaSAR-RGB",
+                    "OPERA RTC-S1 Dual-Pol SAR-RGB PNG",
+                    (mc, pc, serde_json::json!({"bytes": sar_sz})),
+                    (mw, pw, serde_json::json!({"bytes": sar_sz})),
+                );
             }
 
             // BM-11: Multi-Zoom Pyramid across z = 5, 8, 10, 12, 14, 16 on Landsat C2 3-file RGB!
@@ -1284,12 +1179,7 @@ async fn main() {
                     let zreq = BenchTile::new(
                         TileCoord::new(z, x, y),
                         256,
-                        RenderStyle::Rgb {
-                            require_all_valid: false,
-                            bands_1based: [1, 2, 3],
-                            rescale_min: [7500.0; 3],
-                            rescale_max: [22500.0; 3],
-                        },
+                        rgb_style(7500.0, 22500.0),
                         ResampleMode::Bilinear,
                         OutputFormat::Png,
                     );
@@ -1343,12 +1233,7 @@ async fn main() {
                     let zreq = BenchTile::new(
                         TileCoord::new(z, x, y),
                         256,
-                        RenderStyle::Rgb {
-                            require_all_valid: false,
-                            bands_1based: [1, 2, 3],
-                            rescale_min: [7500.0; 3],
-                            rescale_max: [22500.0; 3],
-                        },
+                        rgb_style(7500.0, 22500.0),
                         ResampleMode::Bilinear,
                         OutputFormat::RawF32,
                     );
@@ -1374,11 +1259,7 @@ async fn main() {
                     BenchTile::new(
                         merc_tile,
                         256,
-                        RenderStyle::SingleBand {
-                            band_1based: 1,
-                            rescale: (0.0, 1000.0),
-                            colormap: ColormapName::Viridis,
-                        },
+                        viridis_style(1000.0),
                         ResampleMode::Bilinear,
                         OutputFormat::Png,
                     ),
@@ -1389,11 +1270,7 @@ async fn main() {
                     BenchTile::new(
                         TileCoord::new(12, 657, 1583),
                         256,
-                        RenderStyle::SingleBand {
-                            band_1based: 1,
-                            rescale: (0.0, 1000.0),
-                            colormap: ColormapName::Viridis,
-                        },
+                        viridis_style(1000.0),
                         ResampleMode::Bilinear,
                         OutputFormat::Png,
                     ),
@@ -1404,12 +1281,7 @@ async fn main() {
                     BenchTile::new(
                         TileCoord::new(12, 652, 1583),
                         256,
-                        RenderStyle::Rgb {
-                            require_all_valid: false,
-                            bands_1based: [1, 2, 3],
-                            rescale_min: [0.0; 3],
-                            rescale_max: [0.35; 3],
-                        },
+                        rgb_style(0.0, 0.35),
                         ResampleMode::Bilinear,
                         OutputFormat::Png,
                     ),
@@ -1425,22 +1297,21 @@ async fn main() {
                 println!(
                     "BM-12 ReaderRoute [{label:18}] (cold={path_cold:?} warm={path_warm:?}): cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={sz_cold} B)"
                 );
-                results.push(BenchResult {
-                    id: format!("BM-12-{label}-cold"),
-                    name: format!("ReaderRoute {label} (cold)"),
-                    median_us: med_cold,
-                    p99_us: p99_cold,
-                    throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
-                    extra: serde_json::json!({"bytes": sz_cold, "path": format!("{path_cold:?}")}),
-                });
-                results.push(BenchResult {
-                    id: format!("BM-12-{label}-warm"),
-                    name: format!("ReaderRoute {label} (warm)"),
-                    median_us: med_warm,
-                    p99_us: p99_warm,
-                    throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_warm),
-                    extra: serde_json::json!({"bytes": sz_warm, "path": format!("{path_warm:?}")}),
-                });
+                push_cold_warm(
+                    &mut results,
+                    &format!("BM-12-{label}"),
+                    &format!("ReaderRoute {label}"),
+                    (
+                        med_cold,
+                        p99_cold,
+                        serde_json::json!({"bytes": sz_cold, "path": format!("{path_cold:?}")}),
+                    ),
+                    (
+                        med_warm,
+                        p99_warm,
+                        serde_json::json!({"bytes": sz_warm, "path": format!("{path_warm:?}")}),
+                    ),
+                );
             }
 
             // Aligned WebMercatorQuad JPEG & WebP passthrough + disqualifier verification (#3359).
@@ -1525,18 +1396,8 @@ async fn main() {
                     webp_bytes.len() as u32,
                 );
 
-                let identity_rgb = RenderStyle::Rgb {
-                    require_all_valid: false,
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [0.0; 3],
-                    rescale_max: [255.0; 3],
-                };
-                let rescaled_rgb = RenderStyle::Rgb {
-                    require_all_valid: false,
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [10.0; 3],
-                    rescale_max: [240.0; 3],
-                };
+                let identity_rgb = rgb_style(0.0, 255.0);
+                let rescaled_rgb = rgb_style(10.0, 240.0);
 
                 let passthrough_cases = [
                     (
@@ -1639,30 +1500,29 @@ async fn main() {
                     println!(
                         "BM-12 ReaderRoute [{label:24}] (cold={path_cold:?} warm={path_warm:?}): cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={sz_cold} B, timed_cold_decodes={timed_cold_decodes})"
                     );
-                    results.push(BenchResult {
-                        id: format!("BM-12-{label}-cold"),
-                        name: format!("ReaderRoute {label} (cold)"),
-                        median_us: med_cold,
-                        p99_us: p99_cold,
-                        throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
-                        extra: serde_json::json!({
-                            "bytes": sz_cold,
-                            "path": format!("{path_cold:?}"),
-                            "timed_cold_decodes": timed_cold_decodes,
-                        }),
-                    });
-                    results.push(BenchResult {
-                        id: format!("BM-12-{label}-warm"),
-                        name: format!("ReaderRoute {label} (warm)"),
-                        median_us: med_warm,
-                        p99_us: p99_warm,
-                        throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_warm),
-                        extra: serde_json::json!({
-                            "bytes": sz_warm,
-                            "path": format!("{path_warm:?}"),
-                            "timed_warm_decodes": timed_warm_decodes,
-                        }),
-                    });
+                    push_cold_warm(
+                        &mut results,
+                        &format!("BM-12-{label}"),
+                        &format!("ReaderRoute {label}"),
+                        (
+                            med_cold,
+                            p99_cold,
+                            serde_json::json!({
+                                "bytes": sz_cold,
+                                "path": format!("{path_cold:?}"),
+                                "timed_cold_decodes": timed_cold_decodes,
+                            }),
+                        ),
+                        (
+                            med_warm,
+                            p99_warm,
+                            serde_json::json!({
+                                "bytes": sz_warm,
+                                "path": format!("{path_warm:?}"),
+                                "timed_warm_decodes": timed_warm_decodes,
+                            }),
+                        ),
+                    );
                 }
             }
         }
@@ -1686,11 +1546,7 @@ async fn main() {
             .build()
             .unwrap();
 
-        let sat_path = args.fixtures.join("satellite_utm10n_rgb_zstd_p3.tif");
-        let sat_url_param = std::fs::canonicalize(&sat_path)
-            .unwrap_or(sat_path)
-            .to_string_lossy()
-            .into_owned();
+        let sat_url_param = canonical_uri(args.fixtures.join("satellite_utm10n_rgb_zstd_p3.tif"));
         let mut urls_cog_sat = Vec::with_capacity(32);
         for y in 3164..3168 {
             for x in 1301..1309 {
@@ -1709,42 +1565,8 @@ async fn main() {
         }
 
         // Cold 32-tile burst on /cog/tiles (Sat UTM10N RGB)
-        cog_engine.store.cache.clear();
-        let t0 = Instant::now();
-        let mut js = tokio::task::JoinSet::new();
-        for u in &urls_cog_sat {
-            let c = client.clone();
-            let u = u.clone();
-            js.spawn(async move {
-                let r = c.get(&u).send().await.unwrap();
-                assert_eq!(r.status().as_u16(), 200, "GET {u} failed");
-                let body = r.bytes().await.unwrap();
-                assert!(!body.is_empty(), "empty PNG body for {u}");
-                body.len()
-            });
-        }
-        while js.join_next().await.is_some() {}
-        let sat_cold_ms = t0.elapsed().as_secs_f64() * 1e3;
-
-        // Warm sustained HTTP burst: 30 rounds of 32 concurrent requests = 960 tiles
-        let rounds_sat = 30usize;
-        let t_start = Instant::now();
-        for _ in 0..rounds_sat {
-            let mut js = tokio::task::JoinSet::new();
-            for u in &urls_cog_sat {
-                let c = client.clone();
-                let u = u.clone();
-                js.spawn(async move {
-                    let r = c.get(&u).send().await.unwrap();
-                    assert_eq!(r.status().as_u16(), 200);
-                    r.bytes().await.unwrap().len()
-                });
-            }
-            while js.join_next().await.is_some() {}
-        }
-        let elapsed_s = t_start.elapsed().as_secs_f64();
-        let sat_qps = ((rounds_sat * 32) as f64) / elapsed_s;
-        let sat_warm_ms = (elapsed_s * 1e3) / (rounds_sat as f64);
+        let (sat_cold_ms, sat_warm_ms, sat_qps) =
+            burst32(&cog_engine, &client, &urls_cog_sat, 30).await;
         println!(
             "BM-13 CogRouteWarm HTTP [/cog/tiles Sat RGB PNG]: cold_32={sat_cold_ms:.2} ms  warm_32={sat_warm_ms:.2} ms  ({sat_qps:.0} tiles/sec)"
         );
@@ -1763,11 +1585,7 @@ async fn main() {
         });
 
         // Also benchmark single-band-with-colormap on /cog/tiles (Mercator PNG)
-        let merc_path = args.fixtures.join("mercator_4k_zstd_p3.tif");
-        let merc_url_param = std::fs::canonicalize(&merc_path)
-            .unwrap_or(merc_path)
-            .to_string_lossy()
-            .into_owned();
+        let merc_url_param = canonical_uri(args.fixtures.join("mercator_4k_zstd_p3.tif"));
         let mut urls_cog_merc = Vec::with_capacity(32);
         for y in 1581..1585 {
             for x in 654..662 {
@@ -1785,41 +1603,8 @@ async fn main() {
             }
         }
 
-        cog_engine.store.cache.clear();
-        let t0 = Instant::now();
-        let mut js = tokio::task::JoinSet::new();
-        for u in &urls_cog_merc {
-            let c = client.clone();
-            let u = u.clone();
-            js.spawn(async move {
-                let r = c.get(&u).send().await.unwrap();
-                assert_eq!(r.status().as_u16(), 200, "GET {u} failed");
-                let body = r.bytes().await.unwrap();
-                assert!(!body.is_empty(), "empty PNG body for {u}");
-                body.len()
-            });
-        }
-        while js.join_next().await.is_some() {}
-        let merc_cold_ms = t0.elapsed().as_secs_f64() * 1e3;
-
-        let rounds_merc = 50usize;
-        let t_start = Instant::now();
-        for _ in 0..rounds_merc {
-            let mut js = tokio::task::JoinSet::new();
-            for u in &urls_cog_merc {
-                let c = client.clone();
-                let u = u.clone();
-                js.spawn(async move {
-                    let r = c.get(&u).send().await.unwrap();
-                    assert_eq!(r.status().as_u16(), 200);
-                    r.bytes().await.unwrap().len()
-                });
-            }
-            while js.join_next().await.is_some() {}
-        }
-        let elapsed_s = t_start.elapsed().as_secs_f64();
-        let merc_qps = ((rounds_merc * 32) as f64) / elapsed_s;
-        let merc_warm_ms = (elapsed_s * 1e3) / (rounds_merc as f64);
+        let (merc_cold_ms, merc_warm_ms, merc_qps) =
+            burst32(&cog_engine, &client, &urls_cog_merc, 50).await;
         println!(
             "BM-13 CogRouteWarm HTTP [/cog/tiles Mercator PNG]: cold_32={merc_cold_ms:.2} ms  warm_32={merc_warm_ms:.2} ms  ({merc_qps:.0} tiles/sec)"
         );
@@ -1843,16 +1628,8 @@ async fn main() {
     // ------------------------------------------------------------------------
     if args.should_run("BM-14") {
         let ctx = Arc::new(TilerContext::new(CogStore::new(512 * 1024 * 1024), 0));
-        let merc_path = args.fixtures.join("mercator_4k_zstd_p3.tif");
-        let sat_path = args.fixtures.join("satellite_utm10n_rgb_zstd_p3.tif");
-        let merc_uri = std::fs::canonicalize(&merc_path)
-            .unwrap_or(merc_path)
-            .to_string_lossy()
-            .into_owned();
-        let sat_uri = std::fs::canonicalize(&sat_path)
-            .unwrap_or(sat_path)
-            .to_string_lossy()
-            .into_owned();
+        let merc_uri = canonical_uri(args.fixtures.join("mercator_4k_zstd_p3.tif"));
+        let sat_uri = canonical_uri(args.fixtures.join("satellite_utm10n_rgb_zstd_p3.tif"));
 
         let direct_cases = vec![
             (
@@ -1861,11 +1638,7 @@ async fn main() {
                 BenchTile::new(
                     merc_tile,
                     256,
-                    RenderStyle::SingleBand {
-                        band_1based: 1,
-                        rescale: (0.0, 1000.0),
-                        colormap: ColormapName::Viridis,
-                    },
+                    viridis_style(1000.0),
                     ResampleMode::Bilinear,
                     OutputFormat::Png,
                 ),
@@ -1876,12 +1649,7 @@ async fn main() {
                 BenchTile::new(
                     TileCoord::new(13, 1304, 3166),
                     256,
-                    RenderStyle::Rgb {
-                        require_all_valid: false,
-                        bands_1based: [1, 2, 3],
-                        rescale_min: [0.0; 3],
-                        rescale_max: [0.35; 3],
-                    },
+                    rgb_style(0.0, 0.35),
                     ResampleMode::Bilinear,
                     OutputFormat::Png,
                 ),
@@ -1931,22 +1699,21 @@ async fn main() {
             println!(
                 "BM-14 CogReaderRender [{label:14}] ({path:?}): cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={bytes_len} B)"
             );
-            results.push(BenchResult {
-                id: format!("BM-14-CogReaderRender-{label}-cold"),
-                name: format!("CogReaderRender {label} (cold)"),
-                median_us: med_cold,
-                p99_us: p99_cold,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
-                extra: serde_json::json!({"bytes": bytes_len, "path": format!("{path:?}")}),
-            });
-            results.push(BenchResult {
-                id: format!("BM-14-CogReaderRender-{label}-warm"),
-                name: format!("CogReaderRender {label} (warm)"),
-                median_us: med_warm,
-                p99_us: p99_warm,
-                throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_warm),
-                extra: serde_json::json!({"bytes": bytes_len, "path": format!("{path:?}")}),
-            });
+            push_cold_warm(
+                &mut results,
+                &format!("BM-14-CogReaderRender-{label}"),
+                &format!("CogReaderRender {label}"),
+                (
+                    med_cold,
+                    p99_cold,
+                    serde_json::json!({"bytes": bytes_len, "path": format!("{path:?}")}),
+                ),
+                (
+                    med_warm,
+                    p99_warm,
+                    serde_json::json!({"bytes": bytes_len, "path": format!("{path:?}")}),
+                ),
+            );
         }
     }
 
