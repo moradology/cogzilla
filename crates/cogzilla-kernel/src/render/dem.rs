@@ -20,10 +20,10 @@ use super::single_band::{
     encode_single_band_rows_with_scratch,
 };
 use super::{
-    OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
-    bilinear_row_flat_dispatch, build_plte_nodata, coord_plan_scale, empty_tile_bytes,
-    encode_rgba_tile, fast_floor_i32, fill_uv_row, for_each_pixel_in_row, plan_widened_scale,
-    sample_cubic, sample_general_unwidened, sample_kernel_widened, sample_nearest,
+    OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, SingleBlockRef, WidenedSampler,
+    build_plte_nodata, coord_plan_scale, empty_tile_bytes, encode_rgba_tile, fill_uv_row,
+    for_each_pixel_in_row, plan_widened_scale, sample_cubic, sample_general_unwidened,
+    sample_kernel_widened, sample_nearest,
 };
 
 pub use cogzilla_raster::dem::{CurvatureKind, DemAlgorithm, OpennessKind};
@@ -511,20 +511,9 @@ pub fn render_terrain_tile<const N: usize>(
                             Some((slice, bc, br, stride)),
                         ) = (plan, flat_dem)
                         {
-                            let (y0_raw, fy) = fast_floor_i32(v[py] - br as f32);
-                            let max_y = ((slice.len() / stride) as i32 - 2).max(0);
-                            let y0 = y0_raw.clamp(0, max_y) as usize;
-                            let r0_off = y0 * stride;
-                            let r1_off = r0_off + stride;
                             let frow = &mut frow[..N];
-                            bilinear_row_flat_dispatch::<N>(
-                                u,
-                                bc,
-                                &slice[r0_off..r0_off + stride],
-                                &slice[r1_off..r1_off + stride],
-                                fy,
-                                frow,
-                            );
+                            SingleBlockRef::F32(slice, bc, br, stride)
+                                .sample_bilinear_row_f32::<N>(u, v[py], frow);
                             for px in 0..N {
                                 let [r, g, b] = encode_terrain_pixel(algorithm, frow[px]);
                                 let off = px * 3;
@@ -1662,17 +1651,9 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
         if let (CoordPlan::Separable1D { u, v, .. }, Some((slice, bc, br, stride))) =
             (plan, flat_dem)
         {
-            let (y0_raw, fy) = fast_floor_i32(v[py] - br as f32);
-            let max_y = ((slice.len() / stride) as i32 - 2).max(0);
-            let y0 = y0_raw.clamp(0, max_y) as usize;
-            let r0_off = y0 * stride;
-            let r1_off = r0_off + stride;
-            bilinear_row_flat_dispatch::<N>(
+            SingleBlockRef::F32(slice, bc, br, stride).sample_bilinear_row_f32::<N>(
                 u,
-                bc,
-                &slice[r0_off..r0_off + stride],
-                &slice[r1_off..r1_off + stride],
-                fy,
+                v[py],
                 &mut elev[row_off + halo..row_off + halo + N],
             );
         } else {
@@ -1933,10 +1914,15 @@ pub fn eval_tpi_windowed(elev: &[f32], w: usize, h: usize, halo: usize) -> Vec<f
 /// Grid geometry for evaluating a padded `(w + 2*halo) x (h + 2*halo)` DEM elevation plane.
 #[derive(Debug, Clone, Copy)]
 pub struct DemPlaneGrid {
+    /// Output width in pixels.
     pub w: usize,
+    /// Output height in pixels.
     pub h: usize,
+    /// Padding halo around the output plane in pixels.
     pub halo: usize,
+    /// Ground pixel width in meters.
     pub dx_m: f32,
+    /// Ground pixel height in meters.
     pub dy_m: f32,
 }
 
@@ -2006,25 +1992,28 @@ pub fn eval_dem_scalar_plane(padded: &[f32], grid: DemPlaneGrid, alg: DemAlgorit
             }
         }
     } else {
-        let at = |r: usize, c: usize, ok: bool| -> f32 {
-            if ok { padded[r * rw + c] } else { f32::NAN }
+        // `NaN` outside the plane. A wrapped-around index is outside.
+        let at = |r: usize, c: usize| {
+            if r < rh && c < rw {
+                padded[r * rw + c]
+            } else {
+                f32::NAN
+            }
         };
         for row in 0..h {
-            let rm = row.saturating_sub(1);
-            let rp = (row + 1).min(rh.saturating_sub(1));
+            let (rm, rp) = (row.wrapping_sub(1), row + 1);
             for col in 0..w {
-                let cm = col.saturating_sub(1);
-                let cp = (col + 1).min(rw.saturating_sub(1));
+                let (cm, cp) = (col.wrapping_sub(1), col + 1);
                 let stencil = DemStencil3x3::new(
-                    at(rm, cm, row > 0 && col > 0),
-                    at(rm, col, row > 0),
-                    at(rm, cp, row > 0 && col + 1 < rw),
-                    at(row, cm, col > 0),
+                    at(rm, cm),
+                    at(rm, col),
+                    at(rm, cp),
+                    at(row, cm),
                     padded[row * rw + col],
-                    at(row, cp, col + 1 < rw),
-                    at(rp, cm, row + 1 < rh && col > 0),
-                    at(rp, col, row + 1 < rh),
-                    at(rp, cp, row + 1 < rh && col + 1 < rw),
+                    at(row, cp),
+                    at(rp, cm),
+                    at(rp, col),
+                    at(rp, cp),
                 );
                 out[row * w + col] = eval_dem_stencil(stencil, inv_dx, inv_dy, resolved);
             }
@@ -2043,31 +2032,14 @@ fn eval_shaded_relief_into(
     halo_clean: bool,
     rgba: &mut [u8],
 ) -> bool {
-    let DemPlaneGrid {
-        w,
-        h,
-        halo,
-        dx_m,
-        dy_m,
-    } = grid;
+    let DemPlaneGrid { w, h, halo, .. } = grid;
     let rw = w + 2 * halo;
     let rh = h + 2 * halo;
     let mut all_opaque = true;
 
     if style.alg.uses_horizon_lighting() {
         let all_fin = halo_clean || padded.iter().all(|v| v.is_finite());
-        let h_rgba = super::horizon::eval_shaded_relief_horizon_plane(
-            padded,
-            super::horizon::HorizonPlaneGrid {
-                w,
-                h,
-                halo,
-                dx_m,
-                dy_m,
-            },
-            style,
-            all_fin,
-        );
+        let h_rgba = super::horizon::eval_shaded_relief_horizon_plane(padded, grid, style, all_fin);
         for (dst, px_rgba) in rgba.chunks_exact_mut(4).zip(&h_rgba) {
             if px_rgba[3] < 255 {
                 all_opaque = false;
@@ -2447,16 +2419,7 @@ pub fn render_dem_algorithm<const N: usize>(
                 | OutputFormat::NpyF64 => {
                     let horizon_rgba = alg.uses_horizon_lighting().then(|| {
                         super::horizon::eval_shaded_relief_horizon_plane(
-                            elev,
-                            super::horizon::HorizonPlaneGrid {
-                                w: N,
-                                h: N,
-                                halo,
-                                dx_m: pixel_size,
-                                dy_m: pixel_size,
-                            },
-                            sr_style,
-                            halo_clean,
+                            elev, grid, sr_style, halo_clean,
                         )
                     });
                     super::rgb::encode_sampled_planes(plan, style.format, |px, py, _, _| {

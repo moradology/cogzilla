@@ -18,13 +18,6 @@ macro_rules! gpu_or_skip {
 
 type Slab = Arc<cogzilla_gpu::GpuMultiBandSlab>;
 
-fn rgb_diff(a: &[u8], b: &[u8]) -> i32 {
-    (0..3)
-        .map(|c| (a[c] as i32 - b[c] as i32).abs())
-        .max()
-        .unwrap()
-}
-
 fn upload(gpu: &GpuBackend, bands: &[&[f32]], w: u32, h: u32) -> Slab {
     Arc::new(cogzilla_gpu::GpuMultiBandSlab::upload_bands(&gpu.ctx.device, bands, w, h, w).unwrap())
 }
@@ -687,9 +680,7 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
     ];
 
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
-        .collect();
+    let u_coords = ramp_coords(n);
     let v_coords = u_coords.clone();
     let style = RgbStyle {
         rescale_min: [0.0; 3],
@@ -741,26 +732,21 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
         let mut max_diff = 0i32;
         for py in (0..n).step_by(19) {
             for px in (0..n).step_by(19) {
-                let [sr, sg, sb] = [0, 1, 2].map(|b| {
-                    cpu_sample(
-                        &srcs[b],
-                        u_coords[px],
-                        v_coords[py],
-                        1.0,
-                        ResampleMode::Lanczos,
-                    )
-                });
-                let [cr, cg, cb] = cf.apply([
+                let [sr, sg, sb] = cpu_bands(
+                    &srcs,
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    ResampleMode::Lanczos,
+                );
+                let want = cf.apply([
                     (sr * inv).clamp(0.0, 255.0) as u8,
                     (sg * inv).clamp(0.0, 255.0) as u8,
                     (sb * inv).clamp(0.0, 255.0) as u8,
                 ]);
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba1[off + 3], 255);
-                max_diff = max_diff
-                    .max((cr as i32 - rgba1[off] as i32).abs())
-                    .max((cg as i32 - rgba1[off + 1] as i32).abs())
-                    .max((cb as i32 - rgba1[off + 2] as i32).abs());
+                max_diff = max_diff.max(rgb_diff(&want, &rgba1[off..]));
             }
         }
         assert!(

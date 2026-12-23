@@ -111,7 +111,7 @@ pub use coalesce::{
     CoalescedJob, CoalescedOutput, CoalescedPostPass, CoalescedSubmission,
     CoalescerRejectionReason, CoalescerStats, CoalescerTelemetrySnapshot, GpuCoalescer,
     GpuSpecklePost, MAX_GPU_WIDENED_SCALE, OwnedCoordPlan, ReadbackFailureReason, StagingEvent,
-    WorkClass,
+    TerrainSource, WorkClass,
 };
 pub use cogzilla_raster::{
     CurvatureKind, DecodeMask, DemAlgorithm, PansharpenMethod, PansharpenParams, SpeckleAlgorithm,

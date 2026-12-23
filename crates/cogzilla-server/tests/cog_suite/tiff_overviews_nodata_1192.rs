@@ -7,53 +7,16 @@ use crate::common;
 use bytes::BufMut;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
-use cogzilla_tiff::{IfdMeta, PlanarConfig, parse_cog};
-use common::{TempDir, get, test_engine};
+use cogzilla_tiff::{IfdMeta, parse_cog};
+use common::{TempDir, decode_ifd_bands_f64, get, test_engine};
 use hyper::StatusCode;
 
 /// Decode every band of `ifd` into `Vec<Vec<u8>>` (row-major `width * height` per band).
 fn decode_ifd_u8_bands(file: &[u8], ifd: &IfdMeta) -> Vec<Vec<u8>> {
-    let w = ifd.width as usize;
-    let h = ifd.height as usize;
-    let bands = ifd.samples_per_pixel as usize;
-    let planar = matches!(ifd.planar_config, PlanarConfig::Planar) && bands > 1;
-    let planes = if planar { bands } else { 1 };
-    let mut out = vec![vec![0u8; w * h]; bands];
-
-    for plane in 0..planes {
-        for ty in 0..ifd.tiles_down {
-            for tx in 0..ifd.tiles_across {
-                let (off, cnt) = ifd
-                    .tile_byte_range(tx, ty, plane as u16)
-                    .expect("tile byte range");
-                let slice = &file[off as usize..off as usize + cnt as usize];
-                let tile_idx = ifd.tile_index(tx, ty, plane as u16);
-                let tile_h = ifd.block_height(tile_idx as u32);
-                let decoded = cogzilla_codec::decode_tile_rows_exact_unmasked(
-                    slice,
-                    &ifd.layout,
-                    None,
-                    tile_h,
-                )
-                .expect("decode tile");
-                let x0 = (tx as usize) * (ifd.tile_width as usize);
-                let y0 = (ty as usize) * (ifd.tile_height as usize);
-                let vw = w.saturating_sub(x0).min(ifd.tile_width as usize);
-                let vh = h.saturating_sub(y0).min(tile_h as usize);
-                for (b_local, db) in decoded.bands.iter().enumerate() {
-                    let b_global = if planar { plane } else { b_local };
-                    for ry in 0..vh {
-                        for rx in 0..vw {
-                            let src_i = ry * (ifd.tile_width as usize) + rx;
-                            out[b_global][(y0 + ry) * w + (x0 + rx)] =
-                                db.data.get_f64(src_i).round() as u8;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
+    decode_ifd_bands_f64(file, ifd)
+        .into_iter()
+        .map(|band| band.into_iter().map(|v| v.round() as u8).collect())
+        .collect()
 }
 
 fn write_u8_nodata_cog(path: &std::path::Path, valid_cols: usize, bbox: [f64; 4]) {

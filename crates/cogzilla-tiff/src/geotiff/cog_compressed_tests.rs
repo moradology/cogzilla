@@ -1022,126 +1022,13 @@ fn odd_overview_preserves_integer_precision_and_mask_footprint() {
     }
 }
 
-#[test]
-fn overviews_preserve_constant_u64_i64_and_large_f64_across_all_ifds() {
-    let affine = [1.0, 0.0, 0.0, 0.0, -1.0, 64.0];
-    let opts = GeoTiffWriteOptions {
-        compression: Compression::None,
-        predictor: None,
-        tile_size: Some(16),
-        overviews: true,
-        zstd_level: 3,
-        bigtiff: BigTiffMode::Auto,
-    };
-    let make_spec = |sample: GeoTiffSample| GeoTiffSpec {
-        width: 64,
-        height: 64,
-        bands: 1,
-        sample,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: None,
-        bbox: [0.0, 0.0, 64.0, 64.0],
-        epsg: 3857,
-    };
-
-    // Constant uint64: 2^53 + 1 and u64::MAX must remain exact in 64x64, 32x32, and 16x16 IFDs.
-    for expected in [9_007_199_254_740_993u64, u64::MAX] {
-        let file = try_write_geotiff_affine_with_options(
-            &make_spec(GeoTiffSample::U64),
-            affine,
-            opts,
-            |buf| {
-                for _ in 0..64 * 64 {
-                    buf.put_u64_le(expected);
-                }
-            },
-        )
-        .expect("write constant u64 geotiff with overviews");
-        let index = parse_cog(&file).expect("parse u64 geotiff");
-        assert_eq!(index.ifds.len(), 3);
-        assert_eq!((index.ifds[0].width, index.ifds[0].height), (64, 64));
-        assert_eq!((index.ifds[1].width, index.ifds[1].height), (32, 32));
-        assert_eq!((index.ifds[2].width, index.ifds[2].height), (16, 16));
-        for (level, ifd) in index.ifds.iter().enumerate() {
-            let pixels = read_uncompressed_ifd_8byte_pixels(&file, ifd);
-            assert!(
-                pixels.iter().all(|&b| u64::from_le_bytes(b) == expected),
-                "u64 constant {expected} drifted in IFD level {level}"
-            );
-        }
-    }
-
-    // Constant int64: -(2^53 + 1) and i64::MIN must remain exact in 64x64, 32x32, and 16x16 IFDs.
-    for expected in [-9_007_199_254_740_993i64, i64::MIN] {
-        let file = try_write_geotiff_affine_with_options(
-            &make_spec(GeoTiffSample::I64),
-            affine,
-            opts,
-            |buf| {
-                for _ in 0..64 * 64 {
-                    buf.put_i64_le(expected);
-                }
-            },
-        )
-        .expect("write constant i64 geotiff with overviews");
-        let index = parse_cog(&file).expect("parse i64 geotiff");
-        assert_eq!(index.ifds.len(), 3);
-        assert_eq!((index.ifds[1].width, index.ifds[1].height), (32, 32));
-        assert_eq!((index.ifds[2].width, index.ifds[2].height), (16, 16));
-        for (level, ifd) in index.ifds.iter().enumerate() {
-            let pixels = read_uncompressed_ifd_8byte_pixels(&file, ifd);
-            assert!(
-                pixels.iter().all(|&b| i64::from_le_bytes(b) == expected),
-                "i64 constant {expected} drifted in IFD level {level}"
-            );
-        }
-    }
-
-    // Constant float64: 1e308, -1e308, and f64::MAX must remain finite and exact in all IFDs.
-    for expected in [1e308_f64, -1e308_f64, f64::MAX] {
-        let file = try_write_geotiff_affine_with_options(
-            &make_spec(GeoTiffSample::F64),
-            affine,
-            opts,
-            |buf| {
-                for _ in 0..64 * 64 {
-                    buf.put_f64_le(expected);
-                }
-            },
-        )
-        .expect("write constant f64 geotiff with overviews");
-        let index = parse_cog(&file).expect("parse f64 geotiff");
-        assert_eq!(index.ifds.len(), 3);
-        assert_eq!((index.ifds[1].width, index.ifds[1].height), (32, 32));
-        assert_eq!((index.ifds[2].width, index.ifds[2].height), (16, 16));
-        for (level, ifd) in index.ifds.iter().enumerate() {
-            let pixels = read_uncompressed_ifd_8byte_pixels(&file, ifd);
-            assert!(
-                pixels.iter().all(|&b| {
-                    let v = f64::from_le_bytes(b);
-                    v.is_finite() && v == expected
-                }),
-                "f64 constant {expected} overflowed or drifted in IFD level {level}"
-            );
-        }
-    }
-}
-
-#[test]
-fn overviews_mixed_values_u64_i64_and_f64_with_nodata() {
-    let affine = [1.0, 0.0, 0.0, 0.0, -1.0, 64.0];
-    let opts = GeoTiffWriteOptions {
-        compression: Compression::None,
-        predictor: None,
-        tile_size: Some(16),
-        overviews: true,
-        zstd_level: 3,
-        bigtiff: BigTiffMode::Auto,
-    };
-    let make_spec = |sample: GeoTiffSample, nodata: Option<&'static str>| GeoTiffSpec {
+/// Write a 64x64 band as uncompressed 16-pixel tiles with 32x32 and 16x16 overviews, and parse it.
+fn write_overviews_64(
+    sample: GeoTiffSample,
+    nodata: Option<&'static str>,
+    write_pixels: impl FnOnce(&mut BytesMut),
+) -> (Bytes, crate::CogIndex) {
+    let spec = GeoTiffSpec {
         width: 64,
         height: 64,
         bands: 1,
@@ -1154,25 +1041,66 @@ fn overviews_mixed_values_u64_i64_and_f64_with_nodata() {
         bbox: [0.0, 0.0, 64.0, 64.0],
         epsg: 3857,
     };
+    let opts = GeoTiffWriteOptions {
+        compression: Compression::None,
+        predictor: None,
+        tile_size: Some(16),
+        overviews: true,
+        zstd_level: 3,
+        bigtiff: BigTiffMode::Auto,
+    };
+    let affine = [1.0, 0.0, 0.0, 0.0, -1.0, 64.0];
+    let file = try_write_geotiff_affine_with_options(&spec, affine, opts, write_pixels)
+        .unwrap_or_else(|e| panic!("write {sample:?} with nodata {nodata:?}: {e}"));
+    let index =
+        parse_cog(&file).unwrap_or_else(|e| panic!("parse {sample:?} with nodata {nodata:?}: {e}"));
+    let dims: Vec<_> = index.ifds.iter().map(|i| (i.width, i.height)).collect();
+    assert_eq!(dims, [(64, 64), (32, 32), (16, 16)], "{sample:?}");
+    (file, index)
+}
 
+#[test]
+fn overviews_preserve_constant_u64_i64_and_large_f64_across_all_ifds() {
+    let u64_case = |v: u64| (GeoTiffSample::U64, v.to_string(), v.to_le_bytes());
+    let i64_case = |v: i64| (GeoTiffSample::I64, v.to_string(), v.to_le_bytes());
+    let f64_case = |v: f64| (GeoTiffSample::F64, format!("{v:?}"), v.to_le_bytes());
+    // Just past 2^53, and the extremes of each type, must remain exact in every IFD.
+    for (sample, expected, bytes) in [
+        u64_case(9_007_199_254_740_993),
+        u64_case(u64::MAX),
+        i64_case(-9_007_199_254_740_993),
+        i64_case(i64::MIN),
+        f64_case(1e308),
+        f64_case(-1e308),
+        f64_case(f64::MAX),
+    ] {
+        let (file, index) = write_overviews_64(sample, None, |buf| {
+            for _ in 0..64 * 64 {
+                buf.put_slice(&bytes);
+            }
+        });
+        for (level, ifd) in index.ifds.iter().enumerate() {
+            let pixels = read_uncompressed_ifd_8byte_pixels(&file, ifd);
+            assert!(
+                pixels.iter().all(|&b| b == bytes),
+                "{sample:?} constant {expected} drifted in IFD level {level}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overviews_mixed_values_u64_i64_and_f64_with_nodata() {
     // Mixed uint64: 2x2 blocks of [2^53+1, 2^53+1, 2^53+2, 2^53+2] -> exact mean 2^53+1.5 -> rounds half away from zero to 2^53+2.
     let base_u = 9_007_199_254_740_993u64;
-    let file_u64 = try_write_geotiff_affine_with_options(
-        &make_spec(GeoTiffSample::U64, None),
-        affine,
-        opts,
-        |buf| {
-            for y in 0..64 {
-                for _x in 0..64 {
-                    let v = if y % 2 == 0 { base_u } else { base_u + 1 };
-                    buf.put_u64_le(v);
-                }
+    let (file_u64, idx_u64) = write_overviews_64(GeoTiffSample::U64, None, |buf| {
+        for y in 0..64 {
+            for _x in 0..64 {
+                let v = if y % 2 == 0 { base_u } else { base_u + 1 };
+                buf.put_u64_le(v);
             }
-        },
-    )
-    .expect("write mixed u64 geotiff");
-    let idx_u64 = parse_cog(&file_u64).expect("parse mixed u64");
-    assert_eq!(idx_u64.ifds.len(), 3);
+        }
+    });
     for level in [1usize, 2] {
         let pixels = read_uncompressed_ifd_8byte_pixels(&file_u64, &idx_u64.ifds[level]);
         assert!(pixels.iter().all(|&b| u64::from_le_bytes(b) == base_u + 1));
@@ -1180,22 +1108,14 @@ fn overviews_mixed_values_u64_i64_and_f64_with_nodata() {
 
     // Mixed int64: 2x2 blocks of [-(2^53+1), -(2^53+1), -(2^53+2), -(2^53+2)] -> -((2^53)+1.5) -> rounds half away from zero to -(2^53+2).
     let base_i = -9_007_199_254_740_993i64;
-    let file_i64 = try_write_geotiff_affine_with_options(
-        &make_spec(GeoTiffSample::I64, None),
-        affine,
-        opts,
-        |buf| {
-            for y in 0..64 {
-                for _x in 0..64 {
-                    let v = if y % 2 == 0 { base_i } else { base_i - 1 };
-                    buf.put_i64_le(v);
-                }
+    let (file_i64, idx_i64) = write_overviews_64(GeoTiffSample::I64, None, |buf| {
+        for y in 0..64 {
+            for _x in 0..64 {
+                let v = if y % 2 == 0 { base_i } else { base_i - 1 };
+                buf.put_i64_le(v);
             }
-        },
-    )
-    .expect("write mixed i64 geotiff");
-    let idx_i64 = parse_cog(&file_i64).expect("parse mixed i64");
-    assert_eq!(idx_i64.ifds.len(), 3);
+        }
+    });
     for level in [1usize, 2] {
         let pixels = read_uncompressed_ifd_8byte_pixels(&file_i64, &idx_i64.ifds[level]);
         assert!(pixels.iter().all(|&b| i64::from_le_bytes(b) == base_i - 1));
@@ -1204,26 +1124,18 @@ fn overviews_mixed_values_u64_i64_and_f64_with_nodata() {
     // Mixed float64 with count=3 (one NaN nodata per 2x2 block):
     // top-half 2x2 blocks: [1e308, 1e308, 1e308, NaN] -> exact 1e308 in 32x32 and 16x16.
     // bottom-half 2x2 blocks: [1e308, 1e308, 0.0, NaN] -> finite 2/3 * 1e308 in 32x32 and 16x16.
-    let file_f64 = try_write_geotiff_affine_with_options(
-        &make_spec(GeoTiffSample::F64, Some("nan")),
-        affine,
-        opts,
-        |buf| {
-            for y in 0..64 {
-                for x in 0..64 {
-                    let v = match (y % 2, x % 2) {
-                        (1, 1) => f64::NAN,
-                        (1, 0) if y >= 32 => 0.0,
-                        _ => 1e308_f64,
-                    };
-                    buf.put_f64_le(v);
-                }
+    let (file_f64, idx_f64) = write_overviews_64(GeoTiffSample::F64, Some("nan"), |buf| {
+        for y in 0..64 {
+            for x in 0..64 {
+                let v = match (y % 2, x % 2) {
+                    (1, 1) => f64::NAN,
+                    (1, 0) if y >= 32 => 0.0,
+                    _ => 1e308_f64,
+                };
+                buf.put_f64_le(v);
             }
-        },
-    )
-    .expect("write mixed f64 geotiff with nodata");
-    let idx_f64 = parse_cog(&file_f64).expect("parse mixed f64");
-    assert_eq!(idx_f64.ifds.len(), 3);
+        }
+    });
     let expected_two_thirds = (2.0 * (1e308_f64 * 0.25)) / 0.75;
     for level in [1usize, 2] {
         let ifd = &idx_f64.ifds[level];
@@ -1295,46 +1207,10 @@ fn mean_helpers_edge_cases() {
 }
 
 fn read_ifd_band_u8(file: &[u8], ifd: &crate::IfdMeta) -> Vec<Vec<u8>> {
-    let w = ifd.width as usize;
-    let h = ifd.height as usize;
-    let bands = ifd.samples_per_pixel as usize;
-    let planar = matches!(ifd.planar_config, crate::PlanarConfig::Planar) && bands > 1;
-    let planes = if planar { bands } else { 1 };
-    let mut out = vec![vec![0u8; w * h]; bands];
-    for plane in 0..planes {
-        for ty in 0..ifd.tiles_down {
-            for tx in 0..ifd.tiles_across {
-                let (off, cnt) = ifd
-                    .tile_byte_range(tx, ty, plane as u16)
-                    .expect("tile range");
-                let slice = &file[off as usize..off as usize + cnt as usize];
-                let tile_idx = ifd.tile_index(tx, ty, plane as u16);
-                let tile_h = ifd.block_height(tile_idx as u32);
-                let decoded = cogzilla_codec::decode_tile_rows_exact_unmasked(
-                    slice,
-                    &ifd.layout,
-                    None,
-                    tile_h,
-                )
-                .expect("decode tile");
-                let x0 = (tx as usize) * (ifd.tile_width as usize);
-                let y0 = (ty as usize) * (ifd.tile_height as usize);
-                let vw = w.saturating_sub(x0).min(ifd.tile_width as usize);
-                let vh = h.saturating_sub(y0).min(tile_h as usize);
-                for (b_local, db) in decoded.bands.iter().enumerate() {
-                    let b_global = if planar { plane } else { b_local };
-                    for ry in 0..vh {
-                        for rx in 0..vw {
-                            let src_i = ry * (ifd.tile_width as usize) + rx;
-                            out[b_global][(y0 + ry) * w + (x0 + rx)] =
-                                db.data.get_f64(src_i).round() as u8;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
+    decode_ifd_pixels_f64(file, ifd)
+        .into_iter()
+        .map(|band| band.into_iter().map(|v| v.round() as u8).collect())
+        .collect()
 }
 
 #[test]
@@ -1423,45 +1299,16 @@ fn overviews_u8_with_alpha_mask_exclude_transparent_pixels_and_keep_binary_mask(
 
 #[test]
 fn overviews_honor_declared_nodata_across_integer_and_wide_dtypes() {
-    let affine = [1.0, 0.0, 0.0, 0.0, -1.0, 64.0];
-    let opts = GeoTiffWriteOptions {
-        compression: Compression::None,
-        predictor: None,
-        tile_size: Some(16),
-        overviews: true,
-        zstd_level: 3,
-        bigtiff: BigTiffMode::Auto,
-    };
-    let make_spec = |sample: GeoTiffSample, nodata: Option<&'static str>| GeoTiffSpec {
-        width: 64,
-        height: 64,
-        bands: 1,
-        sample,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata,
-        bbox: [0.0, 0.0, 64.0, 64.0],
-        epsg: 3857,
-    };
     let valid_cols = 17usize; // col 16 valid, col 17 nodata -> ov1 col 8 edge, ov2 col 4 edge
 
     // U8 with nodata=0
-    let file_u8 = try_write_geotiff_affine_with_options(
-        &make_spec(GeoTiffSample::U8, Some("0")),
-        affine,
-        opts,
-        |buf| {
-            for _y in 0..64 {
-                for x in 0..64 {
-                    buf.put_u8(if x < valid_cols { 200 } else { 0 });
-                }
+    let (file_u8, idx_u8) = write_overviews_64(GeoTiffSample::U8, Some("0"), |buf| {
+        for _y in 0..64 {
+            for x in 0..64 {
+                buf.put_u8(if x < valid_cols { 200 } else { 0 });
             }
-        },
-    )
-    .expect("write u8 with nodata=0");
-    let idx_u8 = parse_cog(&file_u8).expect("parse u8");
+        }
+    });
     let ov1_u8 = read_ifd_band_u8(&file_u8, &idx_u8.ifds[1]);
     let ov2_u8 = read_ifd_band_u8(&file_u8, &idx_u8.ifds[2]);
     assert_eq!((ov1_u8[0][8], ov1_u8[0][9]), (200, 0));
@@ -1469,20 +1316,13 @@ fn overviews_honor_declared_nodata_across_integer_and_wide_dtypes() {
 
     // U64 with nodata=0 and exact 2^53+1 valid value
     let exact_u64 = 9_007_199_254_740_993u64;
-    let file_u64 = try_write_geotiff_affine_with_options(
-        &make_spec(GeoTiffSample::U64, Some("0")),
-        affine,
-        opts,
-        |buf| {
-            for _y in 0..64 {
-                for x in 0..64 {
-                    buf.put_u64_le(if x < valid_cols { exact_u64 } else { 0 });
-                }
+    let (file_u64, idx_u64) = write_overviews_64(GeoTiffSample::U64, Some("0"), |buf| {
+        for _y in 0..64 {
+            for x in 0..64 {
+                buf.put_u64_le(if x < valid_cols { exact_u64 } else { 0 });
             }
-        },
-    )
-    .expect("write u64 with nodata=0");
-    let idx_u64 = parse_cog(&file_u64).expect("parse u64");
+        }
+    });
     let ov1_u64 = read_uncompressed_ifd_8byte_pixels(&file_u64, &idx_u64.ifds[1]);
     let ov2_u64 = read_uncompressed_ifd_8byte_pixels(&file_u64, &idx_u64.ifds[2]);
     assert_eq!(u64::from_le_bytes(ov1_u64[8]), exact_u64);
@@ -1492,20 +1332,14 @@ fn overviews_honor_declared_nodata_across_integer_and_wide_dtypes() {
 
     // I64 with nodata=i64::MIN and exact -(2^53+1) valid value
     let exact_i64 = -9_007_199_254_740_993i64;
-    let file_i64 = try_write_geotiff_affine_with_options(
-        &make_spec(GeoTiffSample::I64, Some("-9223372036854775808")),
-        affine,
-        opts,
-        |buf| {
+    let (file_i64, idx_i64) =
+        write_overviews_64(GeoTiffSample::I64, Some("-9223372036854775808"), |buf| {
             for _y in 0..64 {
                 for x in 0..64 {
                     buf.put_i64_le(if x < valid_cols { exact_i64 } else { i64::MIN });
                 }
             }
-        },
-    )
-    .expect("write i64 with nodata=i64::MIN");
-    let idx_i64 = parse_cog(&file_i64).expect("parse i64");
+        });
     let ov1_i64 = read_uncompressed_ifd_8byte_pixels(&file_i64, &idx_i64.ifds[1]);
     let ov2_i64 = read_uncompressed_ifd_8byte_pixels(&file_i64, &idx_i64.ifds[2]);
     assert_eq!(i64::from_le_bytes(ov1_i64[8]), exact_i64);
@@ -1514,20 +1348,13 @@ fn overviews_honor_declared_nodata_across_integer_and_wide_dtypes() {
     assert_eq!(i64::from_le_bytes(ov2_i64[5]), i64::MIN);
 
     // F64 with finite nodata=-9999.5 and large finite value 1e308
-    let file_f64 = try_write_geotiff_affine_with_options(
-        &make_spec(GeoTiffSample::F64, Some("-9999.5")),
-        affine,
-        opts,
-        |buf| {
-            for _y in 0..64 {
-                for x in 0..64 {
-                    buf.put_f64_le(if x < valid_cols { 1e308_f64 } else { -9999.5 });
-                }
+    let (file_f64, idx_f64) = write_overviews_64(GeoTiffSample::F64, Some("-9999.5"), |buf| {
+        for _y in 0..64 {
+            for x in 0..64 {
+                buf.put_f64_le(if x < valid_cols { 1e308_f64 } else { -9999.5 });
             }
-        },
-    )
-    .expect("write f64 with finite nodata");
-    let idx_f64 = parse_cog(&file_f64).expect("parse f64");
+        }
+    });
     let ov1_f64 = read_uncompressed_ifd_8byte_pixels(&file_f64, &idx_f64.ifds[1]);
     let ov2_f64 = read_uncompressed_ifd_8byte_pixels(&file_f64, &idx_f64.ifds[2]);
     assert_eq!(f64::from_le_bytes(ov1_f64[8]), 1e308_f64);

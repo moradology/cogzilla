@@ -601,6 +601,27 @@ impl From<GpuPixelOutput> for CoalescedOutput {
     }
 }
 
+/// Elevation input of a [`CoalescedJob::Terrain`].
+pub enum TerrainSource {
+    /// An elevation plane already in VRAM.
+    Direct(Arc<GpuSlab>),
+    /// VRAM-only 2-pass `ExprVM -> Terrain/DEM` chaining (`expr_eval_slab_f32` into `JobSlot`
+    /// scratch -> `terrain.wgsl` without host readback/re-upload).
+    FromExpr {
+        slab: Arc<GpuMultiBandSlab>,
+        instrs: Vec<GpuInstr>,
+    },
+}
+
+impl std::fmt::Debug for TerrainSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Direct(_) => "Direct",
+            Self::FromExpr { .. } => "FromExpr",
+        })
+    }
+}
+
 /// A heterogeneous GPU render job eligible for command-buffer coalescing.
 pub enum CoalescedJob {
     Colormap {
@@ -613,25 +634,9 @@ pub enum CoalescedJob {
         output: CoalescedOutput,
     },
     Terrain {
-        slab: Arc<GpuSlab>,
+        source: TerrainSource,
         plan: OwnedCoordPlan,
         mode: GpuColormapMode,
-        alg: DemAlgorithm,
-        pixel_size_x_m: f32,
-        pixel_size_y_m: f32,
-        rescale_min: f32,
-        rescale_max: f32,
-        lut_u32: [u32; 256],
-        formula: Option<GpuColorFormula>,
-        output: CoalescedOutput,
-    },
-    /// VRAM-only 2-pass `ExprVM -> Terrain/DEM` chaining (`expr_eval_slab_f32` into `JobSlot`
-    /// scratch -> `terrain.wgsl` without host readback/re-upload).
-    TerrainFromExpr {
-        slab: Arc<GpuMultiBandSlab>,
-        plan: OwnedCoordPlan,
-        mode: GpuColormapMode,
-        instrs: Vec<GpuInstr>,
         alg: DemAlgorithm,
         pixel_size_x_m: f32,
         pixel_size_y_m: f32,
@@ -764,17 +769,14 @@ impl std::fmt::Debug for CoalescedJob {
                 .field("output", output)
                 .finish_non_exhaustive(),
             Self::Terrain {
-                mode, alg, output, ..
+                source,
+                mode,
+                alg,
+                output,
+                ..
             } => f
                 .debug_struct("CoalescedJob::Terrain")
-                .field("mode", mode)
-                .field("alg", alg)
-                .field("output", output)
-                .finish_non_exhaustive(),
-            Self::TerrainFromExpr {
-                mode, alg, output, ..
-            } => f
-                .debug_struct("CoalescedJob::TerrainFromExpr")
+                .field("source", source)
                 .field("mode", mode)
                 .field("alg", alg)
                 .field("output", output)
@@ -836,7 +838,6 @@ impl CoalescedJob {
         let (w, h) = match self {
             Self::Colormap { plan, .. }
             | Self::Terrain { plan, .. }
-            | Self::TerrainFromExpr { plan, .. }
             | Self::Expr { plan, .. }
             | Self::Rgb { plan, .. }
             | Self::SarRgb { plan, .. }
@@ -856,19 +857,21 @@ impl CoalescedJob {
             let (w, h) = plan.dst_dims();
             (w as u64, h as u64)
         };
+        let f32_bytes = |channels: u64, w: u64, h: u64| -> u64 {
+            channels
+                .saturating_mul(w)
+                .saturating_mul(h)
+                .saturating_mul(4)
+        };
         let out_bytes_for = |w: u64, h: u64, out: CoalescedOutput| -> u64 {
             match out {
                 CoalescedOutput::IndexedU8 => w.div_ceil(4).saturating_mul(h).saturating_mul(4),
-                CoalescedOutput::Rgba8 | CoalescedOutput::RawF32 => {
-                    w.saturating_mul(h).saturating_mul(4)
-                }
+                CoalescedOutput::Rgba8 | CoalescedOutput::RawF32 => f32_bytes(1, w, h),
             }
         };
         let terrain_out_bytes = |w: u64, h: u64, alg: DemAlgorithm, out: CoalescedOutput| -> u64 {
             match out {
-                CoalescedOutput::RawF32 if alg.output_channels() == 3 => {
-                    3u64.saturating_mul(w).saturating_mul(h).saturating_mul(4)
-                }
+                CoalescedOutput::RawF32 if alg.output_channels() == 3 => f32_bytes(3, w, h),
                 _ => out_bytes_for(w, h, out),
             }
         };
@@ -880,22 +883,7 @@ impl CoalescedJob {
                 (b, b)
             }
             CoalescedJob::Terrain {
-                plan, alg, output, ..
-            } => {
-                let (w, h) = plan_dims(plan);
-                let b = terrain_out_bytes(w, h, *alg, *output);
-                let aux_b = match *alg {
-                    DemAlgorithm::Tpi {
-                        radius: r @ 2..=32,
-                        radius_m: None,
-                        ..
-                    } => w.saturating_mul(h + 2 * u64::from(r)).saturating_mul(12),
-                    _ => 0,
-                };
-                (b, b.max(aux_b))
-            }
-            CoalescedJob::TerrainFromExpr {
-                slab,
+                source,
                 plan,
                 alg,
                 output,
@@ -903,9 +891,12 @@ impl CoalescedJob {
             } => {
                 let (w, h) = plan_dims(plan);
                 let out_b = terrain_out_bytes(w, h, *alg, *output);
-                let scratch_b = (slab.width as u64)
-                    .saturating_mul(slab.height as u64)
-                    .saturating_mul(4);
+                let scratch_b = match source {
+                    TerrainSource::Direct(_) => 0,
+                    TerrainSource::FromExpr { slab, .. } => {
+                        f32_bytes(1, slab.width as u64, slab.height as u64)
+                    }
+                };
                 let aux_b = match *alg {
                     DemAlgorithm::Tpi {
                         radius: r @ 2..=32,
@@ -919,32 +910,26 @@ impl CoalescedJob {
             CoalescedJob::Rgb { plan, output, .. } => {
                 let (w, h) = plan_dims(plan);
                 let channels = if *output == CoalescedOutput::RawF32 {
-                    3u64
+                    3
                 } else {
-                    1u64
+                    1
                 };
-                let b = channels
-                    .saturating_mul(w)
-                    .saturating_mul(h)
-                    .saturating_mul(4);
+                let b = f32_bytes(channels, w, h);
                 (b, b)
             }
             CoalescedJob::SarRgb { plan, .. } | CoalescedJob::ExprRgb { plan, .. } => {
                 let (w, h) = plan_dims(plan);
-                let b = w.saturating_mul(h).saturating_mul(4);
+                let b = f32_bytes(1, w, h);
                 (b, b)
             }
             CoalescedJob::MultiBandF32 { slab, plan, .. } => {
                 let (w, h) = plan_dims(plan);
-                let b = (slab.num_bands as u64)
-                    .saturating_mul(w)
-                    .saturating_mul(h)
-                    .saturating_mul(4);
+                let b = f32_bytes(slab.num_bands as u64, w, h);
                 (b, b)
             }
             CoalescedJob::ExprRgbF32 { plan, .. } => {
                 let (w, h) = plan_dims(plan);
-                let b = 3u64.saturating_mul(w).saturating_mul(h).saturating_mul(4);
+                let b = f32_bytes(3, w, h);
                 (b, b)
             }
             CoalescedJob::Speckle {
@@ -957,15 +942,11 @@ impl CoalescedJob {
                 let (w, h) = plan_dims(plan);
                 let nb = slab.num_bands as u64;
                 let out_b = match (post, *output) {
-                    (GpuSpecklePost::SarRgb, CoalescedOutput::RawF32) => {
-                        3u64.saturating_mul(w).saturating_mul(h).saturating_mul(4)
-                    }
-                    (GpuSpecklePost::None, CoalescedOutput::RawF32) => {
-                        nb.saturating_mul(w).saturating_mul(h).saturating_mul(4)
-                    }
+                    (GpuSpecklePost::SarRgb, CoalescedOutput::RawF32) => f32_bytes(3, w, h),
+                    (GpuSpecklePost::None, CoalescedOutput::RawF32) => f32_bytes(nb, w, h),
                     (_, out) => out_bytes_for(w, h, out),
                 };
-                let scratch_b = nb.saturating_mul(w).saturating_mul(h).saturating_mul(4);
+                let scratch_b = f32_bytes(nb, w, h);
                 (out_b, out_b.max(scratch_b))
             }
             CoalescedJob::Pansharpen {
@@ -973,14 +954,11 @@ impl CoalescedJob {
             } => {
                 let (w, h) = plan_dims(pan_plan);
                 let channels = if *output == CoalescedOutput::RawF32 {
-                    3u64
+                    3
                 } else {
-                    1u64
+                    1
                 };
-                let b = channels
-                    .saturating_mul(w)
-                    .saturating_mul(h)
-                    .saturating_mul(4);
+                let b = f32_bytes(channels, w, h);
                 (b, b)
             }
         }
@@ -2053,44 +2031,13 @@ struct WorkerState {
     telemetry: Arc<CoalescerTelemetry>,
 }
 
-enum TerrainSource {
-    Direct(Arc<GpuSlab>),
-    FromExpr {
-        slab: Arc<GpuMultiBandSlab>,
-        instrs: Vec<GpuInstr>,
-    },
-}
-
-struct TerrainAlgUniforms {
-    sun_e: f32,
-    sun_n: f32,
-    sun_u: f32,
-    altitude_deg: f32,
-    z_factor: f32,
-    pad1: f32,
-    pad2: f32,
-    pad3: f32,
-    horizon_radius: u32,
-    horizon_dirs: u32,
-    penumbra_deg: f32,
-    ambient_svf: f32,
-}
-
-impl TerrainAlgUniforms {
-    fn from_algorithm(alg: DemAlgorithm) -> Self {
+impl TerrainParams {
+    /// The fields `alg` decides, over neutral defaults for the rest.
+    fn for_algorithm(alg: DemAlgorithm) -> Self {
         let mut u = Self {
-            sun_e: 0.0,
-            sun_n: 0.0,
             sun_u: 1.0,
-            altitude_deg: 0.0,
             z_factor: 1.0,
-            pad1: 0.0,
-            pad2: 0.0,
-            pad3: 0.0,
-            horizon_radius: 0,
-            horizon_dirs: 0,
-            penumbra_deg: 0.0,
-            ambient_svf: 0.0,
+            ..Self::zeroed()
         };
         match alg {
             DemAlgorithm::Hillshade {
@@ -2136,9 +2083,9 @@ impl TerrainAlgUniforms {
                 u.sun_u = alt.sin();
                 u.z_factor = z_factor;
                 u.altitude_deg = altitude_deg;
-                u.pad1 = blend_intensity.clamp(0.0, 1.0);
-                u.pad2 = if multidirectional { 1.0 } else { 0.0 };
-                u.pad3 = azimuth_deg.to_radians();
+                u._pad1 = blend_intensity.clamp(0.0, 1.0);
+                u._pad2 = if multidirectional { 1.0 } else { 0.0 };
+                u._pad3 = azimuth_deg.to_radians();
                 u.horizon_radius = u32::from(shadow_radius.clamp(8, 64));
                 u.horizon_dirs = 8u32 | if cast_shadows { 0x100u32 } else { 0u32 };
                 u.penumbra_deg = penumbra_deg.max(0.0);
@@ -2152,15 +2099,15 @@ impl TerrainAlgUniforms {
             }
             DemAlgorithm::Tri { .. } | DemAlgorithm::Roughness { .. } => {}
             DemAlgorithm::Tpi { radius, .. } => {
-                u.pad2 = radius as f32;
+                u._pad2 = radius as f32;
             }
             DemAlgorithm::Contours {
                 increment,
                 thickness,
                 ..
             } => {
-                u.pad1 = increment;
-                u.pad2 = thickness as f32;
+                u._pad1 = increment;
+                u._pad2 = thickness as f32;
             }
             DemAlgorithm::Svf {
                 radius,
@@ -2190,18 +2137,18 @@ impl TerrainAlgUniforms {
             } => {
                 u.z_factor = z_factor;
                 u.altitude_deg = altitude_deg;
-                u.pad3 = azimuth_deg.to_radians();
+                u._pad3 = azimuth_deg.to_radians();
                 u.horizon_radius = u32::from(radius.clamp(8, 64));
                 u.horizon_dirs = 1;
                 u.penumbra_deg = penumbra_deg.max(0.0);
             }
             DemAlgorithm::Terrarium { nodata_height }
             | DemAlgorithm::TerrainRgb { nodata_height } => {
-                // What a sample with no elevation is written as: the height in `pad1`, and in
-                // `pad2` whether it counts as data (`nodata_height` asked for) or stays masked.
+                // What a sample with no elevation is written as: the height in `_pad1`, and in
+                // `_pad2` whether it counts as data (`nodata_height` asked for) or stays masked.
                 let asked = nodata_height.filter(|h| h.is_finite());
-                u.pad1 = asked.unwrap_or(0.0);
-                u.pad2 = if asked.is_some() { 1.0 } else { 0.0 };
+                u._pad1 = asked.unwrap_or(0.0);
+                u._pad2 = if asked.is_some() { 1.0 } else { 0.0 };
             }
             DemAlgorithm::Aspect | DemAlgorithm::TerrainRgbCustom { .. } => {}
         }
@@ -2444,9 +2391,7 @@ impl WorkerGpu {
     ) -> Result<PreparedDispatch, GpuError> {
         match job {
             j @ CoalescedJob::Colormap { .. } => self.prepare_colormap(slot_idx, slot, j),
-            j @ (CoalescedJob::Terrain { .. } | CoalescedJob::TerrainFromExpr { .. }) => {
-                self.prepare_terrain(slot_idx, slot, j)
-            }
+            j @ CoalescedJob::Terrain { .. } => self.prepare_terrain(slot_idx, slot, j),
             j @ CoalescedJob::Expr { .. } => self.prepare_expr(slot_idx, slot, j),
             j @ (CoalescedJob::Rgb { .. } | CoalescedJob::SarRgb { .. }) => {
                 self.prepare_rgb(slot_idx, slot, j)
@@ -2543,8 +2488,8 @@ impl WorkerGpu {
         slot: &mut JobSlot,
         job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
-        let (
-            terrain_src,
+        let CoalescedJob::Terrain {
+            source,
             plan,
             mode,
             alg,
@@ -2555,65 +2500,15 @@ impl WorkerGpu {
             lut_u32,
             formula,
             output,
-        ) = match job {
-            CoalescedJob::Terrain {
-                slab,
-                plan,
-                mode,
-                alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
-                rescale_min,
-                rescale_max,
-                lut_u32,
-                formula,
-                output,
-            } => (
-                TerrainSource::Direct(slab),
-                plan,
-                mode,
-                alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
-                rescale_min,
-                rescale_max,
-                lut_u32,
-                formula,
-                output,
-            ),
-            CoalescedJob::TerrainFromExpr {
-                slab,
-                plan,
-                mode,
-                instrs,
-                alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
-                rescale_min,
-                rescale_max,
-                lut_u32,
-                formula,
-                output,
-            } => (
-                TerrainSource::FromExpr { slab, instrs },
-                plan,
-                mode,
-                alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
-                rescale_min,
-                rescale_max,
-                lut_u32,
-                formula,
-                output,
-            ),
-            _ => unreachable!(),
+        } = job
+        else {
+            unreachable!()
         };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let alg_mode = alg
             .gpu_mode()
             .ok_or_else(|| GpuError::Unsupported("unsupported GPU DEM algorithm".into()))?;
-        let (src_w, src_h, src_stride, valid_expr) = match &terrain_src {
+        let (src_w, src_h, src_stride, valid_expr) = match &source {
             TerrainSource::Direct(s) => (s.width, s.height, s.stride, true),
             TerrainSource::FromExpr { slab, instrs } => (
                 slab.width,
@@ -2692,7 +2587,7 @@ impl WorkerGpu {
         }
 
         let mut pre_passes = Vec::new();
-        let slab_buf_ref: &wgpu::Buffer = match &terrain_src {
+        let slab_buf_ref: &wgpu::Buffer = match &source {
             TerrainSource::Direct(s) => &s.buffer,
             TerrainSource::FromExpr { slab, instrs } => {
                 let scratch_words = (slab.width as usize) * (slab.height as usize);
@@ -2752,7 +2647,7 @@ impl WorkerGpu {
             } => 1.0 / ((radius as f32) * (0.5 * (pixel_size_x_m + pixel_size_y_m)).max(1e-9)),
             _ => 1.0,
         };
-        let u = TerrainAlgUniforms::from_algorithm(alg);
+        let base = TerrainParams::for_algorithm(alg);
         let params = TerrainParams {
             src_w,
             src_h,
@@ -2764,30 +2659,20 @@ impl WorkerGpu {
             coord_mode,
             inv_dx: 1.0 / pixel_size_x_m.max(1e-9),
             inv_dy: 1.0 / pixel_size_y_m.max(1e-9),
-            z_factor: u.z_factor,
-            sun_e: u.sun_e,
-            sun_n: u.sun_n,
-            sun_u: u.sun_u,
             rescale_min: eff_min,
             rescale_max: eff_max,
             inv_range_255,
             inv_range_254,
-            _pad1: u.pad1,
-            _pad2: u.pad2,
             _pad3: if matches!(alg, DemAlgorithm::Tpi { .. }) {
                 tpi_inv_norm
             } else {
-                u.pad3
+                base._pad3
             },
-            horizon_radius: u.horizon_radius,
-            horizon_dirs: u.horizon_dirs,
-            penumbra_deg: u.penumbra_deg,
-            ambient_svf: u.ambient_svf,
             formula_flags,
             saturation,
             alg_submode: alg.gpu_submode(),
-            altitude_deg: u.altitude_deg,
             nodata_merged: indexed_nodata_merged(output, &lut_u32),
+            ..base
         };
         self.queue
             .write_buffer(&slot.tr_params_buf, 0, bytemuck::bytes_of(&params));

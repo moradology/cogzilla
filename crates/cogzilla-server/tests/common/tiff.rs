@@ -196,3 +196,46 @@ pub fn decode_mask_ifd(file: &[u8], mask: &cogzilla_tiff::MaskIfdMeta) -> Vec<u8
     }
     out
 }
+
+/// Decode every band of `ifd` (stripped or tiled, any compression) into row-major `f64` pixels.
+pub fn decode_ifd_bands_f64(file: &[u8], ifd: &cogzilla_tiff::IfdMeta) -> Vec<Vec<f64>> {
+    let w = ifd.width as usize;
+    let h = ifd.height as usize;
+    let bands = ifd.samples_per_pixel as usize;
+    let planar = matches!(ifd.planar_config, cogzilla_tiff::PlanarConfig::Planar);
+    let planes = if planar { bands } else { 1 };
+    let mut out = vec![vec![0.0f64; w * h]; bands];
+    for plane in 0..planes {
+        for ty in 0..ifd.tiles_down {
+            for tx in 0..ifd.tiles_across {
+                let (off, cnt) = ifd
+                    .tile_byte_range(tx, ty, plane as u16)
+                    .expect("tile byte range");
+                let slice = &file[off as usize..off as usize + cnt as usize];
+                let tile_idx = ifd.tile_index(tx, ty, plane as u16);
+                let tile_h = ifd.block_height(tile_idx as u32);
+                let decoded = cogzilla_codec::decode_tile_rows_exact_unmasked(
+                    slice,
+                    &ifd.layout,
+                    None,
+                    tile_h,
+                )
+                .expect("decode tile");
+                let x0 = (tx as usize) * (ifd.tile_width as usize);
+                let y0 = (ty as usize) * (ifd.tile_height as usize);
+                let vw = w.saturating_sub(x0).min(ifd.tile_width as usize);
+                let vh = h.saturating_sub(y0).min(tile_h as usize);
+                for (b_local, db) in decoded.bands.iter().enumerate() {
+                    let band = &mut out[if planar { plane } else { b_local }];
+                    for ry in 0..vh {
+                        for rx in 0..vw {
+                            let src_i = ry * (ifd.tile_width as usize) + rx;
+                            band[(y0 + ry) * w + (x0 + rx)] = db.data.get_f64(src_i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

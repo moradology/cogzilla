@@ -1628,8 +1628,12 @@ pub(super) fn widened_plane_separable_into_with_tables(
     }
 }
 
-/// Zero-copy slice of `len` contiguous `f32` pixels helper, dispatch horizontal pass for a
-/// clean band row into `hs_row`.
+/// Horizontal pass of one clean source row into `hs_row`. Reads the decoded F32 block without a
+/// copy when the full padded span lies inside one block; falls back to `read_row_segment` at tile
+/// seams.
+///
+/// [`widened_plane_separable_into_with_tables`] keeps its own copy: calling this there made
+/// downsampling bands with nodata execute 2-4% more instructions.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn h_pass_clean_dispatch(
@@ -1746,16 +1750,12 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
                         );
                     }
                 }
-                v_pass_clean(&hs[0..band_ring], N, ring, st, wy, &mut row_r);
-                v_pass_clean(&hs[band_ring..2 * band_ring], N, ring, st, wy, &mut row_g);
-                v_pass_clean(
-                    &hs[2 * band_ring..3 * band_ring],
-                    N,
-                    ring,
-                    st,
-                    wy,
-                    &mut row_b,
-                );
+                for (row, hs) in [&mut row_r, &mut row_g, &mut row_b]
+                    .into_iter()
+                    .zip(hs.chunks_exact(band_ring))
+                {
+                    v_pass_clean(hs, N, ring, st, wy, row);
+                }
             }
             if !(row_ok[py] && all_cols_ok && seg_w > 0 && known_complete) {
                 for px in 0..N {

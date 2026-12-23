@@ -24,6 +24,29 @@ fn make_layout(
     }
 }
 
+/// Decode `bytes` as one single-band row and check the value and validity of every sample.
+fn assert_samples(
+    sample_type: SampleType,
+    byte_order: ByteOrder,
+    bytes: &[u8],
+    nodata: SampleValue,
+    want: &[(SampleValue, bool)],
+) {
+    let mut layout = make_layout(want.len() as u32, 1, sample_type, 1);
+    layout.byte_order = byte_order;
+    let opts = BlockDecodeOptions::new(1).with_nodata(nodata);
+    let block = decode_block(bytes, &layout, &opts).unwrap();
+    let band = block.band(BandIndex::new(1).unwrap()).unwrap();
+    for (i, &(value, valid)) in want.iter().enumerate() {
+        assert_eq!(
+            band.sample(i),
+            Some(Sample { value, valid }),
+            "{sample_type:?} sample {i}"
+        );
+    }
+    assert_eq!(band.sample(want.len()), None, "{sample_type:?} past end");
+}
+
 #[test]
 fn tiny_positive_f64_alpha_is_opaque() {
     let mut layout = make_layout(2, 1, SampleType::Float64, 2);
@@ -134,97 +157,50 @@ fn decode_block_rejects_invalid_actual_rows_and_out_of_range_band() {
 #[test]
 fn decode_block_preserves_typed_nodata_across_integer_and_float_dtypes() {
     // Int8
-    let layout_i8 = make_layout(2, 1, SampleType::Int8, 1);
-    let bytes_i8 = vec![(-128i8) as u8, 42u8];
-    let opts_i8 = BlockDecodeOptions::new(1).with_nodata(SampleValue::I8(-128));
-    let block_i8 = decode_block(&bytes_i8, &layout_i8, &opts_i8).unwrap();
-    let b_i8 = block_i8.band(BandIndex::new(1).unwrap()).unwrap();
-    assert_eq!(
-        b_i8.sample(0),
-        Some(Sample {
-            value: SampleValue::I8(-128),
-            valid: false
-        })
+    assert_samples(
+        SampleType::Int8,
+        ByteOrder::Little,
+        &[-128, 42].map(i8::to_le_bytes).concat(),
+        SampleValue::I8(-128),
+        &[(SampleValue::I8(-128), false), (SampleValue::I8(42), true)],
     );
-    assert_eq!(
-        b_i8.sample(1),
-        Some(Sample {
-            value: SampleValue::I8(42),
-            valid: true
-        })
-    );
-    assert_eq!(b_i8.sample(2), None);
 
     // Int16
-    let layout_i16 = make_layout(2, 1, SampleType::Int16, 1);
-    let bytes_i16: Vec<u8> = [-9999i16, 0]
-        .into_iter()
-        .flat_map(i16::to_le_bytes)
-        .collect();
-    let opts_i16 = BlockDecodeOptions::new(1).with_nodata(SampleValue::I16(-9999));
-    let block_i16 = decode_block(&bytes_i16, &layout_i16, &opts_i16).unwrap();
-    let b_i16 = block_i16.band(BandIndex::new(1).unwrap()).unwrap();
-    assert_eq!(
-        b_i16.sample(0),
-        Some(Sample {
-            value: SampleValue::I16(-9999),
-            valid: false
-        })
-    );
-    assert_eq!(
-        b_i16.sample(1),
-        Some(Sample {
-            value: SampleValue::I16(0),
-            valid: true
-        })
+    assert_samples(
+        SampleType::Int16,
+        ByteOrder::Little,
+        &[-9999, 0].map(i16::to_le_bytes).concat(),
+        SampleValue::I16(-9999),
+        &[
+            (SampleValue::I16(-9999), false),
+            (SampleValue::I16(0), true),
+        ],
     );
 
     // Int32 beyond f32 precision boundary
-    let layout_i32 = make_layout(2, 1, SampleType::Int32, 1);
-    let bytes_i32: Vec<u8> = [-16_777_216i32, -16_777_217]
-        .into_iter()
-        .flat_map(i32::to_le_bytes)
-        .collect();
-    let opts_i32 = BlockDecodeOptions::new(1).with_nodata(SampleValue::I32(-16_777_217));
-    let block_i32 = decode_block(&bytes_i32, &layout_i32, &opts_i32).unwrap();
-    let b_i32 = block_i32.band(BandIndex::new(1).unwrap()).unwrap();
-    assert_eq!(
-        b_i32.sample(0),
-        Some(Sample {
-            value: SampleValue::I32(-16_777_216),
-            valid: true
-        })
-    );
-    assert_eq!(
-        b_i32.sample(1),
-        Some(Sample {
-            value: SampleValue::I32(-16_777_217),
-            valid: false
-        })
+    assert_samples(
+        SampleType::Int32,
+        ByteOrder::Little,
+        &[-16_777_216, -16_777_217].map(i32::to_le_bytes).concat(),
+        SampleValue::I32(-16_777_217),
+        &[
+            (SampleValue::I32(-16_777_216), true),
+            (SampleValue::I32(-16_777_217), false),
+        ],
     );
 
     // Uint64 beyond f64 precision boundary
-    let layout_u64 = make_layout(2, 1, SampleType::Uint64, 1);
-    let bytes_u64: Vec<u8> = [9_007_199_254_740_992u64, 9_007_199_254_740_993]
-        .into_iter()
-        .flat_map(u64::to_le_bytes)
-        .collect();
-    let opts_u64 = BlockDecodeOptions::new(1).with_nodata(SampleValue::U64(9_007_199_254_740_993));
-    let block_u64 = decode_block(&bytes_u64, &layout_u64, &opts_u64).unwrap();
-    let b_u64 = block_u64.band(BandIndex::new(1).unwrap()).unwrap();
-    assert_eq!(
-        b_u64.sample(0),
-        Some(Sample {
-            value: SampleValue::U64(9_007_199_254_740_992),
-            valid: true
-        })
-    );
-    assert_eq!(
-        b_u64.sample(1),
-        Some(Sample {
-            value: SampleValue::U64(9_007_199_254_740_993),
-            valid: false
-        })
+    assert_samples(
+        SampleType::Uint64,
+        ByteOrder::Little,
+        &[9_007_199_254_740_992, 9_007_199_254_740_993]
+            .map(u64::to_le_bytes)
+            .concat(),
+        SampleValue::U64(9_007_199_254_740_993),
+        &[
+            (SampleValue::U64(9_007_199_254_740_992), true),
+            (SampleValue::U64(9_007_199_254_740_993), false),
+        ],
     );
 
     // Float32 sentinel + NaN
@@ -358,76 +334,41 @@ fn decode_block_planar_vs_chunky_and_alpha_channel_nodata() {
 #[test]
 fn decode_block_covers_u32_i64_f16_f64_big_endian_and_nodata_semantics() {
     // Uint32 beyond f32 precision boundary (2^24 + 1)
-    let layout_u32 = make_layout(2, 1, SampleType::Uint32, 1);
-    let bytes_u32: Vec<u8> = [16_777_216u32, 16_777_217]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect();
-    let opts_u32 = BlockDecodeOptions::new(1).with_nodata(SampleValue::U32(16_777_217));
-    let b_u32 = decode_block(&bytes_u32, &layout_u32, &opts_u32).unwrap();
-    let band_u32 = b_u32.band(BandIndex::new(1).unwrap()).unwrap();
-    assert_eq!(
-        band_u32.sample(0),
-        Some(Sample {
-            value: SampleValue::U32(16_777_216),
-            valid: true
-        })
-    );
-    assert_eq!(
-        band_u32.sample(1),
-        Some(Sample {
-            value: SampleValue::U32(16_777_217),
-            valid: false
-        })
+    assert_samples(
+        SampleType::Uint32,
+        ByteOrder::Little,
+        &[16_777_216, 16_777_217].map(u32::to_le_bytes).concat(),
+        SampleValue::U32(16_777_217),
+        &[
+            (SampleValue::U32(16_777_216), true),
+            (SampleValue::U32(16_777_217), false),
+        ],
     );
 
     // Int64 beyond f64 precision boundary (-2^53 - 1)
-    let layout_i64 = make_layout(2, 1, SampleType::Int64, 1);
-    let bytes_i64: Vec<u8> = [-9_007_199_254_740_992i64, -9_007_199_254_740_993]
-        .into_iter()
-        .flat_map(i64::to_le_bytes)
-        .collect();
-    let opts_i64 = BlockDecodeOptions::new(1).with_nodata(SampleValue::I64(-9_007_199_254_740_993));
-    let b_i64 = decode_block(&bytes_i64, &layout_i64, &opts_i64).unwrap();
-    let band_i64 = b_i64.band(BandIndex::new(1).unwrap()).unwrap();
-    assert_eq!(
-        band_i64.sample(0),
-        Some(Sample {
-            value: SampleValue::I64(-9_007_199_254_740_992),
-            valid: true
-        })
-    );
-    assert_eq!(
-        band_i64.sample(1),
-        Some(Sample {
-            value: SampleValue::I64(-9_007_199_254_740_993),
-            valid: false
-        })
+    assert_samples(
+        SampleType::Int64,
+        ByteOrder::Little,
+        &[-9_007_199_254_740_992, -9_007_199_254_740_993]
+            .map(i64::to_le_bytes)
+            .concat(),
+        SampleValue::I64(-9_007_199_254_740_993),
+        &[
+            (SampleValue::I64(-9_007_199_254_740_992), true),
+            (SampleValue::I64(-9_007_199_254_740_993), false),
+        ],
     );
 
-    // Float16 with Big-Endian byte order
-    let mut layout_f16 = make_layout(2, 1, SampleType::Float16, 1);
-    layout_f16.byte_order = ByteOrder::Big;
-    let bytes_f16: Vec<u8> = [0x3C00u16, 0xC400u16] // 1.0, -4.0
-        .into_iter()
-        .flat_map(u16::to_be_bytes)
-        .collect();
-    let opts_f16 = BlockDecodeOptions::new(1).with_nodata(SampleValue::F32(-4.0));
-    let b_f16 = decode_block(&bytes_f16, &layout_f16, &opts_f16).unwrap();
-    let band_f16 = b_f16.band(BandIndex::new(1).unwrap()).unwrap();
-    assert_eq!(
-        band_f16.sample(0),
-        Some(Sample {
-            value: SampleValue::F32(1.0),
-            valid: true
-        })
-    );
-    assert_eq!(
-        band_f16.sample(1),
-        Some(Sample {
-            value: SampleValue::F32(-4.0),
-            valid: false
-        })
+    // Float16 with Big-Endian byte order: 1.0, -4.0
+    assert_samples(
+        SampleType::Float16,
+        ByteOrder::Big,
+        &[0x3C00, 0xC400].map(u16::to_be_bytes).concat(),
+        SampleValue::F32(-4.0),
+        &[
+            (SampleValue::F32(1.0), true),
+            (SampleValue::F32(-4.0), false),
+        ],
     );
 
     // Float64 Big-Endian with NaN nodata sentinel & mismatched sentinel type check

@@ -316,14 +316,7 @@ impl GeoBox {
         }
         let width = (w_f as u32).max(1);
         let height = (h_f as u32).max(1);
-        let affine = Affine2D {
-            a: res_x,
-            b: 0.0,
-            c: origin_x,
-            d: 0.0,
-            e: -res_y,
-            f: origin_y,
-        };
+        let affine = Affine2D::from_gdal([origin_x, res_x, 0.0, origin_y, 0.0, -res_y]);
         Self::new(crs, affine, width, height)
     }
 
@@ -360,14 +353,8 @@ impl GeoBox {
         let half_h = (height as f64) * 0.5 * resolution_m;
         let origin_x = ((cx - half_w) / resolution_m).round() * resolution_m;
         let origin_y = ((cy + half_h) / resolution_m).round() * resolution_m;
-        let affine = Affine2D {
-            a: resolution_m,
-            b: 0.0,
-            c: origin_x,
-            d: 0.0,
-            e: -resolution_m,
-            f: origin_y,
-        };
+        let affine =
+            Affine2D::from_gdal([origin_x, resolution_m, 0.0, origin_y, 0.0, -resolution_m]);
         Self::new(crs, affine, width, height)?.try_with_epsg(epsg)
     }
 
@@ -387,12 +374,13 @@ impl GeoBox {
             .height
             .checked_add(two_h)
             .ok_or_else(|| TmsError::InvalidGeoBox("padded height overflow".into()))?;
-        self.reframed(-(halo as f64), width, height)
+        let offset = -(halo as f64);
+        self.reframed(offset, offset, width, height)
     }
 
-    /// The same pixel lattice as a `width x height` box whose origin is pixel `(offset, offset)`.
-    fn reframed(&self, offset: f64, width: u32, height: u32) -> Result<Self, TmsError> {
-        let (c, f) = self.affine.forward(offset, offset);
+    /// The same pixel lattice as a `width x height` box whose origin is pixel `(col, row)`.
+    fn reframed(&self, col: f64, row: f64, width: u32, height: u32) -> Result<Self, TmsError> {
+        let (c, f) = self.affine.forward(col, row);
         let affine = Affine2D {
             c,
             f,
@@ -417,7 +405,8 @@ impl GeoBox {
                 self.width, self.height
             )));
         }
-        self.reframed(halo as f64, self.width - two_h, self.height - two_h)
+        let offset = halo as f64;
+        self.reframed(offset, offset, self.width - two_h, self.height - two_h)
     }
 
     /// Return the axis-aligned bounding box `[min_x, min_y, max_x, max_y]` in `self.crs`,
@@ -486,18 +475,12 @@ impl GeoBox {
                 self.height
             )));
         }
-        let (c, f) = self
-            .affine
-            .forward(f64::from(window.col_start()), f64::from(window.row_start()));
-        let affine = Affine2D {
-            c,
-            f,
-            ..self.affine
-        };
-        Self::new(self.crs.clone(), affine, window.width(), window.height()).map(|mut gb| {
-            gb.epsg = self.epsg.or(gb.epsg);
-            gb
-        })
+        self.reframed(
+            f64::from(window.col_start()),
+            f64::from(window.row_start()),
+            window.width(),
+            window.height(),
+        )
     }
 
     /// Checked inverse of [`Self::window`]: return the half-open [`PixelWindow`] locating

@@ -1663,7 +1663,6 @@ pub fn render_rgb_bands<const N: usize>(
                             p.resize(len, 0.0);
                         }
                     }
-                    let [p0, p1, p2] = &mut *planes;
                     let tbl = SeparableTables {
                         mode,
                         scale_x: sx,
@@ -1671,30 +1670,18 @@ pub fn render_rgb_bands<const N: usize>(
                         cols: &cols,
                         rows: &rows,
                     };
-                    widened_plane_separable_into_with_tables(
-                        &u[..],
-                        &v[..],
-                        &srcs[0],
-                        tbl,
-                        &mut p0[..len],
-                    );
-                    widened_plane_separable_into_with_tables(
-                        &u[..],
-                        &v[..],
-                        &srcs[1],
-                        tbl,
-                        &mut p1[..len],
-                    );
-                    widened_plane_separable_into_with_tables(
-                        &u[..],
-                        &v[..],
-                        &srcs[2],
-                        tbl,
-                        &mut p2[..len],
-                    );
+                    for (p, src) in planes.iter_mut().zip(srcs) {
+                        widened_plane_separable_into_with_tables(
+                            &u[..],
+                            &v[..],
+                            src,
+                            tbl,
+                            &mut p[..len],
+                        );
+                    }
                     let out = render_rgb_planes::<N>(
                         plan,
-                        [&p0[..len], &p1[..len], &p2[..len]],
+                        planes.each_ref().map(|p| &p[..len]),
                         style,
                         clean,
                         fill,
@@ -1705,11 +1692,9 @@ pub fn render_rgb_bands<const N: usize>(
                     out
                 })
             } else {
-                let planes = [
-                    widened_plane(plan, &srcs[0], mode, sx, sy),
-                    widened_plane(plan, &srcs[1], mode, sx, sy),
-                    widened_plane(plan, &srcs[2], mode, sx, sy),
-                ];
+                let planes = srcs
+                    .each_ref()
+                    .map(|src| widened_plane(plan, src, mode, sx, sy));
                 render_rgb_planes::<N>(
                     plan,
                     [&planes[0], &planes[1], &planes[2]],

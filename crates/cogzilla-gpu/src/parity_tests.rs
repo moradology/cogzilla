@@ -266,7 +266,7 @@ fn terrain_ray_taps_zenith_color_formula_and_tpi() {
     let axis: Vec<_> = (0..25).map(|x| x as f32).collect();
     let render = |alg, dx, dy, formula, output| {
         gpu.submit(CoalescedJob::Terrain {
-            slab: Arc::clone(&slab),
+            source: TerrainSource::Direct(Arc::clone(&slab)),
             plan: plan(&axis, &axis),
             mode: GpuColormapMode::Nearest,
             alg,
@@ -490,7 +490,9 @@ fn terrain_gaussian_cancellation_and_tri_range() {
     let render = |dem: &[f32], size, alg, spacing| {
         let axis = &[0., 1., 2.][..size as usize];
         gpu.submit(CoalescedJob::Terrain {
-            slab: Arc::new(GpuSlab::upload(&ctx.device, dem, size, size, size).unwrap()),
+            source: TerrainSource::Direct(Arc::new(
+                GpuSlab::upload(&ctx.device, dem, size, size, size).unwrap(),
+            )),
             plan: plan(axis, axis),
             mode: GpuColormapMode::Nearest,
             alg,
@@ -542,7 +544,7 @@ fn tpi_flat_planes_and_offset_relief() {
         let slab = Arc::new(GpuSlab::upload(&ctx.device, dem, side, side, side).unwrap());
         let axis: Vec<_> = (0..n).map(|x| x as f32).collect();
         gpu.submit(CoalescedJob::Terrain {
-            slab,
+            source: TerrainSource::Direct(slab),
             plan: plan(&axis, &axis),
             mode: GpuColormapMode::Nearest,
             alg: DemAlgorithm::Tpi {

@@ -1,7 +1,8 @@
 //! DEM, shaded relief, and terrain GPU rendering.
 
 use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, GpuColormapMode, GpuOp, GpuPixelOutput, pack_rgb_lut,
+    CoalescedJob, CoalescedOutput, GpuColormapMode, GpuOp, GpuPixelOutput, TerrainSource,
+    pack_rgb_lut,
 };
 use cogzilla_kernel::{BandSource, ColormapName, DemAlgorithm, ResampleMode, SingleBandStyle};
 
@@ -72,23 +73,11 @@ impl GpuBackend {
             formula,
             output,
         } = spec;
-        let job = match input {
+        let (source, plan) = match input {
             DemInput::Single { cache_key, src } => {
                 let (slab, plan) =
                     self.gate_and_resolve_single_band(cache_key, coords, src, gate)?;
-                CoalescedJob::Terrain {
-                    slab,
-                    plan,
-                    mode,
-                    alg,
-                    pixel_size_x_m,
-                    pixel_size_y_m,
-                    rescale_min,
-                    rescale_max,
-                    lut_u32,
-                    formula,
-                    output,
-                }
+                (TerrainSource::Direct(slab), plan)
             }
             DemInput::Expr(expr) => {
                 self.resolve_eligible(GpuEligibility::bands(expr.srcs.len()))?;
@@ -96,21 +85,21 @@ impl GpuBackend {
                 self.require(GpuEligibility::expression(&instrs, expr.srcs))?;
                 let (slab, plan) =
                     self.gate_and_resolve_multiband(expr.cache_key, coords, expr.srcs, gate)?;
-                CoalescedJob::TerrainFromExpr {
-                    slab,
-                    plan,
-                    mode,
-                    instrs,
-                    alg,
-                    pixel_size_x_m,
-                    pixel_size_y_m,
-                    rescale_min,
-                    rescale_max,
-                    lut_u32,
-                    formula,
-                    output,
-                }
+                (TerrainSource::FromExpr { slab, instrs }, plan)
             }
+        };
+        let job = CoalescedJob::Terrain {
+            source,
+            plan,
+            mode,
+            alg,
+            pixel_size_x_m,
+            pixel_size_y_m,
+            rescale_min,
+            rescale_max,
+            lut_u32,
+            formula,
+            output,
         };
         Some((job, dst_w, dst_h))
     }

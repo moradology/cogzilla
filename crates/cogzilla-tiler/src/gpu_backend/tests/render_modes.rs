@@ -27,12 +27,8 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
     let s1 = BandSource::new(w, h, w, h, 0, 0, 1, 1, &bl1);
 
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
-        .collect();
-    let v_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
-        .collect();
+    let u_coords = ramp_coords(n);
+    let v_coords = ramp_coords(n);
     let coords = separable(&u_coords, &v_coords);
 
     // 1. Single-band RawF32 Lanczos
@@ -266,15 +262,8 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
             for px in (4..n - 4).step_by(23) {
                 let off = (py * n + px) * 4;
                 let gv = f32_at(&raw, off);
-                let c0 = cpu_sample(
-                    &srcs[0],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    ResampleMode::Lanczos,
-                );
-                let c1 = cpu_sample(
-                    &srcs[1],
+                let [c0, c1] = cpu_bands(
+                    &srcs,
                     u_coords[px],
                     v_coords[py],
                     1.0,
@@ -320,12 +309,8 @@ fn spectral_indices_match_cpu() {
     ];
 
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
-        .collect();
-    let v_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
-        .collect();
+    let u_coords = ramp_coords(n);
+    let v_coords = ramp_coords(n);
 
     // Check Db (1-band), 2-band presets, Evi (3-band), and Bsi (4-band)
     for expr in [
@@ -358,16 +343,13 @@ fn spectral_indices_match_cpu() {
                 for px in (8..n - 8).step_by(29) {
                     let off = (py * n + px) * 4;
                     let gv = f32_at(&raw, off);
-                    let mut vals = [0.0f32; 4];
-                    for (b_i, slot) in vals[..expr.required_bands()].iter_mut().enumerate() {
-                        *slot = cpu_sample(
-                            &all_srcs[b_i],
-                            u_coords[px],
-                            v_coords[py],
-                            1.0,
-                            ResampleMode::Lanczos,
-                        );
-                    }
+                    let vals = cpu_bands(
+                        &all_srcs,
+                        u_coords[px],
+                        v_coords[py],
+                        1.0,
+                        ResampleMode::Lanczos,
+                    );
                     let cv = expr.eval_slice(&vals[..expr.required_bands()]);
                     if cv.is_finite() {
                         max_err = max_err.max((gv - cv).abs());
@@ -420,12 +402,8 @@ fn lupton_rgb_matches_cpu() {
         minimum: [100.0, 80.0, 50.0],
     };
     let n = 256usize;
-    let u_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
-        .collect();
-    let v_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
-        .collect();
+    let u_coords = ramp_coords(n);
+    let v_coords = ramp_coords(n);
     let cf = "Saturation 1.25".parse::<ColorFormula>().unwrap();
     let key = GpuBackend::multiband_key(889, 0, DecodeMask::Apply, &[1, 2, 3], &srcs);
     if let Some(gpu_rgba) = gpu.render_bbox(
@@ -446,22 +424,8 @@ fn lupton_rgb_matches_cpu() {
         let mut max_diff = 0i32;
         for py in 0..n {
             for px in 0..n {
-                let cr = cpu_sample(
-                    &srcs[0],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    ResampleMode::Bilinear,
-                );
-                let cg = cpu_sample(
-                    &srcs[1],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    ResampleMode::Bilinear,
-                );
-                let cb = cpu_sample(
-                    &srcs[2],
+                let [cr, cg, cb] = cpu_bands(
+                    &srcs,
                     u_coords[px],
                     v_coords[py],
                     1.0,
@@ -474,9 +438,7 @@ fn lupton_rgb_matches_cpu() {
                     cogzilla_kernel::color_formula::Transparent::Skip,
                 );
                 let off = (py * n + px) * 4;
-                for c in 0..3 {
-                    max_diff = max_diff.max((cpu_px[c] as i32 - gpu_rgba[off + c] as i32).abs());
-                }
+                max_diff = max_diff.max(rgb_diff(&cpu_px, &gpu_rgba[off..]));
                 assert_eq!(gpu_rgba[off + 3], 255);
             }
         }
@@ -607,12 +569,8 @@ fn sar_rgb_and_color_formula_match_cpu() {
     ];
 
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
-        .collect();
-    let v_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
-        .collect();
+    let u_coords = ramp_coords(n);
+    let v_coords = ramp_coords(n);
     let style = RgbStyle {
         rescale_min: [15.0, 10.0, 0.0],
         rescale_max: [35.0, 30.0, 15.0],
@@ -645,15 +603,8 @@ fn sar_rgb_and_color_formula_match_cpu() {
         let mut max_diff = 0i32;
         for py in (8..n - 8).step_by(23) {
             for px in (8..n - 8).step_by(23) {
-                let p0 = cpu_sample(
-                    &srcs[0],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    ResampleMode::Lanczos,
-                );
-                let p1 = cpu_sample(
-                    &srcs[1],
+                let [p0, p1] = cpu_bands(
+                    &srcs,
                     u_coords[px],
                     v_coords[py],
                     1.0,
@@ -661,17 +612,14 @@ fn sar_rgb_and_color_formula_match_cpu() {
                 );
                 let vv = 10.0 * p0.log10();
                 let vh = 10.0 * p1.log10();
-                let [cr, cg, cb] = cf.apply([
+                let want = cf.apply([
                     ((vv - style.rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8,
                     ((vh - style.rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8,
                     (((vv - vh) - style.rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8,
                 ]);
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
-                max_diff = max_diff
-                    .max((cr as i32 - rgba[off] as i32).abs())
-                    .max((cg as i32 - rgba[off + 1] as i32).abs())
-                    .max((cb as i32 - rgba[off + 2] as i32).abs());
+                max_diff = max_diff.max(rgb_diff(&want, &rgba[off..]));
             }
         }
         assert!(
@@ -715,12 +663,8 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
     let refs = [Some(&band)];
     let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &refs);
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
-        .collect();
-    let v_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
-        .collect();
+    let u_coords = ramp_coords(n);
+    let v_coords = ramp_coords(n);
     let style = SingleBandStyle {
         rescale_min: 100.0,
         rescale_max: 1400.0,
@@ -743,13 +687,10 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
             for px in (8..n - 8).step_by(29) {
                 let v = cpu_sample(&src, u_coords[px], v_coords[py], 1.0, ResampleMode::Lanczos);
                 let ci = ((v - 100.0) * inv255).clamp(0.0, 255.0) as usize;
-                let [cr, cg, cb] = cf.apply([entries[ci][0], entries[ci][1], entries[ci][2]]);
+                let want = cf.apply([entries[ci][0], entries[ci][1], entries[ci][2]]);
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
-                max_diff = max_diff
-                    .max((cr as i32 - rgba[off] as i32).abs())
-                    .max((cg as i32 - rgba[off + 1] as i32).abs())
-                    .max((cb as i32 - rgba[off + 2] as i32).abs());
+                max_diff = max_diff.max(rgb_diff(&want, &rgba[off..]));
             }
         }
         assert!(
@@ -800,12 +741,8 @@ fn custom_expr_rgb_and_color_formula_match_cpu() {
         format: OutputFormat::RawRgba,
     };
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
-        .collect();
-    let v_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
-        .collect();
+    let u_coords = ramp_coords(n);
+    let v_coords = ramp_coords(n);
 
     if let Some(rgba) = gpu.render_bbox(
         separable(&u_coords, &v_coords),
@@ -830,22 +767,8 @@ fn custom_expr_rgb_and_color_formula_match_cpu() {
         let mut max_diff = 0i32;
         for py in (8..n - 8).step_by(29) {
             for px in (8..n - 8).step_by(29) {
-                let s0 = cpu_sample(
-                    &srcs[0],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    ResampleMode::Lanczos,
-                );
-                let s1 = cpu_sample(
-                    &srcs[1],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    ResampleMode::Lanczos,
-                );
-                let s2 = cpu_sample(
-                    &srcs[2],
+                let [s0, s1, s2] = cpu_bands(
+                    &srcs,
                     u_coords[px],
                     v_coords[py],
                     1.0,
@@ -854,17 +777,14 @@ fn custom_expr_rgb_and_color_formula_match_cpu() {
                 let vr = (s0 - s1) / (s0 + s1);
                 let vg = s1 * 0.001;
                 let vb = s2.sqrt() * 0.02;
-                let [cr, cg, cb] = cf.apply([
+                let want = cf.apply([
                     ((vr - style.rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8,
                     ((vg - style.rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8,
                     ((vb - style.rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8,
                 ]);
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
-                max_diff = max_diff
-                    .max((cr as i32 - rgba[off] as i32).abs())
-                    .max((cg as i32 - rgba[off + 1] as i32).abs())
-                    .max((cb as i32 - rgba[off + 2] as i32).abs());
+                max_diff = max_diff.max(rgb_diff(&want, &rgba[off..]));
             }
         }
         assert!(
@@ -872,6 +792,59 @@ fn custom_expr_rgb_and_color_formula_match_cpu() {
             "CustomExprRgb + ColorFormula max channel diff {max_diff} > 4"
         );
     }
+}
+
+/// Largest channel difference between an `n x n` colormapped tile and `lut` over the CPU values
+/// `cpu(px, py)`, rescaled from `rescale_min..rescale_min + 1000`. Pixels without a CPU value must
+/// be transparent, all others opaque.
+fn max_lut_diff(
+    rgba: &[u8],
+    n: usize,
+    lut: &[[u8; 3]; 256],
+    rescale_min: f32,
+    label: &str,
+    cpu: impl Fn(usize, usize) -> f32,
+) -> i32 {
+    let mut max_diff = 0;
+    for py in 0..n {
+        for px in 0..n {
+            let cv = cpu(px, py);
+            let got = &rgba[(py * n + px) * 4..][..4];
+            let alpha = if cv.is_finite() { 255 } else { 0 };
+            assert_eq!(got[3], alpha, "{label}: alpha mismatch at ({px},{py})");
+            if cv.is_finite() {
+                let ci = ((cv - rescale_min) * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
+                max_diff = max_diff.max(rgb_diff(&lut[ci], got));
+            }
+        }
+    }
+    max_diff
+}
+
+/// [`max_lut_diff`] for an RGB tile rescaled from `0..1000`: a pixel is transparent when no band
+/// has a CPU value, and a single missing band reads 0.
+fn max_rgb_diff(rgba: &[u8], n: usize, label: &str, cpu: impl Fn(usize, usize) -> [f32; 3]) -> i32 {
+    let mut max_diff = 0;
+    for py in 0..n {
+        for px in 0..n {
+            let c = cpu(px, py);
+            let got = &rgba[(py * n + px) * 4..][..4];
+            let valid = c.iter().any(|v| v.is_finite());
+            let alpha = if valid { 255 } else { 0 };
+            assert_eq!(got[3], alpha, "{label}: alpha mismatch at ({px},{py})");
+            if valid {
+                let want = c.map(|v| {
+                    if v.is_finite() {
+                        (v * (255.0 / 1000.0)).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    }
+                });
+                max_diff = max_diff.max(rgb_diff(&want, got));
+            }
+        }
+    }
+    max_diff
 }
 
 #[test]
@@ -910,7 +883,6 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
     ];
     let s0 = &rgb_srcs[0];
     let s1 = &rgb_srcs[1];
-    let s2 = &rgb_srcs[2];
     let expr_prog = ExprProgram::compile("b1 - b2").unwrap();
 
     let lut = ColormapName::Viridis.lut();
@@ -950,32 +922,14 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     panic!("expected GPU widened colormap at scale={scale} mode={mode:?}")
                 });
             assert_eq!(cm_rgba.len(), dst_n * dst_n * 4);
-            let mut cm_max_diff = 0i32;
-            for py in 0..dst_n {
-                for px in 0..dst_n {
-                    let cv = cpu_sample(s0, u_coords[px], v_coords[py], eff_scale, mode);
-                    let off = (py * dst_n + px) * 4;
-                    if !cv.is_finite() {
-                        assert_eq!(
-                            cm_rgba[off + 3],
-                            0,
-                            "colormap nodata alpha mismatch at ({px},{py}) scale={scale} mode={mode:?}"
-                        );
-                    } else {
-                        assert_eq!(
-                            cm_rgba[off + 3],
-                            255,
-                            "colormap valid alpha mismatch at ({px},{py}) scale={scale} mode={mode:?}"
-                        );
-                        let ci = ((cv - 0.0) * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
-                        for ch in 0..3 {
-                            cm_max_diff = cm_max_diff.max(
-                                (lut.rgb_table()[ci][ch] as i32 - cm_rgba[off + ch] as i32).abs(),
-                            );
-                        }
-                    }
-                }
-            }
+            let cm_max_diff = max_lut_diff(
+                &cm_rgba,
+                dst_n,
+                lut.rgb_table(),
+                0.0,
+                &format!("colormap scale={scale} mode={mode:?}"),
+                |px, py| cpu_sample(s0, u_coords[px], v_coords[py], eff_scale, mode),
+            );
             assert!(
                 cm_max_diff <= 4,
                 "widened colormap parity failed at scale={scale} mode={mode:?}: max_diff={cm_max_diff}"
@@ -1011,31 +965,12 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     panic!("expected GPU widened RGB at scale={scale} mode={mode:?}")
                 });
             assert_eq!(rgb_rgba.len(), dst_n * dst_n * 4);
-            let mut rgb_max_diff = 0i32;
-            for py in 0..dst_n {
-                for px in 0..dst_n {
-                    let off = (py * dst_n + px) * 4;
-                    let c = [
-                        cpu_sample(s0, u_coords[px], v_coords[py], eff_scale, mode),
-                        cpu_sample(s1, u_coords[px], v_coords[py], eff_scale, mode),
-                        cpu_sample(s2, u_coords[px], v_coords[py], eff_scale, mode),
-                    ];
-                    if c.iter().all(|v| !v.is_finite()) {
-                        assert_eq!(rgb_rgba[off + 3], 0);
-                    } else {
-                        assert_eq!(rgb_rgba[off + 3], 255);
-                        for ch in 0..3 {
-                            let expected = if c[ch].is_finite() {
-                                (c[ch] * (255.0 / 1000.0)).clamp(0.0, 255.0) as i32
-                            } else {
-                                0
-                            };
-                            rgb_max_diff =
-                                rgb_max_diff.max((expected - rgb_rgba[off + ch] as i32).abs());
-                        }
-                    }
-                }
-            }
+            let rgb_max_diff = max_rgb_diff(
+                &rgb_rgba,
+                dst_n,
+                &format!("RGB scale={scale} mode={mode:?}"),
+                |px, py| cpu_bands(&rgb_srcs, u_coords[px], v_coords[py], eff_scale, mode),
+            );
             assert!(
                 rgb_max_diff <= 2,
                 "widened RGB parity failed at scale={scale} mode={mode:?}: max_diff={rgb_max_diff}"
@@ -1069,26 +1004,17 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     panic!("expected GPU widened Expr at scale={scale} mode={mode:?}")
                 });
             assert_eq!(expr_rgba.len(), dst_n * dst_n * 4);
-            let mut expr_max_diff = 0i32;
-            for py in 0..dst_n {
-                for px in 0..dst_n {
-                    let v0 = cpu_sample(s0, u_coords[px], v_coords[py], eff_scale, mode);
-                    let v1 = cpu_sample(s1, u_coords[px], v_coords[py], eff_scale, mode);
-                    let cv = v0 - v1;
-                    let off = (py * dst_n + px) * 4;
-                    if !cv.is_finite() {
-                        assert_eq!(expr_rgba[off + 3], 0);
-                    } else {
-                        assert_eq!(expr_rgba[off + 3], 255);
-                        let ci = ((cv + 500.0) * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
-                        for ch in 0..3 {
-                            expr_max_diff = expr_max_diff.max(
-                                (lut.rgb_table()[ci][ch] as i32 - expr_rgba[off + ch] as i32).abs(),
-                            );
-                        }
-                    }
-                }
-            }
+            let expr_max_diff = max_lut_diff(
+                &expr_rgba,
+                dst_n,
+                lut.rgb_table(),
+                -500.0,
+                &format!("Expr scale={scale} mode={mode:?}"),
+                |px, py| {
+                    cpu_sample(s0, u_coords[px], v_coords[py], eff_scale, mode)
+                        - cpu_sample(s1, u_coords[px], v_coords[py], eff_scale, mode)
+                },
+            );
             assert!(
                 expr_max_diff <= 4,
                 "widened Expr parity failed at scale={scale} mode={mode:?}: max_diff={expr_max_diff}"
@@ -1155,7 +1081,6 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
     ];
     let s0 = &rgb_srcs[0];
     let s1 = &rgb_srcs[1];
-    let s2 = &rgb_srcs[2];
 
     const N: usize = 64;
     let scale = 2.0f32;
@@ -1217,24 +1142,14 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
             batch[0], single0,
             "widened batch tile 0 must match single-band widened render bit-identically ({mode:?})"
         );
-        let mut batch_max_diff = 0i32;
-        for py in 0..N {
-            for px in 0..N {
-                let cv = cpu_sample(s0, u1[px], v1[py], eff_scale, mode);
-                let off = (py * N + px) * 4;
-                if !cv.is_finite() {
-                    assert_eq!(batch[1][off + 3], 0);
-                } else {
-                    assert_eq!(batch[1][off + 3], 255);
-                    let ci = (cv * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
-                    for ch in 0..3 {
-                        batch_max_diff = batch_max_diff.max(
-                            (lut.rgb_table()[ci][ch] as i32 - batch[1][off + ch] as i32).abs(),
-                        );
-                    }
-                }
-            }
-        }
+        let batch_max_diff = max_lut_diff(
+            &batch[1],
+            N,
+            lut.rgb_table(),
+            0.0,
+            &format!("batch tile 1 mode={mode:?}"),
+            |px, py| cpu_sample(s0, u1[px], v1[py], eff_scale, mode),
+        );
         assert!(
             batch_max_diff <= 4,
             "widened batch tile 1 CPU parity failed ({mode:?}): max_diff={batch_max_diff}"
@@ -1262,31 +1177,12 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
             .await
             .unwrap_or_else(|| panic!("expected GPU widened tile RGB at mode={mode:?}"));
         assert_eq!(tile_rgb.len(), N * N * 4);
-        let mut rgb_max_diff = 0i32;
-        for py in 0..N {
-            for px in 0..N {
-                let off = (py * N + px) * 4;
-                let c = [
-                    cpu_sample(s0, u0[px], v0[py], eff_scale, mode),
-                    cpu_sample(s1, u0[px], v0[py], eff_scale, mode),
-                    cpu_sample(s2, u0[px], v0[py], eff_scale, mode),
-                ];
-                if c.iter().all(|v| !v.is_finite()) {
-                    assert_eq!(tile_rgb[off + 3], 0);
-                } else {
-                    assert_eq!(tile_rgb[off + 3], 255);
-                    for ch in 0..3 {
-                        let expected = if c[ch].is_finite() {
-                            (c[ch] * (255.0 / 1000.0)).clamp(0.0, 255.0) as i32
-                        } else {
-                            0
-                        };
-                        rgb_max_diff =
-                            rgb_max_diff.max((expected - tile_rgb[off + ch] as i32).abs());
-                    }
-                }
-            }
-        }
+        let rgb_max_diff = max_rgb_diff(
+            &tile_rgb,
+            N,
+            &format!("tile RGB mode={mode:?}"),
+            |px, py| cpu_bands(&rgb_srcs, u0[px], v0[py], eff_scale, mode),
+        );
         assert!(
             rgb_max_diff <= 2,
             "widened tile RGB parity failed ({mode:?}): max_diff={rgb_max_diff}"
