@@ -1,4 +1,6 @@
 use super::*;
+use cogzilla_io::OpenedCog;
+
 use crate::stac::multi_asset::{eval_window_expr, push_checked_slots};
 
 /// Query & compositing configuration for [`MosaicReader`].
@@ -112,6 +114,78 @@ pub struct MosaicReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCa
     pub maxzoom: u8,
 }
 
+/// Whether `LastBandHigh`/`LastBandLow` must score this input at source precision: wide dtypes
+/// (e.g. UInt32/Int32/F64/U64/I64), unscaled and resampled bands. It makes `MosaicReader::read`
+/// select the same winning pixels as HTTP `mosaic/render_ops.rs` (#3354).
+fn needs_exact_score(st: SampleType, opts: &ReadOpts) -> bool {
+    st.needs_f64() || opts.unscale || opts.resample != cogzilla_kernel::ResampleMode::Nearest
+}
+
+/// Sample `bands_1based` of `cog` exactly and keep the last band's scores. The grid is checked even
+/// without bands, when nothing is sampled.
+async fn sample_exact_last_band<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    cog: &Arc<OpenedCog>,
+    geobox: &GeoBox,
+    opts: &ReadOpts,
+    bands_1based: Option<&[u16]>,
+) -> Result<
+    Option<(
+        Option<cogzilla_raster::AlignedF32Slab>,
+        crate::mosaic::fold::SampledLastBand,
+    )>,
+    TilerError,
+> {
+    if !crate::plan::grid::ValidatedGrid::try_new(geobox).is_ok_and(|g| g.is_north_up()) {
+        return Err(TilerError::BadRequest(
+            "exact LastBand* pixel selection requires a north-up grid for wide, unscaled, or resampled inputs".into(),
+        ));
+    }
+    if geobox.width > 4096 || geobox.height > 4096 {
+        return Err(TilerError::BadRequest(
+            "last-band score grid exceeds the sampler dimensions".into(),
+        ));
+    }
+    let Some(bands_1based) = bands_1based else {
+        return Ok(None);
+    };
+    let n = geobox.width as usize * geobox.height as usize;
+    let out_kind = cog.index.full_res().sample_type;
+    let _reservation = ctx.reserve_exact_sampling(n, bands_1based.len())?;
+    let cog = ctx.with_nodata(cog, opts.nodata_override);
+    let req = crate::exact_f64::ExactF64RenderRequest {
+        bbox: geobox.bounds(),
+        dst_crs: &geobox.crs,
+        native_preview: false,
+        width: geobox.width,
+        height: geobox.height,
+        poly_mask: None,
+        bands_1based,
+        resample: opts.resample,
+        nodata_override: None,
+        unscale: opts.unscale,
+        out_kind,
+        return_mask: true,
+        as_raw_f64: false,
+        allow_empty: false,
+        ortho: &opts.ortho,
+    };
+    let samples = crate::exact_f64::sample_exact_array(ctx, &cog, &req).await?;
+    Ok(Some(
+        crate::mosaic::fold::SampledLastBand::from_exact_samples(
+            samples,
+            bands_1based.len(),
+            n,
+            out_kind,
+            &cog.index,
+            None,
+            opts.unscale,
+            opts.resample,
+            true,
+        ),
+    ))
+}
+
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> std::fmt::Debug for MosaicReader<S, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MosaicReader")
@@ -173,8 +247,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let w = geobox.width as usize;
         let h = geobox.height as usize;
         let n = w * h;
-        let north_up =
-            crate::plan::grid::ValidatedGrid::try_new(geobox).is_ok_and(|g| g.is_north_up());
 
         if hrefs.len() == 1 {
             let only_href = hrefs[0].as_ref();
@@ -185,24 +257,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let st = info.sample_type;
             let rule = DtypeRule::of(st);
             let source_nodata = info.nodata;
-            // When `LastBandHigh`/`LastBandLow` compares a wide-dtype (e.g. UInt32/Int32/F64/U64/I64),
-            // unscaled, or resampled score band, sample at source precision so `MosaicReader::read`
-            // selects the exact same winning pixels as HTTP `mosaic/render_ops.rs` (#3354).
-            let needs_exact_score = want_exact_last_band
-                && (st.needs_f64()
-                    || base_opts.unscale
-                    || base_opts.resample != cogzilla_kernel::ResampleMode::Nearest);
-            if needs_exact_score {
-                if !north_up {
-                    return Err(TilerError::BadRequest(
-                        "exact LastBand* pixel selection requires a north-up grid for wide, unscaled, or resampled inputs".into(),
-                    ));
-                }
-                if geobox.width > 4096 || geobox.height > 4096 {
-                    return Err(TilerError::BadRequest(
-                        "last-band score grid exceeds the sampler dimensions".into(),
-                    ));
-                }
+            if want_exact_last_band && needs_exact_score(st, base_opts) {
                 let bands_1based: Option<Vec<u16>> = match &base_opts.bands {
                     BandSelection::All => Some(crate::cog_reader::select_default_bands(
                         reader.cog.index.full_res(),
@@ -211,42 +266,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     BandSelection::Indices(v) if !v.is_empty() => Some(v.clone()),
                     _ => None,
                 };
-                if let Some(bands_1based) = bands_1based {
-                    let nb = bands_1based.len();
-                    let _reservation = ctx.reserve_exact_sampling(n, nb)?;
-                    let cog = ctx.with_nodata(&reader.cog, base_opts.nodata_override);
-                    let req = crate::exact_f64::ExactF64RenderRequest {
-                        bbox: geobox.bounds(),
-                        dst_crs: &geobox.crs,
-                        native_preview: false,
-                        width: geobox.width,
-                        height: geobox.height,
-                        poly_mask: None,
-                        bands_1based: &bands_1based,
-                        resample: base_opts.resample,
-                        nodata_override: None,
-                        unscale: base_opts.unscale,
-                        out_kind: st,
-                        return_mask: true,
-                        as_raw_f64: false,
-                        allow_empty: false,
-                        ortho: &base_opts.ortho,
-                    };
-                    let samples = crate::exact_f64::sample_exact_array(ctx, &cog, &req).await?;
-                    let (slab, scores) = crate::mosaic::fold::SampledLastBand::from_exact_samples(
-                        samples,
-                        nb,
-                        n,
-                        st,
-                        &cog.index,
-                        None,
-                        base_opts.unscale,
-                        base_opts.resample,
-                        true,
-                    );
-                    if let Some(slab) = slab {
-                        return Ok((slab, nb, st, rule, source_nodata, Some(scores)));
-                    }
+                if let Some((Some(slab), scores)) = sample_exact_last_band(
+                    ctx,
+                    &reader.cog,
+                    geobox,
+                    base_opts,
+                    bands_1based.as_deref(),
+                )
+                .await?
+                {
+                    let nb = bands_1based.map_or(0, |b| b.len());
+                    return Ok((slab, nb, st, rule, source_nodata, Some(scores)));
                 }
             }
             let buf = reader.read(geobox, base_opts).await?;
@@ -337,68 +367,24 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 let info = reader.info();
                 let st = info.sample_type;
                 let source_nodata = info.nodata;
-                let needs_exact_score = is_score_asset
-                    && (st.needs_f64()
-                        || opts.unscale
-                        || opts.resample != cogzilla_kernel::ResampleMode::Nearest);
-                if needs_exact_score {
-                    if !north_up {
-                        return Err(TilerError::BadRequest(
-                            "exact LastBand* pixel selection requires a north-up grid for wide, unscaled, or resampled inputs".into(),
-                        ));
-                    }
-                    if geobox.width > 4096 || geobox.height > 4096 {
-                        return Err(TilerError::BadRequest(
-                            "last-band score grid exceeds the sampler dimensions".into(),
-                        ));
-                    }
-                    let _reservation = ctx.reserve_exact_sampling(n, 1)?;
-                    let cog = ctx.with_nodata(&reader.cog, opts.nodata_override);
-                    let req = crate::exact_f64::ExactF64RenderRequest {
-                        bbox: geobox.bounds(),
-                        dst_crs: &geobox.crs,
-                        native_preview: false,
-                        width: geobox.width,
-                        height: geobox.height,
-                        poly_mask: None,
-                        bands_1based: &[1],
-                        resample: opts.resample,
-                        nodata_override: None,
-                        unscale: opts.unscale,
-                        out_kind: st,
-                        return_mask: true,
-                        as_raw_f64: false,
-                        allow_empty: false,
-                        ortho: &opts.ortho,
-                    };
-                    return match crate::exact_f64::sample_exact_array(&ctx, &cog, &req).await {
-                        Ok(samples) => {
-                            let (slab, scores) =
-                                crate::mosaic::fold::SampledLastBand::from_exact_samples(
-                                    samples,
-                                    1,
-                                    n,
-                                    st,
-                                    &cog.index,
-                                    None,
-                                    opts.unscale,
-                                    opts.resample,
-                                    true,
-                                );
+                if is_score_asset && needs_exact_score(st, &opts) {
+                    let sampled =
+                        sample_exact_last_band(&ctx, &reader.cog, geobox, &opts, Some(&[1])).await;
+                    return match sampled {
+                        Ok(sampled) => {
+                            let (slab, scores) = sampled.unzip();
                             let buf = RasterBuffer {
                                 geobox: geobox.clone(),
                                 storage: RasterStorage::ContiguousChw {
                                     bands: 1,
-                                    data: RasterPlanes::F32(
-                                        slab.unwrap_or_else(|| {
-                                            cogzilla_raster::AlignedF32Slab::new_uninit(0)
-                                        }),
-                                    ),
+                                    data: RasterPlanes::F32(slab.flatten().unwrap_or_else(|| {
+                                        cogzilla_raster::AlignedF32Slab::new_uninit(0)
+                                    })),
                                 },
                                 mask: RasterMask::AllValid,
                                 band_meta: vec![BandMeta::default()],
                             };
-                            Ok(Ok((buf, st, source_nodata, Some(scores))))
+                            Ok(Ok((buf, st, source_nodata, scores)))
                         }
                         Err(e @ (TilerError::NotFound(_) | TilerError::OutOfBounds(_))) => {
                             Ok(Err(e))

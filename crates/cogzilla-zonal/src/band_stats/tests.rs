@@ -338,6 +338,51 @@ fn raw_histogram_slice_constructors_match_tile_ingestion() {
 }
 
 #[test]
+fn strided_windows_honor_phase_offset_and_mask() {
+    let sum_and_count = |acc: BandStatsAcc| {
+        let stats = acc.finalize(&BandStatsFinalize {
+            denom_pixels: 6,
+            unscale: false,
+            scale: 1.0,
+            offset: 0.0,
+            nodata_override: None,
+            description: "b1",
+            opts: &StatsOptions::default(),
+            dtype: None,
+        });
+        (stats["sum"].as_f64(), stats["valid_pixels"].as_u64())
+    };
+    let window = |lx0, step| TileStrideWindow {
+        tile_width: 4,
+        x_max: 4,
+        y_max: 4,
+        lx0,
+        ly0: 0,
+        step,
+    };
+    let vals: Vec<u8> = (1..=32).collect();
+    let tile = |i: usize| exactcover::BandData::U8 {
+        data: Cow::Borrowed(&vals[16 * i..16 * (i + 1)]),
+        nodata: None,
+    };
+    let transform = TileTransformParams::default();
+
+    // Step 3 over two adjacent tiles: 1, 4, 13, 16 and, from column 2 of the second, 19, 31.
+    let mut acc = band_stats_acc_for(SampleType::Uint8, 6);
+    acc.push_tile_strided_with(&tile(0), window(0, 3), None, transform)
+        .unwrap();
+    acc.push_tile_strided_with(&tile(1), window(2, 3), None, transform)
+        .unwrap();
+    assert_eq!(sum_and_count(acc), (Some(84.0), Some(6)));
+
+    // Step 2 samples 1, 3, 9, 11; the mask has one byte per sample and missing bytes are masked.
+    let mut acc = band_stats_acc_for(SampleType::Uint8, 6);
+    acc.push_tile_strided_with(&tile(0), window(0, 2), Some(&[1, 0, 1]), transform)
+        .unwrap();
+    assert_eq!(sum_and_count(acc), (Some(10.0), Some(2)));
+}
+
+#[test]
 fn engine_tile_accumulator_never_double_applies_finalize_transform() {
     let opts = StatsOptions::default();
     let vals = [1u8, 2, 3, 255];

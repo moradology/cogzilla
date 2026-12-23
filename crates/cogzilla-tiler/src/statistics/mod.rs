@@ -530,15 +530,7 @@ async fn compute_on_grid<S: CogBlockStore>(
     if cogs.len() > 1
         && let Some(exprs) = &opts.expressions
     {
-        let bbox = crs
-            .wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            )
-            .to_unwrapped_bounds()
-            .to_array();
+        let bbox = crate::geo::ifd_wgs84_bounds(&crs, full);
         let mut out = serde_json::Map::new();
         let render = async |style: &RenderStyle| {
             render_bbox_with_request(
@@ -636,7 +628,6 @@ async fn compute_on_grid<S: CogBlockStore>(
         )
         .await;
     }
-    let step = 1usize;
     let total_pixels = out_w * out_h;
     let count = ifd.samples_per_pixel as usize;
 
@@ -691,14 +682,7 @@ async fn compute_on_grid<S: CogBlockStore>(
                 ifd_decoded_blocks_bytes(ifd, active_blocks),
             )?;
             let tiles = engine.get_blocks(cog, ifd_idx, &indices).await?;
-            crate::work::Admitted::with_lease(
-                StatsTiles::Chunky {
-                    tiles,
-                    tile_masks: None,
-                    mask_total_pixels: 0,
-                },
-                stats_lease,
-            )
+            crate::work::Admitted::with_lease(StatsTiles::Chunky { tiles }, stats_lease)
         }
         PlanarConfig::Planar => {
             // Only fetch and decode bands actually referenced by `?expression=` or `?bidx=`.
@@ -759,14 +743,7 @@ async fn compute_on_grid<S: CogBlockStore>(
                 band_tiles.push(flat);
                 flat = tail;
             }
-            crate::work::Admitted::with_lease(
-                StatsTiles::Planar {
-                    band_tiles,
-                    tile_masks: None,
-                    mask_total_pixels: 0,
-                },
-                stats_lease,
-            )
+            crate::work::Admitted::with_lease(StatsTiles::Planar { band_tiles }, stats_lease)
         }
     };
 
@@ -775,7 +752,6 @@ async fn compute_on_grid<S: CogBlockStore>(
     // The `WorkingMemoryLease` inside `fetched` stays held for the entire CPU computation (#1842).
     if total_pixels > 256 * 256 {
         let cog_owned = cog.clone();
-        let pm_owned = poly_mask.cloned();
         let opts_owned = opts.clone();
         let gpu_owned = engine.gpu.clone();
         engine
@@ -785,10 +761,8 @@ async fn compute_on_grid<S: CogBlockStore>(
                     &CpuStatsParams {
                         cog: &cog_owned,
                         ifd_idx,
-                        poly_mask: pm_owned.as_ref(),
                         unscale,
                         nodata_override,
-                        step,
                         sample_dims,
                         opts: &opts_owned,
                         gpu: gpu_owned.as_deref(),
@@ -804,10 +778,8 @@ async fn compute_on_grid<S: CogBlockStore>(
             &CpuStatsParams {
                 cog,
                 ifd_idx,
-                poly_mask,
                 unscale,
                 nodata_override,
-                step,
                 sample_dims,
                 opts,
                 gpu: engine.gpu.as_deref(),

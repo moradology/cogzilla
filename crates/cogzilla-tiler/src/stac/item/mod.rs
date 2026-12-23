@@ -21,10 +21,10 @@ pub use self::expr::{
     rewrite_stac_expr, rewrite_stac_expr_to, rewrite_stac_expr_with, rewrite_temporal_window_expr,
     select_stac_asset_names,
 };
-pub(crate) use self::plan::bind_multi_epoch_slots;
 pub use self::plan::{
     AssetSpec, EpochAssetSelection, MultiEpochPlan, StacZarrSlotOpts, plan_multi_epoch_stac,
 };
+pub(crate) use self::plan::{bind_multi_epoch_slots, stacked_band_offsets};
 
 /// Maximum STAC Item JSON size (16 MiB) to prevent OOM on hostile/oversized metadata URLs.
 pub const MAX_STAC_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -525,30 +525,16 @@ pub async fn load_stac_item_with_cache<S: cogzilla_io::ByteStore>(
     uri: &str,
 ) -> Result<Arc<StacItem>, TilerError> {
     cogzilla_io::check_uri_allowed(uri)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(hit) = cache.get_fresh(uri, uri) {
-        return Ok(hit);
-    }
-    #[cfg(target_arch = "wasm32")]
-    if let Some(hit) = cache.get(uri) {
-        return Ok(hit);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let pre_stamp = crate::context::local_file_stamp(uri);
-    let raw_bytes = store.get_bytes_capped(uri, MAX_STAC_JSON_BYTES).await?;
-    let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
-        .map_err(|e| TilerError::BadRequest(format!("invalid STAC JSON: {e}")))?;
-    let item = stac_item_from_json(&val, uri);
-    validate_stac_item_hrefs(&item, uri)?;
-    let item = Arc::new(item);
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let validator = crate::context::CacheValidator::from_pre_stamp(pre_stamp);
-        cache.insert_with_validator(uri.to_string(), Arc::clone(&item), validator);
-    }
-    #[cfg(target_arch = "wasm32")]
-    cache.insert(uri.to_string(), Arc::clone(&item));
-    Ok(item)
+    cache
+        .get_or_load(uri, async {
+            let raw_bytes = store.get_bytes_capped(uri, MAX_STAC_JSON_BYTES).await?;
+            let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
+                .map_err(|e| TilerError::BadRequest(format!("invalid STAC JSON: {e}")))?;
+            let item = stac_item_from_json(&val, uri);
+            validate_stac_item_hrefs(&item, uri)?;
+            Ok(item)
+        })
+        .await
 }
 
 /// Load (or hit the [`TilerContext::catalog_caches`] STAC cache for) a STAC Item JSON via `ByteStore::get_bytes_capped`.

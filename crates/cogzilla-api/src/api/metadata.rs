@@ -175,11 +175,7 @@ pub(crate) fn cog_tilejson_spec<'a, S: CogBlockStore>(
     let _ = engine.get_or_build_crs_arc(cog)?;
     let full = cog.index.full_res();
     let bounds = if let Some(resolved) = resolve_cog_rpc(cog, ortho)? {
-        resolved
-            .model
-            .wgs84_bounds(full.width, full.height, resolved.base_height)
-            .to_unwrapped_bounds()
-            .to_array()
+        resolved.wgs84_bounds(full)
     } else {
         engine.cached_wgs84_bounds(cog)?
     };

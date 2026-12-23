@@ -18,7 +18,8 @@ use super::server_helpers::{
     StacRouteMode, check_stats_algorithm, merge_per_asset_stats, raw_f32_planes_to_stats_map,
 };
 use super::server_ops::{
-    eval_compiled_expr_stats_native, fanout_per_asset_stats_native, raw_f32_stats_render_req,
+    PostPolygonStatsParams, eval_compiled_expr_stats_native, fanout_per_asset_stats_native,
+    raw_f32_stats_render_req,
 };
 use super::server_render::{
     preview_scaled_dims, scaled_preview_grid, select_multi_epoch_stats_grid,
@@ -371,7 +372,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
             && multi_stack
             && let Some(bounds) = bounds
         {
-            let (crs, w, h, source, _, epsg, _) =
+            let (crs, w, h, source, epsg, _) =
                 assets[0].crs_and_bounds_with_ortho(ctx, &OrthoOptions::default())?;
             let (width, height) =
                 if crate::MaxSize::from_raw(settings.max_size) == crate::MaxSize::Native {
@@ -463,7 +464,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                 let i = style
                     .as_ref()
                     .map_or(0, |b| target_grid_asset_index(self.assets.len(), b));
-                let (_, w, h, bbox, _, _, _) =
+                let (_, w, h, bbox, _, _) =
                     self.assets[i].crs_and_bounds_with_ortho(ctx, &ortho)?;
                 let (w, h) = preview_scaled_dims(w, h, s.max_size, q.width, q.height);
                 (CrsModel::WGS84, bbox, w, h)
@@ -563,42 +564,39 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
         let s = self.query.settings();
         let q = &s.stats;
         let slots = self.slots.as_deref();
-        let (slots, dem_slots) = if self.spatial {
-            (None, slots)
-        } else {
-            (slots, None)
-        };
         let style = if self.spatial {
-            Some(spatial_style(&s, &self.assets, dem_slots, true)?)
+            Some(spatial_style(&s, &self.assets, slots, true)?)
         } else {
             None
         };
         eval_stac_post_polygon_stats_native(
             ctx,
             &self.assets,
-            self.cogs.as_deref(),
             &self.names,
             &self.entries,
-            slots,
-            dem_slots,
+            style
+                .as_ref()
+                .map(|style| (style, q.algorithm.unwrap_or("algorithm"))),
             self.expressions.clone(),
-            style.as_ref(),
-            q.algorithm.unwrap_or("algorithm"),
-            mask,
-            bbox,
-            s.dst_crs,
-            s.coord_crs,
-            s.max_size,
-            q.width,
-            q.height,
-            q.resample,
-            s.nodata,
-            q.unscale,
             q.area_weighted,
             s.asset_as_band,
             q.bidx,
-            &self.options,
-            &s.ortho,
+            &PostPolygonStatsParams {
+                cogs_opt: self.cogs.as_deref(),
+                slots,
+                mask: &mask,
+                poly_bbox: bbox,
+                dst_crs: s.dst_crs,
+                coord_crs: s.coord_crs,
+                max_size: s.max_size,
+                width: q.width,
+                height: q.height,
+                resample: q.resample,
+                nodata: s.nodata,
+                unscale: q.unscale,
+                stats_opts: &self.options,
+                ortho: &s.ortho,
+            },
             |b| apply_unscale_cogs(b, &self.assets, slots),
         )
         .await

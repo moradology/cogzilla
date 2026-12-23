@@ -169,6 +169,22 @@ async fn sample_stac_matrix_stacks_assets_own_expr_and_validates_asset_as_band()
 }
 
 #[cfg(feature = "mosaic")]
+fn sample_opts(pixel_selection: Selection) -> MosaicSampleOpts<'static> {
+    MosaicSampleOpts {
+        assets: &[],
+        bidx: &[],
+        expr_raw: None,
+        pixel_selection,
+        quality_expr: None,
+        coord_crs_3857: false,
+        unscale: false,
+        nodata: None,
+        max_batch_blocks: 64,
+        ortho: OrthoOptions::default(),
+    }
+}
+
+#[cfg(feature = "mosaic")]
 #[tokio::test]
 async fn sample_mosaic_matrix_handles_empty_catalog_and_multi_scene_folding() {
     struct VecCatalog(Vec<String>);
@@ -206,87 +222,33 @@ async fn sample_mosaic_matrix_handles_empty_catalog_and_multi_scene_folding() {
     store.insert("mem://s2.tif", make_const_cog(&[30.0], 16, 16));
     let tiler = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
 
+    let sample = async |catalog: &VecCatalog, selection| {
+        sample_mosaic_matrix(
+            &tiler,
+            sample_opts(selection),
+            catalog,
+            make_query,
+            |c, _| c.clone(),
+            &[(-9.5, 40.5)],
+            None,
+            ResampleMode::Nearest,
+            None,
+        )
+        .await
+    };
+
     // Empty catalog: Count returns 0.0
     let empty_cat = VecCatalog(vec![]);
-    let count_empty = sample_mosaic_matrix(
-        &tiler,
-        MosaicSampleOpts {
-            assets: &[],
-            bidx: &[],
-            expr_raw: None,
-            pixel_selection: Selection::Count,
-            quality_expr: None,
-            coord_crs_3857: false,
-            unscale: false,
-            nodata: None,
-            max_batch_blocks: 64,
-            ortho: OrthoOptions::default(),
-        },
-        &empty_cat,
-        make_query,
-        |c, _| c.clone(),
-        &[(-9.5, 40.5)],
-        None,
-        ResampleMode::Nearest,
-        None,
-    )
-    .await
-    .unwrap();
+    let count_empty = sample(&empty_cat, Selection::Count).await.unwrap();
     assert_eq!(count_empty.rows, vec![vec![0.0]]);
 
     // Two overlapping scenes with Mean selection -> (10 + 30) / 2 = 20
     let cat = VecCatalog(vec!["mem://s1.tif".into(), "mem://s2.tif".into()]);
-    let mean = sample_mosaic_matrix(
-        &tiler,
-        MosaicSampleOpts {
-            assets: &[],
-            bidx: &[],
-            expr_raw: None,
-            pixel_selection: Selection::Mean,
-            quality_expr: None,
-            coord_crs_3857: false,
-            unscale: false,
-            nodata: None,
-            max_batch_blocks: 64,
-            ortho: OrthoOptions::default(),
-        },
-        &cat,
-        make_query,
-        |c, _| c.clone(),
-        &[(-9.5, 40.5)],
-        None,
-        ResampleMode::Nearest,
-        None,
-    )
-    .await
-    .unwrap();
+    let mean = sample(&cat, Selection::Mean).await.unwrap();
     assert!((mean.rows[0][0] - 20.0).abs() < 1e-4);
 
     // LastBandLow requires >= 2 bands
-    let err = sample_mosaic_matrix(
-        &tiler,
-        MosaicSampleOpts {
-            assets: &[],
-            bidx: &[],
-            expr_raw: None,
-            pixel_selection: Selection::LastBandLow,
-            quality_expr: None,
-            coord_crs_3857: false,
-            unscale: false,
-            nodata: None,
-            max_batch_blocks: 64,
-            ortho: OrthoOptions::default(),
-        },
-        &cat,
-        make_query,
-        |c, _| c.clone(),
-        &[(-9.5, 40.5)],
-        None,
-        ResampleMode::Nearest,
-        None,
-    )
-    .await
-    .unwrap_err();
+    let err = sample(&cat, Selection::LastBandLow).await.unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(msg) if msg.contains("at least 2 bands")));
 }
 
@@ -343,18 +305,7 @@ async fn sample_mosaic_matrix_aborts_on_cancelled_asset_instead_of_partial_succe
 
     let err = sample_mosaic_matrix(
         &tiler,
-        MosaicSampleOpts {
-            assets: &[],
-            bidx: &[],
-            expr_raw: None,
-            pixel_selection: Selection::Mean,
-            quality_expr: None,
-            coord_crs_3857: false,
-            unscale: false,
-            nodata: None,
-            max_batch_blocks: 64,
-            ortho: OrthoOptions::default(),
-        },
+        sample_opts(Selection::Mean),
         &cat,
         |bbox_3857| CatalogQuery {
             bbox_3857,

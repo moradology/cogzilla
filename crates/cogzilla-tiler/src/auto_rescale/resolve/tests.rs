@@ -889,123 +889,48 @@ mod async_tests {
     async fn resolve_degenerate_fallbacks_empty_all_nodata_nonfinite_and_constant() {
         let fallback_u16 = default_rescale_for_dtype(SampleType::Uint16, true);
 
+        let resolve = async |id, tiles, percentiles: (f32, f32), dtype| {
+            let store = MockBlockStore::default();
+            store.with_sample(id, make_coarse_sample(tiles));
+            resolve_cog_rescale_core(
+                &make_tiler(store),
+                &[RescaleInput::Percentile(percentiles.0, percentiles.1)],
+                &default_query(),
+                &[simple_cog(id, 1, dtype)],
+                None,
+                1,
+                dtype,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+        };
+
         // 1. Empty tile list -> fallback
-        let store = MockBlockStore::default();
-        store.with_sample(41, make_coarse_sample(vec![]));
-        let tiler = make_tiler(store);
-        let (pairs, _) = resolve_cog_rescale_core(
-            &tiler,
-            &[RescaleInput::Percentile(2.0, 98.0)],
-            &default_query(),
-            &[simple_cog(41, 1, SampleType::Uint16)],
-            None,
-            1,
-            SampleType::Uint16,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let pairs = resolve(41, vec![], (2.0, 98.0), SampleType::Uint16).await;
         assert_eq!(pairs, vec![fallback_u16]);
 
         // 2. All-nodata tile (BlockStats::ALL_NODATA) -> fallback
-        let store = MockBlockStore::default();
-        store.with_sample(
-            42,
-            make_coarse_sample(vec![Some(make_tile_f64(vec![vec![1.0; 16]], 4, 4, true))]),
-        );
-        let tiler = make_tiler(store);
-        let (pairs, _) = resolve_cog_rescale_core(
-            &tiler,
-            &[RescaleInput::Percentile(2.0, 98.0)],
-            &default_query(),
-            &[simple_cog(42, 1, SampleType::Uint16)],
-            None,
-            1,
-            SampleType::Uint16,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let tile = make_tile_f64(vec![vec![1.0; 16]], 4, 4, true);
+        let pairs = resolve(42, vec![Some(tile)], (2.0, 98.0), SampleType::Uint16).await;
         assert_eq!(pairs, vec![fallback_u16]);
 
         // 3. All non-finite values (NaN / +Inf / -Inf) -> fallback
-        let store = MockBlockStore::default();
-        store.with_sample(
-            43,
-            make_coarse_sample(vec![Some(make_tile_f64(
-                vec![vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::NAN]],
-                2,
-                2,
-                false,
-            ))]),
-        );
-        let tiler = make_tiler(store);
-        let (pairs, _) = resolve_cog_rescale_core(
-            &tiler,
-            &[RescaleInput::Percentile(2.0, 98.0)],
-            &default_query(),
-            &[simple_cog(43, 1, SampleType::Uint16)],
-            None,
-            1,
-            SampleType::Uint16,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let vals = vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        let tile = make_tile_f64(vec![vals], 2, 2, false);
+        let pairs = resolve(43, vec![Some(tile)], (2.0, 98.0), SampleType::Uint16).await;
         assert_eq!(pairs, vec![fallback_u16]);
 
         // 4. Mixed finite and non-finite -> ignores non-finite
-        let store = MockBlockStore::default();
-        store.with_sample(
-            44,
-            make_coarse_sample(vec![Some(make_tile_f64(
-                vec![vec![
-                    f64::NAN,
-                    10.0,
-                    f64::INFINITY,
-                    20.0,
-                    30.0,
-                    f64::NEG_INFINITY,
-                ]],
-                6,
-                1,
-                false,
-            ))]),
-        );
-        let tiler = make_tiler(store);
-        let (pairs, _) = resolve_cog_rescale_core(
-            &tiler,
-            &[RescaleInput::Percentile(0.0, 100.0)],
-            &default_query(),
-            &[simple_cog(44, 1, SampleType::Float32)],
-            None,
-            1,
-            SampleType::Float32,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let vals = vec![f64::NAN, 10.0, f64::INFINITY, 20.0, 30.0, f64::NEG_INFINITY];
+        let tile = make_tile_f64(vec![vals], 6, 1, false);
+        let pairs = resolve(44, vec![Some(tile)], (0.0, 100.0), SampleType::Float32).await;
         assert_eq!(pairs, vec![(10.0, 30.0)]);
 
         // 5. Constant value (lo == hi) -> widens non-degenerately
-        let store = MockBlockStore::default();
-        store.with_sample(
-            45,
-            make_coarse_sample(vec![Some(make_tile_f64(vec![vec![42.0; 16]], 4, 4, false))]),
-        );
-        let tiler = make_tiler(store);
-        let (pairs, _) = resolve_cog_rescale_core(
-            &tiler,
-            &[RescaleInput::Percentile(2.0, 98.0)],
-            &default_query(),
-            &[simple_cog(45, 1, SampleType::Float32)],
-            None,
-            1,
-            SampleType::Float32,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let tile = make_tile_f64(vec![vec![42.0; 16]], 4, 4, false);
+        let pairs = resolve(45, vec![Some(tile)], (2.0, 98.0), SampleType::Float32).await;
         assert!(pairs[0].0.is_finite() && pairs[0].1.is_finite());
         assert!(
             pairs[0].1 > pairs[0].0,

@@ -31,7 +31,7 @@ use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 use crate::plan::dims::apply_unscale_cogs;
 use crate::plan::tile::ResolvedTileRequest;
-use crate::stac::multi_asset::render_multi_asset_bbox_with_ortho;
+use crate::stac::multi_asset::render_mixed_grid_bbox_with_ortho;
 use crate::style::resolve::{RescaleSpec, numeric_rescale_at};
 
 /// Hard memory budget (64 MiB) for `pixel_selection=median`, which must buffer
@@ -797,7 +797,7 @@ async fn render_scene_inner<S: CogBlockStore>(
     }
     if cogs.len() > 1 && !on_one_grid(cogs) {
         let slot_bands = vec![1u16; cogs.len()];
-        return render_multi_asset_bbox_with_ortho(tiler, cogs, &slot_bands, req).await;
+        return render_mixed_grid_bbox_with_ortho(tiler, cogs, req, Some(&slot_bands)).await;
     }
     render_bbox_with_request(tiler, cogs, req).await
 }

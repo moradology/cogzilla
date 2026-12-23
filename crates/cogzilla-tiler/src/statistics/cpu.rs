@@ -1,7 +1,7 @@
 //! CPU per-band statistics aggregation over decoded COG tiles.
 
 use cogzilla_io::OpenedCog;
-use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions, TileStrideWindow, TileTransformParams};
+use cogzilla_zonal::{HistDtype, StatsOptions, TileTransformParams};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize, gpu_band_stats_to_json};
 
@@ -12,10 +12,8 @@ use super::{band_hist_dtype, band_unscale_needs_f64};
 pub(super) struct CpuStatsParams<'a> {
     pub(super) cog: &'a OpenedCog,
     pub(super) ifd_idx: usize,
-    pub(super) poly_mask: Option<&'a PolygonMask>,
     pub(super) unscale: bool,
     pub(super) nodata_override: Option<f64>,
-    pub(super) step: usize,
     pub(super) sample_dims: Option<(usize, usize)>,
     pub(super) opts: &'a StatsOptions,
     pub(super) gpu: Option<&'a crate::gpu::GpuBackend>,
@@ -57,8 +55,6 @@ struct StatsTileSampler<'a> {
     ifd: &'a cogzilla_tiff::IfdMeta,
     tile_xs: Option<&'a [Vec<usize>]>,
     tile_ys: Option<&'a [Vec<usize>]>,
-    step: usize,
-    tile_masks: Option<&'a [Option<Vec<u8>>]>,
 }
 
 impl StatsTileSampler<'_> {
@@ -90,45 +86,6 @@ impl StatsTileSampler<'_> {
                     transform,
                 );
             }
-        } else if self.step > 1 {
-            let x0_tile = (tx * self.ifd.tile_width) as usize;
-            let y0_tile = (ty * self.ifd.tile_height) as usize;
-            let lx0 = (self.step - (x0_tile % self.step)) % self.step;
-            let ly0 = (self.step - (y0_tile % self.step)) % self.step;
-            if lx0 >= x_max || ly0 >= y_max {
-                return;
-            }
-            let mask_bits = match self.tile_masks {
-                Some(masks) => match masks[ti] {
-                    Some(ref bits) => Some(bits.as_slice()),
-                    None => return,
-                },
-                None => None,
-            };
-            let _ = acc.push_tile_strided_with(
-                &cogzilla_zonal::band_data(&band.data),
-                TileStrideWindow {
-                    tile_width: tw,
-                    x_max,
-                    y_max,
-                    lx0,
-                    ly0,
-                    step: self.step,
-                },
-                mask_bits,
-                transform,
-            );
-        } else if let Some(masks) = self.tile_masks {
-            if let Some(ref mask_bits) = masks[ti] {
-                let _ = acc.push_tile_masked(
-                    &cogzilla_zonal::band_data(&band.data),
-                    tw,
-                    x_max,
-                    y_max,
-                    mask_bits,
-                    transform,
-                );
-            }
         } else {
             let _ = acc.push_tile_unmasked(
                 &cogzilla_zonal::band_data(&band.data),
@@ -154,35 +111,18 @@ pub(super) fn compute_statistics_checked(
     let CpuStatsParams {
         cog,
         ifd_idx,
-        poly_mask,
         unscale,
         nodata_override,
-        step,
         sample_dims,
         opts,
         gpu,
     } = *p;
     let ifd = &cog.index.ifds[ifd_idx];
     let count = ifd.samples_per_pixel as usize;
-    let total_pixels = if let Some((ow, oh)) = sample_dims {
+    let denom_pixels = if let Some((ow, oh)) = sample_dims {
         ow * oh
-    } else if step > 1 {
-        (ifd.width as usize).div_ceil(step) * (ifd.height as usize).div_ceil(step)
     } else {
         (ifd.width as usize) * (ifd.height as usize)
-    };
-    let mask_total_pixels = match &fetched {
-        StatsTiles::Chunky {
-            mask_total_pixels, ..
-        }
-        | StatsTiles::Planar {
-            mask_total_pixels, ..
-        } => *mask_total_pixels,
-    };
-    let denom_pixels = if poly_mask.is_some() {
-        mask_total_pixels
-    } else {
-        total_pixels
     };
 
     // Precompute exact target grid local coordinates per tile column/row when sampling
@@ -218,12 +158,9 @@ pub(super) fn compute_statistics_checked(
         return Ok(compute_expression_statistics_cpu(
             &ExprStatsParams {
                 cog,
-                ifd_idx,
                 ifd,
-                poly_mask,
                 unscale,
                 nodata_override,
-                step,
                 tile_xs: &tile_xs,
                 tile_ys: &tile_ys,
                 denom_pixels,
@@ -258,17 +195,13 @@ pub(super) fn compute_statistics_checked(
         nodata_override,
     };
 
+    let sampler = StatsTileSampler {
+        ifd,
+        tile_xs: tile_xs.as_deref(),
+        tile_ys: tile_ys.as_deref(),
+    };
     match fetched {
-        StatsTiles::Chunky {
-            tiles, tile_masks, ..
-        } => {
-            let sampler = StatsTileSampler {
-                ifd,
-                tile_xs: tile_xs.as_deref(),
-                tile_ys: tile_ys.as_deref(),
-                step,
-                tile_masks: tile_masks.as_deref(),
-            };
+        StatsTiles::Chunky { tiles } => {
             for (ti, tile_opt) in tiles.iter().enumerate() {
                 probe.check()?;
                 let Some(tile) = tile_opt else { continue };
@@ -277,18 +210,7 @@ pub(super) fn compute_statistics_checked(
                 }
             }
         }
-        StatsTiles::Planar {
-            band_tiles,
-            tile_masks,
-            ..
-        } => {
-            let sampler = StatsTileSampler {
-                ifd,
-                tile_xs: tile_xs.as_deref(),
-                tile_ys: tile_ys.as_deref(),
-                step,
-                tile_masks: tile_masks.as_deref(),
-            };
+        StatsTiles::Planar { band_tiles } => {
             for (b, tiles) in band_tiles.iter().enumerate() {
                 let transform = band_transform(b);
                 for (ti, tile_opt) in tiles.iter().enumerate() {

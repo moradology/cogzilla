@@ -93,16 +93,9 @@ async fn compute_on_target<S: CogBlockStore>(
     if read_bands.is_empty() {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
-    let bbox = grid.map(|g| g.bounds()).unwrap_or_else(|| {
-        crs.wgs84_bounds(
-            &full.pixel_to_crs,
-            full.gcp_poly.as_deref(),
-            full.width,
-            full.height,
-        )
-        .to_unwrapped_bounds()
-        .to_array()
-    });
+    let bbox = grid
+        .map(|g| g.bounds())
+        .unwrap_or_else(|| crate::geo::ifd_wgs84_bounds(crs, full));
     let request = RenderStyle::MultiBand {
         bands_1based: read_bands.clone(),
     };

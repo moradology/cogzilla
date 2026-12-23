@@ -1,7 +1,7 @@
 //! Expression-based statistics computation (CPU + GPU fast paths).
 
 use cogzilla_io::OpenedCog;
-use cogzilla_zonal::{PolygonMask, StatsOptions};
+use cogzilla_zonal::StatsOptions;
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize};
 
@@ -9,14 +9,9 @@ use super::tiles::StatsTiles;
 
 pub(super) struct ExprStatsParams<'a> {
     pub(super) cog: &'a OpenedCog,
-    #[allow(dead_code)] // retained for callers; GPU fast path that used it was removed
-    pub(super) ifd_idx: usize,
     pub(super) ifd: &'a cogzilla_tiff::IfdMeta,
-    #[allow(dead_code)]
-    pub(super) poly_mask: Option<&'a PolygonMask>,
     pub(super) unscale: bool,
     pub(super) nodata_override: Option<f64>,
-    pub(super) step: usize,
     pub(super) tile_xs: &'a Option<Vec<Vec<usize>>>,
     pub(super) tile_ys: &'a Option<Vec<Vec<usize>>>,
     pub(super) denom_pixels: usize,
@@ -32,11 +27,8 @@ pub(super) fn compute_expression_statistics_cpu(
     let ExprStatsParams {
         cog,
         ifd,
-        ifd_idx: _,
-        poly_mask: _,
         unscale,
         nodata_override,
-        step,
         tile_xs,
         tile_ys,
         denom_pixels,
@@ -44,9 +36,6 @@ pub(super) fn compute_expression_statistics_cpu(
         exprs,
         gpu,
     } = *p;
-    let tile_masks = match &fetched {
-        StatsTiles::Chunky { tile_masks, .. } | StatsTiles::Planar { tile_masks, .. } => tile_masks,
-    };
 
     let mut accs: Vec<Vec<f32>> = (0..exprs.len())
         .map(|_| Vec::with_capacity(denom_pixels.min(1 << 20)))
@@ -136,45 +125,6 @@ pub(super) fn compute_expression_statistics_cpu(
                 let row = ly * tw;
                 for &lx in xs {
                     eval_px(&band_ptrs, row + lx);
-                }
-            }
-        } else if step > 1 {
-            let x0_tile = (tx * ifd.tile_width) as usize;
-            let y0_tile = (ty * ifd.tile_height) as usize;
-            let lx0 = (step - (x0_tile % step)) % step;
-            let ly0 = (step - (y0_tile % step)) % step;
-            let mask_bits = match tile_masks {
-                Some(masks) => match &masks[ti] {
-                    Some(bits) => Some(bits.as_slice()),
-                    None => continue,
-                },
-                None => None,
-            };
-            let mut ly = ly0;
-            let mut m_idx = 0usize;
-            while ly < y_max {
-                let row = ly * tw;
-                let mut lx = lx0;
-                while lx < x_max {
-                    if mask_bits.is_none_or(|m| m.get(m_idx).copied().unwrap_or(0) != 0) {
-                        eval_px(&band_ptrs, row + lx);
-                    }
-                    m_idx += 1;
-                    lx += step;
-                }
-                ly += step;
-            }
-        } else if let Some(masks) = tile_masks {
-            let Some(ref mask_bits) = masks[ti] else {
-                continue;
-            };
-            for ly in 0..y_max {
-                let row = ly * tw;
-                let mrow = ly * x_max;
-                for lx in 0..x_max {
-                    if mask_bits[mrow + lx] != 0 {
-                        eval_px(&band_ptrs, row + lx);
-                    }
                 }
             }
         } else {

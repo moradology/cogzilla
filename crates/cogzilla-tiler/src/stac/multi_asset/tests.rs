@@ -784,7 +784,7 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     let c1 = ctx.open_cog("mem://b1.tif").await.unwrap();
     let c2 = ctx.open_cog("mem://b2.tif").await.unwrap();
 
-    // render_multi_asset_bbox_with_ortho selecting band 2 of c1 (50.0) + band 1 of c2 (25.0)
+    // render_mixed_grid_bbox_with_ortho selecting band 2 of c1 (50.0) + band 1 of c2 (25.0)
     let style_add = RenderStyle::ExprVm {
         prog: ExprProgram::compile("b1 + b2").unwrap(),
         rescale: (0.0, 100.0),
@@ -792,11 +792,11 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     };
     let req = BboxRenderRequest::test_default(bounds, 4, 4, &style_add, OutputFormat::RawF32)
         .return_mask(true);
-    let raw = render_multi_asset_bbox_with_ortho(
+    let raw = render_mixed_grid_bbox_with_ortho(
         &ctx,
         &[Arc::clone(&c1), Arc::clone(&c2)],
-        &[2, 1],
         &req,
+        Some(&[2, 1]),
     )
     .await
     .unwrap();

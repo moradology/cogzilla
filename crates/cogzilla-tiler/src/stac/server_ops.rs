@@ -24,7 +24,8 @@ use crate::stac::item::EpochFootprintMode;
 use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_with_ortho};
 use crate::stac::native_assets::NativeStacAsset;
 use crate::stac::server_helpers::{
-    empty_alg_stats_map, empty_expr_stats_map, raw_f32_planes_to_stats_map, resolve_query_dims,
+    combine_all_bounds, empty_alg_stats_map, empty_expr_stats_map, raw_f32_planes_to_stats_map,
+    resolve_query_dims,
 };
 use crate::statistics::{
     compute_statistics_with_options, compute_statistics_with_options_and_ortho,
@@ -397,51 +398,6 @@ fn bbox_stats_req_from_render<'a>(
     }
 }
 
-/// Pure accumulator for computing the union of `[min_x, min_y, max_x, max_y]` bounding boxes.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BoundsUnionAccumulator {
-    acc: [f64; 4],
-}
-
-impl Default for BoundsUnionAccumulator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BoundsUnionAccumulator {
-    pub(crate) const fn new() -> Self {
-        Self {
-            acc: [
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ],
-        }
-    }
-
-    pub(crate) fn include(&mut self, b: [f64; 4]) {
-        self.acc = [
-            self.acc[0].min(b[0]),
-            self.acc[1].min(b[1]),
-            self.acc[2].max(b[2]),
-            self.acc[3].max(b[3]),
-        ];
-    }
-
-    pub(crate) fn finish(self) -> Option<[f64; 4]> {
-        self.acc.iter().all(|v| v.is_finite()).then_some(self.acc)
-    }
-
-    /// Union of every bounds in `all`; `None` when empty or not finite.
-    pub(crate) fn union_of(all: impl IntoIterator<Item = [f64; 4]>) -> Option<[f64; 4]> {
-        let mut bounds = Self::new();
-        all.into_iter().for_each(|b| bounds.include(b));
-        bounds.finish()
-    }
-}
-
 /// Build a [`crate::bbox::BboxRenderRequest`] for `OutputFormat::RawF32` statistics extraction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn raw_f32_stats_render_req<'a>(
@@ -582,21 +538,21 @@ pub async fn eval_compiled_expr_stats_native<S: CogBlockStore>(
     Ok(Value::Object(map))
 }
 
-/// Parameters for [`eval_post_dem_polygon_stats_native`].
+/// Parameters shared by the `POST /stac/statistics` polygon evaluators.
 #[derive(Debug, Clone, Copy)]
-pub struct PostDemPolygonStatsParams<'a> {
-    /// Optional all-COG slice for fast-path stats.
+pub struct PostPolygonStatsParams<'a> {
+    /// Optional all-COG slice for the native-grid fast paths.
     pub cogs_opt: Option<&'a [Arc<OpenedCog>]>,
     /// Optional per-slot 1-based band indices.
-    pub dem_slots: Option<&'a [u16]>,
-    /// DEM/spatial algorithm rendering style.
-    pub bands: &'a RenderStyle,
-    /// Algorithm display name.
-    pub alg_name: &'a str,
+    pub slots: Option<&'a [u16]>,
     /// Target polygon mask.
-    pub mask: &'a PolygonMask,
+    pub mask: &'a Arc<PolygonMask>,
     /// Polygon WGS84 bounding box.
     pub poly_bbox: [f64; 4],
+    /// Optional explicit destination CRS.
+    pub dst_crs: Option<&'a CrsModel>,
+    /// Optional coordinate CRS of the polygon geometry.
+    pub coord_crs: Option<&'a CrsModel>,
     /// Maximum dimension for aspect-preserving sizing.
     pub max_size: u32,
     /// Optional explicit output width.
@@ -629,7 +585,7 @@ fn stats_grid_dims<S: CogBlockStore>(
     if crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native
         && let Some(first) = assets.first()
     {
-        let (_, w, h, source, _, _, _) = first.crs_and_bounds_with_ortho(ctx, ortho)?;
+        let (_, w, h, source, _, _) = first.crs_and_bounds_with_ortho(ctx, ortho)?;
         let (nw, nh) = crate::plan::dims::native_window_dims(wgs, source, w, h);
         return Ok(resolve_query_dims(nw, nh, width, height));
     }
@@ -638,17 +594,18 @@ fn stats_grid_dims<S: CogBlockStore>(
     ))
 }
 
-/// Evaluate a DEM/spatial algorithm over a polygon mask for `POST /stac/statistics`.
+/// Evaluate the DEM/spatial algorithm `alg_name`, rendered by `bands`, over a polygon mask for
+/// `POST /stac/statistics`. The grid CRS is `params.stats_opts.dst_crs`.
 pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
-    params: &PostDemPolygonStatsParams<'_>,
+    bands: &RenderStyle,
+    alg_name: &str,
+    params: &PostPolygonStatsParams<'_>,
 ) -> Result<Value, TilerError> {
-    let PostDemPolygonStatsParams {
+    let PostPolygonStatsParams {
         cogs_opt,
-        dem_slots,
-        bands,
-        alg_name,
+        slots,
         mask,
         poly_bbox,
         max_size,
@@ -659,6 +616,7 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
         unscale,
         stats_opts,
         ortho,
+        ..
     } = *params;
     if mask.is_empty() {
         return Ok(empty_alg_stats_map(alg_name, stats_opts));
@@ -679,40 +637,7 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
         unscale,
         ortho,
     );
-    eval_spatial_alg_stats_core(ctx, assets, cogs_opt, dem_slots, alg_name, stats_opts, &req).await
-}
-
-/// Parameters for [`eval_post_expr_polygon_stats_native`].
-#[derive(Debug, Clone, Copy)]
-pub struct PostExprPolygonStatsParams<'a> {
-    /// Optional all-COG slice for native-grid exact stats.
-    pub cogs_opt: Option<&'a [Arc<OpenedCog>]>,
-    /// Optional per-slot 1-based band indices.
-    pub slots: Option<&'a [u16]>,
-    /// Target polygon mask.
-    pub mask: &'a PolygonMask,
-    /// Polygon WGS84 bounding box.
-    pub poly_bbox: [f64; 4],
-    /// Optional explicit destination CRS.
-    pub dst_crs: Option<&'a CrsModel>,
-    /// Optional coordinate CRS of the polygon geometry.
-    pub coord_crs: Option<&'a CrsModel>,
-    /// Maximum dimension for aspect-preserving sizing.
-    pub max_size: u32,
-    /// Optional explicit output width.
-    pub width: Option<u32>,
-    /// Optional explicit output height.
-    pub height: Option<u32>,
-    /// Resampling kernel.
-    pub resample: ResampleMode,
-    /// Optional nodata override.
-    pub nodata: Option<f64>,
-    /// Whether to apply band scale/offset unscaling.
-    pub unscale: bool,
-    /// Statistics options.
-    pub stats_opts: &'a StatsOptions,
-    /// Orthorectification options.
-    pub ortho: &'a OrthoOptions,
+    eval_spatial_alg_stats_core(ctx, assets, cogs_opt, slots, alg_name, stats_opts, &req).await
 }
 
 /// Evaluate compiled expressions over a polygon mask for `POST /stac/statistics`.
@@ -720,10 +645,10 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     compiled: Vec<(String, ExprProgram)>,
-    params: &PostExprPolygonStatsParams<'_>,
+    params: &PostPolygonStatsParams<'_>,
     apply_unscale: impl Fn(&mut RenderStyle),
 ) -> Result<Value, TilerError> {
-    let PostExprPolygonStatsParams {
+    let PostPolygonStatsParams {
         cogs_opt,
         slots,
         mask,
@@ -772,7 +697,7 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     {
         cc.clone()
     } else if let Some(first) = assets.first()
-        && let Ok((c, _, _, _, _, epsg_opt, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
+        && let Ok((c, _, _, _, epsg_opt, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
         && epsg_opt.is_some()
         && !matches!(c, CrsModel::WGS84)
     {
@@ -784,7 +709,7 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     if eval_bbox[2] <= eval_bbox[0] || eval_bbox[3] <= eval_bbox[1] {
         let (px_dx, px_dy) = if matches!(eval_crs, CrsModel::WGS84) {
             if let Some(first) = assets.first()
-                && let Ok((_, fw, fh, b, _, _, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
+                && let Ok((_, fw, fh, b, _, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
             {
                 (
                     ((b[2] - b[0]).abs() / fw.max(1) as f64).max(1e-6),
@@ -857,7 +782,7 @@ pub fn union_native_assets_bounds<S: CogBlockStore>(
         .iter()
         .map(|asset| asset.wgs84_bounds_with_ortho(ctx, ortho))
         .collect::<Result<Vec<_>, _>>()?;
-    BoundsUnionAccumulator::union_of(all)
+    combine_all_bounds(all, EpochFootprintMode::Union)
         .ok_or_else(|| TilerError::BadRequest("STAC item has no valid bounds".into()))
 }
 

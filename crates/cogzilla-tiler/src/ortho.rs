@@ -44,6 +44,16 @@ pub struct ResolvedCogRpc {
     pub base_height: f64,
 }
 
+impl ResolvedCogRpc {
+    /// Unwrapped WGS84 `[min_lon, min_lat, max_lon, max_lat]` of `full` at the base height.
+    pub fn wgs84_bounds(&self, full: &cogzilla_tiff::IfdMeta) -> [f64; 4] {
+        self.model
+            .wgs84_bounds(full.width, full.height, self.base_height)
+            .to_unwrapped_bounds()
+            .to_array()
+    }
+}
+
 /// Determine whether RPC orthorectification is active for `cog` under `opts`, preserving the
 /// existing GeoTransform/GCP fast path on dual-georeferenced GeoTIFFs unless explicitly requested.
 pub fn resolve_cog_rpc(
@@ -115,23 +125,11 @@ pub fn cog_wgs84_bounds_with_ortho<S: CogBlockStore>(
 ) -> Result<[f64; 4], TilerError> {
     if let Some(resolved) = resolve_cog_rpc(cog, opts)? {
         let full = cog.index.full_res();
-        return Ok(resolved
-            .model
-            .wgs84_bounds(full.width, full.height, resolved.base_height)
-            .to_unwrapped_bounds()
-            .to_array());
+        return Ok(resolved.wgs84_bounds(full));
     }
     let crs = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
-    Ok(crs
-        .wgs84_bounds(
-            &full.pixel_to_crs,
-            full.gcp_poly.as_deref(),
-            full.width,
-            full.height,
-        )
-        .to_unwrapped_bounds()
-        .to_array())
+    Ok(crate::geo::ifd_wgs84_bounds(&crs, full))
 }
 
 /// Compute WebMercatorQuad `(minzoom, maxzoom)` for `cog`, honouring active RPC orthorectification.

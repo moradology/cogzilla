@@ -2,7 +2,8 @@
 
 use crate::array_type::ArrayRule;
 use crate::error::TilerError;
-use crate::stac::item::{rewrite_stac_expr_to, rewrite_stac_expr_with};
+use crate::stac::item::{rewrite_stac_expr_with, stacked_band_offsets};
+use crate::stac::server_helpers::rewrite_named_stac_point_expr;
 pub use crate::stac::server_helpers::{
     expression_parts, names_in_expression, substitute_band_tokens,
 };
@@ -32,7 +33,7 @@ use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::stac::multi_asset::{
-    render_mixed_raster_bbox_with_ortho, render_multi_asset_bbox_with_ortho,
+    render_mixed_grid_bbox_with_ortho, render_mixed_raster_bbox_with_ortho,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::stac::native_assets::NativeStacAsset;
@@ -170,15 +171,7 @@ pub fn expand_stac_asset_bidx_plan(
         });
     }
 
-    let mut at = 0usize;
-    let offsets: Vec<usize> = picked
-        .iter()
-        .map(|b| {
-            let f = at;
-            at += b.len();
-            f
-        })
-        .collect();
+    let offsets = stacked_band_offsets(&picked);
     if options.iter().any(|(own, _)| own.is_some()) {
         if named {
             return Err(TilerError::BadRequest(
@@ -218,19 +211,7 @@ pub fn expand_stac_asset_bidx_plan(
         });
         query_edit = AssetQueryEdit::ConsumeStackedAssetExpr;
     } else if named && let Some(expr) = original_expr {
-        expr_raw = Some(rewrite_stac_expr_to(&expr, names, |asset, name, band| {
-            let at = asset - 1;
-            let place = match band {
-                None => Some(0),
-                Some(k) => picked[at].iter().position(|&b| usize::from(b) == k),
-            };
-            place.map(|p| offsets[at] + p + 1).ok_or_else(|| {
-                TilerError::BadRequest(format!(
-                    "band {} of asset '{name}' is not read",
-                    band.unwrap_or(0)
-                ))
-            })
-        })?);
+        expr_raw = Some(rewrite_named_stac_point_expr(&expr, names, &picked)?);
     }
 
     if picked.iter().all(|bands| bands.as_slice() == [1]) {
@@ -358,7 +339,7 @@ pub async fn render_stac_bbox_opt_with_ortho<S: CogBlockStore>(
     req: &crate::bbox::BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
     if let Some(ab) = slot_bands {
-        render_multi_asset_bbox_with_ortho(tiler, cogs, ab, req).await
+        render_mixed_grid_bbox_with_ortho(tiler, cogs, req, Some(ab)).await
     } else if req.native_preview {
         render_bbox_with_request(
             tiler,
@@ -427,10 +408,11 @@ pub fn union_assets_wgs84_bounds<S: CogBlockStore>(
     assets: &[NativeStacAsset<S>],
 ) -> Option<[f64; 4]> {
     let ortho = OrthoOptions::default();
-    crate::stac::server_ops::BoundsUnionAccumulator::union_of(
+    crate::stac::server_helpers::combine_all_bounds(
         assets
             .iter()
             .filter_map(|asset| asset.wgs84_bounds_with_ortho(tiler, &ortho).ok()),
+        crate::stac::EpochFootprintMode::Union,
     )
 }
 

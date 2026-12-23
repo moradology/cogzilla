@@ -3,7 +3,7 @@ use crate::ExprProgram;
 use crate::bbox::core::BboxRenderRequest;
 use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
-use crate::stac::multi_asset::le_bytes_to_f32_vec;
+use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_grid_bbox_with_ortho};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams, OutputFormat,
@@ -135,7 +135,7 @@ fn rect_poly_mask(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> PolygonMask
 }
 
 #[tokio::test]
-async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() {
+async fn render_mixed_grid_bbox_with_ortho_band_selection_formats_and_errors() {
     let bounds = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
     store.insert(
@@ -158,7 +158,7 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
     // RGB selecting band 2 of c1 (50), band 2 of c2 (80), band 1 of c3 (30)
     let rgb = rgb_style([1, 2, 3], [0.0; 3], [100.0; 3]);
     let req = base_req(bounds, wgs84_ref(), 4, 4, &rgb, &ortho);
-    let raw = render_multi_asset_bbox_with_ortho(&ctx, &cogs, &[2, 2, 1], &req)
+    let raw = render_mixed_grid_bbox_with_ortho(&ctx, &cogs, &req, Some(&[2, 2, 1]))
         .await
         .unwrap();
     let vals = le_bytes_to_f32_vec(&raw, 48);
@@ -167,11 +167,11 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
     assert!(vals[32..48].iter().all(|&v| (v - 30.0).abs() < 1e-4));
 
     // PNG output
-    let png = render_multi_asset_bbox_with_ortho(
+    let png = render_mixed_grid_bbox_with_ortho(
         &ctx,
         &cogs,
-        &[2, 2, 1],
         &req.with_format(OutputFormat::Png),
+        Some(&[2, 2, 1]),
     )
     .await
     .unwrap();
@@ -179,11 +179,11 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
     assert_eq!((pw, ph), (4, 4));
 
     // JPEG output
-    let jpeg = render_multi_asset_bbox_with_ortho(
+    let jpeg = render_mixed_grid_bbox_with_ortho(
         &ctx,
         &cogs,
-        &[2, 2, 1],
         &req.with_format(OutputFormat::Jpeg { quality: 85 }),
+        Some(&[2, 2, 1]),
     )
     .await
     .unwrap();
@@ -194,10 +194,14 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
 
     // Out-of-range band errors with BadRequest
     let bad_style = band_style(5, (0.0, 100.0), ColormapName::Grayscale);
-    let err =
-        render_multi_asset_bbox_with_ortho(&ctx, &cogs, &[1, 1, 1], &req.with_style(&bad_style))
-            .await
-            .unwrap_err();
+    let err = render_mixed_grid_bbox_with_ortho(
+        &ctx,
+        &cogs,
+        &req.with_style(&bad_style),
+        Some(&[1, 1, 1]),
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(err, TilerError::BadRequest(_)),
         "expected BadRequest, got {err:?}"
@@ -395,7 +399,7 @@ async fn mixed_grid_terrain_preserves_selected_float64_cog() {
     };
     let ortho = OrthoOptions::default();
     let req = base_req(bounds, wgs84_ref(), 8, 8, &terrain, &ortho);
-    let bytes = render_multi_asset_bbox_with_ortho(&ctx, &cogs, &[1, 1], &req)
+    let bytes = render_mixed_grid_bbox_with_ortho(&ctx, &cogs, &req, Some(&[1, 1]))
         .await
         .unwrap();
     let planes = le_bytes_to_f32_vec(&bytes, 3 * 64);

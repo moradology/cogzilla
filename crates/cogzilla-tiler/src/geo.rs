@@ -45,6 +45,30 @@ pub fn web_mercator_buffered_3857_bbox(
     [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
 }
 
+/// Unwrapped WGS84 `[min_lon, min_lat, max_lon, max_lat]` of an image georeferenced in `crs`.
+pub fn ifd_wgs84_bounds(crs: &CrsModel, ifd: &cogzilla_tiff::IfdMeta) -> [f64; 4] {
+    crs.wgs84_bounds(
+        &ifd.pixel_to_crs,
+        ifd.gcp_poly.as_deref(),
+        ifd.width,
+        ifd.height,
+    )
+    .to_unwrapped_bounds()
+    .to_array()
+}
+
+/// Convert a WebMercator EPSG:3857 bounding box to WGS84 `[min_lon, min_lat, max_lon, max_lat]`.
+pub fn mercator_bbox_to_wgs84(bbox: [f64; 4]) -> [f64; 4] {
+    let (lon0, lat0) = mercator_to_lonlat_deg(bbox[0], bbox[1]);
+    let (lon1, lat1) = mercator_to_lonlat_deg(bbox[2], bbox[3]);
+    [
+        lon0.min(lon1),
+        lat0.min(lat1),
+        lon0.max(lon1),
+        lat0.max(lat1),
+    ]
+}
+
 pub fn dataset_native_crs_and_bounds_with_ortho<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     cog: &cogzilla_io::OpenedCog,
@@ -52,11 +76,7 @@ pub fn dataset_native_crs_and_bounds_with_ortho<S: CogBlockStore>(
 ) -> Result<(CrsModel, Option<u16>, [f64; 4]), TilerError> {
     if let Some(resolved) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
         let full = cog.index.full_res();
-        let rb = resolved
-            .model
-            .wgs84_bounds(full.width, full.height, resolved.base_height)
-            .to_unwrapped_bounds()
-            .to_array();
+        let rb = resolved.wgs84_bounds(full);
         return Ok((CrsModel::WGS84, Some(4326), rb));
     }
     let crs = tiler.get_or_build_crs(cog)?;
@@ -658,16 +678,7 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
         ));
     }
     let crs = tiler.get_or_build_crs_arc(cog)?;
-    let [cw, cs, ce, cn] = cog.cached_wgs84_bounds(|| {
-        crs.wgs84_bounds(
-            &full.pixel_to_crs,
-            full.gcp_poly.as_deref(),
-            full.width,
-            full.height,
-        )
-        .to_unwrapped_bounds()
-        .to_array()
-    });
+    let [cw, cs, ce, cn] = cog.cached_wgs84_bounds(|| ifd_wgs84_bounds(&crs, full));
     if let Some(tms_def) = cogzilla_tms::lookup_tms(tms) {
         let Some(tb) = tms_def.tile_bounds(tile.z, tile.x, tile.y, buffer, tile_size) else {
             return Ok(false);
@@ -695,15 +706,7 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
             };
             match dst_crs {
                 CrsModel::WEB_MERCATOR => {
-                    let (lon0, lat0) = mercator_to_lonlat_deg(tb[0], tb[1]);
-                    let (lon1, lat1) = mercator_to_lonlat_deg(tb[2], tb[3]);
-                    let tw = [
-                        lon0.min(lon1),
-                        lat0.min(lat1),
-                        lon0.max(lon1),
-                        lat0.max(lat1),
-                    ];
-                    if !wgs84_bboxes_intersect(tw, prefilter_box) {
+                    if !wgs84_bboxes_intersect(mercator_bbox_to_wgs84(tb), prefilter_box) {
                         return Ok(false);
                     }
                     if is_cylindrical {
@@ -724,20 +727,13 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
         return Ok(tile_box_intersects_cog(&crs, full, &dst_crs, tb));
     }
     let tb = web_mercator_buffered_3857_bbox(tile.z, tile.x, tile.y, buffer, tile_size);
-    if cw.is_finite() && cs.is_finite() && ce.is_finite() && cn.is_finite() {
-        let (lon0, lat0) = mercator_to_lonlat_deg(tb[0], tb[1]);
-        let (lon1, lat1) = mercator_to_lonlat_deg(tb[2], tb[3]);
-        if !wgs84_bboxes_intersect(
-            [
-                lon0.min(lon1),
-                lat0.min(lat1),
-                lon0.max(lon1),
-                lat0.max(lat1),
-            ],
-            [cw, cs, ce, cn],
-        ) {
-            return Ok(false);
-        }
+    if cw.is_finite()
+        && cs.is_finite()
+        && ce.is_finite()
+        && cn.is_finite()
+        && !wgs84_bboxes_intersect(mercator_bbox_to_wgs84(tb), [cw, cs, ce, cn])
+    {
+        return Ok(false);
     }
     Ok(tile_box_intersects_cog(
         &crs,

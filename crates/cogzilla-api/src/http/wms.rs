@@ -349,17 +349,12 @@ async fn handle_cog_wms_inner(
             let cogs = open_query_urls(engine, &pq.urls, None).await?;
             let crs = engine.get_or_build_crs(&cogs[0])?;
             let full = cogs[0].index.full_res();
-            let bounds = crs.wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            );
+            let bounds = cogzilla_tiler::geo::ifd_wgs84_bounds(&crs, full);
             let native = wms_native_crs(&cogs[0]);
             let xml = build_wms_capabilities(
                 host,
                 raw_query,
-                bounds.to_unwrapped_bounds().to_array(),
+                bounds,
                 native,
                 version,
             );

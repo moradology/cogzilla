@@ -4,11 +4,10 @@
 use std::sync::Arc;
 
 use crate::ExprProgram;
-use cogzilla_io::{ByteStore, OpenedCog};
-use cogzilla_kernel::ResampleMode;
+use cogzilla_io::ByteStore;
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_tms::GeoBox;
-use cogzilla_zonal::{PolygonMask, StatsOptions};
+use cogzilla_zonal::StatsOptions;
 use serde_json::Value;
 
 use crate::bbox::grid::cogs_share_base_grid;
@@ -16,6 +15,7 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
+pub use crate::geo::mercator_bbox_to_wgs84;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc};
 use crate::plan::RenderStyle;
 use crate::stac::item::EpochFootprintMode;
@@ -24,7 +24,7 @@ use crate::stac::server_helpers::{
     expression_parts, merge_per_asset_stats, reproject_wgs84_bounds, substitute_band_tokens,
 };
 use crate::stac::server_ops::{
-    check_epochs_intersect_tile_native, eval_post_dem_polygon_stats_native,
+    PostPolygonStatsParams, check_epochs_intersect_tile_native, eval_post_dem_polygon_stats_native,
     eval_post_expr_polygon_stats_native, fanout_per_asset_stats_native,
 };
 use crate::stac::server_render::preview_scaled_dims;
@@ -105,7 +105,7 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
     resolve_dst_dims: impl FnOnce(&CrsModel, [f64; 4]) -> (u32, u32),
 ) -> Result<StacPreviewPlan, TilerError> {
     let first_cog = grid_asset.as_cog().map(|c| c.as_ref());
-    let (crs, full_w, full_h, source, _, nat_epsg, nat_bbox_opt) =
+    let (crs, full_w, full_h, source, nat_epsg, nat_bbox_opt) =
         grid_asset.crs_and_bounds_with_ortho(tiler, ortho)?;
     let rpc_active = first_cog
         .map(|c| resolve_cog_rpc(c, ortho))
@@ -302,92 +302,39 @@ pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
     Ok(())
 }
 
-/// Fast-path multi-COG tile render with optional color-formula / `return_mask=false` RGBA pass.
 /// Dispatch POST `/stac/statistics` per-polygon evaluation (DEM alg, compiled expressions, or
-/// per-asset fanout + merge).
+/// per-asset fanout + merge). `dem` is the algorithm's render style and name.
 #[allow(clippy::too_many_arguments)]
 pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore>(
     tiler: &Arc<TilerContext<S>>,
     assets: &[NativeStacAsset<S>],
-    cogs_opt: Option<&[Arc<OpenedCog>]>,
     names: &[String],
     entry_opts: &[(Option<String>, Option<Vec<u16>>)],
-    post_slots: Option<&[u16]>,
-    dem_slots: Option<&[u16]>,
+    dem: Option<(&RenderStyle, &str)>,
     expr_progs: Option<Vec<(String, ExprProgram)>>,
-    dem_bands: Option<&RenderStyle>,
-    alg_name: &str,
-    mask: Arc<PolygonMask>,
-    poly_bbox: [f64; 4],
-    dst_crs: Option<&CrsModel>,
-    coord_crs: Option<&CrsModel>,
-    max_size: u32,
-    width: Option<u32>,
-    height: Option<u32>,
-    resample: ResampleMode,
-    nodata: Option<f64>,
-    unscale: bool,
     area_weighted: bool,
     asset_as_band: bool,
     bidx: &[u16],
-    stats_opts: &StatsOptions,
-    ortho: &OrthoOptions,
+    params: &PostPolygonStatsParams<'_>,
     apply_unscale: impl Fn(&mut RenderStyle),
 ) -> Result<Value, TilerError> {
     let stats_opts = &StatsOptions {
-        dst_crs: dst_crs.cloned(),
-        width,
-        height,
-        resample,
-        ..stats_opts.clone()
+        dst_crs: params.dst_crs.cloned(),
+        width: params.width,
+        height: params.height,
+        resample: params.resample,
+        ..params.stats_opts.clone()
     };
-    if let Some(bands) = dem_bands {
-        return eval_post_dem_polygon_stats_native(
-            tiler,
-            assets,
-            &crate::stac::server_ops::PostDemPolygonStatsParams {
-                cogs_opt,
-                dem_slots,
-                bands,
-                alg_name,
-                mask: &mask,
-                poly_bbox,
-                max_size,
-                width,
-                height,
-                resample,
-                nodata,
-                unscale,
-                stats_opts,
-                ortho,
-            },
-        )
-        .await;
+    let params = &PostPolygonStatsParams {
+        stats_opts,
+        ..*params
+    };
+    if let Some((bands, alg_name)) = dem {
+        return eval_post_dem_polygon_stats_native(tiler, assets, bands, alg_name, params).await;
     }
     if let Some(compiled) = expr_progs {
-        return eval_post_expr_polygon_stats_native(
-            tiler,
-            assets,
-            compiled,
-            &crate::stac::server_ops::PostExprPolygonStatsParams {
-                cogs_opt,
-                slots: post_slots,
-                mask: &mask,
-                poly_bbox,
-                dst_crs,
-                coord_crs,
-                max_size,
-                width,
-                height,
-                resample,
-                nodata,
-                unscale,
-                stats_opts,
-                ortho,
-            },
-            apply_unscale,
-        )
-        .await;
+        return eval_post_expr_polygon_stats_native(tiler, assets, compiled, params, apply_unscale)
+            .await;
     }
     let ordered = fanout_per_asset_stats_native(
         tiler,
@@ -395,12 +342,12 @@ pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore>(
         None,
         entry_opts,
         stats_opts,
-        max_size,
-        Some(mask),
+        params.max_size,
+        Some(Arc::clone(params.mask)),
         area_weighted,
-        unscale,
-        nodata,
-        Some(ortho),
+        params.unscale,
+        params.nodata,
+        Some(params.ortho),
         true,
     )
     .await?;
@@ -680,16 +627,9 @@ pub async fn load_stac_urls_cached<S: ByteStore>(
     }
     futures_util::future::try_join_all(
         urls.iter()
-            .map(|u| crate::stac::native_assets::load_stac_item_cached(cache, store, u)),
+            .map(|u| crate::stac::item::load_stac_item_with_cache(cache, store, u)),
     )
     .await
-}
-
-/// Convert a WebMercator EPSG:3857 bounding box to WGS84 `[min_lon, min_lat, max_lon, max_lat]`.
-pub fn mercator_bbox_to_wgs84(buf_bbox: [f64; 4]) -> [f64; 4] {
-    let (lo0, la0) = cogzilla_proj::mercator_to_lonlat_deg(buf_bbox[0], buf_bbox[1]);
-    let (lo1, la1) = cogzilla_proj::mercator_to_lonlat_deg(buf_bbox[2], buf_bbox[3]);
-    [lo0.min(lo1), la0.min(la1), lo0.max(lo1), la0.max(la1)]
 }
 
 /// Parse 2..=4 temporal window specifications into [`crate::plan::TemporalWindow`].

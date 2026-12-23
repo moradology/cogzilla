@@ -364,7 +364,7 @@ impl GtgHeader {
         let mut out = Vec::new();
         for g in &self.grids {
             if let Some(win) = Self::window(g, bbox) {
-                for_each_block(&g.index.ifds[0], win, |_, off, len| out.push((off, len)));
+                out.extend(blocks_in(&g.index.ifds[0], win).map(|b| (b.offset, b.len)));
             }
         }
         out.sort_unstable();
@@ -581,8 +581,17 @@ impl GtgHeader {
     }
 }
 
-/// Visit every block of `ifd` intersecting `win` as `(band0, offset, len)`.
-fn for_each_block(ifd: &IfdMeta, win: Window, mut f: impl FnMut(usize, u64, u64)) {
+/// One stored block of an image: its first band, pixel origin and byte range.
+struct BlockPos {
+    band0: usize,
+    x0: usize,
+    y0: usize,
+    offset: u64,
+    len: u64,
+}
+
+/// Every non-empty block of `ifd` that intersects `win`.
+fn blocks_in(ifd: &IfdMeta, win: Window) -> impl Iterator<Item = BlockPos> {
     let (tw, th) = (
         ifd.tile_width.max(1) as usize,
         ifd.tile_height.max(1) as usize,
@@ -590,23 +599,21 @@ fn for_each_block(ifd: &IfdMeta, win: Window, mut f: impl FnMut(usize, u64, u64)
     let across = (ifd.tiles_across as usize).max(1);
     let per_plane = across * ifd.tiles_down as usize;
     let planar = ifd.planar_config == PlanarConfig::Planar;
-    for (k, (&off, &len)) in ifd
-        .tile_offsets
+    ifd.tile_offsets
         .iter()
         .zip(ifd.tile_byte_counts.iter())
         .enumerate()
-    {
-        let (band0, t) = if planar {
-            (k / per_plane, k % per_plane)
-        } else {
-            (0, k % per_plane)
-        };
-        let (x0, y0) = ((t % across) * tw, (t / across) * th);
-        if !win.touches(x0, y0, tw, th) || len == 0 {
-            continue;
-        }
-        f(band0, off, u64::from(len));
-    }
+        .filter_map(move |(k, (&offset, &len))| {
+            let t = k % per_plane;
+            let (x0, y0) = ((t % across) * tw, (t / across) * th);
+            (len != 0 && win.touches(x0, y0, tw, th)).then(|| BlockPos {
+                band0: if planar { k / per_plane } else { 0 },
+                x0,
+                y0,
+                offset,
+                len: u64::from(len),
+            })
+        })
 }
 
 /// Decode the bands of grid `g` over `win` into row-major `f64` planes of the window size.
@@ -619,24 +626,17 @@ fn decode_window(
     let (w, h) = (ifd.width as usize, ifd.height as usize);
     let (ww, wh) = (win.cols(), win.y1 - win.y0);
     let n_bands = usize::from(ifd.samples_per_pixel);
-    let (tw, th) = (ifd.tile_width as usize, ifd.tile_height as usize);
-    let across = (ifd.tiles_across as usize).max(1);
-    let per_plane = across * ifd.tiles_down as usize;
-    let planar = ifd.planar_config == PlanarConfig::Planar;
+    let th = ifd.tile_height as usize;
     let mut planes = vec![vec![f64::NAN; ww * wh]; n_bands];
-    for (k, (&off, &len)) in ifd
-        .tile_offsets
-        .iter()
-        .zip(ifd.tile_byte_counts.iter())
-        .enumerate()
+    for BlockPos {
+        band0,
+        x0,
+        y0,
+        offset,
+        len,
+    } in blocks_in(ifd, win)
     {
-        let (band0, t) = if planar {
-            (k / per_plane, k % per_plane)
-        } else {
-            (0, k % per_plane)
-        };
-        let (x0, y0) = ((t % across) * tw, (t / across) * th);
-        if !win.touches(x0, y0, tw, th) || y0 >= h || x0 >= w || len == 0 {
+        if y0 >= h || x0 >= w {
             continue;
         }
         let rows = if ifd.is_stripped {
@@ -645,7 +645,7 @@ fn decode_window(
             th
         };
         let chunk = blocks
-            .get(off, u64::from(len))
+            .get(offset, len)
             .ok_or_else(|| bad("truncated file or missing block"))?;
         let tile = cogzilla_codec::decode_tile_rows_exact(chunk, &ifd.layout, None, rows as u32)
             .map_err(bad)?;

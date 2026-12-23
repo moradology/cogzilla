@@ -458,75 +458,20 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
         f: 100.0,
     };
 
-    // None source_cog -> resample
-    assert_eq!(
-        resolve_resample::<MemoryByteStore>(
-            None,
-            ResampleMode::Nearest,
-            ResampleMode::Bilinear,
-            None,
-            3857,
-        ),
-        ResampleMode::Nearest
-    );
-
-    // Projected 3857 matching 3857 -> resample; targeting 4326 -> reproject
     let cog_3857 = make_synthetic_cog(256, 256, aff, {
         let mut gk = GeoKeys::default();
         gk.model_type = Some(1);
         gk.projected_cs_type = Some(3857);
         gk
     });
-    assert_eq!(
-        resolve_resample(
-            Some(&tiler),
-            ResampleMode::Nearest,
-            ResampleMode::Cubic,
-            Some(&cog_3857),
-            3857,
-        ),
-        ResampleMode::Nearest
-    );
-    assert_eq!(
-        resolve_resample(
-            Some(&tiler),
-            ResampleMode::Nearest,
-            ResampleMode::Cubic,
-            Some(&cog_3857),
-            4326,
-        ),
-        ResampleMode::Cubic
-    );
 
-    // Geographic 4326 matching 4326 -> resample; targeting 3857 -> reproject
     let cog_4326 = make_synthetic_cog(256, 256, aff, {
         let mut gk = GeoKeys::default();
         gk.model_type = Some(2);
         gk.geographic_type = Some(4326);
         gk
     });
-    assert_eq!(
-        resolve_resample::<MemoryByteStore>(
-            None,
-            ResampleMode::Nearest,
-            ResampleMode::Bilinear,
-            Some(&cog_4326),
-            4326,
-        ),
-        ResampleMode::Nearest
-    );
-    assert_eq!(
-        resolve_resample::<MemoryByteStore>(
-            None,
-            ResampleMode::Nearest,
-            ResampleMode::Bilinear,
-            Some(&cog_4326),
-            3857,
-        ),
-        ResampleMode::Bilinear
-    );
 
-    // Projected UTM with geographic_type=4326 targeting 4326 must NOT match geographic_type
     let cog_utm = make_synthetic_cog(256, 256, aff, {
         let mut gk = GeoKeys::default();
         gk.model_type = Some(1);
@@ -534,44 +479,39 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
         gk.projected_cs_type = Some(32610);
         gk
     });
-    assert_eq!(
-        resolve_resample(
-            Some(&tiler),
-            ResampleMode::Nearest,
-            ResampleMode::Bilinear,
-            Some(&cog_utm),
-            4326,
-        ),
-        ResampleMode::Bilinear
-    );
-    assert_eq!(
-        resolve_resample(
-            Some(&tiler),
-            ResampleMode::Nearest,
-            ResampleMode::Bilinear,
-            Some(&cog_utm),
-            32610,
-        ),
-        ResampleMode::Nearest
-    );
 
-    // User-defined EPSG 32767 must not falsely match target_epsg == 32767
     let cog_user_def = make_synthetic_cog(256, 256, aff, {
         let mut gk = GeoKeys::default();
         gk.model_type = Some(1);
         gk.projected_cs_type = Some(32767);
         gk
     });
-    assert_eq!(
-        resolve_resample::<MemoryByteStore>(
-            None,
-            ResampleMode::Nearest,
-            ResampleMode::Bilinear,
-            Some(&cog_user_def),
-            32767,
-        ),
-        ResampleMode::Bilinear
-    );
+
+    use ResampleMode::{Bilinear, Cubic, Nearest};
+    let tiler = Some(&tiler);
+    for (row, (tiler, reproject, cog, target_epsg, expected)) in [
+        // No source COG keeps `resample`.
+        (None, Bilinear, None, 3857, Nearest),
+        // The COG's own CRS keeps `resample`; any other takes `reproject`.
+        (tiler, Cubic, Some(&cog_3857), 3857, Nearest),
+        (tiler, Cubic, Some(&cog_3857), 4326, Cubic),
+        (None, Bilinear, Some(&cog_4326), 4326, Nearest),
+        (None, Bilinear, Some(&cog_4326), 3857, Bilinear),
+        // Projected UTM with geographic_type=4326 must NOT match 4326.
+        (tiler, Bilinear, Some(&cog_utm), 4326, Bilinear),
+        (tiler, Bilinear, Some(&cog_utm), 32610, Nearest),
+        // User-defined EPSG 32767 must not falsely match target_epsg == 32767.
+        (None, Bilinear, Some(&cog_user_def), 32767, Bilinear),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            resolve_resample(tiler, Nearest, reproject, cog, target_epsg),
+            expected,
+            "row {row}: EPSG:{target_epsg}"
+        );
+    }
 
     // A user-defined CRS that spells out UTM 10N is the same CRS as EPSG:32610.
     let cog_user_utm = make_synthetic_cog(256, 256, aff, user_tm(-123.0));
@@ -581,7 +521,7 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
     ] {
         assert_eq!(
             resolve_resample(
-                Some(&tiler),
+                tiler,
                 ResampleMode::Nearest,
                 ResampleMode::Bilinear,
                 Some(&cog_user_utm),
@@ -605,7 +545,7 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
             let target = cogzilla_proj::CrsModel::from_geokeys(&user_tm(central_meridian)).unwrap();
             assert_eq!(
                 resolve_resample_for_crs(
-                    Some(&tiler),
+                    tiler,
                     ResampleMode::Nearest,
                     ResampleMode::Bilinear,
                     Some(cog),
@@ -624,7 +564,7 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
     let cog_zero = make_synthetic_cog(256, 256, aff, gk_zero);
     assert_eq!(
         resolve_resample_for_crs(
-            Some(&tiler),
+            tiler,
             ResampleMode::Nearest,
             ResampleMode::Bilinear,
             Some(&cog_zero),

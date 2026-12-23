@@ -613,79 +613,59 @@ async fn eval_post_dem_polygon_stats_native_empty_fast_and_fallback() {
     };
     let stats_opts = StatsOptions::default();
     let ortho = OrthoOptions::default();
+    let (mask, poly_bbox) = rect_polygon(0.2, 0.2, 0.8, 0.8);
+    let mask = Arc::new(mask);
+    let params = PostPolygonStatsParams {
+        cogs_opt: Some(&cogs),
+        slots: None,
+        mask: &mask,
+        poly_bbox,
+        dst_crs: None,
+        coord_crs: None,
+        max_size: 32,
+        width: Some(12),
+        height: Some(12),
+        resample: ResampleMode::Nearest,
+        nodata: None,
+        unscale: false,
+        stats_opts: &stats_opts,
+        ortho: &ortho,
+    };
 
     // 1. Empty polygon mask returns empty stats map
-    let empty_mask = PolygonMask::empty();
+    let empty_mask = Arc::new(PolygonMask::empty());
     let empty_res = eval_post_dem_polygon_stats_native(
         &ctx,
         &assets,
-        &PostDemPolygonStatsParams {
-            cogs_opt: Some(&cogs),
-            dem_slots: None,
-            bands: &style,
-            alg_name: "slope",
+        &style,
+        "slope",
+        &PostPolygonStatsParams {
             mask: &empty_mask,
             poly_bbox: bbox,
-            max_size: 32,
-            width: Some(8),
-            height: Some(8),
-            resample: ResampleMode::Nearest,
-            nodata: None,
-            unscale: false,
-            stats_opts: &stats_opts,
-            ortho: &ortho,
+            ..params
         },
     )
     .await
     .expect("empty mask");
     assert_eq!(empty_res["b1"]["count"].as_u64(), Some(0));
 
-    // 2. Fast path (cogs_opt = Some, dem_slots = None, single-band Dem)
-    let (mask, poly_bbox) = rect_polygon(0.2, 0.2, 0.8, 0.8);
-    let fast_res = eval_post_dem_polygon_stats_native(
-        &ctx,
-        &assets,
-        &PostDemPolygonStatsParams {
-            cogs_opt: Some(&cogs),
-            dem_slots: None,
-            bands: &style,
-            alg_name: "slope",
-            mask: &mask,
-            poly_bbox,
-            max_size: 32,
-            width: Some(12),
-            height: Some(12),
-            resample: ResampleMode::Nearest,
-            nodata: None,
-            unscale: false,
-            stats_opts: &stats_opts,
-            ortho: &ortho,
-        },
-    )
-    .await
-    .expect("fast dem poly stats");
+    // 2. Fast path (cogs_opt = Some, slots = None, single-band Dem)
+    let fast_res = eval_post_dem_polygon_stats_native(&ctx, &assets, &style, "slope", &params)
+        .await
+        .expect("fast dem poly stats");
     assert!(fast_res["b1"]["count"].as_u64().unwrap_or(0) > 0);
     assert!(fast_res["b1"]["mean"].as_f64().unwrap_or(0.0) > 0.0);
 
-    // 3. Fallback path (cogs_opt = None, explicit dem_slots)
+    // 3. Fallback path (cogs_opt = None, explicit slots)
     let fallback_res = eval_post_dem_polygon_stats_native(
         &ctx,
         &assets,
-        &PostDemPolygonStatsParams {
+        &style,
+        "slope",
+        &PostPolygonStatsParams {
             cogs_opt: None,
-            dem_slots: Some(&[1]),
-            bands: &style,
-            alg_name: "slope",
-            mask: &mask,
-            poly_bbox,
-            max_size: 32,
-            width: Some(12),
-            height: Some(12),
-            resample: ResampleMode::Nearest,
-            nodata: None,
-            unscale: false,
-            stats_opts: &stats_opts,
-            ortho: &ortho,
+            slots: Some(&[1]),
+            ..params
         },
     )
     .await
@@ -711,28 +691,35 @@ async fn eval_post_expr_polygon_stats_native_empty_exact_and_explicit_dims() {
     let cogs = [cog_a, cog_b];
     let stats_opts = StatsOptions::default();
     let ortho = OrthoOptions::default();
+    let (mask, poly_bbox) = rect_polygon(0.25, 0.25, 0.75, 0.75);
+    let mask = Arc::new(mask);
+    let params = PostPolygonStatsParams {
+        cogs_opt: Some(&cogs),
+        slots: None,
+        mask: &mask,
+        poly_bbox,
+        dst_crs: None,
+        coord_crs: None,
+        max_size: 32,
+        width: None,
+        height: None,
+        resample: ResampleMode::Nearest,
+        nodata: None,
+        unscale: false,
+        stats_opts: &stats_opts,
+        ortho: &ortho,
+    };
 
     // 1. Empty polygon mask returns empty_expr_stats_map
-    let empty_mask = PolygonMask::empty();
+    let empty_mask = Arc::new(PolygonMask::empty());
     let empty_res = eval_post_expr_polygon_stats_native(
         &ctx,
         &assets,
         vec![("b1 + b2".into(), ExprProgram::compile("b1 + b2").unwrap())],
-        &PostExprPolygonStatsParams {
-            cogs_opt: Some(&cogs),
-            slots: None,
+        &PostPolygonStatsParams {
             mask: &empty_mask,
             poly_bbox: bbox,
-            dst_crs: None,
-            coord_crs: None,
-            max_size: 32,
-            width: None,
-            height: None,
-            resample: ResampleMode::Nearest,
-            nodata: None,
-            unscale: false,
-            stats_opts: &stats_opts,
-            ortho: &ortho,
+            ..params
         },
         |_| {},
     )
@@ -741,27 +728,11 @@ async fn eval_post_expr_polygon_stats_native_empty_exact_and_explicit_dims() {
     assert_eq!(empty_res["b1"]["count"].as_u64(), Some(0));
 
     // 2. Native-grid exact path (width=None, height=None, cogs_opt=Some)
-    let (mask, poly_bbox) = rect_polygon(0.25, 0.25, 0.75, 0.75);
     let exact_res = eval_post_expr_polygon_stats_native(
         &ctx,
         &assets,
         vec![("b1 + b2".into(), ExprProgram::compile("b1 + b2").unwrap())],
-        &PostExprPolygonStatsParams {
-            cogs_opt: Some(&cogs),
-            slots: None,
-            mask: &mask,
-            poly_bbox,
-            dst_crs: None,
-            coord_crs: None,
-            max_size: 32,
-            width: None,
-            height: None,
-            resample: ResampleMode::Nearest,
-            nodata: None,
-            unscale: false,
-            stats_opts: &stats_opts,
-            ortho: &ortho,
-        },
+        &params,
         |_| {},
     )
     .await
@@ -774,21 +745,12 @@ async fn eval_post_expr_polygon_stats_native_empty_exact_and_explicit_dims() {
         &ctx,
         &assets,
         vec![("b1 - b2".into(), ExprProgram::compile("b1 - b2").unwrap())],
-        &PostExprPolygonStatsParams {
-            cogs_opt: Some(&cogs),
+        &PostPolygonStatsParams {
             slots: Some(&[1, 1]),
-            mask: &mask,
-            poly_bbox,
             dst_crs: Some(&CrsModel::WGS84),
-            coord_crs: None,
-            max_size: 32,
             width: Some(8),
             height: Some(8),
-            resample: ResampleMode::Nearest,
-            nodata: None,
-            unscale: false,
-            stats_opts: &stats_opts,
-            ortho: &ortho,
+            ..params
         },
         |_| {},
     )
@@ -974,9 +936,10 @@ async fn strict_vs_preview_bounds_union_error_and_partial_success() {
         None
     );
 
-    let mut non_finite = BoundsUnionAccumulator::new();
-    non_finite.include([f64::INFINITY, 0.0, 1.0, 1.0]);
-    assert_eq!(non_finite.finish(), None);
+    assert_eq!(
+        combine_all_bounds([[f64::INFINITY, 0.0, 1.0, 1.0]], EpochFootprintMode::Union),
+        None
+    );
     let calls = AtomicUsize::new(0);
     let prog = ExprProgram::compile("b1 + 1").expect("compile");
     let _ = build_expr_stats_style(prog.clone(), false, &|_| {
