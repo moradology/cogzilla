@@ -1,6 +1,5 @@
 use crate::engine::TileEngine;
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, output_inputs};
-use cogzilla_tiler::output::select as core_format;
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::apply_point_filters;
 use crate::http::parsing::{
@@ -14,8 +13,10 @@ use crate::http::responses::{
     attach_tile_geo_headers, cache_control_header, cached_binary_response,
 };
 use crate::stats::{build_map_html, build_wmts_capabilities};
+use crate::tile_cache::{CachePolicy, TileKey};
 use bytes::Bytes;
 use cogzilla_tiler::TilerError;
+use cogzilla_tiler::output::select as core_format;
 use cogzilla_tiler::pmtiles::{
     OpenedPmTiles, PmTilesPointValues, PmTilesRenderParams, PmTilesState, ext_matches_tile_type,
     fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded,
@@ -690,7 +691,10 @@ async fn handle_tile(
             )));
         }
 
-        let cache_key = format!("{path}?{raw_query}#{}", archive.validator);
+        let cache_key = TileKey::scoped(
+            format!("{path}?{raw_query}#{}", archive.validator),
+            [&url.to_string()],
+        );
 
         // 1. Zero-decode pass-through fast path (re-evaluated per archive on retry so format
         //    changes such as PNG -> JPEG on a .png request fall back to decoded re-encoding).
@@ -711,7 +715,7 @@ async fn handle_tile(
         let rendered = if let Some(ct) = passthrough_ct.filter(|_| !native_quality) {
             engine
                 .tile_cache
-                .get_or_render(cache_key, || {
+                .get_or_render_keyed(cache_key, CachePolicy::CacheAndCoalesce, || {
                     let arch = Arc::clone(&archive);
                     async move {
                         let bytes = fetch_passthrough_tile(pmtiles, &arch, z, x, y).await?;
@@ -780,7 +784,7 @@ async fn handle_tile(
 
             engine
                 .tile_cache
-                .get_or_render(cache_key, || {
+                .get_or_render_keyed(cache_key, CachePolicy::CacheAndCoalesce, || {
                     let arch = Arc::clone(&archive);
                     let params = &render_params;
                     async move {

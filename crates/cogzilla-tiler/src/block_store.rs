@@ -229,12 +229,12 @@ pub trait CogBlockStore: ByteStore {
             if let Some(hit) = raw_cache.get(&key) {
                 return Ok(hit);
             }
-            let raw_epoch = raw_cache.epoch();
+            let raw_fetch = raw_cache.begin_fetch(cog_id);
             let resp = store
                 .get_range_validated(&uri, offset, u64::from(byte_len), validator.as_ref())
                 .await?;
-            raw_cache.put_if_epoch(
-                raw_epoch,
+            raw_cache.put_if_current(
+                &raw_fetch,
                 key,
                 resp.bytes.clone(),
                 decoded_block_bytes.max(resp.bytes.len()),

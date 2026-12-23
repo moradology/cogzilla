@@ -79,7 +79,7 @@ const MAX_BUILDER_WINDOW: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub(crate) struct GapStashTarget {
     pub raw_cache: Arc<RawBlockCache>,
-    pub raw_cache_epoch: u64,
+    pub raw_fetch: crate::budget::SourceFetchHandle<u64>,
     pub dataset_id: u64,
     pub ifd_idx: usize,
     pub decoded_block_bytes: usize,
@@ -509,7 +509,7 @@ fn stash_gap_blocks(gs: &GapStashTarget, span: &crate::backend::CoalescedSpan, d
     };
     let ctx = GapStashContext {
         raw_cache: &gs.raw_cache,
-        raw_cache_epoch: gs.raw_cache_epoch,
+        raw_fetch: &gs.raw_fetch,
         dataset_id: gs.dataset_id,
         ifd_idx: gs.ifd_idx,
         decoded_block_bytes: gs.decoded_block_bytes,

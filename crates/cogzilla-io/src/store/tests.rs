@@ -1579,7 +1579,7 @@ fn stash_gap_blocks_indexed_handles_64k_monotone_and_shuffled_with_admission_che
     let disabled = crate::cache::RawBlockCache::new(0);
     let ctx_disabled = GapStashContext {
         raw_cache: &disabled,
-        raw_cache_epoch: disabled.epoch(),
+        raw_fetch: &disabled.begin_fetch(1),
         dataset_id: 1,
         ifd_idx: 0,
         decoded_block_bytes: decoded_bytes,
@@ -1593,7 +1593,7 @@ fn stash_gap_blocks_indexed_handles_64k_monotone_and_shuffled_with_admission_che
     let raw = crate::cache::RawBlockCache::new(4 * 1024 * 1024);
     let ctx_mono = GapStashContext {
         raw_cache: &raw,
-        raw_cache_epoch: raw.epoch(),
+        raw_fetch: &raw.begin_fetch(1),
         dataset_id: 1,
         ifd_idx: 0,
         decoded_block_bytes: decoded_bytes,
@@ -1653,7 +1653,7 @@ fn stash_gap_blocks_indexed_handles_64k_monotone_and_shuffled_with_admission_che
     let raw2 = crate::cache::RawBlockCache::new(4 * 1024 * 1024);
     let ctx_shuf = GapStashContext {
         raw_cache: &raw2,
-        raw_cache_epoch: raw2.epoch(),
+        raw_fetch: &raw2.begin_fetch(2),
         dataset_id: 2,
         ifd_idx: 0,
         decoded_block_bytes: decoded_bytes,
@@ -3124,4 +3124,95 @@ async fn waiters_share_a_failed_freshness_check_3481() {
         1,
         "queued waiters must not probe a failing origin one after another"
     );
+}
+
+/// Two 64x64 u8 tiles, PackBits-compressed (64 bytes each) so the raw cache admits them.
+fn build_two_tile_packbits_tiff(val: u8) -> Vec<u8> {
+    cogzilla_tiff::fixture::RawTiffBuilder::new(128, 64)
+        .tiled(64, 64)
+        .compression(32773)
+        .tiles_bytes(vec![[0x81, val].repeat(32), [0x81, val + 1].repeat(32)])
+        .build()
+}
+
+/// Issue #3480: the raw cache fences publications per source. Evicting B must not discard the
+/// block of A already on the wire, while evicting A, or clearing, still must.
+#[tokio::test]
+async fn raw_cache_invalidation_only_fences_in_flight_blocks_of_that_source_3480() {
+    use crate::test_http::{MockHttpServer, MockResponse};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Semaphore;
+
+    #[derive(Debug, Clone, Copy)]
+    enum Retire {
+        SourceB,
+        SourceA,
+        Everything,
+    }
+
+    for retire in [Retire::SourceB, Retire::SourceA, Retire::Everything] {
+        let block_gets = Arc::new(AtomicUsize::new(0));
+        let (entered, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let server = MockHttpServer::spawn_async({
+            let (block_gets, entered, release) =
+                (block_gets.clone(), entered.clone(), release.clone());
+            move |req| {
+                let (block_gets, entered, release) =
+                    (block_gets.clone(), entered.clone(), release.clone());
+                async move {
+                    let data = build_two_tile_packbits_tiff(10);
+                    // The header read starts at byte 0; only block reads start later.
+                    if req
+                        .range_span(data.len())
+                        .is_some_and(|(start, _)| start > 0)
+                    {
+                        block_gets.fetch_add(1, Ordering::SeqCst);
+                        entered.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                    }
+                    MockResponse::range_bytes(&req, &data).header("ETag", "\"v1\"")
+                }
+            }
+        })
+        .await;
+        let (url_a, url_b) = (
+            format!("{}/a.tif", server.url()),
+            format!("{}/b.tif", server.url()),
+        );
+        let store = Arc::new(CogStore::builder().cache_mb(4).build());
+        let cog_a = store.open_uri(&url_a).await.unwrap();
+        store.open_uri(&url_b).await.unwrap();
+
+        let in_flight = tokio::spawn({
+            let (store, cog) = (store.clone(), cog_a.clone());
+            async move { store.get_blocks(&cog, 0, &[Some(0)]).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+            .await
+            .expect("block read reached the origin")
+            .unwrap()
+            .forget();
+        match retire {
+            Retire::SourceB => store.invalidate_uri(&url_b, None),
+            Retire::SourceA => store.invalidate_uri(&url_a, None),
+            Retire::Everything => store.raw_cache.clear(),
+        }
+        // Enough permits for the paused read and any re-read below.
+        release.add_permits(2);
+        assert!(in_flight.await.unwrap().unwrap()[0].is_some());
+
+        // Drop the decoded block so the re-read can only be served by the raw cache.
+        store.cache.clear();
+        assert!(store.get_blocks(&cog_a, 0, &[Some(0)]).await.unwrap()[0].is_some());
+        let expected = if matches!(retire, Retire::SourceB) {
+            1
+        } else {
+            2
+        };
+        assert_eq!(
+            block_gets.load(Ordering::SeqCst),
+            expected,
+            "block GETs of A after retiring {retire:?}"
+        );
+    }
 }

@@ -31,7 +31,7 @@ use crate::http::stac::helpers::{
 use crate::http::{contours, zarr};
 use crate::stac::StacRasterAsset;
 use crate::stac::StacSource;
-use crate::tile_cache::TileHeaders;
+use crate::tile_cache::{TileHeaders, TileKey};
 use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::TileCoord;
 use cogzilla_tiler::TilerError;
@@ -112,6 +112,14 @@ pub(super) async fn handle_tile(
         Some((zv, _)) => format!("{path}?{raw_query}#{source_id:x}:{zv}"),
         None => format!("{path}?{raw_query}#{source_id:x}"),
     };
+    let cache_key = if plan.zarr_urls.is_empty() {
+        let sidecars = plan.items.iter().flat_map(|item| &item.rpc_sidecar_href);
+        let uris = stac_source.urls().iter().chain(&plan.cog_urls);
+        TileKey::scoped(cache_key, uris.chain(&pq.dem_url).chain(sidecars))
+    } else {
+        // A Zarr asset can be a virtual store that reads files the plan does not name.
+        cache_key.into()
+    };
     let _ = ensure_sources_fresh_for_cache(engine, &plan.cog_urls, pq.dem_url.as_deref()).await;
 
     let parsed_xyz = parse_tile_path(zs, xs, ys);
@@ -120,7 +128,7 @@ pub(super) async fn handle_tile(
     {
         let cached = engine
             .tile_cache
-            .get_or_render_with_policy(cache_key, cache_policy, || {
+            .get_or_render_keyed(cache_key, cache_policy, || {
                 contours::handle_stac_vector_tile(
                     engine,
                     &pq,
@@ -138,7 +146,7 @@ pub(super) async fn handle_tile(
     let stac_tile_geo = TileGeoOpts::from_pq(&pq);
     let cached = engine
         .tile_cache
-        .get_or_render_with_policy(cache_key, cache_policy, || async move {
+        .get_or_render_keyed(cache_key, cache_policy, || async move {
             let mut extra_headers = TileHeaders::new();
             extra_headers.push_assets(&plan.names);
             let (bytes, ct, auto_etag) = {
@@ -153,14 +161,9 @@ pub(super) async fn handle_tile(
                     ext,
                     tms,
                 )?;
-                let r = open_stac_tile_plan_for_render(
-                    engine,
-                    plan,
-                    &mut pq_stac,
-                    route_mode,
-                    true,
-                )
-                .await?;
+                let r =
+                    open_stac_tile_plan_for_render(engine, plan, &mut pq_stac, route_mode, true)
+                        .await?;
                 let all_cog = r
                     .assets
                     .iter()
@@ -170,8 +173,7 @@ pub(super) async fn handle_tile(
                     pq_stac.ortho_options(),
                     route_mode.is_pgstac_item(),
                 );
-                let item_auto_format =
-                    item_route && FormatRequest::is_auto_request(ext, &pq_stac);
+                let item_auto_format = item_route && FormatRequest::is_auto_request(ext, &pq_stac);
                 let (coord, first_cog) = (
                     TileCoord::new(z, x, y),
                     r.assets[0].as_cog().map(|c| c.as_ref()),
@@ -192,201 +194,201 @@ pub(super) async fn handle_tile(
                 }
 
                 let (treq, ct, auto_etag) = if all_cog {
-                        let cogs: Vec<_> = r
-                            .assets
-                            .iter()
-                            .filter_map(|a| a.as_cog().cloned())
-                            .collect();
-                        let db_cog = if cogs.len() > 1 {
-                            cogs.len() as u16
-                        } else {
-                            data_band_count(cogs[0].index.full_res())
-                        };
-                        let (mut tr, ct, etag) = build_resolved_tile_request_for_tms(
-                            engine,
-                            &mut pq_stac,
-                            &cogs,
-                            slot_bands.as_deref(),
-                            &TileRequestParams {
-                                tile: coord,
-                                scale_opt: sc,
-                                ext_opt: ext,
-                                default_bands: db_cog,
-                                sample_type: st,
-                            },
-                            tms,
-                            true,
-                        )
-                        .await?;
-                        let grid_cog = target_grid_cog(&cogs, &tr.style);
-                        if !Arc::ptr_eq(grid_cog, &cogs[0]) {
-                            tr.resample = resolve_resample(
-                                Some(engine),
-                                &pq_stac,
-                                Some(grid_cog),
-                                cogzilla_tiler::lookup_tms(tms)
-                                    .and_then(|d| u16::try_from(d.epsg).ok())
-                                    .unwrap_or(3857),
-                            );
-                        }
-                        (tr, ct, etag)
+                    let cogs: Vec<_> = r
+                        .assets
+                        .iter()
+                        .filter_map(|a| a.as_cog().cloned())
+                        .collect();
+                    let db_cog = if cogs.len() > 1 {
+                        cogs.len() as u16
                     } else {
-                        let (tr, ct) = build_tile_request_for_tms(
+                        data_band_count(cogs[0].index.full_res())
+                    };
+                    let (mut tr, ct, etag) = build_resolved_tile_request_for_tms(
+                        engine,
+                        &mut pq_stac,
+                        &cogs,
+                        slot_bands.as_deref(),
+                        &TileRequestParams {
+                            tile: coord,
+                            scale_opt: sc,
+                            ext_opt: ext,
+                            default_bands: db_cog,
+                            sample_type: st,
+                        },
+                        tms,
+                        true,
+                    )
+                    .await?;
+                    let grid_cog = target_grid_cog(&cogs, &tr.style);
+                    if !Arc::ptr_eq(grid_cog, &cogs[0]) {
+                        tr.resample = resolve_resample(
                             Some(engine),
                             &pq_stac,
-                            &TileRequestParams {
-                                tile: coord,
-                                scale_opt: sc,
-                                ext_opt: ext,
-                                default_bands: db,
-                                sample_type: st,
-                            },
-                            tms,
-                            first_cog,
-                            true,
-                        )?;
-                        (tr, ct, None)
-                    };
-                    let ct = if item_route && ext == Some("jpg") {
-                        "image/jpg"
-                    } else {
-                        ct
-                    };
-                    if let Some(alg) = vector_alg {
-                        crate::http::vector_field::check_output(alg, treq.format, ct)?;
+                            Some(grid_cog),
+                            cogzilla_tiler::lookup_tms(tms)
+                                .and_then(|d| u16::try_from(d.epsg).ok())
+                                .unwrap_or(3857),
+                        );
                     }
-                    let vector_fmt = vector_alg.map(|alg| (alg, treq.format));
-                    let rf = FormatRequest::from_request(ext, &pq_stac, (treq.format, ct))
-                        .resolve(&FormatSource {
-                            pq: &pq_stac,
-                            source_cog: first_cog,
-                            style: &treq.style,
+                    (tr, ct, etag)
+                } else {
+                    let (tr, ct) = build_tile_request_for_tms(
+                        Some(engine),
+                        &pq_stac,
+                        &TileRequestParams {
+                            tile: coord,
+                            scale_opt: sc,
+                            ext_opt: ext,
+                            default_bands: db,
                             sample_type: st,
-                            allow_f64: all_cog,
-                            will_retype: matches!(stac_array, Some(ArrayAsked::Typed(..))),
-                        })?;
-                    check_stac_tile_bounds_native(
-                        &engine.tiler,
-                        &r.assets,
-                        all_cog,
-                        &r.slot_epochs,
-                        &r.referenced_epochs,
-                        r.footprint_mode,
+                        },
                         tms,
-                        coord,
+                        first_cog,
+                        true,
+                    )?;
+                    (tr, ct, None)
+                };
+                let ct = if item_route && ext == Some("jpg") {
+                    "image/jpg"
+                } else {
+                    ct
+                };
+                if let Some(alg) = vector_alg {
+                    crate::http::vector_field::check_output(alg, treq.format, ct)?;
+                }
+                let vector_fmt = vector_alg.map(|alg| (alg, treq.format));
+                let rf = FormatRequest::from_request(ext, &pq_stac, (treq.format, ct)).resolve(
+                    &FormatSource {
+                        pq: &pq_stac,
+                        source_cog: first_cog,
+                        style: &treq.style,
+                        sample_type: st,
+                        allow_f64: all_cog,
+                        will_retype: matches!(stac_array, Some(ArrayAsked::Typed(..))),
+                    },
+                )?;
+                check_stac_tile_bounds_native(
+                    &engine.tiler,
+                    &r.assets,
+                    all_cog,
+                    &r.slot_epochs,
+                    &r.referenced_epochs,
+                    r.footprint_mode,
+                    tms,
+                    coord,
+                    pq_stac.buffer,
+                    treq.tile_size,
+                    &ortho,
+                )?;
+                let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.style)?;
+                let cf = pq_stac.parse_color_formula()?;
+                let tms_def = cogzilla_tiler::lookup_tms(tms)
+                    .ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
+
+                let TileGridPlan {
+                    geobox,
+                    buffer_px,
+                    out_dim,
+                    out_bbox,
+                } = build_tile_geobox(tms_def, tms, z, x, y, treq.tile_size, pq_stac.buffer)?;
+
+                let plan = RenderPlan {
+                    style: treq.style,
+                    format: TilerOutputFormat::Raster(rf.render_fmt()),
+                    resample: treq.resample,
+                    unscale: pq_stac.unscale,
+                    nodata_override: pq_stac.nodata,
+                    return_mask: pq_stac.return_mask || item_auto_format,
+                    buffer_px,
+                    custom_colormap: custom_lut,
+                    custom_algorithm: pq_stac.custom_algorithm_invocation(),
+                    color_formula: cf,
+                    ortho,
+                };
+                if let Some((alg, fmt)) = vector_fmt {
+                    let cogs: Vec<_> = r
+                        .assets
+                        .iter()
+                        .filter_map(|a| a.as_cog().cloned())
+                        .collect();
+                    let (out, ct) = crate::http::vector_field::render_cog_vector_tile(
+                        engine,
+                        &cogs,
+                        tms_def,
+                        (tms, z, x, y, treq.tile_size),
                         pq_stac.buffer,
-                        treq.tile_size,
-                        &ortho,
-                    )?;
-                    let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.style)?;
-                    let cf = pq_stac.parse_color_formula()?;
-                    let tms_def = cogzilla_tiler::lookup_tms(tms).ok_or_else(|| {
-                        TilerError::BadRequest(format!("unsupported TMS '{tms}'"))
-                    })?;
-
-                    let TileGridPlan {
-                        geobox,
-                        buffer_px,
-                        out_dim,
-                        out_bbox,
-                    } = build_tile_geobox(tms_def, tms, z, x, y, treq.tile_size, pq_stac.buffer)?;
-
-                    let plan = RenderPlan {
-                        style: treq.style,
-                        format: TilerOutputFormat::Raster(rf.render_fmt()),
-                        resample: treq.resample,
-                        unscale: pq_stac.unscale,
-                        nodata_override: pq_stac.nodata,
-                        return_mask: pq_stac.return_mask || item_auto_format,
-                        buffer_px,
-                        custom_colormap: custom_lut,
-                        custom_algorithm: pq_stac.custom_algorithm_invocation(),
-                        color_formula: cf,
-                        ortho,
-                    };
-                    if let Some((alg, fmt)) = vector_fmt {
-                        let cogs: Vec<_> = r
-                            .assets
-                            .iter()
-                            .filter_map(|a| a.as_cog().cloned())
-                            .collect();
-                        let (out, ct) = crate::http::vector_field::render_cog_vector_tile(
-                            engine,
-                            &cogs,
-                            tms_def,
-                            (tms, z, x, y, treq.tile_size),
-                            pq_stac.buffer,
-                            plan,
-                            &pq_stac,
-                            alg,
-                            fmt,
-                            // The STAC reader applies the request's per-asset band selection (`asset_bidx`).
-                            async |geobox, plan| {
-                                render_stac_with_plan(
-                                    engine,
-                                    &r.items[0],
-                                    r.names.clone(),
-                                    &r.assets,
-                                    slot_bands.clone(),
-                                    &geobox,
-                                    &plan,
-                                )
-                                .await
-                            },
-                        )
-                        .await?;
-                        return Ok((out, ct, auto_etag, extra_headers));
-                    }
-                    let data = render_stac_with_plan(
-                        engine,
-                        &r.items[0],
-                        r.names.clone(),
-                        &r.assets,
-                        slot_bands,
-                        &geobox,
-                        &plan,
+                        plan,
+                        &pq_stac,
+                        alg,
+                        fmt,
+                        // The STAC reader applies the request's per-asset band selection (`asset_bidx`).
+                        async |geobox, plan| {
+                            render_stac_with_plan(
+                                engine,
+                                &r.items[0],
+                                r.names.clone(),
+                                &r.assets,
+                                slot_bands.clone(),
+                                &geobox,
+                                &plan,
+                            )
+                            .await
+                        },
                     )
                     .await?;
-                    if item_auto_format
-                        && !pq_stac.return_mask
-                        && data.len() == (out_dim as usize).pow(2) * 4
-                        && data.chunks_exact(4).any(|p| p[3] != 255)
-                    {
-                        let d = out_dim as usize;
-                        return Ok((
-                            cogzilla_tiler::encode::encode_rgba_output(
-                                d,
-                                d,
-                                &data,
-                                OutputFormat::Png,
-                                false,
-                            ),
-                            "image/png",
-                            auto_etag,
-                            extra_headers,
-                        ));
-                    }
-                    let geotiff_nodata = resolve_geotiff_nodata(&pq_stac, first_cog);
-                    let (out_bytes, out_ct) = rf.finalize(
-                        data,
-                        out_dim,
-                        out_dim,
-                        out_bbox,
-                        u16::try_from(tms_def.epsg).unwrap_or(0),
-                        pq_stac.jpeg_quality,
-                        pq_stac.return_mask,
-                        geotiff_nodata.as_deref(),
-                    )?;
-                    let out_bytes = stac_array_in_its_type_opened(
-                        engine,
-                        stac_array.clone(),
-                        &r,
-                        rf.render_fmt(),
-                        out_ct,
-                        out_bytes,
-                    )
-                    .await?;
-                    (out_bytes, out_ct, auto_etag)
+                    return Ok((out, ct, auto_etag, extra_headers));
+                }
+                let data = render_stac_with_plan(
+                    engine,
+                    &r.items[0],
+                    r.names.clone(),
+                    &r.assets,
+                    slot_bands,
+                    &geobox,
+                    &plan,
+                )
+                .await?;
+                if item_auto_format
+                    && !pq_stac.return_mask
+                    && data.len() == (out_dim as usize).pow(2) * 4
+                    && data.chunks_exact(4).any(|p| p[3] != 255)
+                {
+                    let d = out_dim as usize;
+                    return Ok((
+                        cogzilla_tiler::encode::encode_rgba_output(
+                            d,
+                            d,
+                            &data,
+                            OutputFormat::Png,
+                            false,
+                        ),
+                        "image/png",
+                        auto_etag,
+                        extra_headers,
+                    ));
+                }
+                let geotiff_nodata = resolve_geotiff_nodata(&pq_stac, first_cog);
+                let (out_bytes, out_ct) = rf.finalize(
+                    data,
+                    out_dim,
+                    out_dim,
+                    out_bbox,
+                    u16::try_from(tms_def.epsg).unwrap_or(0),
+                    pq_stac.jpeg_quality,
+                    pq_stac.return_mask,
+                    geotiff_nodata.as_deref(),
+                )?;
+                let out_bytes = stac_array_in_its_type_opened(
+                    engine,
+                    stac_array.clone(),
+                    &r,
+                    rf.render_fmt(),
+                    out_ct,
+                    out_bytes,
+                )
+                .await?;
+                (out_bytes, out_ct, auto_etag)
             };
             Ok((bytes, ct, auto_etag, extra_headers))
         })

@@ -34,6 +34,7 @@ use crate::http::responses::{
 };
 use crate::http::stac::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{PolygonMask, build_wmts_capabilities, build_wmts_capabilities_multi};
+use crate::tile_cache::{CachePolicy, TileKey};
 use bytes::Bytes;
 use cogzilla_tiler::TileCoord;
 use cogzilla_tiler::TilerError;
@@ -296,9 +297,11 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         return to_http_response(engine, Err(TilerError::Io(e)), if_none_match);
     }
 
+    let sources = pq.urls.iter().chain(&pq.dem_url);
+    let cache_key = TileKey::scoped(format!("{path}?{raw_query}"), sources);
     let cached = engine
         .tile_cache
-        .get_or_render(format!("{path}?{raw_query}"), || async {
+        .get_or_render_keyed(cache_key, CachePolicy::CacheAndCoalesce, || async {
             let eff_pq = prepare_mosaic_pq(pq)?;
             let pq = eff_pq.as_ref();
             let first_cog = open_first_mosaic_cog(engine, &pq.urls).await?;

@@ -23,7 +23,7 @@ use rustc_hash::FxHashMap as FlightMap;
 use std::collections::HashMap as FlightMap;
 
 use crate::backend::IoError;
-use crate::budget::{ByteBudget, StampedMapEvictTarget};
+use crate::budget::{ByteBudget, SourceEpochGate, SourceFetchHandle, StampedMapEvictTarget};
 use crate::sync_map::SyncMap;
 
 #[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
@@ -955,12 +955,11 @@ pub struct RawBlockCache {
     map: SyncMap<BlockKey, RawEntry>,
     decoded: std::sync::OnceLock<std::sync::Weak<SingleflightBlockCache>>,
     budget: ByteBudget,
-    /// Monotonic epoch bumped on `clear()` and `evict_dataset()` so awaited misses that started
-    /// before an invalidation cannot repopulate the raw cache (#3358).
-    epoch: AtomicU64,
-    /// Serializes conditional `put_if_epoch` commits against `clear()` / `evict_dataset()` so a
-    /// paused miss can never resurrect a stale entry after invalidation (#3401).
-    publish_lock: std::sync::RwLock<()>,
+    /// Fences awaited misses per dataset: `clear()` retires every outstanding fetch and
+    /// `evict_dataset()` only that dataset's, so neither can repopulate the raw cache (#3358)
+    /// and unrelated misses still publish (#3480). Commits hold the read side and invalidations
+    /// the write side, so a paused miss can never resurrect a stale entry (#3401).
+    generations: RwLock<SourceEpochGate<u64>>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
 }
@@ -983,8 +982,7 @@ impl RawBlockCache {
             map: SyncMap::new(),
             decoded: std::sync::OnceLock::new(),
             budget: ByteBudget::new(max_bytes as u64),
-            epoch: AtomicU64::new(0),
-            publish_lock: std::sync::RwLock::new(()),
+            generations: RwLock::new(SourceEpochGate::new()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -1028,17 +1026,20 @@ impl RawBlockCache {
         self.map.with_value(key, |_| ()).is_none()
     }
 
-    /// Current invalidation epoch for conditional [`Self::put_if_epoch`] publication (#3358).
-    #[inline]
-    pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
+    /// Start a miss on `dataset_id`. Call before reading the origin and publish the bytes with
+    /// [`Self::put_if_current`] (#3358).
+    pub fn begin_fetch(&self, dataset_id: u64) -> SourceFetchHandle<u64> {
+        self.generations
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_fetch(dataset_id)
     }
 
-    /// Store raw compressed block bytes only if the cache has not been cleared or evicted since
-    /// `expected_epoch` was captured (#3358).
-    pub fn put_if_epoch(
+    /// Store raw compressed block bytes only if neither [`Self::clear`] nor
+    /// [`Self::evict_dataset`] for `key`'s dataset ran since `fetch` began (#3358, #3480).
+    pub fn put_if_current(
         &self,
-        expected_epoch: u64,
+        fetch: &SourceFetchHandle<u64>,
         key: BlockKey,
         bytes: Bytes,
         decoded_bytes: usize,
@@ -1047,7 +1048,7 @@ impl RawBlockCache {
         if len.saturating_mul(2) > decoded_bytes {
             return;
         }
-        self.put_if_fits_checked(Some(expected_epoch), key, len, || bytes);
+        self.put_if_fits_checked(Some(fetch), key, len, || bytes);
     }
 
     /// Store raw compressed block bytes if compression ratio is >= 2x and size fits within budget.
@@ -1070,7 +1071,7 @@ impl RawBlockCache {
 
     fn put_if_fits_checked(
         &self,
-        expected_epoch: Option<u64>,
+        fetch: Option<&SourceFetchHandle<u64>>,
         key: BlockKey,
         len: usize,
         bytes: impl FnOnce() -> Bytes,
@@ -1082,12 +1083,12 @@ impl RawBlockCache {
         let bytes = bytes();
         let new_bytes = len as u64;
         {
-            let _publish_guard = self
-                .publish_lock
+            let generations = self
+                .generations
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(exp) = expected_epoch
-                && self.epoch.load(Ordering::Acquire) != exp
+            if let Some(fetch) = fetch
+                && (*fetch.key() != key.dataset_id || !generations.is_valid(fetch))
             {
                 return;
             }
@@ -1108,7 +1109,7 @@ impl RawBlockCache {
                 );
             }
         }
-        // Run peer decoded-cache eviction outside `publish_lock` to avoid lock ordering cycles.
+        // Run peer decoded-cache eviction outside `generations` to avoid lock ordering cycles.
         if let Some(peer) = self.decoded.get().and_then(std::sync::Weak::upgrade)
             && peer.budget.current_bytes_acquire() > peer.effective_limit()
         {
@@ -1118,22 +1119,23 @@ impl RawBlockCache {
     }
 
     pub fn clear(&self) {
-        let _publish_guard = self
-            .publish_lock
+        let mut generations = self
+            .generations
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.epoch.fetch_add(1, Ordering::AcqRel);
+        generations.clear();
         self.budget
             .remove_where(&self.map, |_, entry| Some(entry.bytes.len() as u64));
     }
 
-    /// Evict all cached raw compressed blocks belonging to `dataset_id`.
+    /// Evict all cached raw compressed blocks belonging to `dataset_id` and retire its in-flight
+    /// fetches, leaving other datasets' fetches free to publish (#3480).
     pub fn evict_dataset(&self, dataset_id: u64) {
-        let _publish_guard = self
-            .publish_lock
+        let mut generations = self
+            .generations
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.epoch.fetch_add(1, Ordering::AcqRel);
+        generations.invalidate(&dataset_id);
         self.budget.remove_where(&self.map, |key, entry| {
             (key.dataset_id == dataset_id).then_some(entry.bytes.len() as u64)
         });

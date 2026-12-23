@@ -90,9 +90,28 @@ async fn delegate_tile_to_part(
     pairs: &[(String, String)],
     output_dtype: Option<SampleType>,
 ) -> Resp {
-    const OF_A_BOX: [&str; 6] = ["buffer", "coord_crs", "dst_crs", "width", "height", "max_size"];
-    let filtered: Vec<_> = pairs.iter().filter(|(k, _)| !OF_A_BOX.contains(&k.as_str())).cloned().collect();
-    let spec = PartImageSpec { source, geometry: under, searched: Some(under), bbox, mask: None, size: PartSize::Exact(grown, grown), ext };
+    const OF_A_BOX: [&str; 6] = [
+        "buffer",
+        "coord_crs",
+        "dst_crs",
+        "width",
+        "height",
+        "max_size",
+    ];
+    let filtered: Vec<_> = pairs
+        .iter()
+        .filter(|(k, _)| !OF_A_BOX.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    let spec = PartImageSpec {
+        source,
+        geometry: under,
+        searched: Some(under),
+        bbox,
+        mask: None,
+        size: PartSize::Exact(grown, grown),
+        ext,
+    };
     Box::pin(part_image_of(ctx, pg, &spec, pq, &filtered, output_dtype)).await
 }
 
@@ -222,6 +241,7 @@ pub(super) async fn tile(
         for (slot, _) in &query.named_bands {
             cache_key.push_str(&format!("|{slot}={:?}", query.assets[*slot].indexes));
         }
+        let cache_key = crate::tile_cache::TileKey::scoped_with_reads(cache_key, scenes.iter().flatten(), &pq.dem_url);
         let render = || async {
             let params = WebMercatorTileParams {
                 output_dtype,
