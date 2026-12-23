@@ -200,9 +200,10 @@ fn aimd_high_upstream_wait_with_low_cpu_work_does_not_shrink_limit() {
         let mut p1 = lim.try_acquire_class(class).unwrap();
         let mut p2 = lim.try_acquire_class(class).unwrap();
         // Simulate 40 ms of upstream origin wait with ~0 ms of local CPU work.
+        let trackers = [p1.track_upstream_waits(), p2.track_upstream_waits()];
+        trackers.iter().for_each(|t| t.enter());
         std::thread::sleep(Duration::from_millis(40));
-        p1.record_upstream_wait(Duration::from_millis(40));
-        p2.record_upstream_wait(Duration::from_millis(40));
+        trackers.iter().for_each(|t| t.exit());
         drop((p1, p2));
         assert!(
             lim.current_limit_for(class) >= initial,
@@ -218,9 +219,11 @@ fn aimd_high_local_cpu_work_shrinks_limit_even_with_upstream_wait() {
     let mut p1 = lim.try_acquire().unwrap();
     let mut p2 = lim.try_acquire().unwrap();
     // Total RTT ~50 ms, of which only 10 ms was upstream wait -> ~40 ms local work > 15 ms target.
-    std::thread::sleep(Duration::from_millis(50));
-    p1.record_upstream_wait(Duration::from_millis(10));
-    p2.record_upstream_wait(Duration::from_millis(10));
+    let trackers = [p1.track_upstream_waits(), p2.track_upstream_waits()];
+    trackers.iter().for_each(|t| t.enter());
+    std::thread::sleep(Duration::from_millis(10));
+    trackers.iter().for_each(|t| t.exit());
+    std::thread::sleep(Duration::from_millis(40));
     drop((p1, p2));
     assert!(
         lim.current_limit() < 16,
@@ -438,38 +441,34 @@ fn heavy_class_rejection_never_transiently_sheds_concurrent_tile() {
 }
 
 #[test]
-fn aimd_permit_drop_saturates_max_upstream_wait_without_panicking_1666() {
+fn aimd_permit_drop_saturates_upstream_wait_longer_than_rtt_1666() {
     let engine = Arc::new(crate::engine::TileEngine::with_store(Arc::new(
         cogzilla_tiler::CogStore::new(1024 * 1024),
     )));
-    let track_positive_wait = |p: &mut AimdPermit<'_>| {
-        let tracker = p.track_upstream_waits();
-        tracker.enter();
-        std::thread::sleep(Duration::from_millis(1));
-        tracker.exit();
-        assert!(tracker.elapsed() > Duration::ZERO);
-    };
+    // The tracker ran before either permit existed, so its wait is longer than their RTT.
+    let tracker = Arc::new(UpstreamWaitTracker::new());
+    tracker.enter();
+    std::thread::sleep(Duration::from_millis(1));
+    tracker.exit();
+    assert!(tracker.elapsed() > Duration::ZERO);
 
-    // 1. Borrowed AimdPermit with Duration::MAX + positive tracker must not panic on drop.
+    // 1. A borrowed AimdPermit must not panic on drop.
     {
         let mut p = engine
             .aimd
             .try_acquire_class(WorkloadClass::Tile)
             .expect("acquire Tile permit");
-        track_positive_wait(&mut p);
-        p.record_upstream_wait(Duration::MAX);
-        p.record_upstream_wait(Duration::from_secs(10));
+        p.core.as_mut().unwrap().tracker = Some(Arc::clone(&tracker));
     }
     assert_eq!(engine.aimd.snapshot().in_flight, 0);
 
-    // 2. OwnedAimdPermit with Duration::MAX + positive tracker must not panic on drop.
+    // 2. An OwnedAimdPermit must not panic on drop.
     {
         let mut p = engine
             .aimd
             .try_acquire_class(WorkloadClass::Tile)
             .expect("re-acquire Tile permit");
-        track_positive_wait(&mut p);
-        p.record_upstream_wait(Duration::MAX);
+        p.core.as_mut().unwrap().tracker = Some(Arc::clone(&tracker));
         let _owned = p.into_owned(Arc::clone(&engine));
     }
     assert_eq!(engine.aimd.snapshot().in_flight, 0);
@@ -609,7 +608,6 @@ fn aimd_permit_linear_settlement_and_feedback_sequences() {
         assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).waiting, 1);
         tracker.exit();
         assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).waiting, 0);
-        p.record_upstream_wait(Duration::from_millis(5));
         let owned = p.into_owned(Arc::clone(&engine));
         // Transfer must NOT release the slot prematurely.
         assert_eq!(engine.aimd.snapshot().in_flight, 1);
