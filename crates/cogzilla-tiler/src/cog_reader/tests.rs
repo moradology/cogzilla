@@ -1855,7 +1855,9 @@ async fn bench_issue_2720_direct_slab_and_stats() {
                 .collect();
             let name = format!("b{}", b + 1);
             let jv = cogzilla_zonal::compute_f32_band_stats(&pixels, &name, &sopts);
-            stats.bands.insert(name, crate::reader::json_to_band_stats(&jv));
+            stats
+                .bands
+                .insert(name, crate::reader::json_to_band_stats(&jv));
         }
         stats
     };

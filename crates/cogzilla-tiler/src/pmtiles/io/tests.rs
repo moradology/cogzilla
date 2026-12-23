@@ -241,12 +241,12 @@ async fn pmtiles_open_and_tile_read_over_memory_byte_store() {
     // Read tiles via lookup + passthrough fetch with zero sockets or files.
     let got_z0 = fetch_passthrough_tile(&pmtiles, &arch_a1, 0, 0, 0)
         .await
-    .expect("fetch z0 tile");
+        .expect("fetch z0 tile");
     assert_eq!(got_z0.as_ref(), payload_z0.as_slice());
 
     let got_z1 = fetch_passthrough_tile(&pmtiles, &arch_a1, 1, 1, 0)
         .await
-    .expect("fetch z1 tile");
+        .expect("fetch z1 tile");
     assert_eq!(got_z1.as_ref(), payload_z1.as_slice());
 
     // Missing tile returns NoContent.
