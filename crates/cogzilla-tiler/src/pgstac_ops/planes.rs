@@ -153,6 +153,8 @@ impl Window {
         }
     }
 
+    /// Bands of one raster over the window, each a plane on the window's grid, with the raster's
+    /// sample type and nodata.
     async fn read_typed<T: PlaneFloat, S: CogBlockStore>(
         &self,
         tiler: &TilerContext<S>,
@@ -447,28 +449,6 @@ impl Window {
             source_nodata,
         ))
     }
-
-    /// Bands of one raster over the window, each a plane of `f32` on the window's grid.
-    pub async fn read<S: CogBlockStore>(
-        &self,
-        tiler: &TilerContext<S>,
-        p: &WindowReadParams<'_>,
-    ) -> Result<(Vec<Vec<f32>>, SampleType), TilerError> {
-        self.read_typed::<f32, S>(tiler, p, &MosaicHeaders::default())
-            .await
-            .map(|(p, st, _)| (p, st))
-    }
-
-    /// `f64` twin of [`Self::read`], preserving full precision for wide rasters.
-    pub async fn read_f64<S: CogBlockStore>(
-        &self,
-        tiler: &TilerContext<S>,
-        p: &WindowReadParams<'_>,
-    ) -> Result<(Vec<Vec<f64>>, SampleType), TilerError> {
-        self.read_typed::<f64, S>(tiler, p, &MosaicHeaders::default())
-            .await
-            .map(|(p, st, _)| (p, st))
-    }
 }
 
 impl PlanesTile {
@@ -524,17 +504,6 @@ impl PlanesTile {
             (planes, sample_type, spec.expression.is_none()),
             source_nodata,
         ))
-    }
-
-    pub async fn asset<S: CogBlockStore>(
-        &self,
-        tiler: &TilerContext<S>,
-        href: &str,
-        spec: &AssetSpec,
-    ) -> Result<AssetRead, TilerError> {
-        self.asset_typed::<f32, S>(tiler, href, spec, &MosaicHeaders::default())
-            .await
-            .map(|(r, _)| r)
     }
 
     #[allow(clippy::type_complexity)]
@@ -602,15 +571,6 @@ impl PlanesTile {
         }
         let parts = futures_util::future::try_join_all(reads).await?;
         self.assemble_item(parts, T::eval_band_math)
-    }
-
-    pub async fn item<S: CogBlockStore>(
-        &self,
-        tiler: &TilerContext<S>,
-        hrefs: &[String],
-    ) -> Result<ItemBands, TilerError> {
-        self.item_typed::<f32, S>(tiler, hrefs, &MosaicHeaders::default())
-            .await
     }
 
     async fn mosaic_items<T, F, I>(

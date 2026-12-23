@@ -53,6 +53,6 @@ pub use item::{
 pub use multi_asset::{
     SlotPlaneParams, eval_expr_on_planes, read_mixed_raster_geobox,
     render_mixed_grid_bbox_with_ortho, render_mixed_raster_bbox_with_ortho,
-    render_multi_asset_bbox_with_ortho, sample_slot_plane, sample_slot_plane_mode,
+    render_multi_asset_bbox_with_ortho,
 };
 pub use reader::{StacMultiEpochOpenOpts, StacMultiEpochReader, StacReader};

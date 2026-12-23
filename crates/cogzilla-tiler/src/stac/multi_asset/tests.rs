@@ -210,7 +210,7 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
     let ortho = OrthoOptions::default();
 
     // Select band 1 vs band 2
-    let p_b1 = sample_slot_plane(
+    let p_b1 = sample_slot_plane_mode_inner(
         &ctx,
         &twoband,
         &SlotPlaneParams {
@@ -227,6 +227,9 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
             ortho: &ortho,
             native_preview: false,
         },
+        None,
+        None,
+        true,
     )
     .await
     .unwrap();
@@ -259,7 +262,7 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
     assert!(p_b2.iter().all(|&v| (v - 34.0).abs() < 1e-4));
 
     // nodata_override masks right half (99.0) to NaN while preserving left half (5.0)
-    let p_nodata = sample_slot_plane(
+    let p_nodata = sample_slot_plane_mode_inner(
         &ctx,
         &split,
         &SlotPlaneParams {
@@ -276,6 +279,9 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
             ortho: &ortho,
             native_preview: false,
         },
+        None,
+        None,
+        true,
     )
     .await
     .unwrap();
@@ -292,7 +298,7 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
         "coordinates": [[[0.0, 0.0], [4.0, 0.0], [4.0, 8.0], [0.0, 8.0], [0.0, 0.0]]]
     });
     let (pm, _) = PolygonMask::from_geojson(&gj).unwrap();
-    let p_poly = sample_slot_plane(
+    let p_poly = sample_slot_plane_mode_inner(
         &ctx,
         &twoband,
         &SlotPlaneParams {
@@ -309,6 +315,9 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
             ortho: &ortho,
             native_preview: false,
         },
+        None,
+        None,
+        true,
     )
     .await
     .unwrap();
@@ -880,7 +889,7 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
     let ortho = OrthoOptions::default();
 
     // 1. Direct Zarr plane sampling
-    let z_plane = sample_slot_plane(
+    let z_plane = sample_slot_plane_mode_inner(
         &ctx,
         &zarr_asset,
         &SlotPlaneParams {
@@ -897,6 +906,9 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
             ortho: &ortho,
             native_preview: false,
         },
+        None,
+        None,
+        true,
     )
     .await
     .unwrap();
