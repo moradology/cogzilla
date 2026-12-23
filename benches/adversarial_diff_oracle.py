@@ -5165,7 +5165,7 @@ def run_wave28_wms_and_mosaic_checks(
             if gpu_base:
                 rg = client.get(gpu_base + p)
                 if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
+                    gpu_diffs.append({"label": lb, "detail": f"status cpu=200 gpu={rg.status_code}"})
                 else:
                     d_pt = first_json_diff(j, rg.json())
                     if d_pt is not None:
@@ -5234,7 +5234,7 @@ def run_wave28_wms_and_mosaic_checks(
             if gpu_base:
                 rg = client.post(gpu_base + p, json=donut_3857)
                 if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
+                    gpu_diffs.append({"label": lb, "detail": f"status cpu=200 gpu={rg.status_code}"})
                 else:
                     d_st = first_json_diff(r.json(), rg.json())
                     if d_st is not None:
@@ -5281,7 +5281,7 @@ def run_wave28_wms_and_mosaic_checks(
                 return
             rg = client.post(gpu_base + path_u, json=payload) if method == "POST" else client.get(gpu_base + path_u)
             if rg.status_code != 200:
-                gpu_diffs.append({"label": lb_name, "detail": f"GPU HTTP {rg.status_code}"})
+                gpu_diffs.append({"label": lb_name, "detail": f"status cpu=200 gpu={rg.status_code}"})
                 return
             ac = np.load(io.BytesIO(cpu_bytes))
             ag = np.load(io.BytesIO(rg.content))
@@ -6767,7 +6767,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             if gpu_base:
                 rg = client.get(gpu_base + p)
                 if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
+                    gpu_diffs.append({"label": lb, "detail": f"status cpu=200 gpu={rg.status_code}"})
                 else:
                     gvals = rg.json().get("values", [])
                     if len(gvals) != 1 or abs(vals[0] - gvals[0]) >= 1e-4:
@@ -6923,7 +6923,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 if gpu_base:
                     rg = client.post(gpu_base + p_fc, json=fc44)
                     if rg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
+                        gpu_diffs.append({"label": lb, "detail": f"status cpu=200 gpu={rg.status_code}"})
                     else:
                         d_fc = first_json_diff(r.json(), rg.json())
                         if d_fc is not None:
@@ -6944,7 +6944,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 if gpu_base:
                     rg = client.post(gpu_base + p_38, json=f3857)
                     if rg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
+                        gpu_diffs.append({"label": lb, "detail": f"status cpu=200 gpu={rg.status_code}"})
                     else:
                         d_38 = first_json_diff(r.json(), rg.json())
                         if d_38 is not None:
