@@ -284,229 +284,78 @@ fn aimd_default_limits_for_cpu_and_gpu() {
 
 #[test]
 fn workload_class_path_classification() {
+    use WorkloadClass::{Heavy, Metadata, Tile};
     // Named dataset routes take the op from the 3rd segment; coverage is heavy.
     for (path, want) in [
-        ("/datasets/foo/statistics", WorkloadClass::Heavy),
-        ("/datasets/foo/bbox/0,0,1,1/64x64.png", WorkloadClass::Heavy),
-        ("/datasets/foo/preview.png", WorkloadClass::Heavy),
-        ("/cog/coverage", WorkloadClass::Heavy),
-        ("/datasets", WorkloadClass::Metadata),
-        ("/datasets/foo", WorkloadClass::Metadata),
-        ("/datasets/foo/info", WorkloadClass::Metadata),
+        ("/datasets/foo/statistics", Heavy),
+        ("/datasets/foo/bbox/0,0,1,1/64x64.png", Heavy),
+        ("/datasets/foo/preview.png", Heavy),
+        ("/cog/coverage", Heavy),
+        ("/datasets", Metadata),
+        ("/datasets/foo", Metadata),
+        ("/datasets/foo/info", Metadata),
+        // Control plane / catalog / metadata
+        ("/", Metadata),
+        ("/healthz", Metadata),
+        ("/metrics", Metadata),
+        ("/openapi.json", Metadata),
+        ("/colorMaps/viridis", Metadata),
+        ("/tileMatrixSets/WebMercatorQuad", Metadata),
+        ("/algorithms/hillshade", Metadata),
+        ("/cog/info", Metadata),
+        ("/cog/bounds", Metadata),
+        ("/cog/tilejson.json", Metadata),
+        ("/cog/WebMercatorQuad/map.html", Metadata),
+        ("/cog/WebMercatorQuad/WMTSCapabilities.xml", Metadata),
+        ("/stac/assets", Metadata),
+        ("/stac/renders/rgb", Metadata),
+        ("/zarr/dataset/coordinates/time", Metadata),
+        ("/pmtiles/info", Metadata),
+        ("/mosaicjson/", Metadata),
+        ("/mosaic/register", Metadata),
+        ("/mosaic/mycat/info", Metadata),
+        ("/mosaic/mycat/bbox/0,0,1,1/assets", Metadata),
+        ("/searches/abc123/info", Metadata),
+        ("/collections/c1/items/i1/info", Metadata),
+        // Tile / point renders
+        ("/cog/tiles/WebMercatorQuad/10/512/341.png", Tile),
+        ("/cog/point/-122.4,37.8", Tile),
+        ("/tiles/statistics/3/1/2.png", Tile),
+        ("/zarr/tiles/WebMercatorQuad/5/10/12.png", Tile),
+        ("/pmtiles/tiles/WebMercatorQuad/5/10/12.mvt", Tile),
+        ("/stac/tiles/WebMercatorQuad/5/10/12.png", Tile),
+        ("/mosaic/mycat/tiles/WebMercatorQuad/5/10/12.png", Tile),
+        (
+            "/collections/c1/items/i1/tiles/WebMercatorQuad/5/10/12.png",
+            Tile,
+        ),
+        // Heavy analytics / extraction / arbitrary-size renders
+        ("/cog/statistics", Heavy),
+        ("/cog/preview.png", Heavy),
+        ("/cog/preview/512x512.png", Heavy),
+        ("/cog/wms", Heavy),
+        ("/cog/map", Heavy),
+        ("/stac/map", Heavy),
+        ("/cog/bbox/-122,37,-121,38.png", Heavy),
+        ("/cog/feature", Heavy),
+        ("/cog/points", Heavy),
+        ("/cog/profile", Heavy),
+        ("/cog/contours", Heavy),
+        ("/stac/asset_statistics", Heavy),
+        ("/zarr/timeseries/-122,37", Heavy),
+        ("/mosaic/mycat/statistics", Heavy),
+        ("/mosaic/mycat/bbox/-122,37,-121,38.png", Heavy),
+        ("/searches/abc123/statistics", Heavy),
+        ("/collections/c1/items/i1/bbox/-122,37,-121,38.png", Heavy),
+        // Custom dataset/search/mosaic named `list` or `register` running a heavy op (#3355).
+        ("/datasets/list", Metadata),
+        ("/datasets/list/statistics", Heavy),
+        ("/datasets/register/bbox/0,0,1,1.png", Heavy),
+        ("/searches/list/statistics", Heavy),
+        ("/mosaic/register/statistics", Heavy),
     ] {
         assert_eq!(WorkloadClass::classify_path(path), want, "{path}");
     }
-    // Control plane / catalog / metadata
-    assert_eq!(WorkloadClass::classify_path("/"), WorkloadClass::Metadata);
-    assert_eq!(
-        WorkloadClass::classify_path("/healthz"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/metrics"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/openapi.json"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/colorMaps/viridis"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/tileMatrixSets/WebMercatorQuad"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/algorithms/hillshade"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/info"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/bounds"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/tilejson.json"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/WebMercatorQuad/map.html"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/WebMercatorQuad/WMTSCapabilities.xml"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/stac/assets"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/stac/renders/rgb"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/zarr/dataset/coordinates/time"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/pmtiles/info"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaicjson/"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/register"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/mycat/info"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/mycat/bbox/0,0,1,1/assets"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/searches/abc123/info"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/collections/c1/items/i1/info"),
-        WorkloadClass::Metadata
-    );
-
-    // Tile / point renders
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/tiles/WebMercatorQuad/10/512/341.png"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/point/-122.4,37.8"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/tiles/statistics/3/1/2.png"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/zarr/tiles/WebMercatorQuad/5/10/12.png"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/pmtiles/tiles/WebMercatorQuad/5/10/12.mvt"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/stac/tiles/WebMercatorQuad/5/10/12.png"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/mycat/tiles/WebMercatorQuad/5/10/12.png"),
-        WorkloadClass::Tile
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/collections/c1/items/i1/tiles/WebMercatorQuad/5/10/12.png"),
-        WorkloadClass::Tile
-    );
-
-    // Heavy analytics / extraction / arbitrary-size renders
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/preview.png"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/preview/512x512.png"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/wms"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/map"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/stac/map"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/bbox/-122,37,-121,38.png"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/feature"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/points"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/profile"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/cog/contours"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/stac/asset_statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/zarr/timeseries/-122,37"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/mycat/statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/mycat/bbox/-122,37,-121,38.png"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/searches/abc123/statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/collections/c1/items/i1/bbox/-122,37,-121,38.png"),
-        WorkloadClass::Heavy
-    );
-    // Custom dataset/search/mosaic named `list` or `register` running a heavy op (#3355).
-    assert_eq!(
-        WorkloadClass::classify_path("/datasets/list"),
-        WorkloadClass::Metadata
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/datasets/list/statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/datasets/register/bbox/0,0,1,1.png"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/searches/list/statistics"),
-        WorkloadClass::Heavy
-    );
-    assert_eq!(
-        WorkloadClass::classify_path("/mosaic/register/statistics"),
-        WorkloadClass::Heavy
-    );
 }
 
 #[test]
