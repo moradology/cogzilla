@@ -399,24 +399,17 @@ mod browser_bindings {
     /// caches held by the WASM engine, preserving the configured decoded-block cache budget.
     #[wasm_bindgen]
     pub fn clear_caches() {
-        ENGINE.with(|cell| {
-            let cfg = cell.borrow().ctx.store.coalescer_config();
-            let rc_bytes = cell.borrow().ctx.store.compressed_range_cache_bytes();
-            let custom_fetch = cell.borrow().ctx.store.custom_fetch();
-            let budget = cell.borrow().block_cache_bytes();
-            #[cfg(feature = "zarr")]
-            let latest_ttl = cell.borrow().zarr_latest_ttl();
-            cell.borrow().clear_caches();
-            let store = crate::WasmByteStore::new();
-            store.set_cog_latest_ttl(cell.borrow().ctx.store.cog_latest_ttl());
-            store.set_coalescer_config(cfg);
-            store.set_compressed_range_cache_bytes(rc_bytes);
-            store.set_fetch(custom_fetch);
-            let engine = WasmEngine::with_block_cache_bytes(store, budget);
-            #[cfg(feature = "zarr")]
-            let engine = engine.with_zarr_latest_ttl(latest_ttl);
-            *cell.borrow_mut() = Rc::new(engine);
-        });
+        // Holds no `ENGINE` borrow, because `invalidate_all` runs the JS hook.
+        let old = engine();
+        old.clear_caches();
+        old.ctx.store.invalidate_all();
+        let next = WasmEngine::with_block_cache_bytes(
+            old.ctx.store.fresh_with_same_config(),
+            old.block_cache_bytes(),
+        );
+        #[cfg(feature = "zarr")]
+        let next = next.with_zarr_latest_ttl(old.zarr_latest_ttl());
+        ENGINE.with(|cell| cell.replace(Rc::new(next)));
     }
 
     /// Enable or disable `ReadableStream` streaming of merged `206` coalesced ranges (`#1402`).
@@ -438,9 +431,32 @@ mod browser_bindings {
 
     /// Install or clear an injectable JS `fetch(input, init?) -> Promise<Response>` transport
     /// (`#1494`). Passing `null`/`undefined` restores the default `globalThis.fetch` transport.
+    /// Clears any `set_fetch_invalidation` hook, so install the new transport's hook afterwards.
     #[wasm_bindgen]
     pub fn set_fetch(fetch_fn: Option<js_sys::Function>) {
         engine().ctx.store.set_fetch(fetch_fn);
+    }
+
+    /// Install or clear a hook called with `("url", url)`, `("prefix", baseUrl)`, or `("all")`
+    /// whenever the engine invalidates sources. A `set_fetch` transport that shares or caches
+    /// fetches must detach the matching ones before returning; `SharedFetchPool` does so in
+    /// `handleInvalidation`. Call this after `set_fetch`, which clears it. The hook must not call back into this module.
+    #[wasm_bindgen]
+    pub fn set_fetch_invalidation(hook: Option<js_sys::Function>) {
+        use crate::store::{Invalidation, InvalidationHook};
+        let hook = hook.map(|f| -> InvalidationHook {
+            Rc::new(move |what: Invalidation<'_>| {
+                let (scope, url) = match what {
+                    Invalidation::Uri(uri) => ("url", JsValue::from_str(uri)),
+                    #[cfg(feature = "zarr")]
+                    Invalidation::Prefix(prefix) => ("prefix", JsValue::from_str(prefix)),
+                    Invalidation::All => ("all", JsValue::UNDEFINED),
+                };
+                // A throwing hook must not stop the engine from retiring its own state.
+                let _ = f.call2(&JsValue::UNDEFINED, &JsValue::from_str(scope), &url);
+            })
+        });
+        engine().ctx.store.set_invalidation_hook(hook);
     }
 
     /// Configure the cross-tile HTTP byte-range coalescer (`#1392`, `#1384`, `#1394`).
@@ -1200,8 +1216,8 @@ pub use browser_bindings::{
     render_tile_rgba_with_handle_cancelable, render_tile_strip_rgba_with_handle_cancelable,
     render_tile_view_with_handle, render_tile_with_handle, render_tile_with_handle_cancelable,
     render_tiles_batch_with_handle, set_block_cache_bytes, set_cog_latest_ttl_ms,
-    set_compressed_range_cache_bytes, set_fetch, set_range_coalescer_config,
-    set_range_coalescer_streaming, unregister_local,
+    set_compressed_range_cache_bytes, set_fetch, set_fetch_invalidation,
+    set_range_coalescer_config, set_range_coalescer_streaming, unregister_local,
 };
 #[cfg(all(target_arch = "wasm32", feature = "zarr"))]
 pub use browser_bindings::{

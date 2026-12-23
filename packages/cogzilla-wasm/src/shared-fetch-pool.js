@@ -401,6 +401,15 @@ function matchesUrlPrefix(url, prefix) {
   return next === '/' || next === '?' || next === '#';
 }
 
+// Buckets hold `Request.url` (normalized) or the caller's raw string, so match both spellings.
+function urlSpellings(url) {
+  try {
+    return [...new Set([url, new URL(url, globalThis.location?.href).href])];
+  } catch {
+    return [url];
+  }
+}
+
 const CORS_SAFELISTED_GET_HEADERS = new Set([
   'accept',
   'accept-language',
@@ -585,6 +594,10 @@ export class SharedFetchPool {
     this._originFlights = new Map();
     this._originHedges = new Map();
     this._slotWaiters = new Map();
+    // Unsettled `fetch()` calls as `{ url, retired }`. Invalidation retires matching ones, so a
+    // call that has not dispatched yet (queue delay, pending batch, preflight gate) later runs
+    // isolated: no cache reads or writes, no joining or being joined, no metadata updates.
+    this._pendingRequests = new Set();
     // URLs observed without a strong ETag (do not split across wire spans)
     this._noStrongEtagUrls = new Set();
     this._adaptiveSeq = 0;
@@ -720,15 +733,63 @@ export class SharedFetchPool {
         removed += this._explicitlyInvalidateBucket(bucket);
       }
     }
+    this._retirePending(matches);
     return removed;
   }
 
-  invalidateUrl(url) {
-    return this._invalidateMatching(candidate => candidate === url);
+  // Batches flush in a microtask, not inline, because invalidation can run inside a WASM call.
+  _retirePending(matches) {
+    for (const request of this._pendingRequests) {
+      if (matches(request.url)) request.retired = true;
+    }
+    for (const [gkey, group] of this._adaptiveGroups ?? []) {
+      if (!matches(group.url)) continue;
+      this._adaptiveGroups.delete(gkey);
+      group.retired = true;
+      queueMicrotask(group.flush);
+    }
   }
 
+  /**
+   * Drop cached bytes for `url` and detach its in-flight and pending fetches: they still settle
+   * for their current callers, but no later request joins them and their bytes are not cached.
+   */
+  invalidateUrl(url) {
+    const spellings = urlSpellings(url);
+    return this._invalidateMatching(candidate => spellings.includes(candidate));
+  }
+
+  /** `invalidateUrl` for every URL at or below `prefix`. */
   invalidatePrefix(prefix) {
-    return prefix ? this._invalidateMatching(url => matchesUrlPrefix(url, prefix)) : 0;
+    if (!prefix) return 0;
+    const spellings = urlSpellings(prefix);
+    return this._invalidateMatching(url => spellings.some(p => matchesUrlPrefix(url, p)));
+  }
+
+  /** `invalidateUrl` for every URL. */
+  invalidateAll() {
+    // The global generation bump makes every live flight (including reloads) unjoinable
+    // and stops it writing back into the cache; registered flights release themselves.
+    this._globalGeneration += 1;
+    this._urlGeneration.clear();
+    this._urlInvalidationGen.clear();
+    this._cache.clear();
+    this._urlSpans.clear();
+    this._totalSize.clear();
+    this._urlVersion.clear();
+    this._noStrongEtagUrls.clear();
+    this._usedBytes = 0;
+    this._retirePending(() => true);
+  }
+
+  /**
+   * Handler for the WASM `set_fetch_invalidation` hook, which reports
+   * `('url', url)`, `('prefix', baseUrl)`, or `('all')`.
+   */
+  handleInvalidation(scope, url) {
+    if (scope === 'url') this.invalidateUrl(url);
+    else if (scope === 'prefix') this.invalidatePrefix(url);
+    else this.invalidateAll();
   }
 
   _isExpired(entry, nowMs) {
@@ -868,8 +929,19 @@ export class SharedFetchPool {
    * cancellation, and byte-bounded compressed-range reuse.
    */
   async fetch(input, init = {}) {
+    const url = typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input);
+    const request = { url, retired: init._retired === true };
+    this._pendingRequests.add(request);
+    try {
+      return await this._fetch(input, init, request);
+    } finally {
+      this._pendingRequests.delete(request);
+    }
+  }
+
+  async _fetch(input, init, request) {
     const isRequest = typeof Request !== 'undefined' && input instanceof Request;
-    const url = isRequest ? input.url : String(input);
+    const { url } = request;
     const method = (init.method || (isRequest ? input.method : 'GET') || 'GET').toUpperCase();
     const signal = init.signal !== undefined ? init.signal : isRequest ? input.signal : undefined;
 
@@ -905,7 +977,7 @@ export class SharedFetchPool {
       isNonReusable(reqHeaders);
 
     // 1. Check compressed-range cache (exact or covered sub-range)
-    if (!bypassCache) {
+    if (!bypassCache && !request.retired) {
       const cached = this._lookupCache(bucket, rangeHeader, lookupRange(), ifMatch, ifUnmodifiedSince);
       if (cached) {
         return this._buildResponse(cached);
@@ -932,7 +1004,7 @@ export class SharedFetchPool {
         throw makeAbortError();
       }
       // Re-check cache after queue delay in case an earlier flight populated it
-      if (!bypassCache) {
+      if (!bypassCache && !request.retired) {
         const cachedAfter = this._lookupCache(
           bucket,
           rangeHeader,
@@ -954,6 +1026,7 @@ export class SharedFetchPool {
     const spanKey = gen => JSON.stringify([bucket, gen, ifMatch, ifUnmodifiedSince]);
     const coveringRange = lookupRange();
     if (
+      !request.retired &&
       !bypassCache &&
       coveringRange &&
       !init._bypassInFlightSpan &&
@@ -979,6 +1052,7 @@ export class SharedFetchPool {
     //     Never delays cache hits (step 1) or joining an identical in-flight fetch.
     if (
       this._adaptiveCoalesce &&
+      !request.retired &&
       !init._bypassAdaptive &&
       !bypassCache &&
       explicitRange &&
@@ -986,6 +1060,7 @@ export class SharedFetchPool {
     ) {
       return this._fetchViaAdaptiveCoalescer(
         { url, bucket, credentials, mode },
+        request,
         explicitRange,
         reqHeaders,
         ifMatch,
@@ -1004,7 +1079,7 @@ export class SharedFetchPool {
     while (
       preflightKey &&
       !bypassPreflightGate &&
-      !this._inFlight.has(makeFlightKey(this._getUrlGeneration(bucket))) &&
+      (request.retired || !this._inFlight.has(makeFlightKey(this._getUrlGeneration(bucket)))) &&
       !this._isPreflightWarm(preflightKey)
     ) {
       const gate = this._preflightGate.get(preflightKey);
@@ -1023,7 +1098,7 @@ export class SharedFetchPool {
         this._stats.prunedBeforeDispatch += 1;
         throw makeAbortError();
       }
-      if (!bypassCache) {
+      if (!bypassCache && !request.retired) {
         const cachedAfterGate = this._lookupCache(
           bucket,
           rangeHeader,
@@ -1041,7 +1116,10 @@ export class SharedFetchPool {
       }
     }
 
-    let flight = bypassCache ? this._inFlightReloads.get(baseFlightKey) : undefined;
+    // From here to registration nothing awaits. Later invalidations reach a registered flight
+    // through its generation; an isolated one is never registered for joining.
+    const isolated = request.retired;
+    let flight = bypassCache && !isolated ? this._inFlightReloads.get(baseFlightKey) : undefined;
     let flightKey;
     let dispatchGen;
     let dispatchExplicitGen;
@@ -1051,15 +1129,15 @@ export class SharedFetchPool {
       dispatchGen = flight.dispatchGen;
       dispatchExplicitGen = flight.dispatchExplicitGen;
     } else {
-      if (bypassCache) {
+      if (bypassCache && !isolated) {
         this._invalidateBucket(bucket, { countAsVersion: false });
       }
-      dispatchGen = bypassCache
+      dispatchGen = bypassCache && !isolated
         ? this._bumpUrlGeneration(bucket, { explicit: true })
         : this._getUrlGeneration(bucket);
       dispatchExplicitGen = this._getExplicitInvalidationGen(bucket);
       flightKey = makeFlightKey(dispatchGen);
-      flight = this._inFlight.get(flightKey);
+      flight = isolated ? undefined : this._inFlight.get(flightKey);
     }
     if (flight && !flight.joinable) {
       flight = undefined;
@@ -1132,6 +1210,7 @@ export class SharedFetchPool {
         controller,
         releaseGate,
         spanRec,
+        isolated,
       });
       if (spanRec) spanRec.flight = entry;
 
@@ -1269,7 +1348,7 @@ export class SharedFetchPool {
           const validator = getValidator(resp.headers);
           // CORS may hide Content-Range. A known size of the same version still locates
           // a complete suffix body; a changed validator must establish its own extent.
-          const knownSize = suffix && this._totalSize.get(bucket);
+          const knownSize = suffix && !isolated && this._totalSize.get(bucket);
           const inferredTail = resp.status === 206 && knownSize > 0 &&
             buf.byteLength === Math.min(suffix, knownSize) &&
             validator !== null && validator === this._urlVersion.get(bucket)
@@ -1324,7 +1403,7 @@ export class SharedFetchPool {
             expiresAt,
             capped200,
           };
-          if (entry.joinable) {
+          if (entry.joinable && !isolated) {
             const sameGen = this._getUrlGeneration(bucket) === dispatchGen;
             const sameValidatorNoExplicitInvalidation =
               !sameGen &&
@@ -1488,15 +1567,17 @@ export class SharedFetchPool {
 
   /**
    * Sole registration path for a dispatched flight: the only place origin slots are taken
-   * and `_inFlight` / `_inFlightReloads` / `_inFlightSpans` entries are added.
+   * and `_inFlight` / `_inFlightReloads` / `_inFlightSpans` entries are added. An isolated
+   * flight takes its slot but stays out of the join maps.
    */
   _registerFlight(flight) {
+    this._incOrigin(this._originFlights, flight.origin);
+    if (flight.isolated) return;
     this._inFlight.set(flight.flightKey, flight);
     if (flight.reloadKey !== null) this._inFlightReloads.set(flight.reloadKey, flight);
     if (flight.spanRec) {
       insertSpan(this._inFlightSpans, flight.spanRec.key, flight.spanRec);
     }
-    this._incOrigin(this._originFlights, flight.origin);
   }
 
   /**
@@ -1509,26 +1590,17 @@ export class SharedFetchPool {
     if (flight.reloadKey !== null && this._inFlightReloads.get(flight.reloadKey) === flight) {
       this._inFlightReloads.delete(flight.reloadKey);
     }
-    if (flight.spanRec) {
+    if (flight.spanRec && !flight.isolated) {
       removeSpan(this._inFlightSpans, flight.spanRec.key, flight.spanRec);
     }
     this._decOrigin(this._originFlights, flight.origin);
     this._notifySlotFreed(flight.origin);
   }
 
+  /** `invalidateAll` that also forgets warmed CORS preflights. */
   clearCache() {
-    // The global generation bump makes every live flight (including reloads) unjoinable
-    // and stops it writing back into the cache; registered flights release themselves.
-    this._globalGeneration += 1;
-    this._urlGeneration.clear();
-    this._urlInvalidationGen.clear();
-    this._cache.clear();
-    this._urlSpans.clear();
-    this._totalSize.clear();
-    this._urlVersion.clear();
-    this._noStrongEtagUrls.clear();
+    this.invalidateAll();
     this._preflightWarm.clear();
-    this._usedBytes = 0;
   }
 
   _originBusyCount(origin) {
@@ -1953,11 +2025,11 @@ export class SharedFetchPool {
     }
   }
 
-  _fetchViaAdaptiveCoalescer(request, range, reqHeaders, ifMatch, ifUnmodifiedSince, cacheMode, signal) {
+  _fetchViaAdaptiveCoalescer(source, request, range, reqHeaders, ifMatch, ifUnmodifiedSince, cacheMode, signal) {
     if (signal?.aborted) return Promise.reject(makeAbortError());
     const cfg = this._adaptiveCoalesce;
     if (!this._adaptiveGroups) this._adaptiveGroups = new Map();
-    const gkey = `${request.bucket}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}`;
+    const gkey = `${source.bucket}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}`;
 
     return new Promise((resolve, reject) => {
       const len = range.end - range.start + 1;
@@ -1967,6 +2039,7 @@ export class SharedFetchPool {
         len,
         seq: ++this._adaptiveSeq,
         signal,
+        request,
         resolve,
         reject,
         aborted: false,
@@ -1993,7 +2066,8 @@ export class SharedFetchPool {
       if (!group) {
         group = {
           gkey,
-          ...request,
+          ...source,
+          retired: false,
           reqHeaders,
           ifMatch,
           ifUnmodifiedSince,
@@ -2038,6 +2112,7 @@ export class SharedFetchPool {
         }
         this._flushAdaptiveGroup(group, cfg);
       };
+      group.flush = flush;
 
       if (group.items.length >= cfg.flushItems || group.totalBytes >= cfg.flushBytes) {
         flush();
@@ -2175,7 +2250,7 @@ export class SharedFetchPool {
       const uncached = [];
       for (const it of span.items) {
         if (it.aborted || it.signal?.aborted) continue;
-        const cached = this._lookupCache(
+        const cached = !group.retired && this._lookupCache(
           group.bucket,
           `bytes=${it.start}-${it.end}`,
           { start: it.start, end: it.end },
@@ -2362,8 +2437,10 @@ export class SharedFetchPool {
         acc.releaseSiblings.length = 0;
       };
 
-      const fallbackSingleFetch = (isMismatch) => {
+      const fallbackSingleFetch = (mismatch) => {
         if (acc.settled) return;
+        // An invalidated split must not disable splitting for, or reload over, its successor.
+        const isMismatch = mismatch && !it.request.retired;
         acc.settled = true;
         abortOtherParts();
         if (isMismatch) this._invalidateBucket(group.bucket);
@@ -2378,6 +2455,7 @@ export class SharedFetchPool {
           signal: it.signal,
           _bypassAdaptive: true,
           _bypassInFlightSpan: true,
+          _retired: it.request.retired,
         }).then(
           (resp) => {
             if (it.resolved || it.aborted) return;
@@ -2465,7 +2543,7 @@ export class SharedFetchPool {
           // Only a matching strong ETag proves split responses are byte-identical;
           // without one, remember the URL and fall back to a plain single GET.
           if (!strongEtag) {
-            this._noStrongEtagUrls.add(group.bucket);
+            if (!it.request.retired) this._noStrongEtagUrls.add(group.bucket);
             fallbackSingleFetch(false);
             return;
           }
@@ -2617,6 +2695,7 @@ export class SharedFetchPool {
       cache: group.cacheMode,
       signal: ac.signal,
       _bypassAdaptive: true,
+      _retired: group.retired,
       _onStreamChunk: onStreamChunk,
       _isStreamingComplete: enableStreaming ? isStreamingComplete : undefined,
     })

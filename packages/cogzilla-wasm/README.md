@@ -60,7 +60,7 @@ Serve the package over HTTP(S). The generated glue resolves its companion WASM r
 
 For a cross-origin COG or Zarr host, allow your app origin, GET, HEAD and OPTIONS. Allow Range and conditional request headers used by your server. Return HTTP 206 for byte ranges with an accurate Content-Range and Content-Length. Expose Content-Range, Accept-Ranges, ETag, Last-Modified and Content-Length via Access-Control-Expose-Headers. Supply a strong ETag for changing objects and configure appropriate cache lifetimes on mutable metadata. Cross-origin WASM also requires CORS.
 
-A renderer can use a shared transport with `const pool = new SharedFetchPool(); const renderer = await createRenderer({ fetch: pool.fetch.bind(pool) });`. Import SharedFetchPool from the package root or its shared-fetch-pool subpath. Independent subscribers may cancel their own tile request. Disposing a renderer releases its local registrations and compiled options.
+A renderer can use a shared transport with `const pool = new SharedFetchPool(); const renderer = await createRenderer({ fetch: pool });`. Pass the pool itself: a bound `pool.fetch` works as a transport but does not learn when a renderer invalidates a changed source, so later reads could join its older in-flight fetches. Import SharedFetchPool from the package root or its shared-fetch-pool subpath. Independent subscribers may cancel their own tile request. Disposing a renderer releases its local registrations and compiled options.
 
 The public declarations are handwritten over wasm-bindgen's web exports. [Binding decision #1042](https://github.com/moradology/cogzilla/issues/1042).
 

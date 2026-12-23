@@ -5,6 +5,7 @@ use cogzilla_tiler::MemoryByteStore;
 pub(super) struct Backend {
     pub(super) inner: MemoryByteStore,
     coalescer_config: SharedCell<CoalescerConfig>,
+    custom_fetch: SharedCell<Option<FetchFn>>,
     #[cfg(test)]
     pub(super) response_headers: SharedCell<FxHashMap<String, (String, bool)>>,
     pub(super) reload_uris: SharedCell<Vec<String>>,
@@ -36,6 +37,14 @@ impl Backend {
             max_bytes: crate::range_cache::DEFAULT_COMPRESSED_RANGE_CACHE_BYTES,
             hits: 0,
         }
+    }
+
+    pub(super) fn set_fetch(&self, fetch_fn: Option<FetchFn>) {
+        self.custom_fetch.write(|slot| *slot = fetch_fn);
+    }
+
+    pub(super) fn custom_fetch(&self) -> Option<FetchFn> {
+        self.custom_fetch.read(|slot| *slot)
     }
 
     pub(super) fn set_compressed_range_cache_bytes(&self, _max_bytes: usize) {}
@@ -113,7 +122,7 @@ impl ByteStore for WasmByteStore {
     }
 
     fn invalidate_all_sources(&self) {
-        self.backend.invalidate_all();
+        self.invalidate_all();
     }
 
     fn get_range(

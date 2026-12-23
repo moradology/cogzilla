@@ -39,6 +39,9 @@ export class SharedFetchPool {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   invalidateUrl(url: string): void;
   invalidatePrefix(prefix: string): void;
+  invalidateAll(): void;
+  /** Handler for the WASM `set_fetch_invalidation` hook. */
+  handleInvalidation(scope: 'url' | 'prefix' | 'all', url?: string): void;
   clearCache(): void;
   setAdaptiveCoalesce(config: AdaptiveCoalesceOptions | null | false): void;
   setMotionActive(active: boolean): void;

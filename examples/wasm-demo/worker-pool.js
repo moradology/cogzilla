@@ -125,6 +125,10 @@ class WorkerClient {
         }
         return;
       }
+      if (msg && msg.type === 'proxy_fetch_invalidate') {
+        this.fetchPool?.handleInvalidation(msg.scope, msg.url);
+        return;
+      }
       if (msg && msg.type === 'progress') {
         const entry = this.pending.get(msg.id);
         if (entry && typeof entry.onProgress === 'function') {

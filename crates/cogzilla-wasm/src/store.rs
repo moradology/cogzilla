@@ -250,6 +250,30 @@ impl<T> SharedCell<T> {
     }
 }
 
+/// Sources retired by [`WasmByteStore`], as reported to an [`InvalidationHook`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalidation<'a> {
+    Uri(&'a str),
+    /// Every URI at or below a store base URL.
+    #[cfg(feature = "zarr")]
+    Prefix(&'a str),
+    All,
+}
+
+/// Tells the installed transport to detach its own shared fetches (`#3513`).
+#[cfg(target_arch = "wasm32")]
+pub type InvalidationHook = std::rc::Rc<dyn Fn(Invalidation<'_>)>;
+#[cfg(not(target_arch = "wasm32"))]
+pub type InvalidationHook = Arc<dyn Fn(Invalidation<'_>) + Send + Sync>;
+
+/// Injectable `fetch` transport.
+#[cfg(target_arch = "wasm32")]
+pub type FetchFn = js_sys::Function;
+/// Stand-in for the JS `fetch` function, which host targets cannot call.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchFn;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ReloadPolicy {
     #[default]
@@ -311,6 +335,7 @@ pub struct WasmByteStore {
     local: SharedCell<FxHashMap<String, Bytes>>,
     telemetry: SharedCell<StoreTelemetrySnapshot>,
     reload_policy: ReloadPolicy,
+    invalidation_hook: SharedCell<Option<InvalidationHook>>,
     #[cfg(feature = "zarr")]
     reload_prefixes: SharedCell<PrefixReloadState>,
 }
@@ -351,6 +376,9 @@ impl WasmByteStore {
     /// sends `cache: "reload"` once before returning to normal cached fetches.
     #[cfg(feature = "zarr")]
     pub fn mark_prefix_needs_reload(&self, base_url: &str) {
+        if let Some(prefix) = normalize_reload_prefix(base_url) {
+            self.notify_invalidation(Invalidation::Prefix(&prefix));
+        }
         self.reload_prefixes.write(|p| p.mark_prefix(base_url));
         self.backend.on_mark_prefix_reload(base_url);
     }
@@ -413,14 +441,26 @@ impl WasmByteStore {
         self.backend.compressed_range_cache_stats()
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub fn set_fetch(&self, fetch_fn: Option<js_sys::Function>) {
+    /// Replace the transport and drop the invalidation hook, which belongs to the old one.
+    pub fn set_fetch(&self, fetch_fn: Option<FetchFn>) {
+        self.set_invalidation_hook(None);
         self.backend.set_fetch(fetch_fn);
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub fn custom_fetch(&self) -> Option<js_sys::Function> {
+    pub fn custom_fetch(&self) -> Option<FetchFn> {
         self.backend.custom_fetch()
+    }
+
+    /// Return an empty store with this one's settings, transport, and invalidation hook.
+    pub fn fresh_with_same_config(&self) -> Self {
+        let store = Self::new();
+        store.set_cog_latest_ttl(self.cog_latest_ttl());
+        store.set_coalescer_config(self.coalescer_config());
+        store.set_compressed_range_cache_bytes(self.compressed_range_cache_bytes());
+        store.set_fetch(self.custom_fetch());
+        // After `set_fetch`, which clears the hook.
+        store.set_invalidation_hook(self.invalidation_hook());
+        store
     }
 
     pub fn set_compressed_range_cache_bytes(&self, max_bytes: usize) {
@@ -433,9 +473,35 @@ impl WasmByteStore {
 
     /// Evict cached compressed ranges and known total size for a single URI
     /// (e.g. after `IoError::SourceChanged` on mid-flight ETag rotation), and detach
-    /// any pre-invalidation in-flight promises for that URI.
+    /// any pre-invalidation in-flight promises for that URI, here and in the transport.
     pub fn invalidate_uri(&self, uri: &str) {
+        self.notify_invalidation(Invalidation::Uri(uri));
         self.backend.invalidate_uri(uri);
+    }
+
+    /// [`Self::invalidate_uri`] for every source.
+    pub fn invalidate_all(&self) {
+        self.notify_invalidation(Invalidation::All);
+        self.backend.invalidate_all();
+    }
+
+    /// Install or clear the hook through which a transport that shares fetches learns of
+    /// invalidations. It is shared by all clones, is cleared by [`Self::set_fetch`], and must
+    /// not call back into the store.
+    pub fn set_invalidation_hook(&self, hook: Option<InvalidationHook>) {
+        self.invalidation_hook.write(|slot| *slot = hook);
+    }
+
+    pub fn invalidation_hook(&self) -> Option<InvalidationHook> {
+        self.invalidation_hook.read(Clone::clone)
+    }
+
+    /// Runs before local state is retired, so no read of the new generation can reach the
+    /// transport while it still shares fetches of the old one.
+    fn notify_invalidation(&self, what: Invalidation<'_>) {
+        if let Some(hook) = self.invalidation_hook() {
+            hook(what);
+        }
     }
 
     pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {

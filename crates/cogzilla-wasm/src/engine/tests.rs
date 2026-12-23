@@ -928,6 +928,31 @@ async fn fully_warm_remote_cog_revalidates_metadata_and_pixels() {
 }
 
 #[tokio::test]
+async fn source_change_found_while_rendering_reaches_the_transport_hook_3513() {
+    let url = "https://example.test/rotated.tif?sig=1";
+    let store = WasmByteStore::new();
+    store.insert_remote(url, remote_cog_fixture(1024, 17));
+    let engine = WasmEngine::new(store.clone());
+    engine.open_cog(url).await.unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    store.set_invalidation_hook(Some(std::sync::Arc::new(
+        move |what: crate::store::Invalidation<'_>| log.lock().unwrap().push(format!("{what:?}")),
+    )));
+
+    let opts = RenderOptions {
+        rescale: Some([0., 255.]),
+        ..Default::default()
+    };
+    store.insert_remote(url, remote_cog_fixture(512, 187));
+    let rgba = engine.render_tile_rgba(url, 0, 0, 0, &opts).await.unwrap();
+    assert_eq!(&rgba[..4], &[187, 187, 187, 255]);
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|what| *what == format!("Uri({url:?})")));
+}
+
+#[tokio::test]
 async fn cacheable_cog_skips_probes_until_ttl_expires() {
     let store = WasmByteStore::new();
     let url = "https://example.test/cacheable.tif";

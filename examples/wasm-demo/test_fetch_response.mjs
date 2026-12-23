@@ -26,9 +26,9 @@ function poolFetch(status, adaptive = false) {
 let request;
 globalThis.self = { postMessage(msg) { request = msg; } };
 await import('./worker.js');
-const jsUrl = 'data:text/javascript,export default function init(){} export let transport; export function set_fetch(f){transport=f}';
+const jsUrl = 'data:text/javascript,export default function init(){} export let transport; export function set_fetch(f){transport=f;invalidated=undefined} export let invalidated; export function set_fetch_invalidation(f){invalidated=f}';
 await self.onmessage({ data: { op: 'init', jsUrl, useSharedFetch: true } });
-const { transport } = await import(jsUrl);
+const { transport, invalidated } = await import(jsUrl);
 
 async function workerFetch(status, responseHeaders = headers) {
   const pending = transport(url);
@@ -68,4 +68,11 @@ for (const status of [0, 101, 999]) {
 }
 test('worker rejects malformed headers', { timeout: 1000 }, async () => {
   await assert.rejects(workerFetch(200, { 'bad header': 'x' }), TypeError);
+});
+
+test('worker forwards engine invalidations to the shared pool (#3513)', () => {
+  invalidated('url', url);
+  assert.deepEqual(request, { type: 'proxy_fetch_invalidate', scope: 'url', url });
+  invalidated('all');
+  assert.deepEqual(request, { type: 'proxy_fetch_invalidate', scope: 'all', url: undefined });
 });

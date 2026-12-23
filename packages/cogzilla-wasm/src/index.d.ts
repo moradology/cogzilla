@@ -1,3 +1,4 @@
+import type { SharedFetchPool } from './shared-fetch-pool.js';
 export { SharedFetchPool } from './shared-fetch-pool.js';
 
 export class CogzillaError extends Error {
@@ -61,6 +62,7 @@ interface SessionBindings {
   default?(options?: { module_or_path: WebAssembly.Module | BufferSource | string | URL }): Promise<unknown>;
   createSessionBindings?(): WasmBindings;
   set_fetch(fetchFn?: typeof fetch | null): void;
+  set_fetch_invalidation?(hook?: ((scope: 'url' | 'prefix' | 'all', url?: string) => void) | null): void;
   set_block_cache_bytes(bytes: number): number;
   set_compressed_range_cache_bytes(bytes: number): void;
   set_zarr_latest_ttl_ms(ms: number): void;
@@ -92,7 +94,9 @@ type ZarrBindings = {
 export type WasmBindings = SessionBindings & CogBindings & ZarrBindings;
 export interface RendererOptions {
   wasmUrl?: string | URL; module?: WebAssembly.Module | BufferSource; wasmModule?: WasmBindings;
-  fetch?: typeof fetch; blockCacheBytes?: number; compressedRangeCacheBytes?: number; zarrLatestTtlMs?: number;
+  /** Pass a pool itself, not its bound `fetch`, so source invalidations reach it. */
+  fetch?: typeof fetch | Pick<SharedFetchPool, 'fetch' | 'handleInvalidation'>;
+  blockCacheBytes?: number; compressedRangeCacheBytes?: number; zarrLatestTtlMs?: number;
 }
 export interface Renderer {
   openCog(source: CogSource, options?: CogOptions): Promise<CogHandle>;
