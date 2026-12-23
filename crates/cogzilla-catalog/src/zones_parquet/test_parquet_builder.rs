@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)] // test fixture code: a failure here should stop the test
+
 use std::collections::BTreeMap;
 
 use crate::parquet_fixture::writer::{compress_page, encode_data_page_v1};
