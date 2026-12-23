@@ -67,18 +67,8 @@ pub fn hdf5_fletcher32(data: &[u8]) -> u32 {
     (sum2 << 16) | sum1
 }
 
-/// Compute the expected uncompressed byte length of one chunk, enforcing `MAX_DECODED_CHUNK_BYTES`.
-pub fn expected_chunk_bytes(
-    chunk_shape: &[u64],
-    dtype: SampleType,
-    chunk_key: &str,
-) -> Result<usize, ZarrError> {
-    let bytes = stage_layout::chunk_elements(chunk_shape).saturating_mul(dtype.bytes_per_sample());
-    stage_layout::check_chunk_bytes(bytes, chunk_key)
-}
-
 /// Decode a raw chunk payload through `meta.codecs` (in reverse encode order) into native-endian
-/// C-order sample bytes of exact length `expected_chunk_bytes(meta.chunk_shape, meta.dtype)`.
+/// C-order sample bytes, exactly one `meta.dtype` sample per element of `meta.chunk_shape`.
 pub fn decode_chunk_bytes(
     meta: &ArrayMeta,
     raw: &[u8],

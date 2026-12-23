@@ -1088,7 +1088,7 @@ async fn timeseries_chunk_plan_4d_and_active_slot_pruning_and_caps() {
         assert_eq!(v1, (t as f64) * 1000.0 + 200.0 + 56.0);
     }
 
-    // 3. read_temporal_window_nd_with_caps_and_gpu on 4-D array with TheilSen > 256 cap returns Err before fetch.
+    // 3. read_temporal_window_with_gpu on 4-D array with TheilSen > 256 cap returns Err before fetch.
     let over_slices: Vec<TemporalSlice> = (0..257)
         .map(|i| TemporalSlice {
             slice_idx: i % 6,
@@ -1098,21 +1098,18 @@ async fn timeseries_chunk_plan_4d_and_active_slot_pruning_and_caps() {
         })
         .collect();
     let fresh_store = MemoryStore::new();
-    let err = read_temporal_window_nd_with_caps_and_gpu(
-        &fresh_store,
-        &TemporalWindowRequest::new(
-            "var",
-            &meta_arc,
-            &dims,
-            TemporalOp::TheilSen,
-            &over_slices,
-            PixelWindow::new(0..8, 0..8).unwrap(),
-        )
-        .with_time_axis(0)
-        .with_pinned(&[(1, 2)])
-        .with_concurrency(4),
-        None,
+    let err = TemporalWindowRequest::new(
+        "var",
+        &meta_arc,
+        &dims,
+        TemporalOp::TheilSen,
+        &over_slices,
+        PixelWindow::new(0..8, 0..8).unwrap(),
     )
+    .with_time_axis(0)
+    .with_pinned(&[(1, 2)])
+    .with_concurrency(4)
+    .read_temporal_window_with_gpu(&fresh_store, None)
     .await
     .expect_err("TheilSen > 256 slices must be rejected");
     assert!(matches!(err, ZarrError::InvalidSelection { .. }));

@@ -407,16 +407,6 @@ impl ChunkWindow {
     }
 }
 
-/// Exact 64-bit integer nodata value for `Int64` / `Uint64` Zarr arrays, avoiding IEEE-754
-/// `f64` 53-bit significand rounding for values with magnitude above `2^53`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExactInt64Nodata {
-    /// Exact signed 64-bit integer nodata value.
-    I64(i64),
-    /// Exact unsigned 64-bit integer nodata value.
-    U64(u64),
-}
-
 /// Decoded 64-bit integer chunk storage preserving exact values beyond `±2^53`.
 #[derive(Debug, Clone)]
 pub enum ExactInt64BlockData {
@@ -1153,107 +1143,6 @@ fn pin_band_dims(
     Ok((dims, pinned))
 }
 
-/// Decoded strided chunk sample across an array (at most `max_chunks`, e.g. 16), used for
-/// overview/multiscale-free percentile estimation (#730).
-#[derive(Debug)]
-pub struct ZarrSampledBlocks {
-    pub tile_w: u32,
-    pub blocks: Vec<Option<DecodedBand>>,
-    pub scale_offset: Option<(f64, f64)>,
-}
-
-/// Sample at most `max_chunks` (clamped to `1..=64`) evenly strided chunks across the entire
-/// 2-D spatial extent of a Zarr array, honoring `ZarrCaps` before fetching.
-pub async fn read_strided_chunk_sample_for_band_with_caps(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    band_idx: Option<u64>,
-    max_chunks: usize,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-) -> Result<ZarrSampledBlocks, ZarrError> {
-    read_strided_chunk_sample_with_nodata(
-        store,
-        array_prefix,
-        meta,
-        band_idx,
-        None,
-        max_chunks,
-        max_concurrency,
-        caps,
-    )
-    .await
-}
-
-/// Sample strided chunks, applying the request nodata in the stored dtype during decode.
-#[allow(clippy::too_many_arguments)]
-pub async fn read_strided_chunk_sample_with_nodata(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    band_idx: Option<u64>,
-    nodata_override: Option<f64>,
-    max_chunks: usize,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-) -> Result<ZarrSampledBlocks, ZarrError> {
-    read_strided_chunk_sample_with_nodata_and_probe(
-        store,
-        array_prefix,
-        meta,
-        band_idx,
-        nodata_override,
-        max_chunks,
-        max_concurrency,
-        caps,
-        &CancelProbe::default(),
-    )
-    .await
-}
-
-/// Sample strided chunks, applying the request nodata and checking `cancel_probe` cooperatively.
-#[allow(clippy::too_many_arguments)]
-pub async fn read_strided_chunk_sample_with_nodata_and_probe(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    band_idx: Option<u64>,
-    nodata_override: Option<f64>,
-    max_chunks: usize,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-    cancel_probe: &CancelProbe,
-) -> Result<ZarrSampledBlocks, ZarrError> {
-    cancel_probe.check()?;
-    let probe = ChunkWindow::from_pixel_window(meta, 0, 0, 1, 1)?;
-    let coords = probe.strided_sample_coords(max_chunks);
-    let blocks = if coords.is_empty() {
-        Vec::new()
-    } else {
-        read_chunk_coords_for_band_with_caps(
-            store,
-            &ChunkCoordsReadRequest {
-                array_prefix,
-                meta,
-                grid: probe.grid_dims(),
-                coords: &coords,
-                max_concurrency,
-                caps,
-                nodata_override: nodata_override.map(ScalarValue::F64),
-            },
-            band_idx,
-            cancel_probe,
-        )
-        .await?
-    };
-    Ok(ZarrSampledBlocks {
-        tile_w: probe.tile_w,
-        blocks,
-        scale_offset: meta.scale_offset_f64(),
-    })
-}
-
 /// Decoded sparse chunks for a Zarr 2-D/3-D band keyed by `(tx, ty)` chunk indices.
 #[derive(Debug)]
 pub struct ZarrSparseChunks {
@@ -1359,25 +1248,6 @@ impl<'a> SparseChunksRequest<'a> {
             chunks,
         })
     }
-}
-
-/// Read an explicit list of `(tx, ty)` chunks for a 2-D/3-D Zarr array, enforcing pre-fetch
-/// chunk and decoded-byte safety caps without materializing the covering bounding box rectangle.
-pub async fn read_sparse_chunks_for_band_with_caps(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    band_idx: Option<u64>,
-    chunks: &[(u32, u32)],
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-) -> Result<ZarrSparseChunks, ZarrError> {
-    SparseChunksRequest::new(array_prefix, meta, chunks)
-        .with_band(band_idx)
-        .with_concurrency(max_concurrency)
-        .with_caps(*caps)
-        .read_sparse_chunks(store)
-        .await
 }
 
 #[derive(Clone, Copy)]
@@ -4112,26 +3982,6 @@ pub async fn read_temporal_window_with_caps(
     req: &TemporalWindowRequest<'_>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
     req.read_temporal_window(store).await
-}
-
-/// Stream-reduce a 3-D Zarr temporal window, offloading non-`f64` cubes to GPU Welford when
-/// `gpu` is provided and [`TemporalCubeGpu::should_use_gpu`] approves (#806).
-pub async fn read_temporal_window_with_caps_and_gpu(
-    store: &dyn ZarrStore,
-    req: &TemporalWindowRequest<'_>,
-    gpu: Option<&dyn TemporalCubeGpu>,
-) -> Result<ZarrWindowBlocks, ZarrError> {
-    req.read_temporal_window_with_gpu(store, gpu).await
-}
-
-/// Stream-reduce any 3-D or `?sel=`-pinned N-D Zarr temporal window, optionally offloading
-/// non-`f64` Welford ops to GPU when `gpu` approves (#729, #797, #806).
-pub async fn read_temporal_window_nd_with_caps_and_gpu(
-    store: &dyn ZarrStore,
-    req: &TemporalWindowRequest<'_>,
-    gpu: Option<&dyn TemporalCubeGpu>,
-) -> Result<ZarrWindowBlocks, ZarrError> {
-    req.read_temporal_window_with_gpu(store, gpu).await
 }
 
 fn spatial_dims(meta: &ArrayMeta, chunk_shape: &[u64]) -> Result<(u64, u64, u64, u64), ZarrError> {

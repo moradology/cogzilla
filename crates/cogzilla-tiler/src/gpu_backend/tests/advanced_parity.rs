@@ -798,10 +798,10 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
         let cpu_wb = cogzilla_zarr::read_temporal_window_with_caps(&store, &req)
             .await
             .unwrap();
-        let gpu_wb =
-            cogzilla_zarr::read_temporal_window_with_caps_and_gpu(&store, &req, Some(gpu_hook))
-                .await
-                .unwrap();
+        let gpu_wb = req
+            .read_temporal_window_with_gpu(&store, Some(gpu_hook))
+            .await
+            .unwrap();
 
         let cpu_refs = cpu_wb.block_refs();
         let gpu_refs = gpu_wb.block_refs();
