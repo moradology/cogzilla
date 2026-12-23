@@ -3249,6 +3249,39 @@ def build_mosaic_fixtures(d: Path) -> dict:
     return {"mj_1b": mj_1b, "mj_2b": mj_2b, "mj_rgb": mj_rgb, "gt": gt, "gt_rgb": gt_rgb, "bounds_wgs": bounds_wgs, "xy_bounds": b, "s1": s1, "s2": s2, "s3": s3}
 
 
+class Checks:
+    """Label filter, results and CPU-vs-GPU differences of one check wave."""
+
+    def __init__(
+        self, kind: str, only: str | None, failures: list[dict],
+        client: httpx.Client | None = None, gpu_base: str | None = None, gpu_diffs: list[dict] | None = None,
+    ):
+        self.kind, self.only, self.failures = kind, only, failures
+        self.client, self.gpu_base, self.gpu_diffs = client, gpu_base, gpu_diffs
+        self.ran = 0
+
+    def wanted(self, label: str) -> bool:
+        return not self.only or self.only.lower() in label.lower()
+
+    def rec(self, label: str, ok: bool, detail: str, path: str = "", method: str = "GET", kind: str = "") -> None:
+        self.ran += 1
+        if not ok:
+            self.failures.append({"label": label, "method": method, "path": path, "kind": kind or self.kind, "detail": detail})
+        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
+
+    def gpu(self, label: str, path: str, cpu: httpx.Response, compare, body: dict | None = None, **opts) -> None:
+        """Repeat a request (POST when it has a `body`) on the GPU server, if there is one, and compare."""
+        if not self.gpu_base:
+            return
+        gpu = self.client.request("GET" if body is None else "POST", self.gpu_base + path, json=body)
+        if cpu.status_code != gpu.status_code:
+            self.gpu_diffs.append({"label": label, "detail": f"status cpu={cpu.status_code} gpu={gpu.status_code}"})
+        elif cpu.status_code == 200:
+            ok, detail = compare(cpu.content, gpu.content, **opts)
+            if not ok:
+                self.gpu_diffs.append({"label": label, "detail": detail})
+
+
 def run_wave7_checks(
     client: httpx.Client,
     cw_base: str,
@@ -3259,8 +3292,11 @@ def run_wave7_checks(
     gpu_diffs: list[dict],
 ) -> int:
     """Wave 7: MosaicJSON (all 9 pixel_selection methods, 3-band RGB, expr, bbox, point, POST stats) + HTTP protocol contracts."""
-    def wants(label: str) -> bool:
-        return not only_substr or only_substr.lower() in label.lower()
+    ck = Checks("", only_substr, failures, client, gpu_base, gpu_diffs)
+    wants = ck.wanted
+
+    def record(label: str, path: str, kind: str, ok: bool, detail: str, method: str = "GET"):
+        ck.rec(label, ok, detail, path, method, kind=kind)
 
     all_labels = [
         *[f"W7 MOSAIC {m} .npy" for m in ("first", "highest", "lowest", "mean", "median", "stdev", "count", "lastbandlow", "lastbandhigh")],
@@ -3287,15 +3323,6 @@ def run_wave7_checks(
     sat = FIXTURES / "satellite_utm10n_rgb_zstd_p3.tif"
     merc = FIXTURES / "mercator_4k_zstd_p3.tif"
 
-    ran = 0
-
-    def record(label: str, path: str, kind: str, ok: bool, detail: str, method: str = "GET"):
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": label, "method": method, "path": path, "kind": kind, "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
-
     # 1. All 9 pixel_selection methods on 1-band (or 2-band for lastband*) .npy + .png
     for method in ("first", "highest", "lowest", "mean", "median", "stdev", "count", "lastbandlow", "lastbandhigh"):
         mj = mj_2b if method in ("lastbandlow", "lastbandhigh") else mj_1b
@@ -3303,14 +3330,7 @@ def run_wave7_checks(
         if wants(lb_npy):
             path = f"/mosaicjson/tiles/WebMercatorQuad/12/657/1582.npy?url={q(mj)}&pixel_selection={method}"
             rc = client.get(cw_base + path)
-            if gpu_base is not None:
-                rg = client.get(gpu_base + path)
-                if rc.status_code != rg.status_code:
-                    gpu_diffs.append({"label": lb_npy, "detail": f"status cpu={rc.status_code} gpu={rg.status_code}"})
-                elif rc.status_code == 200:
-                    gok, gd = compare_npy(rc.content, rg.content, check_values=True)
-                    if not gok:
-                        gpu_diffs.append({"label": lb_npy, "detail": gd})
+            ck.gpu(lb_npy, path, rc, compare_npy)
             if rc.status_code != 200:
                 record(lb_npy, path, "mosaic_gt", False, f"HTTP {rc.status_code} {rc.text[:100]!r}")
             else:
@@ -3371,14 +3391,7 @@ def run_wave7_checks(
             continue
         path = f"/mosaicjson/tiles/WebMercatorQuad/12/657/1582.npy?url={q(mj_rgb)}&pixel_selection={method}"
         rc = client.get(cw_base + path)
-        if gpu_base is not None:
-            rg = client.get(gpu_base + path)
-            if rc.status_code != rg.status_code:
-                gpu_diffs.append({"label": lb, "detail": f"status cpu={rc.status_code} gpu={rg.status_code}"})
-            elif rc.status_code == 200:
-                gok, gd = compare_npy(rc.content, rg.content, check_values=True)
-                if not gok:
-                    gpu_diffs.append({"label": lb, "detail": gd})
+        ck.gpu(lb, path, rc, compare_npy)
         if rc.status_code != 200:
             record(lb, path, "mosaic_gt", False, f"HTTP {rc.status_code} {rc.text[:100]!r}")
         else:
@@ -3407,14 +3420,7 @@ def run_wave7_checks(
             continue
         path = f"/mosaicjson/tiles/WebMercatorQuad/12/657/1582.npy?url={q(mj_1b)}&pixel_selection={method}&expression={qe('b1*2.0+5.0')}"
         rc = client.get(cw_base + path)
-        if gpu_base is not None:
-            rg = client.get(gpu_base + path)
-            if rc.status_code != rg.status_code:
-                gpu_diffs.append({"label": lb, "detail": f"status cpu={rc.status_code} gpu={rg.status_code}"})
-            elif rc.status_code == 200:
-                gok, gd = compare_npy(rc.content, rg.content, check_values=True)
-                if not gok:
-                    gpu_diffs.append({"label": lb, "detail": gd})
+        ck.gpu(lb, path, rc, compare_npy)
         if rc.status_code != 200:
             record(lb, path, "mosaic_gt", False, f"HTTP {rc.status_code} {rc.text[:100]!r}")
         else:
@@ -3457,14 +3463,7 @@ def run_wave7_checks(
             continue
         path = f"/mosaicjson/bbox/{bbox_s}/256x256.npy?url={q(mj_1b)}&coord_crs=EPSG:3857&dst_crs=EPSG:3857&pixel_selection={method}"
         rc = client.get(cw_base + path)
-        if gpu_base is not None:
-            rg = client.get(gpu_base + path)
-            if rc.status_code != rg.status_code:
-                gpu_diffs.append({"label": lb, "detail": f"status cpu={rc.status_code} gpu={rg.status_code}"})
-            elif rc.status_code == 200:
-                gok, gd = compare_npy(rc.content, rg.content, check_values=True)
-                if not gok:
-                    gpu_diffs.append({"label": lb, "detail": gd})
+        ck.gpu(lb, path, rc, compare_npy)
         if rc.status_code != 200:
             record(lb, path, "mosaic_gt", False, f"HTTP {rc.status_code} {rc.text[:100]!r}")
         else:
@@ -3576,7 +3575,7 @@ def run_wave7_checks(
         ok, det = fn()
         record(lb, path, "http_proto", ok, det, method=http_method)
 
-    return ran
+    return ck.ran
 
 
 def _write_v2_zarr_array(store: Path, name: str, arr: np.ndarray, chunks: tuple[int, ...], attrs: dict, compressor: dict | None = None, fill_value=None):
@@ -3716,8 +3715,11 @@ def run_wave8_checks(
     gpu_diffs: list[dict],
 ) -> int:
     """Wave 8: Zarr v2 & v3 adversarial oracle (tiles .npy/.png, return_mask=false, sel=, unscale, south-up v3, 0..360° lon, preview, bbox, GET/POST stats, ETag/HEAD)."""
-    def wants(label: str) -> bool:
-        return not only_substr or only_substr.lower() in label.lower()
+    ck = Checks("", only_substr, failures, client, gpu_base, gpu_diffs)
+    wants = ck.wanted
+
+    def rec(label: str, path: str, kind: str, ok: bool, detail: str, method: str = "GET"):
+        ck.rec(label, ok, detail, path, method, kind=kind)
 
     all_labels = [
         "W8 ZARR v2 /dataset/keys",
@@ -3743,15 +3745,6 @@ def run_wave8_checks(
         return 0
 
     fx = build_zarr_fixtures(tmp_dir / "wave8_zarr")
-    ran = 0
-
-    def rec(label: str, path: str, kind: str, ok: bool, detail: str, method: str = "GET"):
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": label, "method": method, "path": path, "kind": kind, "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
-
     def try_npy(label: str, path: str, raw: bytes):
         try:
             return np.load(io.BytesIO(raw))
@@ -3777,14 +3770,7 @@ def run_wave8_checks(
             continue
         path = f"/zarr/tiles/WebMercatorQuad/12/657/1582.npy?url={q(fx['v2_proj'])}&variable=elev&unscale={'true' if unscale else 'false'}"
         rc = client.get(cw_base + path)
-        if gpu_base is not None:
-            rg = client.get(gpu_base + path)
-            if rc.status_code != rg.status_code:
-                gpu_diffs.append({"label": lb, "detail": f"status cpu={rc.status_code} gpu={rg.status_code}"})
-            elif rc.status_code == 200:
-                gok, gd = compare_npy(rc.content, rg.content, check_values=True)
-                if not gok:
-                    gpu_diffs.append({"label": lb, "detail": gd})
+        ck.gpu(lb, path, rc, compare_npy)
         if rc.status_code != 200:
             rec(lb, path, "zarr_npy", False, f"HTTP {rc.status_code} {rc.text[:100]!r}")
         else:
@@ -3865,14 +3851,7 @@ def run_wave8_checks(
         if not wants(lb):
             continue
         rc = client.get(cw_base + path)
-        if gpu_base is not None:
-            rg = client.get(gpu_base + path)
-            if rc.status_code != rg.status_code:
-                gpu_diffs.append({"label": lb, "detail": f"status cpu={rc.status_code} gpu={rg.status_code}"})
-            elif rc.status_code == 200:
-                gok, gd = compare_npy(rc.content, rg.content, check_values=True)
-                if not gok:
-                    gpu_diffs.append({"label": lb, "detail": gd})
+        ck.gpu(lb, path, rc, compare_npy)
         if rc.status_code != 200:
             rec(lb, path, "zarr_npy", False, f"HTTP {rc.status_code} {rc.text[:100]!r}")
         else:
@@ -3927,14 +3906,7 @@ def run_wave8_checks(
     if wants("W8 ZARR v3 south-up /bbox 128x128.npy"):
         path = f"/zarr/bbox/-123,37,-122,38/128x128.npy?url={q(fx['v3_southup'])}&variable=sst"
         rc = client.get(cw_base + path)
-        if gpu_base is not None:
-            rg = client.get(gpu_base + path)
-            if rc.status_code != rg.status_code:
-                gpu_diffs.append({"label": "W8 ZARR v3 south-up /bbox 128x128.npy", "detail": f"status cpu={rc.status_code} gpu={rg.status_code}"})
-            elif rc.status_code == 200:
-                gok, gd = compare_npy(rc.content, rg.content, check_values=True)
-                if not gok:
-                    gpu_diffs.append({"label": "W8 ZARR v3 south-up /bbox 128x128.npy", "detail": gd})
+        ck.gpu("W8 ZARR v3 south-up /bbox 128x128.npy", path, rc, compare_npy)
         if rc.status_code != 200:
             rec("W8 ZARR v3 south-up /bbox 128x128.npy", path, "zarr_npy", False, f"HTTP {rc.status_code}")
         else:
@@ -3986,7 +3958,7 @@ def run_wave8_checks(
         )
         rec("W8 ZARR tile cache isolates .npy vs .png", p_png, "zarr_http", ok_cache, f"npy_magic={r_npy.content[:6]!r} png_magic={r_png.content[:4]!r}")
 
-    return ran
+    return ck.ran
 
 
 def run_wave14_fault_checks(
@@ -3998,8 +3970,11 @@ def run_wave14_fault_checks(
     failures: list[dict],
 ) -> int:
     """Wave 14 operational fault-injection, secret redaction, cache invalidation & antimeridian bbox checks."""
-    def wants(label: str) -> bool:
-        return not only_substr or only_substr.lower() in label.lower()
+    ck = Checks("", only_substr, failures)
+    wants = ck.wanted
+
+    def rec(label: str, path: str, kind: str, ok: bool, detail: str):
+        ck.rec(label, ok, detail, path, kind=kind)
 
     all_labels = [
         "W14 FAULT HTTP 403->403 + secret redacted",
@@ -4012,15 +3987,6 @@ def run_wave14_fault_checks(
     ]
     if not any(wants(lb) for lb in all_labels):
         return 0
-
-    ran = 0
-
-    def rec(label: str, path: str, kind: str, ok: bool, detail: str):
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": label, "method": "GET", "path": path, "kind": kind, "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
 
     d = tmp_dir / "wave14_ops"
     d.mkdir(parents=True, exist_ok=True)
@@ -4170,7 +4136,7 @@ def run_wave14_fault_checks(
         ok_am, det_am = compare_npy(rw.content, ru.content, check_values=True) if (rw.status_code == 200 and ru.status_code == 200) else (False, f"HTTP wrap={rw.status_code} unwrap={ru.status_code}")
         rec(lb_am, p_wrap, "antimeridian_bbox", ok_am, det_am)
 
-    return ran
+    return ck.ran
 
 
 def _crc32c(data: bytes) -> int:
@@ -4455,17 +4421,8 @@ def run_wave15_resilience_checks(
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
 
-    ran = 0
-
-    def rec(lb: str, ok: bool, detail: str, path: str = ""):
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": lb, "method": "GET", "path": path, "kind": "w15", "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {lb:54s} | {detail}")
-
-    def wanted(lb: str) -> bool:
-        return not only_filter or only_filter.lower() in lb.lower()
+    ck = Checks("w15", only_filter, failures, client, gpu_base, gpu_diffs)
+    rec, wanted = ck.rec, ck.wanted
 
     try:
         # 1. HTTP If-Match 412 mid-read race recovery -> 200 fresh v2
@@ -4531,14 +4488,7 @@ def run_wave15_resilience_checks(
                     f"shape={arr.shape} mask_eq={float((mask == exp_mask).mean()) * 100:.1f}% max_err={max_err:.5f}",
                     sh_path,
                 )
-                if gpu_base is not None:
-                    r_g = client.get(gpu_base + sh_path)
-                    if r_g.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"status cpu=200 gpu={r_g.status_code}"})
-                    else:
-                        gok, gd = compare_npy(r_sh.content, r_g.content, check_values=True, masked=True)
-                        if not gok:
-                            gpu_diffs.append({"label": lb, "detail": gd})
+                ck.gpu(lb, sh_path, r_sh, compare_npy, masked=True)
 
         # 5. Wave 16 HTTP 302 redirect, redirect loop -> 502, and 16-way concurrent singleflight burst
         lb = "W16 HTTP 302 redirect -> 200"
@@ -4580,7 +4530,7 @@ def run_wave15_resilience_checks(
         t.join(timeout=5)
         httpd.server_close()
 
-    return ran
+    return ck.ran
 
 
 def run_wave17_zarr_deep_checks(
@@ -4678,17 +4628,8 @@ def run_wave17_zarr_deep_checks(
         _write_v2_zarr_array(gd, "lon", lo, (n,), {"_ARRAY_DIMENSIONS": ["lon"], "standard_name": "longitude"})
         _write_v2_zarr_array(gd, "v", np.full((n, n), val, dtype=np.float32), (n, n), {"_ARRAY_DIMENSIONS": ["lat", "lon"]})
 
-    ran = 0
-
-    def rec(lb: str, ok: bool, detail: str, path: str = "", method: str = "GET"):
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": lb, "method": method, "path": path, "kind": "w17", "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {lb:54s} | {detail}")
-
-    def wanted(lb: str) -> bool:
-        return not only_filter or only_filter.lower() in lb.lower()
+    ck = Checks("w17", only_filter, failures, client, gpu_base, gpu_diffs)
+    rec, wanted = ck.rec, ck.wanted
 
     # 1. Zarr v2 order=F
     lb = "W17 ZARR v2 order=F /bbox .npy"
@@ -4791,14 +4732,7 @@ def run_wave17_zarr_deep_checks(
             non_gray = bool((rgba[valid, 0] != rgba[valid, 1]).any()) if valid.any() else False
             ok = rgba.shape == (256, 256, 4) and bool(valid.any()) and non_gray
             rec(lb, ok, f"shape={rgba.shape} valid={float(valid.mean()) * 100:.1f}% non_gray={non_gray}", p)
-            if gpu_base is not None:
-                rg = client.get(gpu_base + p)
-                if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"status cpu=200 gpu={rg.status_code}"})
-                else:
-                    gok, gd = compare_images(rc.content, rg.content)
-                    if not gok:
-                        gpu_diffs.append({"label": lb, "detail": gd})
+            ck.gpu(lb, p, rc, compare_images)
         else:
             rec(lb, False, f"HTTP {rc.status_code} {rc.text[:80]!r}", p)
 
@@ -4951,7 +4885,7 @@ def run_wave17_zarr_deep_checks(
         else:
             rec(lb, False, f"HTTP {r_nd.status_code}", p_nd)
 
-    return ran
+    return ck.ran
 
 
 def run_wave26_security_checks(
@@ -4963,17 +4897,8 @@ def run_wave26_security_checks(
     failures: list[dict],
 ) -> int:
     """Wave 26: Live COGZILLA_ALLOWED_URL_PREFIXES SSRF enforcement (direct 403, cross-allowlist 302 redirect, STAC & MosaicJSON fatal 403) + X-Request-ID echo/sanitization."""
-    ran = 0
-
-    def wanted(lb: str) -> bool:
-        return not only_filter or only_filter.lower() in lb.lower()
-
-    def rec(lb: str, ok: bool, detail: str, path: str = ""):
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": lb, "method": "GET", "path": path, "kind": "w26", "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {lb:54s} | {detail}")
+    ck = Checks("w26", only_filter, failures)
+    rec, wanted = ck.rec, ck.wanted
 
     lb_id = "W26 HTTP X-Request-ID echo & sanitize"
     if wanted(lb_id):
@@ -4990,7 +4915,7 @@ def run_wave26_security_checks(
         "W26 SEC MosaicJSON mixed allowed+disallowed -> 403",
     ]
     if not any(wanted(lb) for lb in sec_labels):
-        return ran
+        return ck.ran
 
     w26_dir = tmp_dir / "w26"
     w26_dir.mkdir(parents=True, exist_ok=True)
@@ -5103,7 +5028,7 @@ def run_wave26_security_checks(
         th.join(timeout=5)
         httpd.server_close()
 
-    return ran
+    return ck.ran
 
 
 def run_wave28_wms_and_mosaic_checks(
@@ -5117,28 +5042,8 @@ def run_wave28_wms_and_mosaic_checks(
 ) -> int:
     """Wave 28: OGC WMS 1.3.0 / 1.1.1 (GetCapabilities, axis order, CRS:84, TRANSPARENT, JPEG/GeoTIFF)
     + MosaicJSON TileJSON / WMTS / FeatureCollection POST /statistics."""
-    ran = 0
-
-    def wanted(lb: str) -> bool:
-        return not only_filter or only_filter.lower() in lb.lower()
-
-    def rec(lb: str, ok: bool, detail: str, path: str, method: str = "GET") -> None:
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": lb, "method": method, "path": path, "kind": "w28", "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {lb:54s} | {detail}")
-
-    def check_gpu_img(lb: str, path: str, cpu_bytes: bytes) -> None:
-        if not gpu_base:
-            return
-        rg = client.get(gpu_base + path)
-        if rg.status_code != 200:
-            gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-            return
-        ok_g, det_g = compare_images(cpu_bytes, rg.content)
-        if not ok_g:
-            gpu_diffs.append({"label": lb, "detail": det_g})
+    ck = Checks("w28", only_filter, failures, client, gpu_base, gpu_diffs)
+    rec, wanted = ck.rec, ck.wanted
 
     labels = [
         "W28 WMS 1.3.0 GetCapabilities XML axis order",
@@ -5285,7 +5190,7 @@ def run_wave28_wms_and_mosaic_checks(
             mae = float(np.abs(im[valid_mask, :3].astype(float) - gt_rgba[valid_mask, :3].astype(float)).mean())
             ok = im.shape == (128, 128, 4) and mae < 0.01 and int(im[64, 64, 3]) == 0 and int(im[10, 10, 3]) == 255
             rec(lb, ok, f"MAE={mae:.2f} hole_a={im[64,64,3]} valid_a={im[10,10,3]}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5302,7 +5207,7 @@ def run_wave28_wms_and_mosaic_checks(
             crs_hdr = r.headers.get("content-crs", "")
             ok = mae < 0.01 and int(im[64, 64, 3]) == 0 and "CRS84" in crs_hdr
             rec(lb, ok, f"MAE={mae:.2f} hole_a={im[64,64,3]} Content-Crs={crs_hdr}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5318,7 +5223,7 @@ def run_wave28_wms_and_mosaic_checks(
             mae = float(np.abs(im[valid_mask, :3].astype(float) - gt_rgba[valid_mask, :3].astype(float)).mean())
             ok = mae < 0.01 and int(im[64, 64, 3]) == 0
             rec(lb, ok, f"MAE={mae:.2f} hole_a={im[64,64,3]}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5346,7 +5251,7 @@ def run_wave28_wms_and_mosaic_checks(
             mae = float(np.abs(im[vm, :3].astype(float) - np.transpose(gt3857, (1, 2, 0))[vm].astype(float)).mean())
             ok = bool(vm.sum() > 10000) and mae < 1.0 and int(im[64, 64, 3]) == 0
             rec(lb, ok, f"MAE={mae:.2f} valid_px={int(vm.sum())} hole_a={im[64,64,3]}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5362,7 +5267,7 @@ def run_wave28_wms_and_mosaic_checks(
             im = np.array(pil)
             ok = pil.mode == "RGB" and im[64, 64].tolist() == [255, 255, 255] and im[10, 10].tolist() == gt_rgba[10, 10, :3].tolist()
             rec(lb, ok, f"mode={pil.mode} hole={im[64,64].tolist()} valid={im[10,10].tolist()}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5379,7 +5284,7 @@ def run_wave28_wms_and_mosaic_checks(
             mae = float(np.abs(im[valid_mask].astype(float) - gt_rgba[valid_mask, :3].astype(float)).mean())
             ok = r.headers.get("content-type", "").startswith("image/jpeg") and pil.mode == "RGB" and mae < 5.0
             rec(lb, ok, f"ct={r.headers.get('content-type')} mode={pil.mode} MAE={mae:.2f}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5402,14 +5307,7 @@ def run_wave28_wms_and_mosaic_checks(
                     and max_diff == 0
                 )
                 rec(lb, ok, f"crs={ds.crs} shape={d.shape} max_diff={max_diff}", p)
-            if gpu_base:
-                rg = client.get(gpu_base + p)
-                if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-                else:
-                    ok_g, det_g = compare_geotiffs(r.content, rg.content, compare_pixels=True)
-                    if not ok_g:
-                        gpu_diffs.append({"label": lb, "detail": det_g})
+            ck.gpu(lb, p, r, compare_geotiffs)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5472,7 +5370,7 @@ def run_wave28_wms_and_mosaic_checks(
                 hole_a = int(got[50, 50, 3])
                 ok = mae == 0.0 and hole_a == 0 and int((got[:, :, 3] == 255).sum()) > 15000
                 rec(lb, ok, f"MAE_vs_bbox={mae:.2f} hole_a={hole_a}", p)
-                check_gpu_img(lb, p, r.content)
+                ck.gpu(lb, p, r, compare_images)
             else:
                 rec(lb, False, f"ref /bbox HTTP {rb.status_code}", p)
         else:
@@ -5493,7 +5391,7 @@ def run_wave28_wms_and_mosaic_checks(
             ref = np.array(Image.open(io.BytesIO(rb.content)).convert("RGBA"))
             mae = float(np.abs(got.astype(float) - ref.astype(float)).mean())
             rec(lb, mae == 0.0 and int((got[:, :, 3] == 255).sum()) > 15000, f"MAE_vs_bbox={mae:.2f}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP wms={r.status_code} bbox={rb.status_code}", p)
 
@@ -5512,7 +5410,7 @@ def run_wave28_wms_and_mosaic_checks(
             ref = np.array(Image.open(io.BytesIO(rb.content)).convert("RGBA"))
             mae = float(np.abs(got.astype(float) - ref.astype(float)).mean())
             rec(lb, mae == 0.0 and float(got[:, :, :3].std()) > 10.0, f"MAE_vs_bbox={mae:.2f}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP wms={r.status_code} bbox={rb.status_code}", p)
 
@@ -5529,7 +5427,7 @@ def run_wave28_wms_and_mosaic_checks(
             ref = np.array(Image.open(io.BytesIO(rb.content)).convert("RGBA"))
             mae = float(np.abs(got.astype(float) - ref.astype(float)).mean())
             rec(lb, mae == 0.0 and got.shape == (64, 64, 4), f"MAE_vs_bbox={mae:.2f} shape={got.shape}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP wms={r.status_code} bbox={rb.status_code}", p)
 
@@ -5554,7 +5452,7 @@ def run_wave28_wms_and_mosaic_checks(
             ref = np.array(Image.open(io.BytesIO(rb.content)).convert("RGBA"))
             mae = float(np.abs(got.astype(float) - ref.astype(float)).mean())
             rec(lb, mae == 0.0 and float(got[:, :, 0].std()) > 10.0, f"MAE_vs_bbox={mae:.2f} std={float(got[:,:,0].std()):.1f}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP wms={r.status_code} bbox={rb.status_code}", p)
 
@@ -5571,7 +5469,7 @@ def run_wave28_wms_and_mosaic_checks(
             left_oob = int((got[:, :60, 3] == 0).sum())
             right_valid = int((got[:, 68:, 3] == 255).sum())
             rec(lb, left_oob == 128 * 60 and right_valid > 7000, f"left_oob_transparent={left_oob} right_valid={right_valid}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5585,7 +5483,7 @@ def run_wave28_wms_and_mosaic_checks(
         if r.status_code == 200:
             im = Image.open(io.BytesIO(r.content))
             rec(lb, im.mode == "RGB" and im.size == (128, 128), f"mode={im.mode} size={im.size}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5600,7 +5498,7 @@ def run_wave28_wms_and_mosaic_checks(
             got = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
             ct = r.headers.get("content-type", "")
             rec(lb, "image/webp" in ct and got.shape == (128, 128, 4) and int((got[:, :, 3] == 255).sum()) > 15000, f"ct={ct} shape={got.shape}", p)
-            check_gpu_img(lb, p, r.content)
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5709,14 +5607,7 @@ def run_wave28_wms_and_mosaic_checks(
             a = np.load(io.BytesIO(r.content))
             vm = a[3] > 0
             rec(lb, a.shape == (4, 64, 64) and a.dtype == np.uint8 and 1500 < int(vm.sum()) < 2600, f"shape={a.shape} valid={int(vm.sum())}", p, "POST")
-            if gpu_base:
-                rg = client.post(gpu_base + p, json=tri)
-                if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-                else:
-                    ok_g, det_g = compare_npy(r.content, rg.content, check_values=True)
-                    if not ok_g:
-                        gpu_diffs.append({"label": lb, "detail": det_g})
+            ck.gpu(lb, p, r, compare_npy, body=tri)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p, "POST")
 
@@ -5728,14 +5619,7 @@ def run_wave28_wms_and_mosaic_checks(
             a = np.load(io.BytesIO(r.content))
             vm = a[3] > 0
             rec(lb, a.shape == (4, 64, 64) and int(vm.sum()) == 4096 and 40.0 < float(a[0].mean()) < 65.0, f"shape={a.shape} valid={int(vm.sum())} b1_mean={float(a[0].mean()):.1f}", p)
-            if gpu_base:
-                rg = client.get(gpu_base + p)
-                if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-                else:
-                    ok_g, det_g = compare_npy(r.content, rg.content, check_values=True)
-                    if not ok_g:
-                        gpu_diffs.append({"label": lb, "detail": det_g})
+            ck.gpu(lb, p, r, compare_npy)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5771,14 +5655,7 @@ def run_wave28_wms_and_mosaic_checks(
             amax = float(np.abs(a[0][vm]).max()) if vm.any() else 999.0
             ok = a.shape == (2, 256, 256) and a.dtype == np.float64 and int(vm.sum()) > 10000 and astd > 0.05 and amax <= 1.5
             rec(lb, ok, f"shape={a.shape} dtype={a.dtype} valid={int(vm.sum())} std={astd:.4f} max={amax:.4f}", p)
-            if gpu_base:
-                rg = client.get(gpu_base + p)
-                if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-                else:
-                    ok_g, det_g = compare_npy(r.content, rg.content, check_values=True, smooth=True)
-                    if not ok_g:
-                        gpu_diffs.append({"label": lb, "detail": det_g})
+            ck.gpu(lb, p, r, compare_npy, smooth=True)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5792,14 +5669,7 @@ def run_wave28_wms_and_mosaic_checks(
             cstd = float(im[vm, :3].std(axis=0).max()) if vm.any() else 0.0
             ok = im.shape == (256, 256, 4) and int(vm.sum()) > 10000 and cstd > 5.0
             rec(lb, ok, f"shape={im.shape} valid={int(vm.sum())} std={cstd:.1f}", p)
-            if gpu_base:
-                rg = client.get(gpu_base + p)
-                if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-                else:
-                    ok_g, det_g = compare_images(r.content, rg.content)
-                    if not ok_g:
-                        gpu_diffs.append({"label": lb, "detail": det_g})
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -5813,14 +5683,7 @@ def run_wave28_wms_and_mosaic_checks(
             cstd = float(im[vm, :3].std(axis=0).max()) if vm.any() else 0.0
             ok = im.shape == (256, 256, 4) and int(vm.sum()) > 10000 and cstd > 5.0
             rec(lb, ok, f"shape={im.shape} valid={int(vm.sum())} std={cstd:.1f}", p)
-            if gpu_base:
-                rg = client.get(gpu_base + p)
-                if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-                else:
-                    ok_g, det_g = compare_images(r.content, rg.content)
-                    if not ok_g:
-                        gpu_diffs.append({"label": lb, "detail": det_g})
+            ck.gpu(lb, p, r, compare_images)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
@@ -6177,7 +6040,7 @@ def run_wave28_wms_and_mosaic_checks(
                 im = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
                 ok = im.shape == (256, 256, 4) and int((im[:, :, 3] > 0).sum()) > 50000 and int(im[:, :, 0].max()) > 100
                 rec(lb, ok, f"shape={im.shape} valid={int((im[:,:,3]>0).sum())} max={int(im[:,:,0].max())}", p)
-                check_gpu_img(lb, p, r.content)
+                ck.gpu(lb, p, r, compare_images)
             else:
                 rec(lb, False, f"HTTP {r.status_code}", p)
 
@@ -6409,7 +6272,7 @@ def run_wave28_wms_and_mosaic_checks(
         ok = r1.status_code == 200 and has_vir and len(cmaps) >= 50 and r2.status_code == 404
         rec(lb, ok, f"count={len(cmaps)} bogus={r2.status_code}", "/colorMaps")
 
-    return ran
+    return ck.ran
 
 
 def run_wave29_http_protocol_checks(
@@ -6420,17 +6283,8 @@ def run_wave29_http_protocol_checks(
     failures: list[dict],
 ) -> int:
     """Wave 29: HTTP ETag / If-None-Match 304 revalidation, HEAD empty body + ETag, and CORS OPTIONS preflight."""
-    ran = 0
-
-    def wanted(lb: str) -> bool:
-        return not only_filter or only_filter.lower() in lb.lower()
-
-    def rec(lb: str, ok: bool, detail: str, path: str, method: str = "GET") -> None:
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": lb, "method": method, "path": path, "kind": "w29_http", "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {lb:54s} | {detail}")
+    ck = Checks("w29_http", only_filter, failures)
+    rec, wanted = ck.rec, ck.wanted
 
     tile_p = f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w29_lzw_p2_u16'])}&rescale=0,60000&colormap_name=viridis"
 
@@ -7021,7 +6875,7 @@ def run_wave29_http_protocol_checks(
             zt.join(timeout=5)
             zsrv.server_close()
 
-    return ran
+    return ck.ran
 
 
 def run_wave30_zarr_codecs_multiurl_rpc_checks(
@@ -7035,17 +6889,8 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
 ) -> int:
     """Wave 30: Zarr v2 codecs (Gzip, LZ4 numcodecs block, Blosc zlib+byte-shuffle, Blosc zlib+bit-shuffle,
     Blosc memcpy), multi-URL COG /point & /bbox stacking, and RPC-only / ungeoreferenced TIFF diagnostics."""
-    ran = 0
-
-    def wanted(lb: str) -> bool:
-        return not only_filter or only_filter.lower() in lb.lower()
-
-    def rec(lb: str, ok: bool, detail: str, path: str, method: str = "GET") -> None:
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": lb, "method": method, "path": path, "kind": "w30", "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {lb:54s} | {detail}")
+    ck = Checks("w30", only_filter, failures, client, gpu_base, gpu_diffs)
+    rec, wanted = ck.rec, ck.wanted
 
     w44_labels = [
         "W44 ZARR v3 transpose [1,0] Fortran /bbox .npy & /point",
@@ -7287,14 +7132,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             arr = np.load(io.BytesIO(r.content))
             err = float(np.max(np.abs(arr[0] - (b1_arr + b2_arr))))
             rec(lb, arr.shape == (2, 64, 64) and err < 1e-4, f"max_err={err:.5f}", p)
-            if gpu_base:
-                rg = client.get(gpu_base + p)
-                if rg.status_code != 200:
-                    gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-                else:
-                    ok_g, det_g = compare_npy(r.content, rg.content, check_values=True)
-                    if not ok_g:
-                        gpu_diffs.append({"label": lb, "detail": det_g})
+            ck.gpu(lb, p, r, compare_npy)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:100]!r}", p)
 
@@ -7398,14 +7236,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 im = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
                 ok = im.shape == (64, 64, 4) and int(im[48, 48, 3]) == 255 and int(im[16, 16, 3]) == 255
                 rec(lb, ok, f"shape={im.shape} miss_a={im[48,48,3]} valid_a={im[16,16,3]}", p)
-                if gpu_base:
-                    rg = client.get(gpu_base + p)
-                    if rg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_images(r.content, rg.content)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p, r, compare_images)
             else:
                 rec(lb, False, f"HTTP {r.status_code} {r.text[:100]!r}", p)
 
@@ -7505,14 +7336,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 vals = rp.json().get("values", [])
                 ok = err < 1e-4 and len(vals) == 1 and abs(vals[0] - 498.0) < 1e-3
                 rec(lb, ok, f"max_err={err:.5f} pt={vals} (exp 498.0)", p_bb)
-                if gpu_base:
-                    rbg = client.get(gpu_base + p_bb)
-                    if rbg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rbg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_npy(rb.content, rbg.content, check_values=True)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_bb, rb, compare_npy)
             else:
                 rec(lb, False, f"HTTP bbox={rb.status_code} pt={rp.status_code}", p_bb)
 
@@ -7532,14 +7356,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 vals = rp.json().get("values", [])
                 ok = err < 1e-4 and len(vals) == 1 and abs(vals[0] - 498.0) < 1e-3
                 rec(lb, ok, f"max_err={err:.5f} pt={vals} (exp 498.0)", p_bb)
-                if gpu_base:
-                    rbg = client.get(gpu_base + p_bb)
-                    if rbg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rbg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_npy(rb.content, rbg.content, check_values=True)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_bb, rb, compare_npy)
             else:
                 rec(lb, False, f"HTTP bbox={rb.status_code} pt={rp.status_code}", p_bb)
 
@@ -7578,14 +7395,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 ab = np.load(io.BytesIO(rb.content))
                 err = float(np.abs(ab[0] - arr44).max())
                 rec(lb, err < 1e-4, f"max_err={err:.5f}", p_bb)
-                if gpu_base:
-                    rbg = client.get(gpu_base + p_bb)
-                    if rbg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rbg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_npy(rb.content, rbg.content, check_values=True)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_bb, rb, compare_npy)
             else:
                 rec(lb, False, f"HTTP {rb.status_code} {rb.text[:80]!r}", p_bb)
 
@@ -7660,14 +7470,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 ab = np.load(io.BytesIO(rb.content))
                 err = float(np.abs(ab[0] - arr44).max())
                 rec(lb, err < 1e-4, f"max_err={err:.5f}", p_bb)
-                if gpu_base:
-                    rbg = client.get(gpu_base + p_bb)
-                    if rbg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rbg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_npy(rb.content, rbg.content, check_values=True)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_bb, rb, compare_npy)
             else:
                 rec(lb, False, f"HTTP {rb.status_code} {rb.text[:80]!r}", p_bb)
 
@@ -7702,14 +7505,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 ab = np.load(io.BytesIO(rb.content))
                 err = float(np.abs(ab[0] - arr44).max())
                 rec(lb, err < 1e-4, f"max_err={err:.5f}", p_bb)
-                if gpu_base:
-                    rbg = client.get(gpu_base + p_bb)
-                    if rbg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rbg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_npy(rb.content, rbg.content, check_values=True)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_bb, rb, compare_npy)
             else:
                 rec(lb, False, f"HTTP {rb.status_code} {rb.text[:80]!r}", p_bb)
 
@@ -7729,14 +7525,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 ab = np.load(io.BytesIO(rb.content))
                 err = float(np.abs(ab[0] - arr44).max())
                 rec(lb, err < 1e-4, f"max_err={err:.5f}", p_bb)
-                if gpu_base:
-                    rbg = client.get(gpu_base + p_bb)
-                    if rbg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rbg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_npy(rb.content, rbg.content, check_values=True)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_bb, rb, compare_npy)
             else:
                 rec(lb, False, f"HTTP {rb.status_code} {rb.text[:80]!r}", p_bb)
 
@@ -7753,14 +7542,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 diff_mean = float(np.abs(im[vm, 0].astype(np.float32) - im_raw[vm, 0].astype(np.float32)).mean()) if vm.any() else 0.0
                 ok = im.shape == (256, 256, 4) and int(vm.sum()) > 10000 and int(im[vm, 0].max()) > 100 and diff_mean > 5.0
                 rec(lb, ok, f"shape={im.shape} valid={int(vm.sum())} max_r={int(im[vm, 0].max()) if vm.any() else 0} diff_vs_raw={diff_mean:.1f}", p_hs)
-                if gpu_base:
-                    rg = client.get(gpu_base + p_hs)
-                    if rg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_images(r_hs.content, rg.content)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_hs, r_hs, compare_images)
             else:
                 rec(lb, False, f"HTTP {r_hs.status_code} {r_hs.text[:80]!r}", p_hs)
 
@@ -7779,14 +7561,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 nvalid = int((af[1] > fmin).sum())
                 ok = af.shape == (2, 64, 64) and center_masked and ring_valid and 2000 < nvalid < 3600
                 rec(lb, ok, f"shape={af.shape} center_masked={center_masked} ring_valid={ring_valid} valid={nvalid}", p_ft)
-                if gpu_base:
-                    rg = client.post(gpu_base + p_ft, json=donut_z38)
-                    if rg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_npy(r_ft.content, rg.content, check_values=True)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_ft, r_ft, compare_npy, body=donut_z38)
             else:
                 rec(lb, False, f"HTTP {r_ft.status_code} {r_ft.text[:80]!r}", p_ft)
 
@@ -7808,14 +7583,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 ab = np.load(io.BytesIO(rb.content))
                 err = float(np.abs(ab[0] - arr44).max())
                 rec(lb, err < 1e-4, f"max_err={err:.5f}", p_bb)
-                if gpu_base:
-                    rbg = client.get(gpu_base + p_bb)
-                    if rbg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rbg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_npy(rb.content, rbg.content, check_values=True)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_bb, rb, compare_npy)
             else:
                 rec(lb, False, f"HTTP {rb.status_code} {rb.text[:80]!r}", p_bb)
 
@@ -7844,14 +7612,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 ab = np.load(io.BytesIO(rb.content))
                 err = float(np.abs(ab[0] - arr44).max())
                 rec(lb, err < 1e-4, f"max_err={err:.5f}", p_bb)
-                if gpu_base:
-                    rbg = client.get(gpu_base + p_bb)
-                    if rbg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rbg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_npy(rb.content, rbg.content, check_values=True)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_bb, rb, compare_npy)
             else:
                 rec(lb, False, f"HTTP {rb.status_code} {rb.text[:80]!r}", p_bb)
 
@@ -7999,14 +7760,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     err = float(np.abs(ab[0][exp_vm] - arr44[exp_vm]).max())
                     fill_ok = int((ab[0, 32:, 32:] == -9999.0).sum())
                     rec(lb, err < 1e-4 and fill_ok == 1024 and bool(vm.all()), f"valid_err={err:.5f} fill_ok={fill_ok}/1024 all_valid={bool(vm.all())}", p_bb)
-                    if gpu_base:
-                        rbg = client.get(gpu_base + p_bb)
-                        if rbg.status_code != 200:
-                            gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rbg.status_code}"})
-                        else:
-                            ok_g, det_g = compare_npy(rb.content, rbg.content, check_values=True)
-                            if not ok_g:
-                                gpu_diffs.append({"label": lb, "detail": det_g})
+                    ck.gpu(lb, p_bb, rb, compare_npy)
                 else:
                     rec(lb, False, f"HTTP {rb.status_code} {rb.text[:80]!r}", p_bb)
 
@@ -8077,14 +7831,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 ab = np.load(io.BytesIO(rb.content))
                 err = float(np.abs(ab[0] - arr44).max())
                 rec(lb, err < 1e-4, f"max_err={err:.5f}", p_bb)
-                if gpu_base:
-                    rbg = client.get(gpu_base + p_bb)
-                    if rbg.status_code != 200:
-                        gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rbg.status_code}"})
-                    else:
-                        ok_g, det_g = compare_npy(rb.content, rbg.content, check_values=True)
-                        if not ok_g:
-                            gpu_diffs.append({"label": lb, "detail": det_g})
+                ck.gpu(lb, p_bb, rb, compare_npy)
             else:
                 rec(lb, False, f"HTTP {rb.status_code} {rb.text[:80]!r}", p_bb)
 
@@ -8163,14 +7910,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     im = np.array(Image.open(io.BytesIO(rt.content)).convert("RGBA"))
                     vm = im[..., 3] == 255
                     rec(lb, im.shape == (256, 256, 4) and int(vm.sum()) > 10000 and float(im[vm, :3].std()) > 10.0, f"shape={im.shape} valid={int(vm.sum())}", p_t)
-                    if gpu_base:
-                        rtg = client.get(gpu_base + p_t)
-                        if rtg.status_code != 200:
-                            gpu_diffs.append({"label": lb, "detail": f"GPU HTTP {rtg.status_code}"})
-                        else:
-                            ok_g, det_g = compare_images(rt.content, rtg.content)
-                            if not ok_g:
-                                gpu_diffs.append({"label": lb, "detail": det_g})
+                    ck.gpu(lb, p_t, rt, compare_images)
                 else:
                     rec(lb, False, f"HTTP {rt.status_code} {rt.text[:80]!r}", p_t)
 
@@ -9113,7 +8853,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             ok = r.status_code == 200 and v is not None and abs(float(v) - 5_000_000_000.0) < 1e-3
             rec(lb, ok, f"val={v} exp=5000000000.0", p)
 
-    return ran
+    return ck.ran
 
 
 def run_wave110_live_xarray_mosaic_diff_checks(
@@ -9127,8 +8867,8 @@ def run_wave110_live_xarray_mosaic_diff_checks(
     gpu_diffs: list[dict],
 ) -> int:
     """Wave 110: Live differential checks against titiler-xarray (/zarr/*) and titiler-mosaic (/mosaicjson/*)."""
-    def wanted(lb: str) -> bool:
-        return not only or only.lower() in lb.lower()
+    ck = Checks("wave110_diff", only, failures, client, gpu_base, gpu_diffs)
+    rec, wanted = ck.rec, ck.wanted
 
     w110_xarray_labels = [
         "W110 DIFF titiler-xarray /zarr/info",
@@ -9156,26 +8896,6 @@ def run_wave110_live_xarray_mosaic_diff_checks(
     ]
     if not any(wanted(l) for l in w110_xarray_labels + w110_mosaic_labels):
         return 0
-
-    ran = 0
-
-    def rec(label: str, ok: bool, detail: str, path: str, method: str = "GET"):
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": label, "method": method, "path": path, "kind": "wave110_diff", "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
-
-    def check_gpu_img(label: str, path: str, cw_bytes: bytes):
-        if not gpu_base:
-            return
-        rg = client.get(gpu_base + path)
-        if rg.status_code != 200:
-            gpu_diffs.append({"label": label, "detail": f"GPU HTTP {rg.status_code}"})
-        else:
-            ok_g, det_g = compare_images(cw_bytes, rg.content)
-            if not ok_g:
-                gpu_diffs.append({"label": label, "detail": det_g})
 
     w110_dir = tmp_dir / "w110_diff"
     w110_dir.mkdir(exist_ok=True)
@@ -9231,7 +8951,7 @@ def run_wave110_live_xarray_mosaic_diff_checks(
                     if rc.status_code == 200 and rt.status_code == 200:
                         ok, det = compare_images(rc.content, rt.content)
                         rec(lb, ok, det, p)
-                        check_gpu_img(lb, p, rc.content)
+                        ck.gpu(lb, p, rc, compare_images)
                     else:
                         rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -9251,7 +8971,7 @@ def run_wave110_live_xarray_mosaic_diff_checks(
                     else:
                         ok, det = compare_images(rc.content, rt.content)
                         rec(lb, ok, det, p)
-                    check_gpu_img(lb, p, rc.content)
+                    ck.gpu(lb, p, rc, compare_images)
                 else:
                     rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -9392,7 +9112,7 @@ def run_wave110_live_xarray_mosaic_diff_checks(
                     if rc.status_code == 200 and rt.status_code == 200:
                         ok, det = compare_images(rc.content, rt.content)
                         rec(lb, ok, det, p)
-                        check_gpu_img(lb, p, rc.content)
+                        ck.gpu(lb, p, rc, compare_images)
                     else:
                         rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -9419,8 +9139,7 @@ def run_wave110_live_xarray_mosaic_diff_checks(
                 else:
                     rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
-    return ran
-
+    return ck.ran
 
 
 def run_wave111_blind_spot_checks(
@@ -9435,8 +9154,8 @@ def run_wave111_blind_spot_checks(
     gpu_diffs: list[dict],
 ) -> int:
     """Wave 111: Custom WKT2-no-EPSG, compound CRS, Zarr Point/LineString/MultiPolygon-hole & 4D, populated /mosaic/{name}."""
-    def wanted(lb: str) -> bool:
-        return not only or only.lower() in lb.lower()
+    ck = Checks("wave111", only, failures, client, gpu_base, gpu_diffs)
+    rec, wanted = ck.rec, ck.wanted
 
     labels = [
         "W111 DIFF custom WKT2-no-EPSG (Transverse Mercator) /cog/tiles .png",
@@ -9451,26 +9170,6 @@ def run_wave111_blind_spot_checks(
     ]
     if not any(wanted(l) for l in labels):
         return 0
-
-    ran = 0
-
-    def rec(label: str, ok: bool, detail: str, path: str, method: str = "GET"):
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": label, "method": method, "path": path, "kind": "wave111", "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
-
-    def check_gpu_img(label: str, path: str, cw_bytes: bytes):
-        if not gpu_base:
-            return
-        rg = client.get(gpu_base + path)
-        if rg.status_code != 200:
-            gpu_diffs.append({"label": label, "detail": f"GPU HTTP {rg.status_code}"})
-        else:
-            ok_g, det_g = compare_images(cw_bytes, rg.content)
-            if not ok_g:
-                gpu_diffs.append({"label": label, "detail": det_g})
 
     w111_dir = tmp_dir / "w111_blind_spots"
     w111_dir.mkdir(exist_ok=True)
@@ -9495,7 +9194,7 @@ def run_wave111_blind_spot_checks(
             if rc.status_code == 200 and rt.status_code == 200:
                 ok, det = compare_images(rc.content, rt.content)
                 rec(lb, ok, det, p)
-                check_gpu_img(lb, p, rc.content)
+                ck.gpu(lb, p, rc, compare_images)
             else:
                 rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -9527,7 +9226,7 @@ def run_wave111_blind_spot_checks(
             if rc.status_code == 200 and rt.status_code == 200:
                 ok, det = compare_images(rc.content, rt.content)
                 rec(lb, ok, det, p)
-                check_gpu_img(lb, p, rc.content)
+                ck.gpu(lb, p, rc, compare_images)
             else:
                 rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -9761,7 +9460,7 @@ def run_wave111_blind_spot_checks(
                 proc_cat.kill()
                 proc_cat.wait(timeout=5)
 
-    return ran
+    return ck.ran
 
 
 def run_wave112_deep_diff_and_resilience_checks(
@@ -9775,8 +9474,8 @@ def run_wave112_deep_diff_and_resilience_checks(
     gpu_diffs: list[dict],
 ) -> int:
     """Wave 112: Deep live titiler-xarray/titiler-mosaic stress, rotated non-3857 TMS, HTTP 302 redirect & 503 retry."""
-    def wanted(lb: str) -> bool:
-        return not only or only.lower() in lb.lower()
+    ck = Checks("wave112", only, failures, client, gpu_base, gpu_diffs)
+    rec, wanted = ck.rec, ck.wanted
 
     labels = [
         "W112 DIFF titiler-xarray projected UTM 10N (EPSG:32610) /zarr/tiles .png",
@@ -9796,26 +9495,6 @@ def run_wave112_deep_diff_and_resilience_checks(
     ]
     if not any(wanted(l) for l in labels):
         return 0
-
-    ran = 0
-
-    def rec(label: str, ok: bool, detail: str, path: str, method: str = "GET"):
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": label, "method": method, "path": path, "kind": "wave112", "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
-
-    def check_gpu_img(label: str, path: str, cw_bytes: bytes):
-        if not gpu_base:
-            return
-        rg = client.get(gpu_base + path)
-        if rg.status_code != 200:
-            gpu_diffs.append({"label": label, "detail": f"GPU HTTP {rg.status_code}"})
-        else:
-            ok_g, det_g = compare_images(cw_bytes, rg.content)
-            if not ok_g:
-                gpu_diffs.append({"label": label, "detail": det_g})
 
     w112_dir = tmp_dir / "w112_deep"
     w112_dir.mkdir(exist_ok=True)
@@ -9844,7 +9523,7 @@ def run_wave112_deep_diff_and_resilience_checks(
             if rc.status_code == 200 and rt.status_code == 200:
                 ok, det = compare_images(rc.content, rt.content)
                 rec(lb, ok, det, p)
-                check_gpu_img(lb, p, rc.content)
+                ck.gpu(lb, p, rc, compare_images)
             else:
                 rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -9880,7 +9559,7 @@ def run_wave112_deep_diff_and_resilience_checks(
             if rc.status_code == 200 and rt.status_code == 200:
                 ok, det = compare_images(rc.content, rt.content)
                 rec(lb, ok, det, p)
-                check_gpu_img(lb, p, rc.content)
+                ck.gpu(lb, p, rc, compare_images)
             else:
                 rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -9891,7 +9570,7 @@ def run_wave112_deep_diff_and_resilience_checks(
             if rc.status_code == 200 and rt.status_code == 200:
                 ok, det = compare_images(rc.content, rt.content)
                 rec(lb, ok, det, p)
-                check_gpu_img(lb, p, rc.content)
+                ck.gpu(lb, p, rc, compare_images)
             else:
                 rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -9968,7 +9647,7 @@ def run_wave112_deep_diff_and_resilience_checks(
                 if rc.status_code == 200 and rt.status_code == 200:
                     ok, det = compare_images(rc.content, rt.content)
                     rec(lb, ok, det, p)
-                    check_gpu_img(lb, p, rc.content)
+                    ck.gpu(lb, p, rc, compare_images)
                 else:
                     rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -9988,7 +9667,7 @@ def run_wave112_deep_diff_and_resilience_checks(
                 else:
                     ok, det = compare_images(rc.content, rt.content)
                     rec(lb, ok, det, p)
-                check_gpu_img(lb, p, rc.content)
+                ck.gpu(lb, p, rc, compare_images)
             else:
                 rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -10023,7 +9702,7 @@ def run_wave112_deep_diff_and_resilience_checks(
         if rc.status_code == 200 and rt.status_code == 200:
             ok, det = compare_images(rc.content, rt.content)
             rec(lb, ok, det, p)
-            check_gpu_img(lb, p, rc.content)
+            ck.gpu(lb, p, rc, compare_images)
         else:
             rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -10142,7 +9821,7 @@ def run_wave112_deep_diff_and_resilience_checks(
             srv.server_close()
             t_h.join(timeout=5)
 
-    return ran
+    return ck.ran
 
 
 def run_wave113_deep_oracle_hardening(
@@ -10157,8 +9836,8 @@ def run_wave113_deep_oracle_hardening(
     gpu_diffs: list[dict],
 ) -> int:
     """Wave 113: Deep titiler-xarray & titiler-mosaic differential hardening, HTTP 429/partial-failure, catalog bounds, & TRI/Roughness/TPI DEM."""
-    def wanted(lb: str) -> bool:
-        return not only or only.lower() in lb.lower()
+    ck = Checks("wave113", only, failures, client, gpu_base, gpu_diffs)
+    rec, wanted = ck.rec, ck.wanted
 
     labels = [
         "W113 DIFF titiler-xarray resampling=cubic /zarr/tiles .png",
@@ -10186,26 +9865,6 @@ def run_wave113_deep_oracle_hardening(
     ]
     if not any(wanted(l) for l in labels):
         return 0
-
-    ran = 0
-
-    def rec(label: str, ok: bool, detail: str, path: str, method: str = "GET"):
-        nonlocal ran
-        ran += 1
-        if not ok:
-            failures.append({"label": label, "method": method, "path": path, "kind": "wave113", "detail": detail})
-        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
-
-    def check_gpu_img(label: str, path: str, cw_bytes: bytes):
-        if not gpu_base:
-            return
-        rg = client.get(gpu_base + path)
-        if rg.status_code != 200:
-            gpu_diffs.append({"label": label, "detail": f"GPU HTTP {rg.status_code}"})
-        else:
-            ok_g, det_g = compare_images(cw_bytes, rg.content)
-            if not ok_g:
-                gpu_diffs.append({"label": label, "detail": det_g})
 
     w113_dir = tmp_dir / "w113_hardening"
     w113_dir.mkdir(exist_ok=True)
@@ -10240,7 +9899,7 @@ def run_wave113_deep_oracle_hardening(
                 if rc.status_code == 200 and rt.status_code == 200:
                     ok, det = compare_images(rc.content, rt.content)
                     rec(lb, ok, det, p)
-                    check_gpu_img(lb, p, rc.content)
+                    ck.gpu(lb, p, rc, compare_images)
                 else:
                     rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -10253,11 +9912,11 @@ def run_wave113_deep_oracle_hardening(
             if rc.status_code == 200 and rt.status_code == 500:
                 im = np.array(Image.open(io.BytesIO(rc.content)).convert("RGBA"))
                 rec(lb, im.shape == (256, 256, 4) and int((im[:, :, 3] > 0).sum()) > 10000, f"BETTER cw=200({im.shape}) tt=500", p)
-                check_gpu_img(lb, p, rc.content)
+                ck.gpu(lb, p, rc, compare_images)
             elif rc.status_code == 200 and rt.status_code == 200:
                 ok, det = compare_images(rc.content, rt.content)
                 rec(lb, ok, det, p)
-                check_gpu_img(lb, p, rc.content)
+                ck.gpu(lb, p, rc, compare_images)
             else:
                 rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -10340,7 +9999,7 @@ def run_wave113_deep_oracle_hardening(
                 if rc.status_code == 200 and rt.status_code == 200:
                     ok, det = compare_images(rc.content, rt.content)
                     rec(lb, ok, det, p)
-                    check_gpu_img(lb, p, rc.content)
+                    ck.gpu(lb, p, rc, compare_images)
                 else:
                     rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -10353,11 +10012,11 @@ def run_wave113_deep_oracle_hardening(
             if rc.status_code == 200 and rt.status_code == 500:
                 im = np.array(Image.open(io.BytesIO(rc.content)).convert("RGBA"))
                 rec(lb, im.shape == (256, 256, 4) and int((im[:, :, 3] > 0).sum()) > 10000, f"BETTER cw=200({im.shape}) tt=500", p)
-                check_gpu_img(lb, p, rc.content)
+                ck.gpu(lb, p, rc, compare_images)
             elif rc.status_code == 200 and rt.status_code == 200:
                 ok, det = compare_images(rc.content, rt.content)
                 rec(lb, ok, det, p)
-                check_gpu_img(lb, p, rc.content)
+                ck.gpu(lb, p, rc, compare_images)
             else:
                 rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
 
@@ -10583,8 +10242,8 @@ def run_wave113_deep_oracle_hardening(
                 v = atn[0][atn[1] > np.finfo(atn.dtype).min]
                 ok = len(v) > 10000 and float(v.mean()) > 0.5
                 rec(lb, ok, f"tri_mean={float(v.mean()):.3f} valid={len(v)}", p_tri)
-                check_gpu_img(lb + " [tri]", p_tri, r_tri.content)
-                check_gpu_img(lb + " [roughness]", p_rgh, r_rgh.content)
+                ck.gpu(lb + " [tri]", p_tri, r_tri, compare_images)
+                ck.gpu(lb + " [roughness]", p_rgh, r_rgh, compare_images)
             else:
                 rec(lb, False, f"HTTP tri={r_tri.status_code} rgh={r_rgh.status_code} npy={r_tn.status_code}", p_tri)
 
@@ -10600,11 +10259,11 @@ def run_wave113_deep_oracle_hardening(
                 imask = an[1][20:236, 20:236] > np.finfo(an.dtype).min
                 tpi_abs_mean = float(np.abs(interior[imask]).mean()) if imask.any() else 999.0
                 rec(lb, imask.sum() > 10000 and tpi_abs_mean < 0.1, f"interior_abs_mean={tpi_abs_mean:.5f}", p_tpi_n)
-                check_gpu_img(lb, p_tpi_p, rp.content)
+                ck.gpu(lb, p_tpi_p, rp, compare_images)
             else:
                 rec(lb, False, f"HTTP npy={rn.status_code} png={rp.status_code}", p_tpi_n)
 
-    return ran
+    return ck.ran
 
 
 def main() -> int:
