@@ -125,9 +125,9 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
 }
 
 #[test]
-fn nearest_resample_and_fused_bbox_stats_match_cpu() {
+fn nearest_resample_and_bbox_stats_match_cpu() {
     let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
-        eprintln!("skipping nearest + fused stats test (no GPU adapter)");
+        eprintln!("skipping nearest + stats test (no GPU adapter)");
         return;
     };
     let sw = 512usize;
@@ -178,7 +178,7 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
         }
     }
 
-    // 2. Verify 1-pass fused single-band stats (Nearest)
+    // 2. Verify single-band stats (Nearest)
     if let Some(st) = gpu.render_bbox_stats(
         separable(&u_coords, &v_coords),
         &single_band(
@@ -194,7 +194,7 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
         assert!((st.max.unwrap() - 1499.0).abs() < 1.0);
     }
 
-    // 3. Verify 1-pass fused expression stats (NDVI, Nearest)
+    // 3. Verify expression stats (NDVI, Nearest)
     let prog = ExprProgram::compile("(b1-b2)/(b1+b2)").expect("compile ndvi");
     let st = gpu
         .render_bbox_stats(
@@ -208,7 +208,7 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
             10,
             &[2.0, 50.0, 98.0],
         )
-        .expect("fused expr stats");
+        .expect("expr stats");
     assert_eq!(st.valid_pixels, n * n);
     assert!(
         st.min.unwrap() > 0.0 && st.max.unwrap() < 1.0,

@@ -211,7 +211,7 @@ impl GpuBackend {
         Some(self.finish_prepared_bbox_job(completed, &working_mem))
     }
 
-    /// Fused resample + statistics: the raw `f32` job for `bands` with a statistics post-pass.
+    /// Statistics over the raw `f32` render of `bands`.
     pub(super) fn render_bbox_stats(
         &self,
         coords: BboxCoordSource<'_>,
@@ -220,17 +220,10 @@ impl GpuBackend {
         num_bins: usize,
         percentiles: &[f64],
     ) -> Option<cogzilla_gpu::GpuBandStats> {
-        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
-        let prepared = self.prepare_bbox_job(coords, bands, &GpuBboxOutput::F32 { resample })?;
-        let raw =
-            block_on(self.submit_coalesced_async(prepared.job.with_stats(None, num_bins, None)))?;
-        Some(cogzilla_gpu::decode_stats_readback(
-            &raw,
-            dst_w * dst_h,
-            num_bins,
-            None,
-            percentiles,
-        ))
+        let raw = self.render_bbox(coords, bands, &f32_out(resample))?;
+        let mut stats = self.stats.lock().unwrap();
+        let reduced = stats.reduce_f32(&decode_f32_le(&raw), None, num_bins, None, percentiles);
+        Some(reduced.unwrap())
     }
 
     pub(super) fn render_pansharpen(&self, req: &PansharpenDualRequest<'_>) -> Option<Bytes> {

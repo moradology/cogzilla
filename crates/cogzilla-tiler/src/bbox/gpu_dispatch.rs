@@ -1,4 +1,4 @@
-//! Unified GPU dispatch for bbox renders (fused stats, raw f32/npy, and styled RGBA).
+//! Unified GPU dispatch for bbox renders (raw f32/npy, and styled RGBA).
 
 use std::cell::Cell;
 

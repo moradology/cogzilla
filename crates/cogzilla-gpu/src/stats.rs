@@ -194,25 +194,16 @@ pub struct GpuBandStats {
 
 /// Immutable compiled WGSL compute pipelines and bind-group layout for 3-stage GPU band
 /// statistics (`stats.wgsl`).
-///
-/// Shared via `Arc` between [`GpuStatsReducer`] and [`crate::GpuCoalescer`] so startup compiles
-/// the shader once instead of twice.
-pub struct StatsPipeline {
-    pub(crate) bgl: wgpu::BindGroupLayout,
-    pub(crate) pipe_pass1: wgpu::ComputePipeline,
-    pub(crate) pipe_finalize1: wgpu::ComputePipeline,
-    pub(crate) pipe_pass2: wgpu::ComputePipeline,
-}
-
-impl std::fmt::Debug for StatsPipeline {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StatsPipeline").finish_non_exhaustive()
-    }
+struct StatsPipeline {
+    bgl: wgpu::BindGroupLayout,
+    pipe_pass1: wgpu::ComputePipeline,
+    pipe_finalize1: wgpu::ComputePipeline,
+    pipe_pass2: wgpu::ComputePipeline,
 }
 
 impl StatsPipeline {
     /// Compile `stats.wgsl` and its 3 reduction/histogram pipelines on `device`.
-    pub fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device) -> Self {
         let (shader, bgl, pl) = crate::wgpu_util::create_shader_and_layouts(
             device,
             [
@@ -238,8 +229,7 @@ impl StatsPipeline {
     }
 }
 
-/// Shared 5-buffer working set for the 3-stage `stats.wgsl` reduction,
-/// reused by both [`GpuStatsReducer`] and the coalescer's `JobSlot`.
+/// 5-buffer working set for the 3-stage `stats.wgsl` reduction.
 pub(crate) struct StatsBuffers {
     pub(crate) params_buf: wgpu::Buffer,
     pub(crate) partials_buf: wgpu::Buffer,
@@ -353,7 +343,7 @@ pub struct GpuStatsReducer {
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
     poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
-    pipeline: Arc<StatsPipeline>,
+    pipeline: StatsPipeline,
     bufs: StatsBuffers,
     src_buf: ShrinkableBuffer<wgpu::Buffer>,
     staging_buf: wgpu::Buffer,
@@ -371,12 +361,7 @@ impl std::fmt::Debug for GpuStatsReducer {
 
 impl GpuStatsReducer {
     pub fn new(ctx: &GpuContext) -> Self {
-        let pipeline = Arc::new(StatsPipeline::new(&ctx.device));
-        Self::with_pipeline(ctx, pipeline)
-    }
-
-    /// Construct a `GpuStatsReducer` reusing a precompiled [`StatsPipeline`].
-    pub fn with_pipeline(ctx: &GpuContext, pipeline: Arc<StatsPipeline>) -> Self {
+        let pipeline = StatsPipeline::new(&ctx.device);
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
@@ -404,12 +389,6 @@ impl GpuStatsReducer {
             shrink_tracker: IdleShrinkTracker::new(),
             used_oversized_src_this_job: false,
         }
-    }
-
-    /// Shared handle to the compiled statistics pipelines used by this reducer.
-    #[inline]
-    pub fn pipeline(&self) -> &Arc<StatsPipeline> {
-        &self.pipeline
     }
 
     /// Compute full band statistics, histogram, and percentiles from a host `f32` slice
@@ -564,8 +543,8 @@ impl GpuStatsReducer {
 }
 
 /// Decode the packed 12 KB readback buffer (`[ResolvedStats | hist_out | var_partials]`)
-/// emitted by `GpuStatsReducer` or `CoalescedJob::with_stats` into a `GpuBandStats`.
-pub fn decode_stats_readback(
+/// emitted by `GpuStatsReducer` into a `GpuBandStats`.
+fn decode_stats_readback(
     bytes: &[u8],
     total_pixels: usize,
     num_bins: usize,

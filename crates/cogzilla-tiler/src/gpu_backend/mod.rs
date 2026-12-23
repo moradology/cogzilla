@@ -29,7 +29,7 @@ use cogzilla_gpu::{
     GpuContext, GpuError, GpuJpegEncoder, GpuMosaicCompositor, GpuMultiBandCache, GpuOp,
     GpuPixelOutput, GpuSlab, GpuSlabCache, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
     GpuTileBatcher, GpuWeightedStatsReducer, JpegDctPipeline, MultiBandSlabKey, OwnedCoordPlan,
-    PolicyOverride, SlabKey, StatsPipeline,
+    PolicyOverride, SlabKey,
 };
 #[cfg(test)]
 use cogzilla_kernel::DemAlgorithm;
@@ -1173,18 +1173,12 @@ impl GpuBackend {
         );
         let coalesce_us = if ctx.info.unified_memory { 400 } else { 250 };
         let jpeg_pipeline = Arc::new(JpegDctPipeline::new(&ctx.device));
-        let stats_pipeline = Arc::new(StatsPipeline::new(&ctx.device));
-        let coalescer = GpuCoalescer::with_shared_pipelines(
-            &ctx,
-            32,
-            coalesce_us,
-            Arc::clone(&jpeg_pipeline),
-            Arc::clone(&stats_pipeline),
-        );
+        let coalescer =
+            GpuCoalescer::with_jpeg_pipeline(&ctx, 32, coalesce_us, Arc::clone(&jpeg_pipeline));
         let mosaic = Mutex::new(GpuMosaicCompositor::new(&ctx));
         let batcher = Mutex::new(GpuTileBatcher::new(&ctx));
         let jpeg = Mutex::new(GpuJpegEncoder::with_pipeline(&ctx, jpeg_pipeline));
-        let stats = Mutex::new(GpuStatsReducer::with_pipeline(&ctx, stats_pipeline));
+        let stats = Mutex::new(GpuStatsReducer::new(&ctx));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
         let temporal = Mutex::new(GpuTemporalReducer::new(&ctx));
         Ok(Arc::new(Self {
