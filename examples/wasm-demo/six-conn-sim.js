@@ -98,8 +98,9 @@ export function createBrowser6ConnTransport({ files, maxConns = 6, rttMs, bwMbps
   async function fetchImpl(input, init = {}) {
     const urlStr = typeof input === 'string' ? input : input.url;
     const u = new URL(urlStr);
-    const signal = init.signal;
-    const headers = new Headers(init.headers || {});
+    const request = typeof input === 'string' ? {} : input;
+    const signal = init.signal ?? request.signal;
+    const headers = new Headers(init.headers ?? request.headers ?? {});
     const rangeHdr = headers.get('range');
 
     await acquire(signal);
