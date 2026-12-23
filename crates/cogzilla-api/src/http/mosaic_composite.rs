@@ -47,6 +47,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
     let common = cogzilla_tiler::mosaic::render_ops::CommonNodata::default();
+    let look = mosaic_look(pq, cf.as_ref());
     let opts = MosaicBboxCompositeOpts {
         common_nodata: (ct == crate::http::format::GEOTIFF_CONTENT_TYPE && !pq.return_mask)
             .then_some(&common),
@@ -58,12 +59,11 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
         bidx_empty: pq.bidx.is_empty(),
         has_expr: pq.expr_raw.is_some(),
         has_algorithm: pq.algorithm.is_some(),
-        has_custom_colormap: pq.custom_colormap_json.is_some(),
+        has_custom_colormap: look.has_custom_colormap(),
         colormap: pq.colormap,
         color_formula: cf.as_ref(),
         quality_expr: pq.quality_expr.as_deref(),
     };
-    let look = mosaic_look(pq, cf.as_ref());
     let typed = matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..)));
     let primary_jxl_kind: std::sync::OnceLock<Option<ScientificJxlKind>> =
         std::sync::OnceLock::new();

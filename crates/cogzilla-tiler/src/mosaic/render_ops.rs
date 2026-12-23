@@ -871,6 +871,11 @@ pub struct MosaicLook<'a> {
     pub colormap_explicit: bool,
     pub custom_colormap_json: Option<&'a str>,
     pub colormap_type_linear: bool,
+    /// Colour space a linear ramp is blended in (`colormap_space=`).
+    pub colormap_space: cogzilla_kernel::ColormapSpace,
+    /// A map the host registered under the request's `colormap_name`; it wins over
+    /// `custom_colormap_json` and the raster's palette.
+    pub registered_colormap: Option<&'a CustomColormapLookup>,
     pub rescale: &'a [RescaleSpec],
     pub color_formula: Option<&'a ColorFormula>,
     pub resample: ResampleMode,
@@ -879,22 +884,23 @@ pub struct MosaicLook<'a> {
 
 impl MosaicLook<'_> {
     pub fn has_custom_colormap(&self) -> bool {
-        self.custom_colormap_json.is_some()
+        self.custom_colormap_json.is_some() || self.registered_colormap.is_some()
     }
 
-    /// The colour map for `bands` read from `cog`: the request's own, else the raster's palette.
+    /// The colour map for `bands` read from `cog`: the registered one, else the request's own,
+    /// else the raster's palette.
     pub fn custom_lut(
         &self,
         cog: &OpenedCog,
         bands: &RenderStyle,
     ) -> Result<Option<CustomColormapLookup>, TilerError> {
+        if let Some(registered) = self.registered_colormap {
+            return Ok(Some(registered.clone().with_space(self.colormap_space)));
+        }
         crate::plan::dims::resolve_custom_lut(
             self.custom_colormap_json,
             !self.rescale.is_empty(),
-            crate::plan::dims::colormap_json_kind(
-                self.colormap_type_linear,
-                cogzilla_kernel::ColormapSpace::Srgb,
-            ),
+            crate::plan::dims::colormap_json_kind(self.colormap_type_linear, self.colormap_space),
             self.colormap_explicit,
             Some(cog),
             bands,
