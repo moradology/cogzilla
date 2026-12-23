@@ -236,14 +236,14 @@ fn copy_band_data_rect_to_f32_guards_short_slices_and_overflow() {
     let mut dst = vec![-1.0f32; 4];
 
     // Source too short for 4x4 copy
-    copy_band_data_rect_to_f32(
+    copy_band_data_rect_to_f32_with_f64_scale(
         &u8_band, 4, 0, 0, 4, 4, &mut dst, 4, 0, 0, None, None, false,
     );
     assert_eq!(dst, vec![-1.0; 4]);
 
     // Destination too short
     let mut small_dst = vec![-1.0f32; 2];
-    copy_band_data_rect_to_f32(
+    copy_band_data_rect_to_f32_with_f64_scale(
         &u8_band,
         2,
         0,
@@ -261,7 +261,7 @@ fn copy_band_data_rect_to_f32_guards_short_slices_and_overflow() {
     assert_eq!(small_dst, vec![-1.0; 2]);
 
     // Overflowing stride/offset
-    copy_band_data_rect_to_f32(
+    copy_band_data_rect_to_f32_with_f64_scale(
         &u8_band,
         usize::MAX,
         0,
@@ -284,7 +284,7 @@ fn copy_band_data_rect_to_f32_guards_short_slices_and_overflow() {
         channel: 3,
         nodata: None,
     };
-    copy_band_data_rect_to_f32(
+    copy_band_data_rect_to_f32_with_f64_scale(
         &rgb_band, 2, 0, 0, 2, 2, &mut dst, 2, 0, 0, None, None, false,
     );
     assert_eq!(dst, vec![-1.0; 4]);
@@ -330,9 +330,9 @@ fn copy_band_data_rect_to_f64_preserves_wide_values_and_exact_nodata() {
     assert_eq!(dst64[4], 1_000_000.000_2);
     assert_eq!(dst64[5], 2_147_483_651.0);
 
-    // Even copy_band_data_rect_to_f32 must compare f64 source against nodata before narrowing.
+    // Even the f32 copy must compare f64 source against nodata before narrowing.
     let mut dst32 = vec![f32::NAN; 6];
-    copy_band_data_rect_to_f32(
+    copy_band_data_rect_to_f32_with_f64_scale(
         &wide,
         3,
         0,

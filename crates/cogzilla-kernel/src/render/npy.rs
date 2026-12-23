@@ -245,12 +245,9 @@ pub use cogzilla_raster::{f32_npy_shape, is_valid_mask_sample, retype_value_with
 /// pixel is there), written as the type's largest number there and its smallest elsewhere,
 /// as rio-tiler's `ImageData.mask` is. The values under the mask are kept as they are: what
 /// the renderer put there is the raster's own fill.
-pub fn retype_f32_npy(npy: &[u8], kind: SampleType, mask: bool) -> Option<Bytes> {
-    retype_f32_npy_with(npy, kind, mask, None, |v| v)
-}
-
-/// [`retype_f32_npy`], each value (not the mask) passed through `prepare` before it is cast:
-/// how an algorithm rounds or wraps it into `kind`. `nodata_fill` is substituted for per-band
+///
+/// Each value (not the mask) is passed through `prepare` before it is cast: how an algorithm
+/// rounds or wraps it into `kind`. `nodata_fill` is substituted for per-band
 /// `NaN`s on pixels whose dataset mask is valid (#636).
 pub fn retype_f32_npy_with<'a>(
     npy: &[u8],

@@ -2394,7 +2394,7 @@ mod npy_typed_tests {
             .collect();
         let f32_npy = wrap_raw_f32_as_npy(Bytes::from(raw), 2, 2, 2);
 
-        let typed = retype_f32_npy(&f32_npy, SampleType::Uint16, true).unwrap();
+        let typed = retype_f32_npy_with(&f32_npy, SampleType::Uint16, true, None, |v| v).unwrap();
         let (descr, _, shape, start) = parse(&typed);
         assert_eq!((descr.as_str(), shape), ("<u2", vec![2, 2, 2]));
         assert_eq!(
@@ -2405,7 +2405,7 @@ mod npy_typed_tests {
             [1, 65535, 0, 0, 65535, 65535, 0, 65535]
         );
 
-        let typed = retype_f32_npy(&f32_npy, SampleType::Int16, true).unwrap();
+        let typed = retype_f32_npy_with(&f32_npy, SampleType::Int16, true, None, |v| v).unwrap();
         assert_eq!(
             typed[parse(&typed).3..]
                 .chunks_exact(2)
@@ -2414,10 +2414,10 @@ mod npy_typed_tests {
             [1, 32767, -2, 0, 32767, 32767, -32768, 32767]
         );
 
-        let typed = retype_f32_npy(&f32_npy, SampleType::Uint8, false).unwrap();
+        let typed = retype_f32_npy_with(&f32_npy, SampleType::Uint8, false, None, |v| v).unwrap();
         assert_eq!(&typed[parse(&typed).3..], [1, 255, 0, 0, 255, 255, 0, 255]);
 
-        let typed = retype_f32_npy(&f32_npy, SampleType::Float32, true).unwrap();
+        let typed = retype_f32_npy_with(&f32_npy, SampleType::Float32, true, None, |v| v).unwrap();
         assert_eq!(
             typed[parse(&typed).3..]
                 .chunks_exact(4)
@@ -2443,7 +2443,7 @@ mod npy_typed_tests {
             (b"not an array".as_slice(), true),
             (&flat[..], false),
         ] {
-            assert!(retype_f32_npy(bad, SampleType::Uint16, mask).is_none());
+            assert!(retype_f32_npy_with(bad, SampleType::Uint16, mask, None, |v| v).is_none());
         }
 
         let raw_nan: Vec<u8> = [5.0f32, 6.0, f32::NAN, 255.0]
@@ -2451,7 +2451,7 @@ mod npy_typed_tests {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         let f32_nan = wrap_raw_f32_as_npy(Bytes::from(raw_nan), 2, 1, 2);
-        let tu16 = retype_f32_npy(&f32_nan, SampleType::Uint16, true).unwrap();
+        let tu16 = retype_f32_npy_with(&f32_nan, SampleType::Uint16, true, None, |v| v).unwrap();
         assert_eq!(
             tu16[parse(&tu16).3..]
                 .chunks_exact(2)
@@ -2459,7 +2459,7 @@ mod npy_typed_tests {
                 .collect::<Vec<_>>(),
             [5, 6, 0, u16::MAX]
         );
-        let ti16 = retype_f32_npy(&f32_nan, SampleType::Int16, true).unwrap();
+        let ti16 = retype_f32_npy_with(&f32_nan, SampleType::Int16, true, None, |v| v).unwrap();
         assert_eq!(
             ti16[parse(&ti16).3..]
                 .chunks_exact(2)
@@ -3092,9 +3092,6 @@ mod npy_typed_tests {
         assert!(or.iter().all(|v| v.is_nan()));
         assert!(og.iter().all(|v| v.is_nan()));
         assert!(ob.iter().all(|v| v.is_nan()));
-
-        // separable_axes overflow
-        assert!(separable_axes(&short_f32, &short_f32, usize::MAX, 2).is_none());
     }
 }
 

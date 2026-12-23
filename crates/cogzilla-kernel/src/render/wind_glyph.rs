@@ -159,22 +159,6 @@ pub fn barb_shape(speed_kt: f64, lat_deg: f64) -> BarbShape {
     }
 }
 
-/// Compass bearing (degrees clockwise from north) a barb's staff points: where the wind comes from.
-pub fn barb_staff_bearing_deg(east: f32, north: f32) -> f64 {
-    f64::from(-east)
-        .atan2(f64::from(-north))
-        .to_degrees()
-        .rem_euclid(360.0)
-}
-
-/// Compass bearing a quiver arrow points: where the wind goes.
-pub fn quiver_bearing_deg(east: f32, north: f32) -> f64 {
-    f64::from(east)
-        .atan2(f64::from(north))
-        .to_degrees()
-        .rem_euclid(360.0)
-}
-
 type P = (f32, f32);
 
 enum Shape {
@@ -521,8 +505,6 @@ mod tests {
 
     #[test]
     fn eastward_fifty_knot_barb_points_west_and_quiver_points_east() {
-        assert_eq!(barb_staff_bearing_deg(25.72, 0.0), 270.0);
-        assert_eq!(quiver_bearing_deg(25.72, 0.0), 90.0);
         let style = GlyphStyle::new(GlyphKind::WindBarbs);
         let (n, rgba) = draw(&style, 25.72, 0.0, 30.0);
         let staff = style.staff_len() as i64;

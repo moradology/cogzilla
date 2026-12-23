@@ -2034,7 +2034,7 @@ fn check_wide_samples(blk: &DecodedBand, nd: f64, raw: [Option<cogzilla_raster::
             scale,
             false,
         );
-        crate::copy_band_data_rect_to_f32(
+        crate::copy_band_data_rect_to_f32_with_f64_scale(
             &blk.data,
             8,
             0,
@@ -2046,7 +2046,7 @@ fn check_wide_samples(blk: &DecodedBand, nd: f64, raw: [Option<cogzilla_raster::
             0,
             0,
             Some(nd),
-            scale.map(|(s, o)| (s as f32, o as f32)),
+            scale.map(|(s, o)| (f64::from(s as f32), f64::from(o as f32))),
             false,
         );
         for (i, v) in expected.into_iter().enumerate() {

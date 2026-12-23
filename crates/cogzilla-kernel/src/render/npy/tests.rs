@@ -55,7 +55,8 @@ fn retype_f32_npy_replaces_nan_with_zero_on_valid_masked_pixels() {
         raw_bytes.extend_from_slice(&v.to_le_bytes());
     }
     let wrapped = wrap_raw_f32_as_npy_with_mask(Bytes::from(raw_bytes), 2, 1, 2, true);
-    let retyped = retype_f32_npy(&wrapped, SampleType::Float32, true).expect("retype f32");
+    let retyped =
+        retype_f32_npy_with(&wrapped, SampleType::Float32, true, None, |v| v).expect("retype f32");
     let body = npy_body(&retyped);
     let out: Vec<f32> = body
         .chunks_exact(4)
@@ -90,7 +91,8 @@ fn continuous_alpha_mask_is_preserved_in_f32_and_retyped_u8_npy() {
         .collect();
     assert_eq!(&f32_out[4..8], &[0.0, 64.0, 128.0, 255.0]);
 
-    let u8_npy = retype_f32_npy(&wrapped, SampleType::Uint8, true).expect("retype u8");
+    let u8_npy =
+        retype_f32_npy_with(&wrapped, SampleType::Uint8, true, None, |v| v).expect("retype u8");
     let u8_body = npy_body(&u8_npy);
     assert_eq!(&u8_body[0..4], &[0u8, 10, 20, 30]);
     assert_eq!(&u8_body[4..8], &[0u8, 64, 128, 255]);
@@ -116,7 +118,8 @@ fn continuous_alpha_mask_is_preserved_in_f32_and_retyped_u8_npy() {
         Some(&alpha_u16_f32),
         true,
     );
-    let u16_npy = retype_f32_npy(&wrapped16, SampleType::Uint16, true).expect("retype u16");
+    let u16_npy =
+        retype_f32_npy_with(&wrapped16, SampleType::Uint16, true, None, |v| v).expect("retype u16");
     let u16_body = npy_body(&u16_npy);
     let u16_vals: Vec<u16> = u16_body
         .chunks_exact(2)

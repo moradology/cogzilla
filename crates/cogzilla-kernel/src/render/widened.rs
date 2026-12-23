@@ -593,46 +593,10 @@ struct GridPlane {
     data: std::rc::Rc<[f32]>,
 }
 
-/// The column coordinates of row 0 and the row coordinates of column 0 when the `w x h`
-/// row-major maps are separable (every row of `u_map` equal, `v_map` constant along each row)
-/// and finite; `None` otherwise.
-pub fn separable_axes(
-    u_map: &[f32],
-    v_map: &[f32],
-    w: usize,
-    h: usize,
-) -> Option<(Vec<f32>, Vec<f32>)> {
-    let n = w.checked_mul(h)?;
-    if n == 0 || u_map.len() < n || v_map.len() < n {
-        return None;
-    }
-    let us = &u_map[..w];
-    if !us.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let mut vs = Vec::with_capacity(h);
-    for y in 0..h {
-        let row_u = &u_map[y * w..(y + 1) * w];
-        let row_v = &v_map[y * w..(y + 1) * w];
-        let v0 = row_v[0];
-        if !v0.is_finite()
-            || row_u
-                .iter()
-                .zip(us)
-                .any(|(a, b)| a.to_bits() != b.to_bits())
-            || row_v.iter().any(|a| a.to_bits() != v0.to_bits())
-        {
-            return None;
-        }
-        vs.push(v0);
-    }
-    Some((us.to_vec(), vs))
-}
-
 impl WidenedSampler {
-    /// A sampler that also knows the maps are the separable source grid `us` x `vs` (see
-    /// [`separable_axes`]): [`Self::grid_plane`] then gives a band's whole plane, computed once
-    /// with [`widened_plane_separable`]. `None` when the grid exceeds `WIDE_GRID_MAX_PIXELS`.
+    /// A sampler that also knows the maps are the separable source grid `us` x `vs`:
+    /// [`Self::grid_plane`] then gives a band's whole plane, computed once with
+    /// [`widened_plane_separable`]. `None` when the grid exceeds `WIDE_GRID_MAX_PIXELS`.
     pub fn with_grid(
         mode: ResampleMode,
         scale_x: f32,
