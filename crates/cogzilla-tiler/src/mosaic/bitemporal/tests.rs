@@ -76,28 +76,29 @@ fn square_mask(west: f64, south: f64, east: f64, north: f64) -> PolygonMask {
 }
 
 #[test]
+fn cache_key_for_windows_keeps_its_exact_format() {
+    let windows = [
+        make_window("2024-01", Selection::First),
+        make_window("2024-07", Selection::Mean),
+    ];
+    let urls = [vec!["s3://a.tif".to_string(), String::new()], vec![]];
+    assert_eq!(
+        cache_key_for_windows("tile:z0", &windows, &urls),
+        "7:tile:z0|twin=2[\
+         t1(dt=39:1704067200000000000/1706745599999999999,ps=5:first,u=2[10:s3://a.tif0:]);\
+         t2(dt=39:1719792000000000000/1722470399999999999,ps=4:mean,u=0[]);]"
+    );
+}
+
+#[test]
 fn cache_key_for_windows_formats_and_caps_at_64_urls() {
     let w1 = make_window("2024-01", Selection::First);
     let w2 = make_window("2024-07", Selection::Mean);
     let urls_1: Vec<String> = (0..70).map(|i| format!("mem://bitemp/u{i}.tif")).collect();
     let urls_2 = vec!["mem://bitemp/v0.tif".to_string()];
 
-    let struct_key = TemporalKey::from_windows(
-        "tile:z0",
-        &[w1.clone(), w2.clone()],
-        &[urls_1.clone(), urls_2.clone()],
-    );
-    assert_eq!(struct_key.windows.len(), 2);
-    assert_eq!(struct_key.windows[0].urls.len(), 64);
-    assert_eq!(struct_key.windows[0].urls[0], "mem://bitemp/u0.tif");
-    assert_eq!(struct_key.windows[0].urls[63], "mem://bitemp/u63.tif");
-    assert_eq!(
-        struct_key.windows[1].urls.as_ref(),
-        &["mem://bitemp/v0.tif"]
-    );
-
     let key = cache_key_for_windows("tile:z0", &[w1.clone(), w2.clone()], &[urls_1, urls_2]);
-    assert_eq!(key, struct_key.encode_canonical());
+    assert!(key.contains(",u=64["));
     assert!(key.contains("mem://bitemp/u0.tif"));
     assert!(key.contains("mem://bitemp/u63.tif"));
     assert!(!key.contains("mem://bitemp/u64.tif"));
@@ -117,7 +118,7 @@ fn cache_key_for_windows_formats_and_caps_at_64_urls() {
 }
 
 #[test]
-fn temporal_key_and_canonical_encoding_never_collide_on_delimiters_or_unicode() {
+fn cache_key_for_windows_never_collides_on_delimiters_or_unicode() {
     use std::collections::HashSet;
 
     type Case<'a> = (&'a str, Vec<TemporalWindow>, Vec<Vec<String>>);
@@ -190,16 +191,11 @@ fn temporal_key_and_canonical_encoding_never_collide_on_delimiters_or_unicode() 
         ("", vec![w], vec![vec!["tile".into()]]),
     ];
 
-    let mut struct_set = HashSet::new();
     let mut encoded_set = HashSet::new();
     for (base, wins, urls) in &cases {
-        let tk = TemporalKey::from_windows(base, wins, urls);
         let enc = cache_key_for_windows(base, wins, urls);
-        assert_eq!(tk.encode_canonical(), enc);
-        assert!(struct_set.insert(tk), "structural TemporalKey collision");
-        assert!(encoded_set.insert(enc), "encoded TemporalKey collision");
+        assert!(encoded_set.insert(enc), "temporal cache key collision");
     }
-    assert_eq!(struct_set.len(), cases.len());
     assert_eq!(encoded_set.len(), cases.len());
 }
 

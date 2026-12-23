@@ -107,8 +107,8 @@ fn temporal_window_cache_sig_distinguishes_hrefs_order_and_boundaries() {
         }
     }
 
-    // Structural key equality/hashing and canonical encoding never collide on `&`, `,`, `=`,
-    // empty strings, Unicode, or repeated/reordered items/hrefs.
+    // The encoding never collides on `&`, `,`, `=`, empty strings, Unicode, or
+    // repeated/reordered items/hrefs.
     use std::collections::HashSet;
     let extra = [
         vec![sig_win("d", "first", &[("c/i", &[])])],
@@ -121,16 +121,10 @@ fn temporal_window_cache_sig_distinguishes_hrefs_order_and_boundaries() {
         vec![sig_win("d", "first", &[("c/i,c/j", &["A.tif"])])],
         vec![sig_win("d", "first", &[("c/i", &["A.tif", "A.tif"])])],
     ];
-    let mut struct_set = HashSet::new();
     let mut sig_set = HashSet::new();
     for v in variants.iter().chain(extra.iter()) {
-        let key = PgTemporalWindowsKey::from_sigs(v);
-        let enc = temporal_window_cache_sig(v);
-        assert_eq!(key.encode_canonical(), enc);
-        assert!(struct_set.insert(key));
-        assert!(sig_set.insert(enc));
+        assert!(sig_set.insert(temporal_window_cache_sig(v)));
     }
-    assert_eq!(struct_set.len(), variants.len() + extra.len());
     assert_eq!(sig_set.len(), variants.len() + extra.len());
 }
 
