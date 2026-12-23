@@ -1122,19 +1122,16 @@ fn lerp_finite(a: f64, b: f64, frac: f64) -> f64 {
     }
 }
 
-/// NumPy Type-7 (`method="linear"`) quantile in `O(n)` via partial selection.
-fn quantile_linear<T: Sample>(vals: &mut [T], q: f64) -> f64 {
-    let n = vals.len();
-    debug_assert!(n > 0);
-    if n == 1 {
-        return vals[0].to_f64();
-    }
-    let pos = q * (n - 1) as f64;
-    let lo = (pos.floor() as usize).min(n - 1);
-    let hi = (pos.ceil() as usize).min(n - 1);
-    let (_, v_lo, right) = vals.select_nth_unstable_by(lo, T::total_order);
+/// Value at the fractional rank `pos` of `vals` in sorted order, by partial selection, and the
+/// partition left of `floor(pos)`.
+#[inline]
+fn quantile_at<T: Sample>(vals: &mut [T], pos: f64) -> (f64, &mut [T]) {
+    let last = vals.len() - 1;
+    let lo = (pos.floor() as usize).min(last);
+    let hi = (pos.ceil() as usize).min(last);
+    let (left, v_lo, right) = vals.select_nth_unstable_by(lo, T::total_order);
     let a = v_lo.to_f64();
-    if hi == lo {
+    let q = if hi == lo {
         a
     } else {
         let b = right
@@ -1143,7 +1140,18 @@ fn quantile_linear<T: Sample>(vals: &mut [T], q: f64) -> f64 {
             .min_by(T::total_order)
             .map_or(a, T::to_f64);
         lerp_finite(a, b, pos - lo as f64)
+    };
+    (q, left)
+}
+
+/// NumPy Type-7 (`method="linear"`) quantile in `O(n)` via partial selection.
+fn quantile_linear<T: Sample>(vals: &mut [T], q: f64) -> f64 {
+    let n = vals.len();
+    debug_assert!(n > 0);
+    if n == 1 {
+        return vals[0].to_f64();
     }
+    quantile_at(vals, q * (n - 1) as f64).0
 }
 
 /// Exact `p75 - p25` (Type-7 linear interpolation), guaranteed `>= 0.0`.
@@ -1169,36 +1177,8 @@ fn iqr_linear<T: Sample>(vals: &mut [T]) -> f64 {
     }
     // For n > 64, ceil(0.25 * (n - 1)) < floor(0.75 * (n - 1)), so Q1 indices sit strictly
     // inside the left partition produced by Q3 selection.
-    let pos75 = 0.75 * (n - 1) as f64;
-    let lo75 = (pos75.floor() as usize).min(n - 1);
-    let hi75 = (pos75.ceil() as usize).min(n - 1);
-    let (left, v_lo75, right) = vals.select_nth_unstable_by(lo75, T::total_order);
-    let a75 = v_lo75.to_f64();
-    let q75 = if hi75 == lo75 {
-        a75
-    } else {
-        let b75 = right
-            .iter()
-            .copied()
-            .min_by(T::total_order)
-            .map_or(a75, T::to_f64);
-        lerp_finite(a75, b75, pos75 - lo75 as f64)
-    };
-    let pos25 = 0.25 * (n - 1) as f64;
-    let lo25 = pos25.floor() as usize;
-    let hi25 = pos25.ceil() as usize;
-    let (_, v_lo25, right25) = left.select_nth_unstable_by(lo25, T::total_order);
-    let a25 = v_lo25.to_f64();
-    let q25 = if hi25 == lo25 {
-        a25
-    } else {
-        let b25 = right25
-            .iter()
-            .copied()
-            .min_by(T::total_order)
-            .map_or(a25, T::to_f64);
-        lerp_finite(a25, b25, pos25 - lo25 as f64)
-    };
+    let (q75, left) = quantile_at(vals, 0.75 * (n - 1) as f64);
+    let (q25, _) = quantile_at(left, 0.25 * (n - 1) as f64);
     (q75 - q25).max(0.0)
 }
 
