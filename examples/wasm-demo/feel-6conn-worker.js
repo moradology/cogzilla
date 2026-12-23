@@ -6,199 +6,12 @@
  */
 import initWasm, * as wasm from './pkg/cogzilla_wasm.js';
 import { SharedFetchPool } from './shared-fetch-pool.js';
+import { buildTiles, centerTile, createBrowser6ConnTransport, planBalancedRowStrips, sleep } from './six-conn-sim.js';
 
 let wasmReady = false;
 const fixtureCache = new Map();
 const realFetch = globalThis.fetch.bind(globalThis);
-
-function sleep(ms) {
-  return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve();
-}
-
-function makeAbortError() {
-  const err = new Error('The operation was aborted.');
-  err.name = 'AbortError';
-  return err;
-}
-
-function createBrowser6ConnTransport({ files, maxConns = 6, rttMs = 80, bwMbps = 25, coldRttMult = 2, bwMode = 'shared', onTick }) {
-  let active = 0;
-  let warmSockets = 0;
-  const waitQueue = [];
-  const stats = {
-    gets: 0,
-    bytesServed: 0,
-    active: 0,
-    queued: 0,
-    maxConcurrent: 0,
-  };
-
-  function emit() {
-    stats.active = active;
-    stats.queued = waitQueue.length;
-    onTick?.(stats);
-  }
-
-  function acquire(signal) {
-    if (signal?.aborted) return Promise.reject(makeAbortError());
-    if (active < maxConns) {
-      active += 1;
-      if (active > stats.maxConcurrent) stats.maxConcurrent = active;
-      emit();
-      return Promise.resolve();
-    }
-    return new Promise((resolve, reject) => {
-      const entry = { resolve, reject, aborted: false };
-      const onAbort = () => {
-        entry.aborted = true;
-        const idx = waitQueue.indexOf(entry);
-        if (idx >= 0) waitQueue.splice(idx, 1);
-        emit();
-        reject(makeAbortError());
-      };
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
-      entry.cleanup = () => signal?.removeEventListener('abort', onAbort);
-      waitQueue.push(entry);
-      emit();
-    });
-  }
-
-  function release() {
-    while (waitQueue.length > 0) {
-      const next = waitQueue.shift();
-      next.cleanup?.();
-      if (!next.aborted) {
-        emit();
-        next.resolve();
-        return;
-      }
-    }
-    active = Math.max(0, active - 1);
-    emit();
-  }
-
-  async function fetchImpl(input, init = {}) {
-    const urlStr = typeof input === 'string' ? input : input.url;
-    const u = new URL(urlStr);
-    const signal = init.signal;
-    const headers = new Headers(init.headers || {});
-    const rangeHdr = headers.get('range');
-
-    await acquire(signal);
-    let released = false;
-    const releaseOnce = () => {
-      if (!released) {
-        released = true;
-        release();
-      }
-    };
-
-    try {
-      let delayMs = rttMs;
-      if (warmSockets < maxConns) {
-        warmSockets += 1;
-        delayMs += rttMs * coldRttMult;
-      }
-      if (delayMs > 0) {
-        await new Promise((resolve, reject) => {
-          const t = setTimeout(() => {
-            signal?.removeEventListener('abort', onAbort);
-            resolve();
-          }, delayMs);
-          const onAbort = () => {
-            clearTimeout(t);
-            reject(makeAbortError());
-          };
-          signal?.addEventListener('abort', onAbort, { once: true });
-        });
-      }
-
-      stats.gets += 1;
-      emit();
-      const data = files.get(u.pathname);
-      if (!data) {
-        releaseOnce();
-        return new Response(null, { status: 404 });
-      }
-
-      const total = data.byteLength;
-      let start = 0;
-      let end = total - 1;
-      let status = 200;
-      const outHdrs = new Headers({
-        'accept-ranges': 'bytes',
-        etag: '"feel-v1"',
-      });
-
-      if (rangeHdr && rangeHdr.startsWith('bytes=')) {
-        const spec = rangeHdr.slice(6).trim();
-        const [sStr, eStr] = spec.split('-');
-        if (sStr === '') {
-          const suffix = Math.min(total, Number(eStr));
-          start = total - suffix;
-          end = total - 1;
-        } else {
-          start = Number(sStr);
-          end = eStr === '' ? total - 1 : Math.min(total - 1, Number(eStr));
-        }
-        status = 206;
-        outHdrs.set('content-range', `bytes ${start}-${end}/${total}`);
-      }
-
-      const slice = data.subarray(start, end + 1);
-      outHdrs.set('content-length', String(slice.byteLength));
-
-      const bytesPerMs = bwMbps > 0 ? bwMbps * 125 : 0;
-      const CHUNK = 16 * 1024;
-      let offset = 0;
-
-      const stream = new ReadableStream({
-        async pull(controller) {
-          if (signal?.aborted) {
-            releaseOnce();
-            controller.error(makeAbortError());
-            return;
-          }
-          if (offset >= slice.byteLength) {
-            releaseOnce();
-            controller.close();
-            return;
-          }
-          const endPos = Math.min(slice.byteLength, offset + CHUNK);
-          const chunk = slice.subarray(offset, endPos);
-          offset = endPos;
-          const eff = bytesPerMs > 0 ? (bwMode === 'shared' ? bytesPerMs / Math.max(1, active) : bytesPerMs) : 0;
-          if (eff > 0) {
-            const chunkMs = chunk.byteLength / eff;
-            if (chunkMs >= 0.5) await sleep(chunkMs);
-          }
-          if (signal?.aborted) {
-            releaseOnce();
-            controller.error(makeAbortError());
-            return;
-          }
-          stats.bytesServed += chunk.byteLength;
-          emit();
-          controller.enqueue(new Uint8Array(chunk));
-          if (offset >= slice.byteLength) {
-            releaseOnce();
-            controller.close();
-          }
-        },
-        cancel() {
-          releaseOnce();
-        },
-      });
-
-      return new Response(stream, { status, headers: outHdrs });
-    } catch (err) {
-      releaseOnce();
-      throw err;
-    }
-  }
-
-  return { fetchImpl, stats };
-}
+const SIM = { maxConns: 6, minSleepMs: 0.5, etag: '"feel-v1"' };
 
 function createLiveInstrumentedFetch({ cacheBust, onTick }) {
   let active = 0;
@@ -282,50 +95,6 @@ function createLiveInstrumentedFetch({ cacheBust, onTick }) {
   }
 
   return { fetchImpl, stats };
-}
-
-function centerTile(bounds, z) {
-  const [minLon, minLat, maxLon, maxLat] = bounds;
-  const lon = (minLon + maxLon) / 2;
-  const lat = (minLat + maxLat) / 2;
-  const n = Math.pow(2, z);
-  const x = Math.floor(((lon + 180) / 360) * n);
-  const r = (lat * Math.PI) / 180;
-  const y = Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n);
-  return [x, y];
-}
-
-function buildTiles(cx, cy, z, gw, gh, order) {
-  const x0 = cx - Math.floor(gw / 2);
-  const y0 = cy - Math.floor(gh / 2);
-  const x1 = x0 + gw - 1;
-  const y1 = y0 + gh - 1;
-  const tiles = [];
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      tiles.push({ z, x, y, col: x - x0, row: y - y0 });
-    }
-  }
-  if (order === 'spiral') {
-    const mx = (x0 + x1) / 2;
-    const my = (y0 + y1) / 2;
-    tiles.sort((a, b) => Math.hypot(a.x - mx, a.y - my) - Math.hypot(b.x - mx, b.y - my));
-  }
-  return { x0, x1, y0, y1, tiles };
-}
-
-function planBalancedRowStrips(x0, x1, maxW = 4) {
-  const width = x1 - x0 + 1;
-  const chunks = Math.ceil(width / maxW);
-  const out = [];
-  let x = x0;
-  for (let c = 0; c < chunks; c++) {
-    const rem = x1 - x + 1;
-    const w = Math.ceil(rem / (chunks - c));
-    out.push([x, x + w - 1]);
-    x += w;
-  }
-  return out;
 }
 
 async function ensureFixture(pathKey, httpUrl) {
@@ -437,7 +206,7 @@ self.onmessage = async (ev) => {
 
     if (!isLive) {
       // Probe metadata at 0ms for local fixtures
-      const probeTx = createBrowser6ConnTransport({ files, maxConns: 6, rttMs: 0, bwMbps: 0, coldRttMult: 0 });
+      const probeTx = createBrowser6ConnTransport({ ...SIM, files, rttMs: 0, bwMbps: 0, coldRttMult: 0 });
       globalThis.fetch = probeTx.fetchImpl;
       const meta = await wasm.open_cog(url);
       z = Math.max(1, (meta.maxzoom ?? meta.max_zoom ?? 12) - 1);
@@ -467,8 +236,8 @@ self.onmessage = async (ev) => {
     const tx = isLive
       ? createLiveInstrumentedFetch({ cacheBust: `${Date.now()}-${runId}-${side}`, onTick })
       : createBrowser6ConnTransport({
+          ...SIM,
           files,
-          maxConns: 6,
           rttMs: net.rttMs,
           bwMbps: net.bwMbps,
           coldRttMult: 2,

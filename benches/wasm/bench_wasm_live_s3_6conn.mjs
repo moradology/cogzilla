@@ -18,20 +18,11 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SharedFetchPool } from '../../examples/wasm-demo/shared-fetch-pool.js';
+import { buildTiles, makeAbortError, planBalancedRowStrips, sleep } from '../../examples/wasm-demo/six-conn-sim.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const realFetch = globalThis.fetch.bind(globalThis);
-
-function sleep(ms) {
-  return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve();
-}
-
-function makeAbortError() {
-  const err = new Error('The operation was aborted.');
-  err.name = 'AbortError';
-  return err;
-}
 
 /**
  * Per-origin 6-connection HTTP/1.1 semaphore wrapping real `fetch()` to live S3,
@@ -162,39 +153,6 @@ function centerTile(lon, lat, z) {
   const r = (lat * Math.PI) / 180;
   const y = Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n);
   return [x, y];
-}
-
-function buildTiles(cx, cy, z, gw, gh, order) {
-  const x0 = cx - Math.floor(gw / 2);
-  const y0 = cy - Math.floor(gh / 2);
-  const x1 = x0 + gw - 1;
-  const y1 = y0 + gh - 1;
-  const tiles = [];
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      tiles.push({ z, x, y });
-    }
-  }
-  if (order === 'spiral') {
-    const mx = (x0 + x1) / 2;
-    const my = (y0 + y1) / 2;
-    tiles.sort((a, b) => Math.hypot(a.x - mx, a.y - my) - Math.hypot(b.x - mx, b.y - my));
-  }
-  return { x0, x1, y0, y1, tiles };
-}
-
-function planBalancedRowStrips(x0, x1, maxW = 4) {
-  const width = x1 - x0 + 1;
-  const chunks = Math.ceil(width / maxW);
-  const out = [];
-  let x = x0;
-  for (let c = 0; c < chunks; c++) {
-    const rem = x1 - x + 1;
-    const w = Math.ceil(rem / (chunks - c));
-    out.push([x, x + w - 1]);
-    x += w;
-  }
-  return out;
 }
 
 function mean(arr) {
