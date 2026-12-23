@@ -316,6 +316,13 @@ pub enum InvalidationDelta {
 
 const INVALIDATION_LOG_CAP: usize = 1024;
 
+thread_local! {
+    /// Invalidations this thread is forwarding to mounted stores, as
+    /// `(store_id, URI, or None for every URI)`.
+    static FORWARDING: std::cell::RefCell<Vec<(u64, Option<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl std::fmt::Debug for CogStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CogStore")
@@ -703,13 +710,40 @@ impl CogStore {
         }
     }
 
+    /// Run `forward` unless this thread is already forwarding the same invalidation for this
+    /// store, which happens when stores are mounted on themselves or on each other.
+    fn forward_invalidation(&self, uri: Option<&str>, forward: impl FnOnce()) {
+        struct Pop;
+        impl Drop for Pop {
+            fn drop(&mut self) {
+                FORWARDING.with_borrow_mut(Vec::pop);
+            }
+        }
+        let key = (self.inner.store_id, uri.map(str::to_owned));
+        if FORWARDING.with_borrow(|active| active.contains(&key)) {
+            return;
+        }
+        FORWARDING.with_borrow_mut(|active| active.push(key));
+        let _pop = Pop;
+        forward();
+    }
+
     /// Evict a cached URI (optionally only if its `OpenedCog::id` matches `expected_id`) and
     /// advance `invalidation_epoch` so downstream caches flush stale rendered tiles.
+    ///
+    /// When `expected_id` is `None`, the object is taken to be replaced: the mounted scheme or
+    /// fallback store serving `uri` is invalidated first.
     ///
     /// When `expected_id` is `None`, also removes any active `OpenSlot::InFlight` slot so
     /// post-invalidation callers start a fresh open instead of joining the pre-invalidation
     /// flight (existing waiters still wake from the removed `Arc<OpenFlight>`).
     pub fn invalidate_uri(&self, uri: &str, expected_id: Option<u64>) {
+        // Mounted store first; see `ByteStore::invalidate_source`. No map or flight lock is held.
+        if expected_id.is_none()
+            && let Some(store) = self.custom_scheme_store(uri)
+        {
+            self.forward_invalidation(Some(uri), || store.invalidate_source(uri));
+        }
         let removed = match expected_id {
             Some(id) => self.inner.uri_flights.exclusive(|| {
                 let removed = self
@@ -743,7 +777,8 @@ impl CogStore {
         }
     }
 
-    /// Evict all cached `OpenedCog` and `InFlight` entries and advance `invalidation_epoch`.
+    /// Evict all cached `OpenedCog` and `InFlight` entries, here and in every mounted scheme or
+    /// fallback store, and advance `invalidation_epoch`.
     /// Existing in-flight waiters still wake when their flight completes, while post-clear
     /// callers immediately start fresh opens.
     pub fn clear_open_uris(&self) {
@@ -756,6 +791,20 @@ impl CogStore {
     /// [`Self::clear_open_uris`] without wiping the persistent disk cache, which other stores may
     /// share.
     pub(super) fn clear_open_uris_in_memory(&self) {
+        // Mounted stores first; see `ByteStore::invalidate_source`. Collected up front so no
+        // `scheme_stores` shard lock is held while calling into them.
+        let mounted: Vec<_> = self
+            .inner
+            .scheme_stores
+            .iter()
+            .map(|r| Arc::clone(&r.value().1))
+            .chain(self.inner.fallback_store.iter().map(|(_, s)| Arc::clone(s)))
+            .collect();
+        self.forward_invalidation(None, || {
+            for store in &mounted {
+                store.invalidate_all_sources();
+            }
+        });
         self.inner.uri_flights.clear(false, || {
             self.inner.datasets_by_uri.clear();
             self.record_invalidation(None);

@@ -3216,3 +3216,89 @@ async fn raw_cache_invalidation_only_fences_in_flight_blocks_of_that_source_3480
         );
     }
 }
+
+#[tokio::test]
+async fn invalidate_uri_reaches_mounted_scheme_store_3512() {
+    use crate::{ByteStore, ByteStoreExt};
+
+    let mem = crate::MemoryByteStore::new();
+    let coalesced = mem
+        .clone()
+        .with_coalescing(crate::CoalesceConfig::default())
+        .with_cache(1 << 20);
+    let store = CogStore::builder()
+        .cache_mb(4)
+        .register_scheme_store("mem", mem.clone().with_cache(1 << 20))
+        .unwrap()
+        .register_scheme_store("coalesced", coalesced)
+        .unwrap()
+        .build();
+    let read = async |uri: &str| store.get_range(uri, 0, 4).await.unwrap().bytes;
+
+    // Scheme lookup is case-insensitive, while the object key stays exact.
+    for (uri, other) in [
+        ("mem://a", "mem://b"),
+        ("MEM://a", "MEM://b"),
+        ("coalesced://a", "coalesced://b"),
+    ] {
+        mem.insert(uri, b"old!".as_slice());
+        mem.insert(other, b"old!".as_slice());
+        assert_eq!(&read(uri).await[..], b"old!");
+        assert_eq!(&read(other).await[..], b"old!");
+
+        mem.insert(uri, b"new!".as_slice());
+        store.invalidate_uri(uri, None);
+        assert_eq!(&read(uri).await[..], b"new!", "{uri}");
+
+        let requests = mem.requests();
+        assert_eq!(&read(other).await[..], b"old!");
+        assert_eq!(mem.requests(), requests, "{other} must stay cached");
+    }
+}
+
+#[tokio::test]
+async fn clear_open_uris_reaches_every_mounted_store_3512() {
+    use crate::{ByteStore, ByteStoreExt};
+
+    let mem = crate::MemoryByteStore::new();
+    let store = CogStore::builder()
+        .cache_mb(4)
+        .register_scheme_store("mem", mem.clone().with_cache(1 << 20))
+        .unwrap()
+        .register_scheme_store("other", mem.clone().with_cache(1 << 20))
+        .unwrap()
+        .fallback_store(mem.clone().with_cache(1 << 20))
+        .build();
+    let uris = ["mem://a", "mem://b", "other://a", "fallback://a"];
+    for uri in uris {
+        mem.insert(uri, b"old!".as_slice());
+        let bytes = store.get_range(uri, 0, 4).await.unwrap().bytes;
+        assert_eq!(&bytes[..], b"old!");
+        mem.insert(uri, b"new!".as_slice());
+    }
+
+    store.clear_open_uris();
+
+    for uri in uris {
+        let bytes = store.get_range(uri, 0, 4).await.unwrap().bytes;
+        assert_eq!(&bytes[..], b"new!", "{uri}");
+    }
+}
+
+#[test]
+fn invalidation_terminates_on_mutually_mounted_stores_3512() {
+    let (a, b) = (CogStore::new(1 << 20), CogStore::new(1 << 20));
+    a.register_scheme_store("b", b.clone()).unwrap();
+    b.register_scheme_store("a", a.clone()).unwrap();
+    a.register_scheme_store("own", a.clone()).unwrap();
+    let (epoch_a, epoch_b) = (
+        a.invalidation_epoch.load(Ordering::Acquire),
+        b.invalidation_epoch.load(Ordering::Acquire),
+    );
+
+    a.clear_open_uris();
+    a.invalidate_uri("own://x", None);
+
+    assert!(a.invalidation_epoch.load(Ordering::Acquire) > epoch_a);
+    assert!(b.invalidation_epoch.load(Ordering::Acquire) > epoch_b);
+}
