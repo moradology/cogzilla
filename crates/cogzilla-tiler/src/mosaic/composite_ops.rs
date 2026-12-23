@@ -160,7 +160,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let probe = crate::work::current_cancel_probe();
     probe.check()?;
     if scenes.is_empty() {
-        return Err(TilerError::NotFound(
+        return Err(TilerError::OutOfBounds(
             "no mosaic scenes intersect requested bounds".into(),
         ));
     }

@@ -1027,3 +1027,107 @@ async fn wms_sweref99_tm_native_axis_order() {
         assert_eq!(info, "42");
     }
 }
+
+#[tokio::test]
+async fn route_wms_keeps_partial_headers_and_blanks_only_out_of_coverage() {
+    use crate::http::test_support::send_req;
+    use hyper::Method;
+
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let bounds = [-10.0, -10.0, 10.0, 10.0];
+    let tif = TempTif::create(4326, bounds, 1, SampleType::Uint8, &[120.0; 16], 4, 4);
+    let missing = TempTestFile::reserve("wms_missing", "tif").path_str();
+    let mosaic = serde_json::json!({
+        "mosaicjson": "0.0.2", "version": "1.0.0", "minzoom": 0, "maxzoom": 4,
+        "quadkey_zoom": 0, "bounds": bounds,
+        "tiles": { "": [&missing, tif.path_str()] }
+    });
+    let mut clean = mosaic.clone();
+    clean["tiles"][""] = serde_json::json!([tif.path_str()]);
+    let clean_file = TempTestFile::write_json("wms_clean", &clean);
+    let item = TempTestFile::write_json(
+        "wms_item",
+        &serde_json::json!({
+            "type": "Feature", "stac_version": "1.0.0", "id": "i", "bbox": bounds,
+            "geometry": null, "properties": {}, "links": [],
+            "assets": { "data": {
+                "href": tif.path_str(), "type": "image/tiff; application=geotiff",
+                "roles": ["data"]
+            } }
+        }),
+    );
+    for (name, doc) in [("holes", &mosaic), ("clean", &clean)] {
+        let catalog =
+            cogzilla_catalog::catalog::MosaicJsonCatalog::from_json_str(&doc.to_string()).unwrap();
+        engine.register_catalog(name, Arc::new(catalog));
+    }
+    let get = |base: &str, extra: &str| {
+        let uri = format!(
+            "{base}SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&STYLES=&CRS=CRS:84&WIDTH=8&HEIGHT=8&FORMAT=image/png&{extra}"
+        );
+        let engine = Arc::clone(&engine);
+        async move { send_req(&engine, Method::GET, &uri, &[], Bytes::new()).await }
+    };
+
+    // #3470: an opaque map with a hole says so, as the transparent one does.
+    let hit = "LAYERS=holes&BBOX=-10,-10,10,10";
+    let (_, clear, _) = get("/mosaic/holes/wms?", &format!("{hit}&TRANSPARENT=TRUE")).await;
+    let (st, opaque, _) = get("/mosaic/holes/wms?", hit).await;
+    assert_eq!(st, StatusCode::OK);
+    for name in [
+        "cache-control",
+        "x-failed-assets",
+        "x-assets",
+        "content-bbox",
+        "content-crs",
+    ] {
+        assert!(clear.contains_key(name), "{name}");
+        assert_eq!(opaque.get(name), clear.get(name), "{name}");
+    }
+    assert_eq!(opaque["cache-control"], "no-store");
+    assert!(
+        opaque["x-failed-assets"]
+            .to_str()
+            .unwrap()
+            .contains(&missing)
+    );
+    assert!(!opaque.contains_key("etag"));
+
+    // #3470: a missing catalog is missing, whatever it is called.
+    let (st, _, _) = get(
+        "/mosaic/outside-2024/wms?",
+        "LAYERS=outside-2024&BBOX=0,0,1,1",
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // A box off an existing layer is still a blank map.
+    for (base, layer) in [
+        ("/mosaic/clean/wms?".to_string(), "clean"),
+        (
+            format!("/mosaicjson/wms?url={}&", clean_file.url()),
+            "mosaicjson",
+        ),
+        (format!("/stac/wms?url={}&assets=data&", item.url()), "stac"),
+        (format!("/cog/wms?url={}&", tif.url()), "cog"),
+    ] {
+        let (st, _, body) = get(&base, &format!("LAYERS={layer}&BBOX=50,50,60,60")).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{base}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let (_, _, rgba) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+        assert_eq!(rgba, [255; 4].repeat(64), "{base}");
+    }
+
+    // So is a box where the mosaic index selects no scene at all.
+    let mut sparse = clean.clone();
+    sparse["quadkey_zoom"] = 2.into();
+    sparse["tiles"] = serde_json::json!({ "12": [tif.path_str()] });
+    let sparse = TempTestFile::write_json("wms_sparse", &sparse);
+    let base = format!("/mosaicjson/wms?url={}&", sparse.url());
+    let (st, _, _) = get(&base, "LAYERS=mosaicjson&BBOX=-100,-50,-90,-40").await;
+    assert_eq!(st, StatusCode::OK);
+}

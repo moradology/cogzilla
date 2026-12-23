@@ -233,8 +233,8 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
         OutputFormat::RawF32,
     )
     .await
-    .expect_err("empty scenes must return NotFound");
-    assert!(matches!(err, TilerError::NotFound(_)), "got {err:?}");
+    .expect_err("empty scenes must return OutOfBounds");
+    assert!(matches!(err, TilerError::OutOfBounds(_)), "got {err:?}");
 
     let missing = vec![vec!["mem://composite_ops_missing_scene.tif".to_string()]];
     let err = run_composite(
