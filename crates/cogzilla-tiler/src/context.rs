@@ -280,6 +280,35 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
         self.insert_entry(key, value, Some(validator));
     }
 
+    /// The fresh entry for `uri`, or the value `load` reads from it. A local file is stamped
+    /// before the read, so an edit made during the read is seen by the next lookup.
+    #[cfg(feature = "stac")]
+    pub(crate) async fn get_or_load<E>(
+        &self,
+        uri: &str,
+        load: impl Future<Output = Result<V, E>>,
+    ) -> Result<Arc<V>, E> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let hit = self.get_fresh(uri, uri);
+        #[cfg(target_arch = "wasm32")]
+        let hit = self.get(uri);
+        if let Some(hit) = hit {
+            return Ok(hit);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let pre_stamp = local_file_stamp(uri);
+        let value = Arc::new(load.await?);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.insert_with_validator(
+            uri.to_string(),
+            Arc::clone(&value),
+            CacheValidator::from_pre_stamp(pre_stamp),
+        );
+        #[cfg(target_arch = "wasm32")]
+        self.insert(uri.to_string(), Arc::clone(&value));
+        Ok(value)
+    }
+
     pub fn remove(&self, key: &str) -> Option<Arc<V>> {
         self.lru.remove(key).map(|entry| entry.value)
     }

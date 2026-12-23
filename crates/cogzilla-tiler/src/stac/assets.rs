@@ -234,37 +234,15 @@ async fn load_rpb_sidecar_cached<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     rpb_href: &str,
 ) -> Option<Arc<cogzilla_tiff::RpcCoeffs>> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(hit) = ctx.catalog_caches.rpb_cache.get_fresh(rpb_href, rpb_href) {
-        return Some(hit);
-    }
-    #[cfg(target_arch = "wasm32")]
-    if let Some(hit) = ctx.catalog_caches.rpb_cache.get(rpb_href) {
-        return Some(hit);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let pre_stamp = crate::context::local_file_stamp(rpb_href);
-    let bytes = ctx
-        .store
-        .get_bytes_capped(rpb_href, 256 * 1024)
-        .await
-        .ok()?;
-    let rpc = cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))?;
-    let rpc = Arc::new(rpc);
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let validator = crate::context::CacheValidator::from_pre_stamp(pre_stamp);
-        ctx.catalog_caches.rpb_cache.insert_with_validator(
-            rpb_href.to_string(),
-            Arc::clone(&rpc),
-            validator,
-        );
-    }
-    #[cfg(target_arch = "wasm32")]
     ctx.catalog_caches
         .rpb_cache
-        .insert(rpb_href.to_string(), Arc::clone(&rpc));
-    Some(rpc)
+        .get_or_load(rpb_href, async {
+            let bytes = ctx.store.get_bytes_capped(rpb_href, 256 * 1024).await;
+            let bytes = bytes.map_err(|_| ())?;
+            cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes)).ok_or(())
+        })
+        .await
+        .ok()
 }
 
 async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
