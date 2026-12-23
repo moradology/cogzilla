@@ -24,7 +24,8 @@ use super::{
 // Zero intermediate float tile allocation — computed directly in scanline loop!
 // ============================================================================
 
-pub(super) fn render_eval_fn<const N: usize, F: Fn(f32, f32) -> f32>(
+#[cfg(not(target_arch = "wasm32"))]
+fn render_eval_fn<const N: usize, F: Fn(f32, f32) -> f32>(
     plan: &CoordPlan<N>,
     style: &SingleBandStyle,
     eval_uv: F,
