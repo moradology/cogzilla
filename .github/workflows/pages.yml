@@ -19,6 +19,9 @@ on:
       - "crates/cogzilla-tiler/**"
       - "crates/cogzilla-wasm/**"
       - "examples/wasm-demo/**"
+      # Real files behind symlinks in examples/wasm-demo
+      - "crates/cogzilla-api/src/terrain-layer.mjs"
+      - "packages/cogzilla-wasm/src/shared-fetch-pool.js"
       - "scripts/build-wasm.sh"
       - "scripts/generate_third_party_licenses.py"
       - "LICENSE"

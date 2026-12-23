@@ -20,6 +20,7 @@ paths:
   - crates/cogzilla-wasm/src/coalescer/tests.rs
   - examples/wasm-demo/shared-fetch-pool.js
   - examples/wasm-demo/worker-pool.js
+  - packages/cogzilla-wasm/src/shared-fetch-pool.js
 enforced_by:
   - crates/cogzilla-tiler/src/bbox/geom/tests.rs::metatile_overview_threshold_on_adjacent_reprojected_grids
   - crates/cogzilla-tiler/src/metatile.rs::already_batched_skips_metatile_collection_wait
