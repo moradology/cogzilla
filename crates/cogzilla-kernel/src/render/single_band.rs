@@ -1475,30 +1475,18 @@ fn sample_rgb_bands_bilinear_separable<const N: usize, const CLEAN: bool>(
                             nd_ov: None,
                             sc_off: None,
                         };
-                        sample_bilinear_block_run::<CLEAN>(
-                            &k0.data,
-                            row0_off,
-                            row1_off,
-                            run.max_lx as usize,
-                            params,
-                            &mut rr_row[s..e],
-                        );
-                        sample_bilinear_block_run::<CLEAN>(
-                            &k1.data,
-                            row0_off,
-                            row1_off,
-                            run.max_lx as usize,
-                            params,
-                            &mut rg_row[s..e],
-                        );
-                        sample_bilinear_block_run::<CLEAN>(
-                            &k2.data,
-                            row0_off,
-                            row1_off,
-                            run.max_lx as usize,
-                            params,
-                            &mut rb_row[s..e],
-                        );
+                        for (blk, row) in
+                            [(k0, &mut *rr_row), (k1, &mut *rg_row), (k2, &mut *rb_row)]
+                        {
+                            sample_bilinear_block_run::<CLEAN>(
+                                &blk.data,
+                                row0_off,
+                                row1_off,
+                                run.max_lx as usize,
+                                params,
+                                &mut row[s..e],
+                            );
+                        }
                     }
                 }
                 _ => {

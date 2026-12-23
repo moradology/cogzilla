@@ -1733,16 +1733,12 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
                         );
                     }
                 }
-                v_pass_clean(&hs[0..band_ring], N, ring, st, wy, &mut row_r);
-                v_pass_clean(&hs[band_ring..2 * band_ring], N, ring, st, wy, &mut row_g);
-                v_pass_clean(
-                    &hs[2 * band_ring..3 * band_ring],
-                    N,
-                    ring,
-                    st,
-                    wy,
-                    &mut row_b,
-                );
+                for (row, hs) in [&mut row_r, &mut row_g, &mut row_b]
+                    .into_iter()
+                    .zip(hs.chunks_exact(band_ring))
+                {
+                    v_pass_clean(hs, N, ring, st, wy, row);
+                }
             }
             if !(row_ok[py] && all_cols_ok && seg_w > 0 && known_complete) {
                 for px in 0..N {
