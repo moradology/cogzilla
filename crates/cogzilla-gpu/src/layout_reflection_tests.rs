@@ -405,9 +405,13 @@ fn all_composed_wgsl_shaders_pass_naga_validator() {
         ),
     ];
     for (name, source) in shaders {
-        let _module = parse_shader(name, source);
+        let module = parse_shader(name, source);
+        assert!(
+            !module.entry_points.is_empty(),
+            "{name} must define at least one compute entry point"
+        );
         #[cfg(target_os = "macos")]
-        check_metal_translation(&_module);
+        check_metal_translation(&module);
     }
 }
 
