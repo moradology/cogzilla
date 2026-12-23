@@ -2031,36 +2031,13 @@ struct WorkerState {
     telemetry: Arc<CoalescerTelemetry>,
 }
 
-struct TerrainAlgUniforms {
-    sun_e: f32,
-    sun_n: f32,
-    sun_u: f32,
-    altitude_deg: f32,
-    z_factor: f32,
-    pad1: f32,
-    pad2: f32,
-    pad3: f32,
-    horizon_radius: u32,
-    horizon_dirs: u32,
-    penumbra_deg: f32,
-    ambient_svf: f32,
-}
-
-impl TerrainAlgUniforms {
-    fn from_algorithm(alg: DemAlgorithm) -> Self {
+impl TerrainParams {
+    /// The fields `alg` decides, over neutral defaults for the rest.
+    fn for_algorithm(alg: DemAlgorithm) -> Self {
         let mut u = Self {
-            sun_e: 0.0,
-            sun_n: 0.0,
             sun_u: 1.0,
-            altitude_deg: 0.0,
             z_factor: 1.0,
-            pad1: 0.0,
-            pad2: 0.0,
-            pad3: 0.0,
-            horizon_radius: 0,
-            horizon_dirs: 0,
-            penumbra_deg: 0.0,
-            ambient_svf: 0.0,
+            ..Self::zeroed()
         };
         match alg {
             DemAlgorithm::Hillshade {
@@ -2106,9 +2083,9 @@ impl TerrainAlgUniforms {
                 u.sun_u = alt.sin();
                 u.z_factor = z_factor;
                 u.altitude_deg = altitude_deg;
-                u.pad1 = blend_intensity.clamp(0.0, 1.0);
-                u.pad2 = if multidirectional { 1.0 } else { 0.0 };
-                u.pad3 = azimuth_deg.to_radians();
+                u._pad1 = blend_intensity.clamp(0.0, 1.0);
+                u._pad2 = if multidirectional { 1.0 } else { 0.0 };
+                u._pad3 = azimuth_deg.to_radians();
                 u.horizon_radius = u32::from(shadow_radius.clamp(8, 64));
                 u.horizon_dirs = 8u32 | if cast_shadows { 0x100u32 } else { 0u32 };
                 u.penumbra_deg = penumbra_deg.max(0.0);
@@ -2122,15 +2099,15 @@ impl TerrainAlgUniforms {
             }
             DemAlgorithm::Tri { .. } | DemAlgorithm::Roughness { .. } => {}
             DemAlgorithm::Tpi { radius, .. } => {
-                u.pad2 = radius as f32;
+                u._pad2 = radius as f32;
             }
             DemAlgorithm::Contours {
                 increment,
                 thickness,
                 ..
             } => {
-                u.pad1 = increment;
-                u.pad2 = thickness as f32;
+                u._pad1 = increment;
+                u._pad2 = thickness as f32;
             }
             DemAlgorithm::Svf {
                 radius,
@@ -2160,18 +2137,18 @@ impl TerrainAlgUniforms {
             } => {
                 u.z_factor = z_factor;
                 u.altitude_deg = altitude_deg;
-                u.pad3 = azimuth_deg.to_radians();
+                u._pad3 = azimuth_deg.to_radians();
                 u.horizon_radius = u32::from(radius.clamp(8, 64));
                 u.horizon_dirs = 1;
                 u.penumbra_deg = penumbra_deg.max(0.0);
             }
             DemAlgorithm::Terrarium { nodata_height }
             | DemAlgorithm::TerrainRgb { nodata_height } => {
-                // What a sample with no elevation is written as: the height in `pad1`, and in
-                // `pad2` whether it counts as data (`nodata_height` asked for) or stays masked.
+                // What a sample with no elevation is written as: the height in `_pad1`, and in
+                // `_pad2` whether it counts as data (`nodata_height` asked for) or stays masked.
                 let asked = nodata_height.filter(|h| h.is_finite());
-                u.pad1 = asked.unwrap_or(0.0);
-                u.pad2 = if asked.is_some() { 1.0 } else { 0.0 };
+                u._pad1 = asked.unwrap_or(0.0);
+                u._pad2 = if asked.is_some() { 1.0 } else { 0.0 };
             }
             DemAlgorithm::Aspect | DemAlgorithm::TerrainRgbCustom { .. } => {}
         }
@@ -2670,7 +2647,7 @@ impl WorkerGpu {
             } => 1.0 / ((radius as f32) * (0.5 * (pixel_size_x_m + pixel_size_y_m)).max(1e-9)),
             _ => 1.0,
         };
-        let u = TerrainAlgUniforms::from_algorithm(alg);
+        let base = TerrainParams::for_algorithm(alg);
         let params = TerrainParams {
             src_w,
             src_h,
@@ -2682,30 +2659,20 @@ impl WorkerGpu {
             coord_mode,
             inv_dx: 1.0 / pixel_size_x_m.max(1e-9),
             inv_dy: 1.0 / pixel_size_y_m.max(1e-9),
-            z_factor: u.z_factor,
-            sun_e: u.sun_e,
-            sun_n: u.sun_n,
-            sun_u: u.sun_u,
             rescale_min: eff_min,
             rescale_max: eff_max,
             inv_range_255,
             inv_range_254,
-            _pad1: u.pad1,
-            _pad2: u.pad2,
             _pad3: if matches!(alg, DemAlgorithm::Tpi { .. }) {
                 tpi_inv_norm
             } else {
-                u.pad3
+                base._pad3
             },
-            horizon_radius: u.horizon_radius,
-            horizon_dirs: u.horizon_dirs,
-            penumbra_deg: u.penumbra_deg,
-            ambient_svf: u.ambient_svf,
             formula_flags,
             saturation,
             alg_submode: alg.gpu_submode(),
-            altitude_deg: u.altitude_deg,
             nodata_merged: indexed_nodata_merged(output, &lut_u32),
+            ..base
         };
         self.queue
             .write_buffer(&slot.tr_params_buf, 0, bytemuck::bytes_of(&params));
