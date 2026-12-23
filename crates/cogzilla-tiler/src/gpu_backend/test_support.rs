@@ -49,6 +49,33 @@ pub(super) fn cpu_sample(
     cogzilla_kernel::sample_general_scaled(src, u, v, scale, scale, mode)
 }
 
+/// [`cpu_sample`] of every band at one source coordinate.
+pub(super) fn cpu_bands<const B: usize>(
+    srcs: &[BandSource<'_>; B],
+    u: f32,
+    v: f32,
+    scale: f32,
+    mode: ResampleMode,
+) -> [f32; B] {
+    srcs.each_ref()
+        .map(|src| cpu_sample(src, u, v, scale, mode))
+}
+
+/// `n` evenly spaced source coordinates over `4.0..250.0`.
+pub(super) fn ramp_coords(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect()
+}
+
+/// Largest difference over the first three channels of two pixels.
+pub(super) fn rgb_diff(a: &[u8], b: &[u8]) -> i32 {
+    (0..3)
+        .map(|c| (a[c] as i32 - b[c] as i32).abs())
+        .max()
+        .unwrap()
+}
+
 pub(super) fn f32_at(bytes: &[u8], offset: usize) -> f32 {
     f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }

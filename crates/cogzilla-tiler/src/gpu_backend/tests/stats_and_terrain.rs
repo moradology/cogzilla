@@ -23,17 +23,12 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
     let b2 = mk_band(100, 1, 2);
     let b3 = mk_band(500, 2, 1);
     let bl = [[Some(&b0)], [Some(&b1)], [Some(&b2)], [Some(&b3)]];
-    let srcs: Vec<_> = bl
-        .iter()
-        .map(|r| BandSource::new(w, h, w, h, 0, 0, 1, 1, r))
-        .collect();
+    let srcs = bl
+        .each_ref()
+        .map(|r| BandSource::new(w, h, w, h, 0, 0, 1, 1, r));
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
-        .collect();
-    let v_coords: Vec<f32> = (0..n)
-        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
-        .collect();
+    let u_coords = ramp_coords(n);
+    let v_coords = ramp_coords(n);
 
     // 1. 4-band planar RawF32 cube
     if let Some(raw) = gpu.render_bbox(
@@ -88,22 +83,8 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
         let mut max_err = 0.0f32;
         for py in (8..n - 8).step_by(37) {
             for px in (8..n - 8).step_by(37) {
-                let s0 = cpu_sample(
-                    &srcs[0],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    ResampleMode::Lanczos,
-                );
-                let s1 = cpu_sample(
-                    &srcs[1],
-                    u_coords[px],
-                    v_coords[py],
-                    1.0,
-                    ResampleMode::Lanczos,
-                );
-                let s2 = cpu_sample(
-                    &srcs[2],
+                let [s0, s1, s2, _] = cpu_bands(
+                    &srcs,
                     u_coords[px],
                     v_coords[py],
                     1.0,
