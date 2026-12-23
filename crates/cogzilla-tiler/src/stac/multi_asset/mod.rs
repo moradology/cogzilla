@@ -31,7 +31,7 @@ use crate::error::TilerError;
 use crate::plan::{BandSelection, ReadOpts};
 use crate::stac::assets::StacRasterAsset;
 
-pub use self::render::{render_mixed_raster_bbox_with_ortho, render_multi_asset_bbox_with_ortho};
+pub use self::render::render_mixed_raster_bbox_with_ortho;
 pub use crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho;
 
 pub(crate) fn f32_planes_to_raster_buffer(

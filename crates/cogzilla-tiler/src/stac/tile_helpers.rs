@@ -33,7 +33,7 @@ use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::stac::multi_asset::{
-    render_mixed_raster_bbox_with_ortho, render_multi_asset_bbox_with_ortho,
+    render_mixed_grid_bbox_with_ortho, render_mixed_raster_bbox_with_ortho,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::stac::native_assets::NativeStacAsset;
@@ -339,7 +339,7 @@ pub async fn render_stac_bbox_opt_with_ortho<S: CogBlockStore>(
     req: &crate::bbox::BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
     if let Some(ab) = slot_bands {
-        render_multi_asset_bbox_with_ortho(tiler, cogs, ab, req).await
+        render_mixed_grid_bbox_with_ortho(tiler, cogs, req, Some(ab)).await
     } else if req.native_preview {
         render_bbox_with_request(
             tiler,
