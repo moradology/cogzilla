@@ -41,6 +41,11 @@ enforced_by:
   - crates/cogzilla-io/tests/bytestore_middleware.rs::disk_revalidates_unpinned_ranges_and_never_trusts_missing_validators
   - crates/cogzilla-io/tests/bytestore_middleware.rs::disk_pins_and_retires_stale_ranges_on_source_changed
   - crates/cogzilla-io/tests/bytestore_middleware.rs::disk_immutable_restart_bypass_and_ttl
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::disk_keeps_ranges_when_revalidation_fails_3515
+  - crates/cogzilla-io/src/middleware/limiter.rs::permit_timeout_during_freshness_probe_is_an_error_3515
+  - crates/cogzilla-io/src/store/tests.rs::mounted_store_probe_failure_is_not_a_change_3515
+  - crates/cogzilla-tiler/src/pmtiles/io/tests.rs::failed_revalidation_retires_only_changed_or_gone_archives_3515
+  - crates/cogzilla-tiler/src/pmtiles/io/tests.rs::waiters_share_a_failed_archive_revalidation_3515
   - crates/cogzilla-pgstac/src/lean/tests.rs::partition_expiry_and_invalidation_preserve_the_compiled_plan
   - crates/cogzilla-pgstac/src/lean/tests.rs::issue_2955_zero_partition_ttl_discovers_on_every_walk
   - crates/cogzilla-zarr/src/reader/tests.rs::cached_temporal_plane_never_sits_beside_newer_shard_revision_3517
@@ -114,6 +119,16 @@ Icechunk reads must keep manifest checksums attached to the logical key through
 range translation and batched window decoding. A bare resolved location omits
 the checksum. Use the manifest store's conditional reads and propagate
 `SourceChanged` when the external object no longer matches.
+
+## Failed freshness checks
+
+A failed check is not a change (#3481, #3515). `CogStore`, PMTiles archives, and
+`DiskCachedStore` drop a cached copy only if the origin reports a change or
+`IoError::retires_cached_source` holds (changed, `404`, `410`, `412`, `416`). After any other error
+(5xx, 429, `401`/`403`, timeouts) they return the error, keep the copy, and leave its TTL
+expired so the next request probes again. For COGs and PMTiles, requests queued behind the failed probe
+share its error. `ByteStore::is_unchanged` implementations and wrappers must return a
+failed probe as `Err`, never `Ok(false)`.
 
 Kerchunk references carry no checksum, so cached target bytes are keyed on the
 manifest's revision: the root revision for JSON, plus the refs generation for

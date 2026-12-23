@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -128,17 +128,15 @@ async fn allowlist_rejects_forbidden_uris_before_hitting_inner_store() {
         assert!(matches!(err.root(), IoError::Forbidden(_)));
 
         assert_eq!(store.head_validator(bad).await, None);
-        assert!(
-            !store
-                .is_unchanged(
-                    bad,
-                    &RemoteValidator {
-                        etag: Some("\"v1\"".into()),
-                        last_modified: None,
-                    },
-                )
-                .await
-        );
+        let validator = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let err = store
+            .is_unchanged(bad, &validator)
+            .await
+            .expect_err("must forbid is_unchanged");
+        assert!(matches!(err.root(), IoError::Forbidden(_)));
     }
 
     // Zero inner requests must have been issued for any forbidden URI.
@@ -745,9 +743,9 @@ impl ByteStore for RevisionStore {
         Ok(resp)
     }
 
-    async fn is_unchanged(&self, _: &str, validator: &RemoteValidator) -> bool {
+    async fn is_unchanged(&self, _: &str, validator: &RemoteValidator) -> Result<bool, IoError> {
         self.probes.fetch_add(1, Ordering::SeqCst);
-        self.revision() == *validator
+        Ok(self.revision() == *validator)
     }
 
     async fn get_suffix(&self, _: &str, _: u64) -> Result<Option<RangeResponse>, IoError> {
@@ -860,6 +858,49 @@ async fn disk_pins_and_retires_stale_ranges_on_source_changed() {
             Err(IoError::SourceChanged { .. })
         ));
         assert_eq!(cache.entry_count(), 0);
+    }
+}
+
+/// A failed revalidation keeps the disk entry unless the origin says the object is gone.
+#[tokio::test]
+async fn disk_keeps_ranges_when_revalidation_fails_3515() {
+    for batch in [false, true] {
+        for (status, gone) in [(503, false), (404, true)] {
+            let dir = TempDir::new("inconclusive");
+            let cache = Arc::new(DiskBlockCache::open(&dir.path, 65536).unwrap());
+            let failing = Arc::new(AtomicBool::new(false));
+            let mem = MemoryByteStore::new();
+            mem.insert(OBJ, sample_bytes(16));
+            let origin = HookByteStore::new(mem).unchanged(true).on(Op::Unchanged, {
+                let failing = Arc::clone(&failing);
+                move |url| {
+                    let failed = failing.load(Ordering::SeqCst);
+                    async move {
+                        if failed {
+                            Err(IoError::HttpStatus { status, url })
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            });
+            let store = origin.clone().with_disk_cache(Arc::clone(&cache));
+            disk_read(&store, false).await.unwrap();
+            store.flush();
+
+            failing.store(true, Ordering::SeqCst);
+            let err = disk_read(&store, batch).await.expect_err("probe failed");
+            assert!(matches!(err.root(), IoError::HttpStatus { status: s, .. } if *s == status));
+            assert_eq!(cache.entry_count(), usize::from(!gone), "{status}");
+
+            failing.store(false, Ordering::SeqCst);
+            assert_eq!(
+                disk_read(&store, batch).await.unwrap(),
+                sample_bytes(16)[..2]
+            );
+            let refetched = origin.count(Op::Range) > 1;
+            assert_eq!(refetched, gone, "{status}: wrong reuse");
+        }
     }
 }
 
@@ -1101,7 +1142,7 @@ async fn limited_store_gates_head_validator_and_is_unchanged() {
             if i % 2 == 0 {
                 assert_eq!(s.head_validator(uri).await.as_deref(), Some("\"v1\""));
             } else {
-                assert!(s.is_unchanged(uri, &v).await);
+                assert!(s.is_unchanged(uri, &v).await.unwrap());
             }
         }));
     }

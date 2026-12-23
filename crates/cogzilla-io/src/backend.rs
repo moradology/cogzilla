@@ -921,7 +921,7 @@ impl CogSource {
                 )
                 .await
             }
-            Self::Custom { uri, store } => Ok(store.is_unchanged(uri, validator).await),
+            Self::Custom { uri, store } => store.is_unchanged(uri, validator).await,
             _ => unreachable!("cloud variants handled above"),
         }
     }

@@ -202,6 +202,7 @@ pub(super) async fn fetch_suffix_with_size_retry<S: ByteStore>(
 }
 
 /// Keep using a shard index from before the last TTL expiry if its shard has not changed since.
+/// If the check fails, the index stays cached but unconfirmed, and the caller's read decides.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 async fn renew_shard_index<S: ByteStore>(
     store: &S,
@@ -220,7 +221,7 @@ async fn renew_shard_index<S: ByteStore>(
     }
     if let Some((index, total_size, token)) = caches.shard_indexes.get_with_validator(index_key)
         && let Some(validator) = strong_validator(token.as_deref())
-        && store.is_unchanged(uri, &validator).await
+        && matches!(store.is_unchanged(uri, &validator).await, Ok(true))
     {
         flight.put_index_if_fresh(Arc::clone(index_key), index, total_size, token);
     }

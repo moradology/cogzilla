@@ -230,15 +230,13 @@ impl<S: ByteStore> ByteStore for AllowlistStore<S> {
         &self,
         uri: &str,
         validator: &RemoteValidator,
-    ) -> impl Future<Output = bool> + MaybeSend {
-        let allowed = self.allowlist.check_url(uri).is_ok();
+    ) -> impl Future<Output = Result<bool, IoError>> + MaybeSend {
+        let check = self.allowlist.check_url(uri);
         let inner = self.inner.clone();
         let uri_owned = uri.to_string();
         let val_owned = validator.clone();
         async move {
-            if !allowed {
-                return false;
-            }
+            check?;
             inner.is_unchanged(&uri_owned, &val_owned).await
         }
     }

@@ -247,7 +247,8 @@ async fn pmtiles_instance_scoped_eviction_preserves_newer_entry() {
             validator: rv,
             opened_at: Instant::now(),
             last_checked_ms: AtomicU64::new(0),
-            revalidate_lock: tokio::sync::Mutex::new(()),
+            revalidate_seq: AtomicU64::new(0),
+            revalidate_lock: Default::default(),
         },
         last_used: AtomicU64::new(1),
     });

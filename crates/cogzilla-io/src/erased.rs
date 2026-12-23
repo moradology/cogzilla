@@ -117,7 +117,7 @@ pub trait ErasedByteStore: MaybeSend + MaybeSync + 'static {
         &'a self,
         uri: &'a str,
         validator: &'a RemoteValidator,
-    ) -> IoBoxFuture<'a, bool>;
+    ) -> IoBoxFuture<'a, Result<bool, IoError>>;
 
     /// Remote metadata revalidation TTL.
     fn remote_cache_ttl(&self) -> Duration;
@@ -250,7 +250,7 @@ impl<S: ByteStore> ErasedByteStore for S {
         &'a self,
         uri: &'a str,
         validator: &'a RemoteValidator,
-    ) -> IoBoxFuture<'a, bool> {
+    ) -> IoBoxFuture<'a, Result<bool, IoError>> {
         Box::pin(ByteStore::is_unchanged(self, uri, validator))
     }
 
@@ -447,7 +447,7 @@ impl ByteStore for DynByteStore {
         &self,
         uri: &str,
         validator: &RemoteValidator,
-    ) -> impl Future<Output = bool> + MaybeSend {
+    ) -> impl Future<Output = Result<bool, IoError>> + MaybeSend {
         let store = Arc::clone(&self.0);
         let uri = uri.to_string();
         let validator = validator.clone();

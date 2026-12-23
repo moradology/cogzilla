@@ -237,14 +237,17 @@ impl<S> DiskCachedStore<S> {
 impl<S: ByteStore> DiskCachedStore<S> {
     /// A successful revalidation pins the rest of this batch, including misses,
     /// so a partial hit cannot mix the confirmed revision with a later one.
+    /// A failed one is returned, and keeps the entry unless the object changed or is gone.
     async fn lookup(
         &self,
         uri: &str,
         key: [u8; 16],
         require_metadata: bool,
         validator: &mut Option<Revision>,
-    ) -> Option<(RangeResponse, u32)> {
-        let (raw, generation) = self.cache.get_by_key_with_gen(key).await?;
+    ) -> Result<Option<(RangeResponse, u32)>, IoError> {
+        let Some((raw, generation)) = self.cache.get_by_key_with_gen(key).await else {
+            return Ok(None);
+        };
         if let Some(entry) = decode_disk_range(raw)
             && (!require_metadata || entry.from_full_resp)
             && validator.as_ref().is_none_or(|v| {
@@ -260,7 +263,15 @@ impl<S: ByteStore> DiskCachedStore<S> {
             let fresh = match self.policy {
                 FreshnessPolicy::Revalidate if validator.is_none() => {
                     if let Some(revision) = Revision::from_response(&entry.resp)
-                        && self.inner.is_unchanged(uri, &revision).await
+                        && self
+                            .inner
+                            .is_unchanged(uri, &revision)
+                            .await
+                            .inspect_err(|e| {
+                                if e.retires_cached_source() {
+                                    self.cache.invalidate_if_gen(key, generation);
+                                }
+                            })?
                     {
                         *validator = Some(revision);
                         true
@@ -275,13 +286,13 @@ impl<S: ByteStore> DiskCachedStore<S> {
                 | FreshnessPolicy::Revalidate => true,
             };
             if fresh {
-                return Some((entry.resp, generation));
+                return Ok(Some((entry.resp, generation)));
             }
         }
         // Retire stale or undecodable bytes before the origin read, even when
         // that read returns SourceChanged. Never remove a concurrent replacement.
         self.cache.invalidate_if_gen(key, generation);
-        None
+        Ok(None)
     }
 }
 
@@ -307,7 +318,7 @@ impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
         }
         let mut revision = self.policy.validator(uri, validator)?.cloned();
         let key = DiskBlockCache::range_key_bytes(uri, offset, len);
-        if let Some((resp, _)) = self.lookup(uri, key, true, &mut revision).await {
+        if let Some((resp, _)) = self.lookup(uri, key, true, &mut revision).await? {
             return Ok(resp);
         }
         let resp = self
@@ -345,7 +356,7 @@ impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
 
         for (idx, req) in reqs.iter().enumerate() {
             let key = DiskBlockCache::range_key_bytes(uri, req.offset, u64::from(req.len));
-            if let Some((resp, generation)) = self.lookup(uri, key, false, &mut revision).await {
+            if let Some((resp, generation)) = self.lookup(uri, key, false, &mut revision).await? {
                 results[idx] = resp.bytes;
                 hits.push((key, generation));
             } else {

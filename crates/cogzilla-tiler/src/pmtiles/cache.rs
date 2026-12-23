@@ -45,7 +45,11 @@ pub enum PmTilesFreshness {
         validator: RemoteValidator,
         opened_at: Instant,
         last_checked_ms: AtomicU64,
-        revalidate_lock: tokio::sync::Mutex<()>,
+        /// Counts inconclusive revalidation failures, so callers queued behind one share its error.
+        revalidate_seq: AtomicU64,
+        /// Serializes TTL-expired revalidation. Holds the last inconclusive check's `(seq, error)`
+        /// for callers queued behind it.
+        revalidate_lock: tokio::sync::Mutex<Option<(u64, Arc<IoError>)>>,
     },
     /// Generic `ByteStore` or remote backend without validators: reused only within
     /// `remote_cache_ttl()` and evicted/reopened once the TTL is zero or expired.
@@ -317,6 +321,12 @@ impl PmTilesArchiveCache {
             .is_some()
     }
 
+    /// Whether `expected` itself, not a replacement, is still cached.
+    fn contains_same(&self, expected: &OpenedPmTiles) -> bool {
+        self.get_entry(expected.store_id, &expected.cache_url)
+            .is_some_and(|v| std::ptr::eq(Arc::as_ptr(&v), expected))
+    }
+
     pub(crate) async fn lock_inflight(&self, store_id: u64, url: &str) -> ArchiveFlightGuard<'_> {
         self.epoch_gate
             .lock_flight(&archive_cache_key(store_id, url))
@@ -534,6 +544,7 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             validator,
             opened_at,
             last_checked_ms,
+            revalidate_seq,
             revalidate_lock,
         } => {
             let ttl = io.remote_cache_ttl();
@@ -544,7 +555,8 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             {
                 return Ok(true);
             }
-            let _guard = cogzilla_io::lock_tracking_upstream_wait(revalidate_lock).await;
+            let seen_seq = revalidate_seq.load(Ordering::Acquire);
+            let mut last_failure = cogzilla_io::lock_tracking_upstream_wait(revalidate_lock).await;
             let elapsed_ms = opened_at.elapsed().as_millis() as u64;
             if ttl > Duration::ZERO
                 && elapsed_ms.saturating_sub(last_checked_ms.load(Ordering::Relaxed))
@@ -552,12 +564,24 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             {
                 return Ok(true);
             }
+            // Retired while we were queued: reopen instead of probing the old revision again.
+            if !pmtiles.archive_cache.contains_same(entry) {
+                return Ok(false);
+            }
+            // A check that failed while we were queued answers for us too; otherwise every waiter
+            // would sit through its own attempt against a failing origin.
+            if let Some((failed_seq, e)) = last_failure.as_ref()
+                && *failed_seq > seen_seq
+            {
+                return Err(TilerError::Io(IoError::Shared(Arc::clone(e))));
+            }
             if validator.etag.is_none() && validator.last_modified.is_none() {
                 pmtiles.archive_cache.remove_if_same(entry);
                 return Ok(false);
             }
             match entry.backend.revalidate_remote(validator).await {
                 Ok(true) => {
+                    *last_failure = None;
                     last_checked_ms
                         .store(opened_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                     Ok(true)
@@ -566,9 +590,15 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
                     pmtiles.archive_cache.remove_if_same(entry);
                     Ok(false)
                 }
-                Err(e) => {
+                Err(e) if e.retires_cached_source() => {
                     pmtiles.archive_cache.remove_if_same(entry);
                     Err(TilerError::Io(e))
+                }
+                Err(e) => {
+                    let seq = revalidate_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    let e = Arc::new(e);
+                    *last_failure = Some((seq, Arc::clone(&e)));
+                    Err(TilerError::Io(IoError::Shared(e)))
                 }
             }
         }

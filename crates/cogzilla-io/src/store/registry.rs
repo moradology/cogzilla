@@ -908,17 +908,7 @@ impl CogStore {
                             Ok(false)
                         }
                         Err(e) => {
-                            // Anything else (5xx, 429, auth, timeouts) says nothing about the
-                            // bytes: keep them, and leave `last_checked_ms` for a later retry.
-                            // `416` means the object is now empty.
-                            if matches!(
-                                e.root(),
-                                IoError::SourceChanged { .. }
-                                    | IoError::HttpStatus {
-                                        status: 404 | 410 | 416,
-                                        ..
-                                    }
-                            ) {
+                            if e.retires_cached_source() {
                                 *last_failure = None;
                                 self.invalidate_uri(uri, Some(cog.id));
                                 return Err(e);
