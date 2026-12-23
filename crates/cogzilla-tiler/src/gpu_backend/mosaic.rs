@@ -380,6 +380,9 @@ impl GpuBackend {
 struct ServerTemporalGpuSession<'a> {
     backend: &'a GpuBackend,
     grid: GpuTemporalGrid,
+    /// Counts the session in `in_flight` until `finish_grid` returns or the session is dropped.
+    /// Declared after `grid` so an abandoned session frees its buffers first.
+    _ticket: GpuTicket<'a>,
 }
 
 #[cfg(feature = "zarr")]
@@ -411,7 +414,11 @@ impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession<'_> {
         op: cogzilla_zarr::TemporalOp,
         tw: u32,
     ) -> Result<Vec<f32>, String> {
-        let Self { backend, grid } = *self;
+        let Self {
+            backend,
+            grid,
+            _ticket,
+        } = *self;
         // Release the reducer lock before blocking on readback.
         let submitted = backend.lock_temporal()?.submit_finish_grid(grid, op, tw);
         submitted
@@ -484,6 +491,9 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
         &self,
         total_state_elems: usize,
     ) -> Result<Box<dyn cogzilla_zarr::TemporalGpuSession + '_>, String> {
+        let ticket = self
+            .admit()
+            .ok_or_else(|| "GPU device is unhealthy".to_string())?;
         let grid = self
             .lock_temporal()?
             .create_grid(total_state_elems)
@@ -491,6 +501,7 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
         Ok(Box::new(ServerTemporalGpuSession {
             backend: self,
             grid,
+            _ticket: ticket,
         }))
     }
 }
