@@ -1636,8 +1636,12 @@ pub(super) fn widened_plane_separable_into_with_tables(
     }
 }
 
-/// Zero-copy slice of `len` contiguous `f32` pixels helper, dispatch horizontal pass for a
-/// clean band row into `hs_row`.
+/// Horizontal pass of one clean source row into `hs_row`. Reads the decoded F32 block without a
+/// copy when the full padded span lies inside one block; falls back to `read_row_segment` at tile
+/// seams.
+///
+/// [`widened_plane_separable_into_with_tables`] keeps its own copy: calling this there made
+/// downsampling bands with nodata execute 2-4% more instructions.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn h_pass_clean_dispatch(
