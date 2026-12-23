@@ -620,67 +620,34 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         });
                     let eff_scene_style: &RenderStyle =
                         folded_scene.as_deref().unwrap_or(scene_style.as_ref());
-                    let render_res = if cogs.len() == 1 || on_one_grid(&cogs) {
-                        render_bbox_with_request(
-                            &self.ctx,
-                            &cogs,
-                            &BboxRenderRequest::new(
-                                target_geobox.bounds(),
-                                target_geobox.width,
-                                target_geobox.height,
-                                eff_scene_style,
-                                scene_fmt,
-                            )
-                            .dst_crs(&target_geobox.crs)
-                            .resample(plan.resample)
-                            .styling(
-                                if is_f32_out {
-                                    None
-                                } else {
-                                    plan.custom_colormap.as_ref()
-                                },
-                                if is_f32_out {
-                                    None
-                                } else {
-                                    plan.color_formula.as_ref()
-                                },
-                            )
-                            .return_mask(true)
-                            .unscale(plan.unscale)
-                            .ortho(&plan.ortho),
-                        )
-                        .await
+                    let one_grid = cogs.len() == 1 || on_one_grid(&cogs);
+                    let (colormap, formula) = if is_f32_out {
+                        (None, None)
                     } else {
-                        render_mixed_grid_bbox_with_ortho(
-                            &self.ctx,
-                            &cogs,
-                            &crate::bbox::BboxRenderRequest {
-                                dst_crs: &target_geobox.crs,
-                                resample: plan.resample,
-                                custom_lut: if is_f32_out {
-                                    None
-                                } else {
-                                    plan.custom_colormap.as_ref()
-                                },
-                                color_formula: if is_f32_out {
-                                    None
-                                } else {
-                                    plan.color_formula.as_ref()
-                                },
-                                return_mask: true,
-                                unscale: plan.unscale,
-                                ortho: &plan.ortho,
-                                ..crate::bbox::BboxRenderRequest::new(
-                                    target_geobox.bounds(),
-                                    w as u32,
-                                    h as u32,
-                                    &scene_style,
-                                    scene_fmt,
-                                )
-                            },
-                            None,
-                        )
-                        .await
+                        (plan.custom_colormap.as_ref(), plan.color_formula.as_ref())
+                    };
+                    // Only the one-grid renderer is given the style with scale and offset folded in.
+                    let req = BboxRenderRequest::new(
+                        target_geobox.bounds(),
+                        target_geobox.width,
+                        target_geobox.height,
+                        if one_grid {
+                            eff_scene_style
+                        } else {
+                            &scene_style
+                        },
+                        scene_fmt,
+                    )
+                    .dst_crs(&target_geobox.crs)
+                    .resample(plan.resample)
+                    .styling(colormap, formula)
+                    .return_mask(true)
+                    .unscale(plan.unscale)
+                    .ortho(&plan.ortho);
+                    let render_res = if one_grid {
+                        render_bbox_with_request(&self.ctx, &cogs, &req).await
+                    } else {
+                        render_mixed_grid_bbox_with_ortho(&self.ctx, &cogs, &req, None).await
                     };
                     let Some(scene_bytes) = tracker.observe_render(
                         render_res,
@@ -691,9 +658,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         continue;
                     };
 
-                    if forward_source_nodata {
-                        common_nodata.observe(&cogs);
-                    }
                     if is_f64_out {
                         let expected_nb = scene_style.output_bands().max(1);
                         if acc.push_f64_bytes_exact(&scene_bytes, expected_nb, h, w, scene_round)?
