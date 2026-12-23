@@ -676,42 +676,23 @@ fn encode_rgb_planes<const N: usize>(
     style: &RgbStyle,
 ) -> Bytes {
     let ramps = style.ramps();
-    let npix = N * N;
-    match style.format {
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let mut out = BytesMut::with_capacity(npix * 12);
-            for plane in [r_plane, g_plane, b_plane] {
-                for &v in &plane[..npix] {
-                    out.put_slice(&v.to_le_bytes());
-                }
+    super::rgb::encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
+        let off0 = py * N;
+        for px in 0..N {
+            let r = r_plane[off0 + px];
+            let g = g_plane[off0 + px];
+            let b = b_plane[off0 + px];
+            let off = px * 4;
+            if r.is_nan() && g.is_nan() && b.is_nan() {
+                row_rgba[off..off + 4].fill(0);
+            } else {
+                row_rgba[off] = if r.is_nan() { 0 } else { ramps[0].apply_u8(r) };
+                row_rgba[off + 1] = if g.is_nan() { 0 } else { ramps[1].apply_u8(g) };
+                row_rgba[off + 2] = if b.is_nan() { 0 } else { ramps[2].apply_u8(b) };
+                row_rgba[off + 3] = 255;
             }
-            out.freeze()
         }
-        OutputFormat::Png
-        | OutputFormat::Webp { .. }
-        | OutputFormat::Avif { .. }
-        | OutputFormat::Jxl { .. }
-        | OutputFormat::Jpeg { .. }
-        | OutputFormat::RawRgba => {
-            super::rgb::encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
-                let off0 = py * N;
-                for px in 0..N {
-                    let r = r_plane[off0 + px];
-                    let g = g_plane[off0 + px];
-                    let b = b_plane[off0 + px];
-                    let off = px * 4;
-                    if r.is_nan() && g.is_nan() && b.is_nan() {
-                        row_rgba[off..off + 4].fill(0);
-                    } else {
-                        row_rgba[off] = if r.is_nan() { 0 } else { ramps[0].apply_u8(r) };
-                        row_rgba[off + 1] = if g.is_nan() { 0 } else { ramps[1].apply_u8(g) };
-                        row_rgba[off + 2] = if b.is_nan() { 0 } else { ramps[2].apply_u8(b) };
-                        row_rgba[off + 3] = 255;
-                    }
-                }
-            })
-        }
-    }
+    })
 }
 
 fn filter_tile_band<const N: usize>(
