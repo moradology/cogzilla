@@ -62,7 +62,7 @@ impl HookByteStore {
         }
     }
 
-    /// Run `f(uri)` before every `op`; an `Err` fails the call (`Head`/`Unchanged` ignore it).
+    /// Run `f(uri)` before every `op`; an `Err` fails the call (`Head` ignores it).
     pub fn on<F, Fut>(mut self, op: Op, f: F) -> Self
     where
         F: Fn(String) -> Fut + Send + Sync + 'static,
@@ -161,8 +161,9 @@ impl ByteStore for HookByteStore {
         self.pre(Op::Head, uri).await.ok().and(self.etag.clone())
     }
 
-    async fn is_unchanged(&self, uri: &str, _validator: &RemoteValidator) -> bool {
-        self.pre(Op::Unchanged, uri).await.is_ok() && self.unchanged
+    async fn is_unchanged(&self, uri: &str, _validator: &RemoteValidator) -> Result<bool, IoError> {
+        self.pre(Op::Unchanged, uri).await?;
+        Ok(self.unchanged)
     }
 
     fn store_id(&self) -> u64 {

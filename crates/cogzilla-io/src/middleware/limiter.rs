@@ -355,13 +355,13 @@ impl<S: ByteStore> ByteStore for LimitedStore<S> {
         &self,
         uri: &str,
         validator: &RemoteValidator,
-    ) -> impl Future<Output = bool> + MaybeSend {
+    ) -> impl Future<Output = Result<bool, IoError>> + MaybeSend {
         let store = self.clone();
         let uri_owned = uri.to_string();
         let val_owned = validator.clone();
         async move {
             store
-                .run_limited_infallible(&uri_owned, false, || {
+                .run_limited(&uri_owned, || {
                     store.inner.is_unchanged(&uri_owned, &val_owned)
                 })
                 .await
@@ -483,5 +483,35 @@ mod tests {
             elapsed_after_queue < twenty_pct,
             "fetch must time out at remaining 10% budget, not start a fresh deadline (elapsed={elapsed_after_queue:?})"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permit_timeout_during_freshness_probe_is_an_error_3515() {
+        let uri = "mem://test/a.tif";
+        let pool = OriginLimiterPool::new(1, 1).with_permit_timeout(Duration::from_secs(1));
+        let origin = pool.for_origin(&LimitedStore::<DelayedStore>::origin_key(uri));
+        let _held = origin
+            .acquire_timeout(Duration::from_secs(1))
+            .await
+            .expect("acquire sole permit");
+
+        let probe = crate::test_store::HookByteStore::new(crate::MemoryByteStore::new());
+        let store = crate::CogStore::builder()
+            .register_scheme_store(
+                "mem",
+                LimitedStore::with_shared(probe.clone(), Arc::new(pool)),
+            )
+            .unwrap()
+            .build();
+        let validator = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let err = store
+            .revalidate_uri(uri, &validator)
+            .await
+            .expect_err("a permit timeout says nothing about the object");
+        assert!(matches!(err.root(), IoError::UpstreamTimeout(_)), "{err:?}");
+        assert_eq!(probe.count(crate::test_store::Op::Unchanged), 0);
     }
 }

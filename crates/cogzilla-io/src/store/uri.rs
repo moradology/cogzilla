@@ -190,9 +190,10 @@ impl ByteStore for CogStore {
         &self,
         uri: &str,
         validator: &crate::backend::RemoteValidator,
-    ) -> impl std::future::Future<Output = bool> + crate::byte_store::MaybeSend {
+    ) -> impl std::future::Future<Output = Result<bool, IoError>> + crate::byte_store::MaybeSend
+    {
         let (store, uri, val) = (self.clone(), uri.to_string(), validator.clone());
-        async move { store.revalidate_uri(&uri, &val).await.unwrap_or(false) }
+        async move { store.revalidate_uri(&uri, &val).await }
     }
 
     fn remote_cache_ttl(&self) -> std::time::Duration {

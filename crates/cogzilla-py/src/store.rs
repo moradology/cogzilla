@@ -145,7 +145,7 @@ impl ByteStore for PyByteStore {
         dispatch_store!(self, s => s.get_object_conditional(uri, max_bytes, validator).await)
     }
 
-    async fn is_unchanged(&self, uri: &str, validator: &RemoteValidator) -> bool {
+    async fn is_unchanged(&self, uri: &str, validator: &RemoteValidator) -> Result<bool, IoError> {
         dispatch_store!(self, s => s.is_unchanged(uri, validator).await)
     }
 

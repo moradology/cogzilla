@@ -970,3 +970,136 @@ async fn pmtiles_source_changed_evicts_mounted_archives() {
         assert_eq!(tile.as_ref(), b"newer", "{mount}");
     }
 }
+
+fn single_tile_archive(tile: &[u8]) -> Vec<u8> {
+    let mut builder = cogzilla_pmtiles::PmTilesBuilder::new(TileType::Png)
+        .with_internal_compression(Compression::None)
+        .with_tile_compression(Compression::None);
+    builder.add_tile(0, 0, 0, tile.to_vec()).unwrap();
+    builder.build().unwrap()
+}
+
+fn last_checked_ms(archive: &OpenedPmTiles) -> u64 {
+    match &archive.freshness {
+        PmTilesFreshness::Revalidatable {
+            last_checked_ms, ..
+        } => last_checked_ms.load(Ordering::Relaxed),
+        other => panic!("expected a revalidatable archive, got {other:?}"),
+    }
+}
+
+/// Only a changed or missing object may retire the archive; a failed probe keeps it, surfaces the
+/// error, and leaves the TTL expired.
+#[tokio::test]
+async fn failed_revalidation_retires_only_changed_or_gone_archives_3515() {
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+    use std::sync::atomic::{AtomicU16, AtomicUsize};
+
+    for (code, gone) in [
+        (503, false),
+        (429, false),
+        (403, false),
+        (404, true),
+        (410, true),
+        (416, true),
+    ] {
+        let status = Arc::new(AtomicU16::new(0));
+        let hits: Arc<[AtomicUsize; 2]> = Arc::default();
+        let server = MockHttpServer::spawn({
+            let (status, hits) = (Arc::clone(&status), Arc::clone(&hits));
+            let archive = single_tile_archive(b"tile");
+            move |req| {
+                let probe = req.header("if-none-match").is_some();
+                hits[usize::from(!probe)].fetch_add(1, Ordering::SeqCst);
+                match status.load(Ordering::SeqCst) {
+                    0 if probe => MockResponse::status(304, ""),
+                    0 => MockResponse::range_bytes(&req, &archive),
+                    code => MockResponse::status(code, ""),
+                }
+                .header("ETag", "\"v1\"")
+            }
+        })
+        .await;
+        let mut store = cogzilla_io::CogStore::new(1024 * 1024);
+        store.remote_cache_ttl = std::time::Duration::ZERO;
+        let pmtiles = PmTilesState::new();
+        let url = format!("{}/a.pmtiles", server.url());
+        let archive = open_pmtiles(&store, &pmtiles, &url).await.unwrap();
+        let reads = hits[1].load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        status.store(code, Ordering::SeqCst);
+        let probes = hits[0].load(Ordering::SeqCst);
+        let err = open_pmtiles(&store, &pmtiles, &url).await.unwrap_err();
+        assert!(
+            matches!(&err, TilerError::Io(e)
+                if matches!(e.root(), IoError::HttpStatus { status, .. } if *status == code)),
+            "{code}: {err:?}"
+        );
+        assert!(hits[0].load(Ordering::SeqCst) > probes, "{code}: no probe");
+        assert_eq!(pmtiles.archive_cache.is_empty(), gone, "{code}: eviction");
+        assert_eq!(last_checked_ms(&archive), 0, "{code}: TTL refreshed");
+
+        status.store(0, Ordering::SeqCst);
+        let again = open_pmtiles(&store, &pmtiles, &url).await.unwrap();
+        assert_eq!(!Arc::ptr_eq(&again, &archive), gone, "{code}: reuse");
+        assert_eq!(hits[1].load(Ordering::SeqCst) > reads, gone, "{code}: GETs");
+        assert!(gone || last_checked_ms(&archive) > 0, "{code}: stale TTL");
+    }
+}
+
+/// Requests queued behind a failed probe share its error, and the next one probes again.
+#[tokio::test]
+async fn waiters_share_a_failed_archive_revalidation_3515() {
+    use cogzilla_io::test_store::Op;
+    use std::sync::atomic::AtomicBool;
+
+    let uri = "mem://waiters/a.pmtiles";
+    let mem = cogzilla_io::MemoryByteStore::new();
+    mem.insert(uri, single_tile_archive(b"tile-a"));
+    let failing = Arc::new(AtomicBool::new(false));
+    // `MemoryByteStore` has a zero TTL, so every open revalidates.
+    let store = HookByteStore::new(mem.clone()).on(Op::Range, {
+        let failing = Arc::clone(&failing);
+        move |url| {
+            let failed = failing.load(Ordering::SeqCst);
+            async move {
+                // Let every other caller queue behind this probe.
+                tokio::task::yield_now().await;
+                if failed {
+                    Err(IoError::HttpStatus { status: 503, url })
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    });
+    let pmtiles = PmTilesState::new();
+    let archive = open_pmtiles(&store, &pmtiles, uri).await.unwrap();
+
+    failing.store(true, Ordering::SeqCst);
+    for round in 1..=2 {
+        let probes = store.count(Op::Range);
+        let results =
+            futures_util::future::join_all((0..8).map(|_| open_pmtiles(&store, &pmtiles, uri)))
+                .await;
+        for result in results {
+            assert!(matches!(
+                result.unwrap_err(),
+                TilerError::Io(e) if matches!(e.root(), IoError::HttpStatus { status: 503, .. })
+            ));
+        }
+        assert_eq!(store.count(Op::Range) - probes, 1, "round {round}");
+    }
+
+    failing.store(false, Ordering::SeqCst);
+    let again = open_pmtiles(&store, &pmtiles, uri).await.unwrap();
+    assert!(Arc::ptr_eq(&again, &archive));
+
+    // A changed ETag still reopens the archive.
+    mem.insert(uri, single_tile_archive(b"tile-b"));
+    let reopened = open_pmtiles(&store, &pmtiles, uri).await.unwrap();
+    assert!(!Arc::ptr_eq(&reopened, &archive));
+    let tile = fetch_passthrough_tile(&pmtiles, &reopened, 0, 0, 0).await;
+    assert_eq!(tile.unwrap().as_ref(), b"tile-b");
+}

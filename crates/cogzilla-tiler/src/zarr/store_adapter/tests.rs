@@ -1453,17 +1453,13 @@ async fn mutable_generation_advance_reuses_strong_etag_and_rejects_weak_lm_or_ab
             })
         }
 
-        async fn is_unchanged(&self, uri: &str, known: &RemoteValidator) -> bool {
+        async fn is_unchanged(&self, uri: &str, known: &RemoteValidator) -> Result<bool, IoError> {
             self.unchanged_checks.fetch_add(1, Ordering::SeqCst);
             let Some(req_etag) = known.strong_etag() else {
-                return false;
+                return Ok(false);
             };
-            self.objs
-                .lock()
-                .unwrap()
-                .get(uri)
-                .and_then(|e| e.etag.as_deref())
-                == Some(req_etag)
+            let objs = self.objs.lock().unwrap();
+            Ok(objs.get(uri).and_then(|e| e.etag.as_deref()) == Some(req_etag))
         }
     }
 

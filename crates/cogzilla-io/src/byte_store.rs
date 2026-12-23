@@ -103,7 +103,7 @@ macro_rules! forward_byte_store {
     };
     (@ is_unchanged $inner:ident) => {
         $crate::forward_byte_store!(
-            @async $inner is_unchanged(uri: &str, validator: &$crate::RemoteValidator) -> bool
+            @io $inner is_unchanged(uri: &str, validator: &$crate::RemoteValidator) -> bool
         );
     };
     (@ unpinned $inner:ident) => {
@@ -570,12 +570,16 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
     }
 
     /// Whether the origin confirms that `uri` still has `validator`.
+    ///
+    /// `Ok(false)` means the object changed, or that this store cannot tell, and retires cached
+    /// copies. Return failed probes as `Err`: callers keep the cached copy unless
+    /// [`IoError::retires_cached_source`].
     fn is_unchanged(
         &self,
         _uri: &str,
         _validator: &RemoteValidator,
-    ) -> impl Future<Output = bool> + MaybeSend {
-        async { false }
+    ) -> impl Future<Output = Result<bool, IoError>> + MaybeSend {
+        async { Ok(false) }
     }
 
     /// Remote metadata cache TTL (`Duration::ZERO` disables TTL short-circuiting).

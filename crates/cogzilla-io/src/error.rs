@@ -121,6 +121,20 @@ impl IoError {
     pub fn is_fatal(&self) -> bool {
         matches!(self.root(), IoError::Forbidden(_) | IoError::Work(_))
     }
+
+    /// Whether a failed freshness check still proves that the cached copy is out of date: the
+    /// object changed or is gone (`416` means it is now empty).
+    ///
+    /// Anything else (5xx, 429, auth, timeouts) says nothing about the bytes, so callers keep the
+    /// cached copy and leave its TTL expired for a later retry.
+    pub fn retires_cached_source(&self) -> bool {
+        match self.root() {
+            IoError::SourceChanged { .. } => true,
+            IoError::HttpStatus { status, .. } => matches!(status, 404 | 410 | 412 | 416),
+            IoError::Fs(e) => e.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Default)]

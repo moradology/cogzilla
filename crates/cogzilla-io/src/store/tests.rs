@@ -3302,3 +3302,99 @@ fn invalidation_terminates_on_mutually_mounted_stores_3512() {
     assert!(a.invalidation_epoch.load(Ordering::Acquire) > epoch_a);
     assert!(b.invalidation_epoch.load(Ordering::Acquire) > epoch_b);
 }
+
+/// A mounted store's failed `is_unchanged` must reach the `CogStore` through every wrapper: only a
+/// confirmed change or absence retires the cached COG.
+#[tokio::test]
+async fn mounted_store_probe_failure_is_not_a_change_3515() {
+    use crate::test_store::{HookByteStore, Op};
+    use crate::{ByteStoreExt, DynByteStore};
+
+    let uri = "mem://test/a.tif";
+    fn status_error(status: u16) -> IoError {
+        IoError::HttpStatus {
+            status,
+            url: "mem://test/a.tif".into(),
+        }
+    }
+    let failures: [(fn() -> IoError, bool); 6] = [
+        (|| IoError::Transport("reset".into()), false),
+        (|| IoError::UpstreamTimeout("permit".into()), false),
+        (|| status_error(503), false),
+        (|| status_error(429), false),
+        (|| status_error(404), true),
+        (|| IoError::Fs(std::io::ErrorKind::NotFound.into()), true),
+    ];
+    type Wrap = fn(HookByteStore) -> DynByteStore;
+    let wrappers: [(&str, Wrap); 6] = [
+        ("bare", |s| DynByteStore::new(s)),
+        ("cached", |s| DynByteStore::new(s.with_cache(1 << 20))),
+        ("coalesced", |s| {
+            DynByteStore::new(s.with_coalescing(crate::CoalesceConfig::default()))
+        }),
+        ("limited", |s| {
+            DynByteStore::new(s.with_limiter(crate::OriginLimiterPool::new(4, 4)))
+        }),
+        ("allowlist", |s| {
+            DynByteStore::new(s.with_allowlist(crate::UrlAllowlist::allow_all()))
+        }),
+        ("cog store", |s| {
+            let inner = CogStore::builder().register_scheme_store("mem", s);
+            DynByteStore::new(inner.unwrap().build())
+        }),
+    ];
+    for (wrapper, wrap) in wrappers {
+        for (error, gone) in failures {
+            let case = format!("{wrapper}: {}", error());
+            let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mem = crate::MemoryByteStore::new();
+            mem.insert(uri, build_two_tile_u8_tiff(16, 10));
+            let origin = HookByteStore::new(mem).unchanged(true).on(Op::Unchanged, {
+                let failing = Arc::clone(&failing);
+                move |_| {
+                    let failed = failing.load(Ordering::SeqCst);
+                    async move { if failed { Err(error()) } else { Ok(()) } }
+                }
+            });
+            let mut store = CogStore::builder()
+                .register_scheme_store("mem", wrap(origin.clone()))
+                .unwrap()
+                .build();
+            store.remote_cache_ttl = Duration::ZERO;
+            let cog = store.open_uri(uri).await.unwrap();
+            assert_eq!(store.open_uri(uri).await.unwrap().id, cog.id, "{case}");
+            let (epoch, reads) = (
+                store.invalidation_epoch.load(Ordering::Acquire),
+                origin.count(Op::Range),
+            );
+
+            failing.store(true, Ordering::SeqCst);
+            let err = store.open_uri(uri).await.expect_err(&case);
+            assert_eq!(err.root().to_string(), error().to_string(), "{case}");
+            let retired = store.invalidation_epoch.load(Ordering::Acquire) > epoch;
+            assert_eq!(retired, gone, "{case}: wrong invalidation");
+
+            failing.store(false, Ordering::SeqCst);
+            let again = store.open_uri(uri).await.unwrap();
+            assert_eq!(again.id != cog.id, gone, "{case}: wrong handle");
+            if !gone {
+                assert_eq!(origin.count(Op::Range), reads, "{case}: refetched");
+            }
+        }
+    }
+}
+
+/// `Ok(false)` is a confirmed change: the COG is reopened without an error.
+#[tokio::test]
+async fn mounted_store_confirmed_change_reopens_3515() {
+    let uri = "mem://test/a.tif";
+    let mem = crate::MemoryByteStore::new();
+    mem.insert(uri, build_two_tile_u8_tiff(16, 10));
+    let mut store = CogStore::builder()
+        .register_scheme_store("mem", crate::test_store::HookByteStore::new(mem))
+        .unwrap()
+        .build();
+    store.remote_cache_ttl = Duration::ZERO;
+    let first = store.open_uri(uri).await.unwrap();
+    assert_ne!(store.open_uri(uri).await.unwrap().id, first.id);
+}
