@@ -10,7 +10,6 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_zonal::PolygonMask;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::array_type::{DtypeRule, SceneRounding, wider_type_many};
@@ -378,22 +377,23 @@ use crate::mosaic::fold::SampledLastBand;
 /// sampler also supplies the payload, so the score and its data use identical coordinates.
 async fn sample_wide_last_band_scene<S: CogBlockStore>(
     tiler: &TilerContext<S>,
-    base: &SceneCrsBboxParams<'_>,
+    cogs: &[Arc<OpenedCog>],
+    base: &BboxRenderRequest<'_>,
     absent: Option<f64>,
 ) -> Result<Option<(Option<Bytes>, SampledLastBand)>, TilerError> {
     use crate::exact_f64::{ExactF64RenderRequest, ExactSamples, sample_exact_array};
 
-    let Some(bands) = base.bands.direct_band_indices() else {
+    let Some(bands) = base.style.direct_band_indices() else {
         return Ok(None);
     };
     let Some(&score_band) = bands.last() else {
         return Ok(None);
     };
     let score_only = [1];
-    let (cog, bands_to_sample) = if let [cog] = base.cogs {
+    let (cog, bands_to_sample) = if let [cog] = cogs {
         (cog, bands)
     } else {
-        let Some(cog) = base.cogs.get(usize::from(score_band.saturating_sub(1))) else {
+        let Some(cog) = cogs.get(usize::from(score_band.saturating_sub(1))) else {
             return Ok(None);
         };
         (cog, score_only.as_slice())
@@ -402,8 +402,8 @@ async fn sample_wide_last_band_scene<S: CogBlockStore>(
     if !kind.needs_f64() && !base.unscale && base.resample == ResampleMode::Nearest {
         return Ok(None);
     }
-    let pixels = base.out_w as usize * base.out_h as usize;
-    if base.out_w > 4096 || base.out_h > 4096 {
+    let pixels = base.width as usize * base.height as usize;
+    if base.width > 4096 || base.height > 4096 {
         return Err(TilerError::BadRequest(
             "last-band score grid exceeds the sampler dimensions".into(),
         ));
@@ -414,27 +414,28 @@ async fn sample_wide_last_band_scene<S: CogBlockStore>(
         bbox: base.bbox,
         dst_crs: base.dst_crs,
         native_preview: false,
-        width: base.out_w,
-        height: base.out_h,
+        width: base.width,
+        height: base.height,
         poly_mask: base.poly_mask,
         bands_1based: bands_to_sample,
         resample: base.resample,
-        nodata_override: base.nodata,
+        nodata_override: base.nodata_override,
         unscale: base.unscale,
         out_kind: kind,
         return_mask: true,
         as_raw_f64: false,
-        allow_empty: base.cogs.len() != 1,
+        allow_empty: cogs.len() != 1,
         ortho: &ortho,
     };
     fn raw_scene(
-        base: &SceneCrsBboxParams<'_>,
+        cogs: &[Arc<OpenedCog>],
+        fmt: OutputFormat,
         values: impl Iterator<Item = f64>,
     ) -> Option<Bytes> {
-        if base.cogs.len() != 1 {
+        if cogs.len() != 1 {
             return None;
         }
-        Some(if matches!(base.fmt, OutputFormat::RawF64) {
+        Some(if matches!(fmt, OutputFormat::RawF64) {
             values.flat_map(f64::to_le_bytes).collect::<Vec<_>>().into()
         } else {
             values
@@ -445,13 +446,17 @@ async fn sample_wide_last_band_scene<S: CogBlockStore>(
     }
     let samples = sample_exact_array(tiler, cog, &req).await?;
     let raw = match &samples {
-        ExactSamples::Signed(v) => {
-            raw_scene(base, v.iter().map(|v| v.map_or(f64::NAN, |v| v as f64)))
-        }
-        ExactSamples::Unsigned(v) => {
-            raw_scene(base, v.iter().map(|v| v.map_or(f64::NAN, |v| v as f64)))
-        }
-        ExactSamples::Float(v) => raw_scene(base, v.iter().copied()),
+        ExactSamples::Signed(v) => raw_scene(
+            cogs,
+            base.format,
+            v.iter().map(|v| v.map_or(f64::NAN, |v| v as f64)),
+        ),
+        ExactSamples::Unsigned(v) => raw_scene(
+            cogs,
+            base.format,
+            v.iter().map(|v| v.map_or(f64::NAN, |v| v as f64)),
+        ),
+        ExactSamples::Float(v) => raw_scene(cogs, base.format, v.iter().copied()),
     };
     let (_, scores) = SampledLastBand::from_exact_samples(
         samples,
@@ -607,13 +612,14 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     has_expr: bool,
     method: Selection,
     data_bands: u16,
-    base: &SceneCrsBboxParams<'_>,
+    cogs: &[Arc<OpenedCog>],
+    base: &BboxRenderRequest<'_>,
     nodata_override: Option<f64>,
     visual_rgb: bool,
     (data_credit, score_credit): (u64, u64),
 ) -> Result<RenderedFoldScene, TilerError> {
     let (raw, last_band_scores) = if method.by_last_band() {
-        sample_wide_last_band_scene(tiler, base, nodata_override)
+        sample_wide_last_band_scene(tiler, cogs, base, nodata_override)
             .await?
             .map_or((None, None), |(raw, scores)| (raw, Some(scores)))
     } else {
@@ -624,7 +630,7 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
         None => {
             crate::bbox::core::with_scene_scratch(
                 data_credit,
-                render_scene_inner(tiler, base, visual_rgb),
+                render_scene_inner(tiler, cogs, base, visual_rgb),
             )
             .await?
         }
@@ -632,7 +638,7 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     let score_raw = if has_expr
         && method.accepts_quality_expr()
         && data_bands >= 1
-        && !style_is_full_identity_bands(base.bands, data_bands)
+        && !style_is_full_identity_bands(base.style, data_bands)
     {
         let raw_style = RenderStyle::MultiBand {
             bands_1based: (1..=data_bands).collect(),
@@ -642,8 +648,9 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
                 score_credit,
                 render_scene_crs_bbox(
                     tiler,
-                    &SceneCrsBboxParams {
-                        bands: &raw_style,
+                    cogs,
+                    &BboxRenderRequest {
+                        style: &raw_style,
                         ..*base
                     },
                 ),
@@ -653,7 +660,7 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     } else {
         None
     };
-    let pixels = base.out_w as usize * base.out_h as usize;
+    let pixels = base.width as usize * base.height as usize;
     let alpha = (visual_rgb && raw.len() == 16 * pixels).then(|| raw.split_off(12 * pixels));
     Ok(RenderedFoldScene {
         alpha,
@@ -713,14 +720,15 @@ impl FirstScenePayload {
 
 pub(crate) async fn render_first_scene_payload<S: CogBlockStore>(
     tiler: &TilerContext<S>,
-    params: &SceneCrsBboxParams<'_>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
     carry_alpha: bool,
     credit: u64,
     alpha_credit: u64,
 ) -> Result<FirstScenePayload, TilerError> {
-    let has_alpha = matches!(params.fmt, OutputFormat::RawF64)
+    let has_alpha = matches!(req.format, OutputFormat::RawF64)
         && carry_alpha
-        && params.cogs.iter().any(|c| {
+        && cogs.iter().any(|c| {
             let full = c.index.full_res();
             cogzilla_codec::alpha_channel_index(
                 full.samples_per_pixel as usize,
@@ -730,107 +738,67 @@ pub(crate) async fn render_first_scene_payload<S: CogBlockStore>(
         });
     if !has_alpha {
         return Ok(FirstScenePayload::Raw(
-            crate::bbox::core::with_scene_scratch(credit, render_scene_crs_bbox(tiler, params))
+            crate::bbox::core::with_scene_scratch(credit, render_scene_crs_bbox(tiler, cogs, req))
                 .await?,
         ));
     }
-    let alpha_params = SceneCrsBboxParams {
-        fmt: OutputFormat::Npy,
+    let alpha_req = BboxRenderRequest {
+        format: OutputFormat::Npy,
         custom_lut: None,
-        cf: None,
-        ..*params
+        color_formula: None,
+        ..*req
     };
-    if !params
-        .cogs
+    if !cogs
         .iter()
         .any(|c| c.index.full_res().sample_type.needs_f64())
     {
         return Ok(FirstScenePayload::PackedNpy(
             crate::bbox::core::with_scene_scratch(
                 credit,
-                render_scene_crs_bbox(tiler, &alpha_params),
+                render_scene_crs_bbox(tiler, cogs, &alpha_req),
             )
             .await?,
         ));
     }
     let raw =
-        crate::bbox::core::with_scene_scratch(credit, render_scene_crs_bbox(tiler, params)).await?;
+        crate::bbox::core::with_scene_scratch(credit, render_scene_crs_bbox(tiler, cogs, req))
+            .await?;
     let alpha_npy = crate::bbox::core::with_scene_scratch(
         alpha_credit,
-        render_scene_crs_bbox(tiler, &alpha_params),
+        render_scene_crs_bbox(tiler, cogs, &alpha_req),
     )
     .await?;
     Ok(FirstScenePayload::RawWithAlpha { raw, alpha_npy })
 }
 
-/// Parameters for [`render_scene_crs_bbox`].
-#[derive(Debug, Clone, Copy)]
-pub struct SceneCrsBboxParams<'a> {
-    pub cogs: &'a [Arc<OpenedCog>],
-    pub bbox: [f64; 4],
-    pub dst_crs: &'a CrsModel,
-    pub out_w: u32,
-    pub out_h: u32,
-    pub poly_mask: Option<&'a PolygonMask>,
-    pub bands: &'a RenderStyle,
-    pub resample: ResampleMode,
-    pub fmt: OutputFormat,
-    pub nodata: Option<f64>,
-    pub custom_lut: Option<&'a CustomColormapLookup>,
-    pub cf: Option<&'a ColorFormula>,
-    pub return_mask: bool,
-    pub unscale: bool,
-}
-
+/// Render one mosaic scene over a bbox; assets on different grids are resampled one by one.
 pub async fn render_scene_crs_bbox<S: CogBlockStore>(
     tiler: &TilerContext<S>,
-    p: &SceneCrsBboxParams<'_>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    render_scene_inner(tiler, p, false).await
+    render_scene_inner(tiler, cogs, req, false).await
 }
 
 async fn render_scene_inner<S: CogBlockStore>(
     tiler: &TilerContext<S>,
-    p: &SceneCrsBboxParams<'_>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
     visual_rgb: bool,
 ) -> Result<Bytes, TilerError> {
-    let SceneCrsBboxParams {
-        cogs,
-        bbox,
-        dst_crs,
-        out_w,
-        out_h,
-        poly_mask,
-        bands,
-        resample,
-        fmt,
-        nodata,
-        custom_lut,
-        cf,
-        return_mask,
-        unscale,
-    } = *p;
-    let req = BboxRenderRequest::new(bbox, out_w, out_h, bands, fmt)
-        .dst_crs(dst_crs)
-        .poly_mask(poly_mask)
-        .resample(resample)
-        .nodata(nodata)
-        .styling(custom_lut, cf)
-        .return_mask(return_mask)
-        .unscale(unscale);
     if visual_rgb
         && let [cog] = cogs
         && let Some((idx, _)) = cog.index.full_res().alpha_channel()
-        && let RenderStyle::Rgb { bands_1based, .. } = bands
+        && let RenderStyle::Rgb { bands_1based, .. } = req.style
         && !bands_1based.contains(&(idx as u16 + 1))
     {
-        return crate::bbox::core::render_scene_bytes(tiler, cogs, &req, true).await;
+        return crate::bbox::core::render_scene_bytes(tiler, cogs, req, true).await;
     }
     if cogs.len() > 1 && !on_one_grid(cogs) {
         let slot_bands = vec![1u16; cogs.len()];
-        return render_multi_asset_bbox_with_ortho(tiler, cogs, &slot_bands, &req).await;
+        return render_multi_asset_bbox_with_ortho(tiler, cogs, &slot_bands, req).await;
     }
-    render_bbox_with_request(tiler, cogs, &req).await
+    render_bbox_with_request(tiler, cogs, req).await
 }
 
 pub use crate::mosaic::engine::CommonNodata;
@@ -1079,29 +1047,20 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
             } else {
                 OutputFormat::RawF32
             };
-            let base_params = SceneCrsBboxParams {
-                cogs: &cogs,
-                bbox: bbox_3857,
-                dst_crs: &CrsModel::WEB_MERCATOR,
-                out_w: out_dim,
-                out_h: out_dim,
-                poly_mask: None,
-                bands: &scene_bands,
-                resample,
-                fmt,
-                nodata: None,
-                custom_lut: None,
-                cf: None,
-                return_mask: opts.return_mask || scenes.len() > 1,
-                unscale: opts.unscale,
-            };
+            let web_mercator = CrsModel::WEB_MERCATOR;
+            let base_req = BboxRenderRequest::new(bbox_3857, out_dim, out_dim, &scene_bands, fmt)
+                .dst_crs(&web_mercator)
+                .resample(resample)
+                .return_mask(opts.return_mask || scenes.len() > 1)
+                .unscale(opts.unscale);
             let rendered = local_tracker.observe_render(
                 render_scene_with_prepaid_score_raw(
                     tiler,
                     opts.has_expr,
                     method,
                     data_bands,
-                    &base_params,
+                    &cogs,
+                    &base_req,
                     opts.nodata,
                     visual_rgb,
                     (0, 0),
@@ -1442,22 +1401,22 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 let Some(payload) = tracker.observe_render(
                     render_first_scene_payload(
                         tiler,
-                        &SceneCrsBboxParams {
-                            cogs: &cogs,
-                            bbox: bbox_3857,
-                            dst_crs: &CrsModel::WEB_MERCATOR,
-                            out_w: out_dim,
-                            out_h: out_dim,
-                            poly_mask: None,
-                            bands: &scene_bands,
-                            resample,
-                            fmt: scene_fmt,
-                            nodata: None,
-                            custom_lut: scene_lut.as_ref(),
-                            cf: is_rgba.then_some(opts.look.color_formula).flatten(),
-                            return_mask: per_scene_mask,
-                            unscale: opts.unscale,
-                        },
+                        &cogs,
+                        &BboxRenderRequest::new(
+                            bbox_3857,
+                            out_dim,
+                            out_dim,
+                            &scene_bands,
+                            scene_fmt,
+                        )
+                        .dst_crs(&CrsModel::WEB_MERCATOR)
+                        .resample(resample)
+                        .styling(
+                            scene_lut.as_ref(),
+                            is_rgba.then_some(opts.look.color_formula).flatten(),
+                        )
+                        .return_mask(per_scene_mask)
+                        .unscale(opts.unscale),
                         carry_npy_alpha,
                         0,
                         0,

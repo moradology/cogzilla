@@ -1092,7 +1092,7 @@ async fn visual_rgb_folds_preserve_straight_alpha_3216() {
         ..plain_look(false)
     };
     let format = OutputFormat::Png;
-    let (polygon, _) = PolygonMask::from_geojson(&serde_json::json!({
+    let (polygon, _) = cogzilla_zonal::PolygonMask::from_geojson(&serde_json::json!({
         "type":"Polygon","coordinates":[[[-1,39],[24,39],[24,57],[-1,57],[-1,39]]]
     }))
     .unwrap();

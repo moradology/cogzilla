@@ -19,6 +19,7 @@ use cogzilla_zonal::{
 use serde_json::{Map, Value};
 
 use crate::array_type::{DtypeRule, SceneRounding};
+use crate::bbox::BboxRenderRequest;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::encode::{GEOTIFF_CONTENT_TYPE, f32_slice_to_le_bytes};
@@ -29,9 +30,9 @@ use crate::mosaic::fold::{
 };
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, MosaicHeaders, OpacityFold, RawSceneFoldParams, RenderedFoldScene,
-    SceneCrsBboxParams, SceneFoldMeta, default_raw_band_count, reads_whole_numbers,
-    render_first_scene_payload, render_scene_crs_bbox, render_scene_with_prepaid_score_raw,
-    scene_data_bands_and_dtype, try_open_scene_cogs, visual_rgb_fold,
+    SceneFoldMeta, default_raw_band_count, reads_whole_numbers, render_first_scene_payload,
+    render_scene_crs_bbox, render_scene_with_prepaid_score_raw, scene_data_bands_and_dtype,
+    try_open_scene_cogs, visual_rgb_fold,
 };
 use crate::plan::RenderStyle;
 use crate::zonal_ext::native::compute_native_exact_mosaic_fold_stats_with_style;
@@ -295,25 +296,21 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             first_lut = custom_lut.clone();
         }
         let resample = resolve_resample(&cogs[0]);
-        let make_scene_params = |fmt, styled: bool, return_mask: bool| SceneCrsBboxParams {
-            cogs: &cogs,
-            bbox,
-            dst_crs,
-            out_w,
-            out_h,
-            poly_mask,
-            bands: &bands,
-            resample,
-            fmt,
-            nodata: None,
-            custom_lut: styled.then_some(custom_lut.as_ref()).flatten(),
-            cf: styled.then_some(opts.color_formula).flatten(),
-            return_mask,
-            unscale: opts.unscale,
+        let scene_req = |fmt, styled: bool, return_mask: bool| {
+            BboxRenderRequest::new(bbox, out_w, out_h, &bands, fmt)
+                .dst_crs(dst_crs)
+                .poly_mask(poly_mask)
+                .resample(resample)
+                .styling(
+                    styled.then_some(custom_lut.as_ref()).flatten(),
+                    styled.then_some(opts.color_formula).flatten(),
+                )
+                .return_mask(return_mask)
+                .unscale(opts.unscale)
         };
         if direct_scene {
             let Some(d) = tracker.observe_render(
-                render_scene_crs_bbox(tiler, &make_scene_params(scene_fmt, true, opts.return_mask))
+                render_scene_crs_bbox(tiler, &cogs, &scene_req(scene_fmt, true, opts.return_mask))
                     .await,
                 scene,
                 true,
@@ -409,7 +406,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             let Some(payload) = tracker.observe_render(
                 render_first_scene_payload(
                     tiler,
-                    &make_scene_params(OutputFormat::RawF64, false, true),
+                    &cogs,
+                    &scene_req(OutputFormat::RawF64, false, true),
                     carry_alpha,
                     credit,
                     alpha_credit,
@@ -466,7 +464,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             } else {
                 OutputFormat::RawF32
             };
-            let raw_params = make_scene_params(raw_fmt, false, true);
+            let raw_req = scene_req(raw_fmt, false, true);
             let Some(RenderedFoldScene {
                 alpha,
                 raw,
@@ -478,7 +476,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     opts.has_expr,
                     method,
                     data_bands,
-                    &raw_params,
+                    &cogs,
+                    &raw_req,
                     opts.nodata,
                     visual_rgb,
                     (
@@ -537,7 +536,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         let Some(raw) = tracker.observe_render(
             crate::bbox::core::with_scene_scratch(
                 credit,
-                render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawRgba, true, true)),
+                render_scene_crs_bbox(tiler, &cogs, &scene_req(OutputFormat::RawRgba, true, true)),
             )
             .await,
             scene,
@@ -1066,26 +1065,21 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             stats_cap,
             "max_size, width, height, or band count",
         )?;
-        let stats_params = SceneCrsBboxParams {
-            cogs: &cogs,
-            bbox: eff_bbox,
-            dst_crs: &dst_crs,
+        let stats_req = BboxRenderRequest::new(
+            eff_bbox,
             out_w,
             out_h,
-            poly_mask: None,
-            bands: &bands,
-            resample: opts.resample,
-            fmt: if use_f64 {
+            &bands,
+            if use_f64 {
                 OutputFormat::RawF64
             } else {
                 OutputFormat::RawF32
             },
-            nodata: None,
-            custom_lut: None,
-            cf: None,
-            return_mask: true,
-            unscale: opts.unscale,
-        };
+        )
+        .dst_crs(&dst_crs)
+        .resample(opts.resample)
+        .return_mask(true)
+        .unscale(opts.unscale);
         let Some(RenderedFoldScene {
             alpha: _,
             raw,
@@ -1097,7 +1091,8 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 opts.expr_raw.is_some(),
                 method,
                 data_bands,
-                &stats_params,
+                &cogs,
+                &stats_req,
                 opts.nodata,
                 false,
                 (scene_credit as u64, score_credit as u64),
