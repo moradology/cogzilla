@@ -1601,3 +1601,28 @@ fn accenti_preserves_kana_dakuten() {
             .eval_row(&|_| None)
     );
 }
+
+#[test]
+fn like_folds_only_the_wrapped_operand_3345() {
+    for (expr, value, expected) in [
+        ("ACCENTI(s) LIKE 'é'", "é", false),
+        ("ACCENTI(s) LIKE 'e'", "é", true),
+        ("s LIKE ACCENTI('é')", "e", true),
+        ("s LIKE ACCENTI('é')", "é", false),
+        ("CASEI(s) LIKE 'ABC'", "abc", false),
+        ("CASEI(s) LIKE 'abc'", "abc", true),
+        ("s LIKE CASEI('ABC')", "abc", true),
+        ("s LIKE CASEI('ABC')", "ABC", false),
+        ("CASEI(s) LIKE CASEI('ABC')", "abc", true),
+        ("CASEI(ACCENTI(s)) LIKE CASEI(ACCENTI('É%'))", "éa", true),
+        ("ACCENTI(CASEI(s)) LIKE ACCENTI(CASEI('É%'))", "éa", true),
+        ("CASEI(s) LIKE ACCENTI('É')", "É", false),
+    ] {
+        let f = Cql2Filter::parse(expr, None).unwrap();
+        assert_eq!(
+            f.eval_row(&|_| Some(RowValue::Str(value.into()))),
+            expected,
+            "{expr} on '{value}'"
+        );
+    }
+}
