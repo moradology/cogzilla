@@ -608,37 +608,24 @@ mod browser_bindings {
         start_maybe_cancelable(request_id, feature_ops::zarr_op(engine(), url, op))
     }
 
-    // Callers write `#[doc = ".."]`: wasm-bindgen prints a `///` comment passed through a macro as
-    // `r" .."` in the generated `.d.ts`.
-    macro_rules! wasm_zarr_tile_export {
-        (
-            $(#[$meta:meta])*
-            $fn_name:ident $([$request_id:ident])? ($opts:ident: $opts_ty:ident),
-            $source:expr,
-            $rgba:literal
-        ) => {
-            $(#[$meta])*
-            #[cfg(feature = "zarr")]
-            #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
-            pub fn $fn_name(
-                $($request_id: u32,)?
-                url: String,
-                z: f64,
-                x: u32,
-                y: u32,
-                $opts: $opts_ty,
-            ) -> js_sys::Promise {
-                let request_id = None$(.or(Some($request_id)))?;
-                start_zarr_tile(request_id, url, (z, x, y), $source($opts), $rgba, false)
-            }
-        };
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile(
+        url: String,
+        z: f64,
+        x: u32,
+        y: u32,
+        options_json: String,
+    ) -> js_sys::Promise {
+        start_zarr_tile(
+            None,
+            url,
+            (z, x, y),
+            ZarrOptions::Json(options_json),
+            false,
+            false,
+        )
     }
-
-    wasm_zarr_tile_export!(
-        render_zarr_tile(options_json: String),
-        ZarrOptions::Json,
-        false
-    );
 
     /// Pre-parse and validate `RenderOptions` JSON once per layer, returning an integer handle
     /// for use with [`render_tile_with_handle`] to avoid per-tile JSON deserialization.
@@ -840,41 +827,108 @@ mod browser_bindings {
         engine().drop_zarr_options(handle);
     }
 
-    wasm_zarr_tile_export!(
-        #[doc = " Render a 256×256 PNG Zarr tile using a pre-compiled handle from [`compile_zarr_options`]."]
-        render_zarr_tile_with_handle(handle: u32),
-        ZarrOptions::Handle,
-        false
-    );
+    /// Render a 256×256 PNG Zarr tile using a pre-compiled handle from [`compile_zarr_options`].
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile_with_handle(
+        url: String,
+        z: f64,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        start_zarr_tile(
+            None,
+            url,
+            (z, x, y),
+            ZarrOptions::Handle(handle),
+            false,
+            false,
+        )
+    }
 
-    wasm_zarr_tile_export!(
-        #[doc = " Cancelable variant of [`render_zarr_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`)."]
-        render_zarr_tile_with_handle_cancelable[request_id](handle: u32),
-        ZarrOptions::Handle,
-        false
-    );
+    /// Cancelable variant of [`render_zarr_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: f64,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        start_zarr_tile(
+            Some(request_id),
+            url,
+            (z, x, y),
+            ZarrOptions::Handle(handle),
+            false,
+            false,
+        )
+    }
 
-    wasm_zarr_tile_export!(
-        #[doc = " Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload."]
-        render_zarr_tile_rgba(options_json: String),
-        ZarrOptions::Json,
-        true
-    );
+    /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile_rgba(
+        url: String,
+        z: f64,
+        x: u32,
+        y: u32,
+        options_json: String,
+    ) -> js_sys::Promise {
+        start_zarr_tile(
+            None,
+            url,
+            (z, x, y),
+            ZarrOptions::Json(options_json),
+            true,
+            false,
+        )
+    }
 
-    wasm_zarr_tile_export!(
-        #[doc = " Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) using a pre-compiled handle"]
-        #[doc = " from [`compile_zarr_options`]."]
-        render_zarr_tile_rgba_with_handle(handle: u32),
-        ZarrOptions::Handle,
-        true
-    );
+    /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) using a pre-compiled handle
+    /// from [`compile_zarr_options`].
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile_rgba_with_handle(
+        url: String,
+        z: f64,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        start_zarr_tile(
+            None,
+            url,
+            (z, x, y),
+            ZarrOptions::Handle(handle),
+            true,
+            false,
+        )
+    }
 
-    wasm_zarr_tile_export!(
-        #[doc = " Cancelable variant of [`render_zarr_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`)."]
-        render_zarr_tile_rgba_with_handle_cancelable[request_id](handle: u32),
-        ZarrOptions::Handle,
-        true
-    );
+    /// Cancelable variant of [`render_zarr_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile_rgba_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: f64,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        start_zarr_tile(
+            Some(request_id),
+            url,
+            (z, x, y),
+            ZarrOptions::Handle(handle),
+            true,
+            false,
+        )
+    }
 
     /// Render one Zarr tile with a compiled handle as a zero-copy [`WasmTileView`] (`#1323`).
     ///
