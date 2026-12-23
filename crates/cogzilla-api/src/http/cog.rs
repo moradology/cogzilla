@@ -1607,27 +1607,7 @@ async fn handle_cog_preview(
                 )
                 .await?;
             (d, bbox, out_w, out_h, 4326)
-        } else if !is_georef {
-            let d = cogzilla_tiler::bbox::render_bbox_with_request(
-                &engine.tiler,
-                &r.cogs,
-                &cogzilla_tiler::bbox::BboxRenderRequest::new(
-                    bbox,
-                    out_w,
-                    out_h,
-                    &r.render.style,
-                    r.read_format(pq),
-                )
-                .native_preview()
-                .resample(pq.resample)
-                .nodata(effective_nodata_override(&r.cogs, pq.nodata))
-                .styling(r.render.custom_lut.as_ref(), r.render.cf.as_ref())
-                .return_mask(pq.return_mask || pq.colormap_2d.is_some())
-                .unscale(pq.unscale),
-            )
-            .await?;
-            (d, bbox, out_w, out_h, 4326)
-        } else if r.render.ct == GEOTIFF_CONTENT_TYPE && !north_up {
+        } else if is_georef && r.render.ct == GEOTIFF_CONTENT_TYPE && !north_up {
             let crs = crs_opt.ok_or_else(|| {
                 TilerError::Io(cogzilla_tiler::IoError::Fs(std::io::Error::other(
                     "expected CRS for georeferenced GeoTIFF render",
@@ -1670,7 +1650,12 @@ async fn handle_cog_preview(
                 .unscale(pq.unscale),
             )
             .await?;
-            (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
+            let (out_bbox, out_epsg) = if is_georef {
+                (nat_bbox, nat_epsg.unwrap_or(4326))
+            } else {
+                (bbox, 4326)
+            };
+            (d, out_bbox, out_w, out_h, out_epsg)
         }
     };
     r.finalize_and_retype(
