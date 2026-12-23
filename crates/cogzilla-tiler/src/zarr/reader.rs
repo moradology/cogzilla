@@ -1,11 +1,10 @@
 //! [`ZarrReader<S>`] implementing [`DatasetReader`] over any [`ByteStore`].
 
-use std::future::Future;
 use std::sync::Arc;
 
 use crate::PolygonMask;
 use cogzilla_codec::AlignedF32Slab;
-use cogzilla_io::{ByteStore, MaybeSend};
+use cogzilla_io::ByteStore;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_raster::ComplexMode;
@@ -1353,72 +1352,43 @@ impl<S: ByteStore> DatasetReader for ZarrReader<S> {
         )?))
     }
 
-    fn read(
-        &self,
-        geobox: &GeoBox,
-        opts: &ReadOpts,
-    ) -> impl Future<Output = Result<RasterBuffer, TilerError>> + MaybeSend {
-        let this = self.clone();
-        let geobox = geobox.clone();
-        let opts = opts.clone();
-        async move { this.read_impl(&geobox, &opts).await }
+    async fn read(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
+        self.read_impl(geobox, opts).await
     }
 
-    fn render(
+    async fn render(
         &self,
         geobox: &GeoBox,
         plan: &RenderPlan,
-    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
-        let this = self.clone();
-        let geobox = geobox.clone();
-        let plan = plan.clone();
-        async move {
-            if plan.custom_algorithm.is_some() {
-                return crate::reader::render_via_read(&this, &geobox, &plan).await;
-            }
-            this.render_impl(&geobox, &plan).await
+    ) -> Result<EncodedOutput, TilerError> {
+        if plan.custom_algorithm.is_some() {
+            return crate::reader::render_via_read(self, geobox, plan).await;
         }
+        self.render_impl(geobox, plan).await
     }
 
-    fn point(
-        &self,
-        lon: f64,
-        lat: f64,
-        opts: &PointOpts,
-    ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
-        let this = self.clone();
-        let unscale = opts.unscale;
-        let nodata = opts.nodata_override;
-        async move {
-            this.point_zarr(lon, lat, None, unscale, nodata, None)
-                .await
-                .map_err(TilerError::Zarr)
-        }
+    async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
+        self.point_zarr(lon, lat, None, opts.unscale, opts.nodata_override, None)
+            .await
+            .map_err(TilerError::Zarr)
     }
 
     #[cfg(feature = "zonal")]
-    fn statistics(
-        &self,
-        opts: &DatasetStatsOpts,
-    ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend {
-        let this = self.clone();
-        let opts = opts.clone();
-        async move {
-            if opts.size() == crate::MaxSize::Native || this.selection.is_temporal() {
-                let val = this
-                    .whole_statistics_json(opts.unscale, opts.nodata_override, &opts.stats)
-                    .await
-                    .map_err(TilerError::Zarr)?;
-                Ok(json_to_dataset_stats(&val))
-            } else {
-                compute_zarr_asset_stats_typed(
-                    this.gpu.as_deref(),
-                    this.stats.as_deref(),
-                    &this.asset,
-                    &opts,
-                )
+    async fn statistics(&self, opts: &DatasetStatsOpts) -> Result<DatasetStatistics, TilerError> {
+        if opts.size() == crate::MaxSize::Native || self.selection.is_temporal() {
+            let val = self
+                .whole_statistics_json(opts.unscale, opts.nodata_override, &opts.stats)
                 .await
-            }
+                .map_err(TilerError::Zarr)?;
+            Ok(json_to_dataset_stats(&val))
+        } else {
+            compute_zarr_asset_stats_typed(
+                self.gpu.as_deref(),
+                self.stats.as_deref(),
+                &self.asset,
+                opts,
+            )
+            .await
         }
     }
 }
