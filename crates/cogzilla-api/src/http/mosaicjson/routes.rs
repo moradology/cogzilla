@@ -2,6 +2,7 @@
 //! backed by [`MosaicReader`](cogzilla_tiler::MosaicReader) (`DatasetReader`).
 
 use crate::api::build_register_response_json;
+use crate::api::ogc_docs::tms_zoom_bounds;
 use crate::engine::{RegisterCatalogError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::{array_asked, mosaic_array_in_its_type};
@@ -67,6 +68,17 @@ fn build_mosaic_tilejson(
         center: None,
         extras: vec![("raster_layers", serde_json::json!({}))],
     })
+}
+
+/// Default zoom range a mosaic advertises for `tms`, before any query override.
+///
+/// A mosaic's `minzoom`/`maxzoom` are `WebMercatorQuad` levels, so every other TileMatrixSet
+/// reports its own range (as TiTiler does).
+fn mosaic_zoom_defaults(tms: &str, minzoom: u8, maxzoom: u8) -> (u8, u8) {
+    match cogzilla_tiler::lookup_tms(tms) {
+        Some(def) if def.id != "WebMercatorQuad" => tms_zoom_bounds(def),
+        _ => (minzoom, maxzoom),
+    }
 }
 
 fn has_json_content_type(headers: &hyper::HeaderMap) -> bool {
@@ -752,8 +764,8 @@ pub(super) async fn handle_mosaic_get(
             let (bounds, minz, maxz) = match endpoint.resolve_optional(engine).await? {
                 Some(m) => {
                     let info = mosaic_reader(engine, &m, pq).info();
-                    let (minz, maxz) =
-                        resolve_zoom_range(info.minzoom, info.maxzoom, pq.minzoom, pq.maxzoom);
+                    let (def_min, def_max) = mosaic_zoom_defaults(tms, info.minzoom, info.maxzoom);
+                    let (minz, maxz) = resolve_zoom_range(def_min, def_max, pq.minzoom, pq.maxzoom);
                     (m.bounds_wgs84(), Some(minz), Some(maxz))
                 }
                 None => (None, pq.minzoom, pq.maxzoom),
@@ -839,10 +851,11 @@ pub(super) async fn handle_mosaic_get(
             let mosaic = endpoint.resolve(engine).await?;
             let reader = mosaic_reader(engine, &mosaic, pq);
             let info = reader.info();
-            let (bounds, (minz, maxz)) = (
-                info.bounds_wgs84,
-                resolve_zoom_range(info.minzoom, info.maxzoom, pq.minzoom, pq.maxzoom),
-            );
+            let bounds = info.bounds_wgs84;
+            let zoom_range = |tms: &str| {
+                let (def_min, def_max) = mosaic_zoom_defaults(tms, info.minzoom, info.maxzoom);
+                resolve_zoom_range(def_min, def_max, pq.minzoom, pq.maxzoom)
+            };
             let wmts_params = build_wmts_params(
                 host,
                 &prefix,
@@ -855,11 +868,15 @@ pub(super) async fn handle_mosaic_get(
                 raw_query,
             );
             let xml = if let Some(tms) = explicit_tms {
+                let (minz, maxz) = zoom_range(tms);
                 build_wmts_capabilities(tms, minz, maxz, &wmts_params)
             } else {
                 let entries: Vec<(&str, u8, u8)> = cogzilla_tiler::ALL_TMS
                     .iter()
-                    .map(|t| (t.id, minz, maxz))
+                    .map(|t| {
+                        let (minz, maxz) = zoom_range(t.id);
+                        (t.id, minz, maxz)
+                    })
                     .collect();
                 build_wmts_capabilities_multi(&entries, None, &wmts_params)
             };
@@ -868,24 +885,14 @@ pub(super) async fn handle_mosaic_get(
         [_, "tilejson.json"] | ["tilejson.json"] => {
             let mosaic = endpoint.resolve(engine).await?;
             let info = mosaic_reader(engine, &mosaic, pq).info();
-            let mut tj = build_mosaic_tilejson(
-                mosaic.doc_version(),
-                info.bounds_wgs84,
-                info.minzoom,
-                info.maxzoom,
-            );
-            apply_tilejson_overrides(
-                &mut tj,
-                pq,
-                host,
-                &prefix,
-                if sub.len() == 2 {
-                    sub[0]
-                } else {
-                    "WebMercatorQuad"
-                },
-                raw_query,
-            );
+            let tms = if sub.len() == 2 {
+                sub[0]
+            } else {
+                "WebMercatorQuad"
+            };
+            let (minz, maxz) = mosaic_zoom_defaults(tms, info.minzoom, info.maxzoom);
+            let mut tj = build_mosaic_tilejson(mosaic.doc_version(), info.bounds_wgs84, minz, maxz);
+            apply_tilejson_overrides(&mut tj, pq, host, &prefix, tms, raw_query);
             json_payload_ok(tj)
         }
         ["tiles", tms, zs, xs, ys, "assets"] => {

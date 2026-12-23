@@ -1045,3 +1045,93 @@ async fn mosaicjson_point_and_wms_feature_info_surface_failed_assets_3536() {
         assert!(hdrs.get(CACHE_CONTROL).is_none(), "{uri}: {hdrs:?}");
     }
 }
+
+#[tokio::test]
+async fn mosaic_zoom_range_applies_to_web_mercator_quad_only_3339() {
+    const DOC: &str = r#"{"mosaicjson":"0.0.3","version":"1.0.0","minzoom":3,"maxzoom":8,"quadkey_zoom":0,"bounds":[-10,35,20,60],"tiles":{"":["https://example.com/a.tif"]}}"#;
+    const EXPECTED: [(&str, u8, u8); 4] = [
+        ("WebMercatorQuad", 3, 8),
+        ("WorldCRS84Quad", 0, 23),
+        ("EuropeanETRS89_LAEAQuad", 0, 15),
+        ("NZTM2000Quad", 0, 21),
+    ];
+
+    // Lowest and highest `<TileMatrix>` advertised by the layer linking to `tms`.
+    fn wmts_range(xml: &str, tms: &str) -> (u8, u8) {
+        let link = xml
+            .split("<TileMatrixSetLink>")
+            .skip(1)
+            .filter_map(|s| s.split("</TileMatrixSetLink>").next())
+            .find(|s| s.contains(&format!("<TileMatrixSet>{tms}</TileMatrixSet>")))
+            .unwrap_or_else(|| panic!("no TileMatrixSetLink for {tms}"));
+        let zooms: Vec<u8> = link
+            .split("<TileMatrix>")
+            .skip(1)
+            .filter_map(|s| s.split('<').next()?.parse().ok())
+            .collect();
+        (*zooms.iter().min().unwrap(), *zooms.iter().max().unwrap())
+    }
+
+    async fn body_of(engine: &Arc<TileEngine>, uri: &str) -> String {
+        let (st, _, body) = send_req(engine, Method::GET, uri, Bytes::new()).await;
+        let body = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(st, StatusCode::OK, "{uri}: {body}");
+        body
+    }
+
+    let doc = temp_json(DOC);
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    engine.register_catalog(
+        "zooms",
+        Arc::new(MosaicJsonCatalog::from_json_str(DOC).expect("valid MosaicJSON")),
+    );
+    let url = format!("url={}", doc.path_str());
+    let mut wrong = Vec::new();
+    let mut check = |got: (u8, u8), want: (u8, u8), what: String| {
+        if got != want {
+            wrong.push(format!("{what}: got {got:?}, want {want:?}"));
+        }
+    };
+
+    for (prefix, query) in [("/mosaicjson", url.as_str()), ("/mosaic/zooms", "")] {
+        let all_tms = body_of(&engine, &format!("{prefix}/WMTSCapabilities.xml?{query}")).await;
+        for (tms, minz, maxz) in EXPECTED {
+            // (query override, expected range)
+            for (extra, want) in [
+                ("", (minz, maxz)),
+                ("&minzoom=4", (4, maxz)),
+                ("&maxzoom=6", (minz, 6)),
+                ("&minzoom=4&maxzoom=6", (4, 6)),
+            ] {
+                let uri = format!("{prefix}/{tms}/tilejson.json?{query}{extra}");
+                let tj: serde_json::Value =
+                    serde_json::from_str(&body_of(&engine, &uri).await).unwrap();
+                let zoom = |v: &serde_json::Value| u8::try_from(v.as_u64().unwrap()).unwrap();
+                check(
+                    (zoom(&tj["minzoom"]), zoom(&tj["maxzoom"])),
+                    want,
+                    uri.clone(),
+                );
+                assert_eq!(tj["center"][2], tj["minzoom"], "{uri}");
+
+                let uri = format!("{prefix}/{tms}/WMTSCapabilities.xml?{query}{extra}");
+                check(wmts_range(&body_of(&engine, &uri).await, tms), want, uri);
+
+                let uri = format!("{prefix}/tiles/{tms}?{query}{extra}");
+                let set: serde_json::Value =
+                    serde_json::from_str(&body_of(&engine, &uri).await).unwrap();
+                let zooms: Vec<u8> = set["tileMatrixSetLimits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|l| l["tileMatrix"].as_str().unwrap().parse().unwrap())
+                    .collect();
+                let got = (*zooms.iter().min().unwrap(), *zooms.iter().max().unwrap());
+                check(got, want, uri);
+            }
+            let what = format!("{prefix} multi-TMS {tms}");
+            check(wmts_range(&all_tms, tms), (minz, maxz), what);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -161,7 +161,7 @@ pub struct WmtsCapabilitiesSpec<'a> {
     pub layers: &'a [WmtsLayerSpec<'a>],
 }
 
-fn tms_zoom_bounds(tms_def: &TmsDef) -> (u8, u8) {
+pub(crate) fn tms_zoom_bounds(tms_def: &TmsDef) -> (u8, u8) {
     let min_z = tms_def
         .matrices
         .iter()
