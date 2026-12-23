@@ -485,3 +485,35 @@ fn parse_only(text: &str) -> Result<(Value, bool), CatalogError> {
     let valid = is_boolean(&expr);
     Ok((expr, valid))
 }
+
+#[test]
+fn geometry_collections_given_as_json_are_validated_3345() {
+    let text = "S_INTERSECTS(geometry, GEOMETRYCOLLECTION(POINT(1 2), LINESTRING(0 0, 1 1)))";
+    let written = to_json(text).unwrap();
+    assert_eq!(json_to_json(&written).unwrap(), written);
+
+    let point = json!({"type": "Point", "coordinates": [1, 2]});
+    let pair = json!({"type": "GeometryCollection", "geometries": [point, point]});
+    let intersects = |geometry: &Value| {
+        json_to_json(&json!({"op": "s_intersects", "args": [{"property": "geometry"}, geometry]}))
+    };
+    assert!(intersects(&pair).is_ok());
+    let collection = |members: Value| json!({"type": "GeometryCollection", "geometries": members});
+    for bad in [
+        collection(json!([])),
+        collection(json!([point])),
+        collection(json!([point, pair])),
+        collection(json!([point, {}])),
+        collection(json!([point, {"type": "Point"}])),
+        collection(json!([point, {"bbox": [0, 0, 1, 1]}])),
+        collection(json!([point, {"type": "Circle", "coordinates": [1, 2]}])),
+        collection(json!([point, {"type": "LineString", "coordinates": [[0, 0]]}])),
+        collection(json!("points")),
+        json!({"type": "GeometryCollection"}),
+        json!({"type": "GeometryCollection", "coordinates": []}),
+        json!({"type": "GeometryCollection", "geometries": [], "bbox": [0, 0, 1, 1]}),
+        json!({"type": "Point", "geometries": [point, point]}),
+    ] {
+        assert!(intersects(&bad).is_err(), "{bad}");
+    }
+}

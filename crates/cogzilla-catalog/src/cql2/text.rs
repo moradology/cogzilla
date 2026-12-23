@@ -192,9 +192,7 @@ fn tidy(v: &Value, depth: usize, preserve_ints: bool) -> Result<Value, CatalogEr
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(json!({ "interval": ends }))
             } else if fields.contains_key("bbox")
-                || fields
-                    .get("type")
-                    .is_some_and(|t| t.is_string() && t != "GeometryCollection")
+                || fields.get("type").is_some_and(Value::is_string)
             {
                 // A box or a GeoJSON geometry is kept whole.
                 let mut shape = v.clone();
@@ -1132,6 +1130,23 @@ fn is_geometry(v: &Value) -> bool {
             items.iter().all(|i| min_points(i, depth - 1, min))
         }
     }
+    // The schema asks a collection for at least two geometries, none of them a collection.
+    if v.get("type").and_then(Value::as_str) == Some("GeometryCollection") {
+        return v
+            .get("geometries")
+            .and_then(Value::as_array)
+            .is_some_and(|members| {
+                members.len() >= 2
+                    && members.iter().all(|m| {
+                        m.get("coordinates").is_some()
+                            && m.get("type").and_then(Value::as_str).is_some_and(|kind| {
+                                kind != "GeometryCollection"
+                                    && WKT_TYPES.iter().any(|(_, name)| *name == kind)
+                            })
+                            && is_geometry(m)
+                    })
+            });
+    }
     if let Some(numbers) = v.get("bbox").and_then(Value::as_array) {
         return matches!(numbers.len(), 4 | 6) && numbers.iter().all(Value::is_number);
     }
@@ -1139,10 +1154,7 @@ fn is_geometry(v: &Value) -> bool {
         return false;
     };
     let Some(coordinates) = v.get("coordinates") else {
-        return v
-            .get("geometries")
-            .and_then(Value::as_array)
-            .is_some_and(|g| g.len() >= 2 && g.iter().all(is_geometry));
+        return false;
     };
     match kind {
         "LineString" => min_points(coordinates, 0, 2),

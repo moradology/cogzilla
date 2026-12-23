@@ -943,22 +943,14 @@ where
             acc
         }
         "like" if args.len() == 2 => {
-            let (Some((mut ls, l_ci, l_ai)), Some((mut ps, p_ci, p_ai))) = (
-                eval_char_row(&args[0], lookup),
-                eval_char_row(&args[1], lookup),
+            // `eval_expr_row` applies each operand's own `CASEI`/`ACCENTI`, as `=` does.
+            let (Some(EvalValue::Str(text)), Some(EvalValue::Str(pattern))) = (
+                eval_expr_row(&args[0], lookup),
+                eval_expr_row(&args[1], lookup),
             ) else {
                 return TriBool::Unknown;
             };
-            if l_ai || p_ai {
-                ls = fold_accents(&ls);
-                ps = fold_accents(&ps);
-            }
-            if l_ci || p_ci {
-                ls = ls.to_lowercase();
-                ps = ps.to_lowercase();
-            }
-            let matched = like_match(&ls, &ps);
-            if matched {
+            if like_match(&text, &pattern) {
                 TriBool::True
             } else {
                 TriBool::False
@@ -973,30 +965,6 @@ where
         }
         _ => TriBool::Unknown,
     })
-}
-
-fn eval_char_row<F>(node: &Value, lookup: &F) -> Option<(String, bool, bool)>
-where
-    F: Fn(&str) -> Option<RowValue>,
-{
-    if let Some(obj) = node.as_object()
-        && let Some(op) = obj.get("op").and_then(Value::as_str)
-        && let Some(args) = obj.get("args").and_then(Value::as_array)
-        && args.len() == 1
-    {
-        if op == "casei" {
-            let (s, _, ai) = eval_char_row(&args[0], lookup)?;
-            return Some((s, true, ai));
-        }
-        if op == "accenti" {
-            let (s, ci, _) = eval_char_row(&args[0], lookup)?;
-            return Some((s, ci, true));
-        }
-    }
-    match eval_expr_row(node, lookup)? {
-        EvalValue::Str(s) => Some((s, false, false)),
-        _ => None,
-    }
 }
 
 fn eval_expr_row<F>(node: &Value, lookup: &F) -> Option<EvalValue>
