@@ -389,11 +389,12 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
             )
             .await
             .map_err(|io_err| match io_err {
-                e if e.is_fatal() => TilerError::Io(e),
-                IoError::HttpStatus { status, .. } => {
-                    TilerError::BadRequest(format!("STAC API search returned HTTP {status}"))
-                }
-                other => TilerError::BadRequest(format!("STAC API search failed: {other}")),
+                // The search body is built from the caller's spec, so a rejection is theirs.
+                IoError::HttpStatus {
+                    status: status @ (400 | 422),
+                    ..
+                } => TilerError::BadRequest(format!("STAC API search returned HTTP {status}")),
+                other => TilerError::from(other),
             })?;
         load_catalog_json_str_for_uri(&String::from_utf8_lossy(&body_bytes), search_url)?
     } else if let Some(gp_url) = spec

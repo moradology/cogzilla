@@ -886,3 +886,40 @@ async fn mosaics_apply_colormap_space_and_registered_colormaps_3478() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// #3484: a failing STAC API is an upstream fault, a rejected search is still the client's.
+#[tokio::test]
+async fn register_from_stac_api_keeps_upstream_status_3484() {
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+    let srv = MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/down" => MockResponse::status(503, ""),
+        "/slow" => MockResponse::status(504, ""),
+        "/denied" => MockResponse::status(403, ""),
+        "/rejected" => MockResponse::status(400, ""),
+        _ => MockResponse::ok(b"not json".to_vec()),
+    })
+    .await;
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    let base = format!("http://user:secret@{}", srv.addr());
+    for (url, expected) in [
+        (format!("{base}/down?token=secret"), StatusCode::BAD_GATEWAY),
+        (format!("{base}/slow"), StatusCode::GATEWAY_TIMEOUT),
+        (format!("{base}/denied?token=secret"), StatusCode::FORBIDDEN),
+        (format!("{base}/rejected"), StatusCode::BAD_REQUEST),
+        (format!("{base}/garbage"), StatusCode::BAD_REQUEST),
+        ("not a url".to_string(), StatusCode::BAD_REQUEST),
+    ] {
+        let body = serde_json::json!({"name": "s", "stac_api_url": url}).to_string();
+        let (status, _, resp) = crate::http::test_support::send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            body,
+        )
+        .await;
+        let resp = String::from_utf8_lossy(&resp);
+        assert_eq!(status, expected, "{url}: {resp}");
+        assert!(!resp.contains("secret"), "{url}: {resp}");
+    }
+}

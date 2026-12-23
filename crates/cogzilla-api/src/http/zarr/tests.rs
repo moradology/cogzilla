@@ -1431,3 +1431,45 @@ async fn zarr_info_and_point_resolve_and_refuse_crs_attrs_issue_1266() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// #3484: an origin timeout while sampling for `rescale=auto` must not become a 400.
+#[tokio::test]
+async fn auto_rescale_reports_origin_timeout_like_fixed_rescale_3484() {
+    use super::test_fixtures::{make_temp_dir, write_geo_zarr_v3_grid};
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+    let tmp = make_temp_dir("auto_504");
+    write_geo_zarr_v3_grid(
+        &tmp.0,
+        &[-90.0, 90.0],
+        &[45.0, -45.0],
+        &[0.0, 1.0, 2.0, 3.0],
+    );
+    let root = tmp.0.clone();
+    let srv = MockHttpServer::spawn(move |req| {
+        let path = req.path.trim_start_matches('/');
+        if path.starts_with("band/c/") {
+            return MockResponse::status(504, "");
+        }
+        match std::fs::read(root.join(path)) {
+            Ok(blob) => MockResponse::ok(blob),
+            Err(_) => MockResponse::status(404, ""),
+        }
+    })
+    .await;
+    let engine = Arc::new(crate::TileEngine::new(1024 * 1024));
+    let url = format!("http://{}", srv.addr());
+    for (query, expected) in [
+        ("rescale=0,250", StatusCode::GATEWAY_TIMEOUT),
+        ("rescale=auto", StatusCode::GATEWAY_TIMEOUT),
+        ("rescale=auto&bidx=7", StatusCode::BAD_REQUEST),
+    ] {
+        let uri = format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=band&{query}");
+        let (status, _, body) = zarr_get(&engine, &uri).await;
+        assert_eq!(
+            status,
+            expected,
+            "{query}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}
