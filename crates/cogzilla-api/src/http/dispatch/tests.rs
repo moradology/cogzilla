@@ -282,7 +282,7 @@ async fn registered_and_url_tiles_share_nodata_ortho_and_vector_rendering() {
 
 mod ogc_regressions {
     use super::*;
-    use crate::http::test_support::{TempTestFile, send_req};
+    use crate::http::test_support::{TempTestFile, get};
     use cogzilla_tiler::SampleType;
 
     fn scene() -> TempTestFile {
@@ -296,10 +296,6 @@ mod ogc_regressions {
             4,
             4,
         )
-    }
-
-    async fn get(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
-        send_req(engine, Method::GET, uri, &[], Bytes::new()).await
     }
 
     #[tokio::test]

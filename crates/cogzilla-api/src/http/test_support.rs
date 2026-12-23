@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 use cogzilla_tiler::SampleType;
-use hyper::{HeaderMap, Method, Request, StatusCode};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 
 use crate::engine::TileEngine;
 use crate::http::handle_bytes_request;
@@ -108,6 +108,21 @@ impl Drop for TempTestFile {
     }
 }
 
+pub(crate) async fn send(
+    engine: &Arc<TileEngine>,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: impl Into<Bytes>,
+) -> Response<Bytes> {
+    let mut rb = Request::builder().method(method).uri(uri);
+    for &(k, v) in headers {
+        rb = rb.header(k, v);
+    }
+    let req = rb.body(body.into()).expect("build test request");
+    handle_bytes_request(Arc::clone(engine), req).await
+}
+
 pub(crate) async fn send_req(
     engine: &Arc<TileEngine>,
     method: Method,
@@ -115,14 +130,12 @@ pub(crate) async fn send_req(
     headers: &[(&str, &str)],
     body: impl Into<Bytes>,
 ) -> (StatusCode, HeaderMap, Bytes) {
-    let mut rb = Request::builder().method(method).uri(uri);
-    for &(k, v) in headers {
-        rb = rb.header(k, v);
-    }
-    let req = rb.body(body.into()).expect("build test request");
-    let resp = handle_bytes_request(Arc::clone(engine), req).await;
-    let (status, hdrs) = (resp.status(), resp.headers().clone());
-    (status, hdrs, resp.into_body())
+    let (parts, body) = send(engine, method, uri, headers, body).await.into_parts();
+    (parts.status, parts.headers, body)
+}
+
+pub(crate) async fn get(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
+    send_req(engine, Method::GET, uri, &[], Bytes::new()).await
 }
 
 #[cfg(feature = "pgstac")]

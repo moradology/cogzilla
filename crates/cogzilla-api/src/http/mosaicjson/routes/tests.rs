@@ -31,7 +31,7 @@ fn dummy_startup_catalog() -> Arc<dyn cogzilla_catalog::catalog::SceneCatalog> {
     )
 }
 
-use crate::http::test_support::send_req;
+use crate::http::test_support::{get, send_req};
 
 #[tokio::test]
 async fn mosaic_register_and_delete_enforce_admin_token_and_json_content_type() {
@@ -513,14 +513,7 @@ async fn validate_endpoint_accepts_valid_mosaicjson_and_rejects_invalid_payloads
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // GET /mosaicjson/validate -> 405 Method Not Allowed with Allow: POST.
-    let (st, hdrs, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaicjson/validate",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, hdrs, _) = get(&engine, "/mosaicjson/validate").await;
     assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(hdrs.get(hyper::header::ALLOW).unwrap(), "POST");
 }
@@ -530,15 +523,14 @@ async fn info_root_and_info_geojson_routes_offline() {
     let engine = engine_with_demo_catalog();
 
     // Root catalog endpoint.
-    let (st, hdrs, body) = send_req(&engine, Method::GET, "/mosaic/demo", &[], Bytes::new()).await;
+    let (st, hdrs, body) = get(&engine, "/mosaic/demo").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/json");
     let root: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(root["bounds"], serde_json::json!([-10.0, -5.0, 10.0, 5.0]));
 
     // /info default WGS84.
-    let (st, _, body) =
-        send_req(&engine, Method::GET, "/mosaic/demo/info", &[], Bytes::new()).await;
+    let (st, _, body) = get(&engine, "/mosaic/demo/info").await;
     assert_eq!(st, StatusCode::OK);
     let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(info["minzoom"], 1);
@@ -546,14 +538,7 @@ async fn info_root_and_info_geojson_routes_offline() {
     assert_eq!(info["bounds"], serde_json::json!([-10.0, -5.0, 10.0, 5.0]));
 
     // /info with crs=EPSG:3857 reprojects bounds.
-    let (st, _, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/info?crs=EPSG:3857",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, body) = get(&engine, "/mosaic/demo/info?crs=EPSG:3857").await;
     assert_eq!(st, StatusCode::OK);
     let info_3857: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let b = info_3857["bounds"].as_array().unwrap();
@@ -561,14 +546,7 @@ async fn info_root_and_info_geojson_routes_offline() {
     assert!(b[2].as_f64().unwrap() > 1_000_000.0);
 
     // /info.geojson returns GeoJSON Feature with Polygon geometry.
-    let (st, hdrs, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/info.geojson",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, hdrs, body) = get(&engine, "/mosaic/demo/info.geojson").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/geo+json");
     let gj: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -577,16 +555,9 @@ async fn info_root_and_info_geojson_routes_offline() {
     assert_eq!(gj["properties"]["minzoom"], 1);
 
     // Missing catalog -> 404; /mosaicjson/info without ?url= -> 400.
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/missing/info",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/missing/info").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    let (st, _, _) = send_req(&engine, Method::GET, "/mosaicjson/info", &[], Bytes::new()).await;
+    let (st, _, _) = get(&engine, "/mosaicjson/info").await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
@@ -594,41 +565,20 @@ async fn info_root_and_info_geojson_routes_offline() {
 async fn bounds_route_default_and_custom_crs_and_404() {
     let engine = engine_with_demo_catalog();
 
-    let (st, hdrs, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/bounds",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, hdrs, body) = get(&engine, "/mosaic/demo/bounds").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/json");
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["bounds"], serde_json::json!([-10.0, -5.0, 10.0, 5.0]));
 
-    let (st, _, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/bounds?crs=EPSG:3857",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, body) = get(&engine, "/mosaic/demo/bounds?crs=EPSG:3857").await;
     assert_eq!(st, StatusCode::OK);
     let v3857: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let b = v3857["bounds"].as_array().unwrap();
     assert!(b[0].as_f64().unwrap() < -1_000_000.0);
     assert!(b[2].as_f64().unwrap() > 1_000_000.0);
 
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/missing/bounds",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/missing/bounds").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
@@ -676,14 +626,7 @@ async fn tilejson_routes_default_explicit_tms_overrides_and_404() {
             .contains("/mosaic/demo/tiles/WorldCRS84Quad/{z}/{x}/{y}")
     );
 
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/missing/tilejson.json",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/missing/tilejson.json").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
@@ -719,24 +662,10 @@ async fn wmts_capabilities_routes_multi_tms_explicit_tms_and_errors() {
     assert!(xml.contains("WebMercatorQuad"));
     assert!(xml.contains("demo"));
 
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/UnknownTMS/WMTSCapabilities.xml",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/demo/UnknownTMS/WMTSCapabilities.xml").await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/missing/WMTSCapabilities.xml",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/missing/WMTSCapabilities.xml").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
@@ -745,7 +674,7 @@ async fn map_html_and_viewer_routes_and_missing_catalog_404() {
     let engine = engine_with_demo_catalog();
 
     for uri in ["/mosaic/demo/map.html", "/mosaic/demo/viewer"] {
-        let (st, hdrs, body) = send_req(&engine, Method::GET, uri, &[], Bytes::new()).await;
+        let (st, hdrs, body) = get(&engine, uri).await;
         assert_eq!(st, StatusCode::OK, "uri={uri}");
         assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
         let html = String::from_utf8_lossy(&body);
@@ -765,25 +694,11 @@ async fn map_html_and_viewer_routes_and_missing_catalog_404() {
     assert!(html.contains("/app/mosaic/demo/WorldCRS84Quad/tilejson.json?bidx=1"));
 
     // Unknown named catalog -> 404.
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/missing/map.html",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/missing/map.html").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     // /mosaicjson/map.html works without ?url= (renders viewer pointing at tilejson).
-    let (st, _, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaicjson/map.html",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, body) = get(&engine, "/mosaicjson/map.html").await;
     assert_eq!(st, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("/mosaicjson/WebMercatorQuad/tilejson.json"));
 }
@@ -792,27 +707,13 @@ async fn map_html_and_viewer_routes_and_missing_catalog_404() {
 async fn ogc_tilesets_list_and_single_tms_routes() {
     let engine = engine_with_demo_catalog();
 
-    let (st, hdrs, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/tiles",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, hdrs, body) = get(&engine, "/mosaic/demo/tiles").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/json");
     let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(list["tilesets"].as_array().is_some_and(|a| !a.is_empty()));
 
-    let (st, _, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/tiles/WebMercatorQuad?minzoom=8",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, body) = get(&engine, "/mosaic/demo/tiles/WebMercatorQuad?minzoom=8").await;
     assert_eq!(st, StatusCode::OK);
     let ts: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let limits = ts["tileMatrixSetLimits"].as_array().unwrap();
@@ -820,19 +721,11 @@ async fn ogc_tilesets_list_and_single_tms_routes() {
     assert_eq!(limits[0]["tileMatrix"], "8");
     assert!(ts.get("tileMatrixSetURI").is_some() || ts.get("crs").is_some());
 
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/tiles/NoSuchTms",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/demo/tiles/NoSuchTms").await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
     // /mosaicjson/tiles and /mosaicjson/tiles/{tms} tolerate missing ?url= via resolve_optional.
-    let (st, _, body) =
-        send_req(&engine, Method::GET, "/mosaicjson/tiles", &[], Bytes::new()).await;
+    let (st, _, body) = get(&engine, "/mosaicjson/tiles").await;
     assert_eq!(st, StatusCode::OK);
     let mj_list: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(
@@ -841,14 +734,7 @@ async fn ogc_tilesets_list_and_single_tms_routes() {
             .is_some_and(|a| !a.is_empty())
     );
 
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaicjson/tiles/WebMercatorQuad",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaicjson/tiles/WebMercatorQuad").await;
     assert_eq!(st, StatusCode::OK);
 }
 
@@ -865,7 +751,7 @@ async fn asset_listing_and_query_error_routes_offline() {
         "/mosaic/demo/tiles/WebMercatorQuad/0/0/0/assets",
         "/mosaic/demo/0/0/0/assets",
     ] {
-        let (st, hdrs, body) = send_req(&engine, Method::GET, uri, &[], Bytes::new()).await;
+        let (st, hdrs, body) = get(&engine, uri).await;
         assert_eq!(
             st,
             StatusCode::OK,
@@ -886,7 +772,7 @@ async fn asset_listing_and_query_error_routes_offline() {
         "/mosaic/demo/point/not_a_coord/assets",
         "/mosaic/demo/tiles/badz/0/0/assets",
     ] {
-        let (st, _, _) = send_req(&engine, Method::GET, bad_uri, &[], Bytes::new()).await;
+        let (st, _, _) = get(&engine, bad_uri).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "bad_uri={bad_uri}");
     }
 }
@@ -896,35 +782,14 @@ async fn route_error_404_405_and_dynamic_tiles_validation_paths() {
     let engine = engine_with_demo_catalog();
 
     // Unknown subroute -> 404.
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/no_such_route",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/demo/no_such_route").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     // Malformed point/bbox coordinates and invalid feature JSON -> 400.
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/point/bad_coord",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/demo/point/bad_coord").await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/demo/bbox/bad_bbox",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/demo/bbox/bad_bbox").await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     let (st, _, _) = send_req(
@@ -938,24 +803,10 @@ async fn route_error_404_405_and_dynamic_tiles_validation_paths() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // Dynamic /mosaic/tiles coordinate and missing-url validation -> 400.
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/tiles/bad/path",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/tiles/bad/path").await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/tiles/0/0/0.png",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/tiles/0/0/0.png").await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // Wrong HTTP method on GET route -> 405 with Allow header.
@@ -1040,14 +891,7 @@ async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
     );
 
     // 1. North polar point sample -> 200, sample 117 (exact #1884 repro)
-    let (st, _, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/polar/point/0,87?assets=visual",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, body) = get(&engine, "/mosaic/polar/point/0,87?assets=visual").await;
     assert_eq!(
         st,
         StatusCode::OK,
@@ -1058,25 +902,15 @@ async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
     assert_eq!(pt_json["assets"][0]["values"][0], serde_json::json!(117.0));
 
     // 2. North polar point/assets -> 200, contains north TIFF href
-    let (st, _, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/polar/point/0,87/assets?assets=visual",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, body) = get(&engine, "/mosaic/polar/point/0,87/assets?assets=visual").await;
     assert_eq!(st, StatusCode::OK);
     let pt_assets: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(pt_assets, serde_json::json!([north_tif]));
 
     // 3. North polar bbox/assets -> 200, contains north TIFF href
-    let (st, _, body) = send_req(
+    let (st, _, body) = get(
         &engine,
-        Method::GET,
         "/mosaic/polar/bbox/-10,86.5,10,87.5/assets?assets=visual",
-        &[],
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1084,12 +918,9 @@ async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
     assert_eq!(bbox_assets, serde_json::json!([north_tif]));
 
     // 4. North polar bbox .npy -> 200, 64 samples of 117 + full valid mask
-    let (st, _, body) = send_req(
+    let (st, _, body) = get(
         &engine,
-        Method::GET,
         "/mosaic/polar/bbox/-10,86.5,10,87.5.npy?assets=visual&width=8&height=8",
-        &[],
-        Bytes::new(),
     )
     .await;
     assert_eq!(
@@ -1121,14 +952,7 @@ async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
     );
 
     // 5. South polar point & bbox/assets -> 200, value 42 & south TIFF href
-    let (st, _, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/polar/point/0,-87?assets=visual",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, body) = get(&engine, "/mosaic/polar/point/0,-87?assets=visual").await;
     assert_eq!(
         st,
         StatusCode::OK,
@@ -1138,12 +962,9 @@ async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
     let south_pt: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(south_pt["assets"][0]["values"][0], serde_json::json!(42.0));
 
-    let (st, _, body) = send_req(
+    let (st, _, body) = get(
         &engine,
-        Method::GET,
         "/mosaic/polar/bbox/-10,-87.5,10,-86.5/assets?assets=visual",
-        &[],
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1153,35 +974,18 @@ async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
     );
 
     // 6. Mid-latitude control -> 200, value 77
-    let (st, _, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/polar/point/0,42?assets=visual",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, body) = get(&engine, "/mosaic/polar/point/0,42?assets=visual").await;
     assert_eq!(st, StatusCode::OK);
     let mid_pt: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(mid_pt["assets"][0]["values"][0], serde_json::json!(77.0));
 
     // 7. Non-intersecting polar queries return 204 / [] / 404
-    let (st, _, _) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/polar/point/50,87?assets=visual",
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st, _, _) = get(&engine, "/mosaic/polar/point/50,87?assets=visual").await;
     assert_eq!(st, StatusCode::NO_CONTENT);
 
-    let (st, _, body) = send_req(
+    let (st, _, body) = get(
         &engine,
-        Method::GET,
         "/mosaic/polar/bbox/50,86.5,60,87.5/assets?assets=visual",
-        &[],
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1190,24 +994,18 @@ async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
         serde_json::json!([])
     );
 
-    let (st, _, _) = send_req(
+    let (st, _, _) = get(
         &engine,
-        Method::GET,
         "/mosaic/polar/bbox/50,86.5,60,87.5.npy?assets=visual&width=8&height=8",
-        &[],
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     // 8. Dateline-crossing polar bboxes (`e > 180` and `w > e`) return both dateline scenes
     for dl_bbox in ["170,86.5,190,87.5", "170,86.5,-170,87.5"] {
-        let (st, _, body) = send_req(
+        let (st, _, body) = get(
             &engine,
-            Method::GET,
             &format!("/mosaic/polar/bbox/{dl_bbox}/assets?assets=visual"),
-            &[],
-            Bytes::new(),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "dateline bbox {dl_bbox} failed");
@@ -1219,12 +1017,9 @@ async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
     }
 
     // 9. Polar TMS tile asset lookup (`UPSArcticWGS84Quad`)
-    let (st, _, body) = send_req(
+    let (st, _, body) = get(
         &engine,
-        Method::GET,
         "/mosaic/polar/tiles/UPSArcticWGS84Quad/0/0/0/assets?assets=visual",
-        &[],
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1377,7 +1172,7 @@ async fn geoparquet_first_valid_preserves_rear_scene_when_return_mask_false_1883
         let uri = format!(
             "/mosaic/f32_1883/tiles/WebMercatorQuad/3/4/3.png?assets=visual&pixel_selection=first&resampling=nearest&rescale=0,255&return_mask={return_mask}"
         );
-        let (st, hdrs, body) = send_req(&engine, Method::GET, &uri, &[], Bytes::new()).await;
+        let (st, hdrs, body) = get(&engine, &uri).await;
         assert_eq!(
             st,
             StatusCode::OK,
@@ -1414,7 +1209,7 @@ async fn geoparquet_first_valid_preserves_rear_scene_when_return_mask_false_1883
         let uri = format!(
             "/mosaic/u32_1883/tiles/WebMercatorQuad/3/4/3.npy?assets=visual&pixel_selection=first&resampling=nearest&return_mask={return_mask}"
         );
-        let (st, hdrs, body) = send_req(&engine, Method::GET, &uri, &[], Bytes::new()).await;
+        let (st, hdrs, body) = get(&engine, &uri).await;
         assert_eq!(
             st,
             StatusCode::OK,
@@ -1454,13 +1249,7 @@ async fn geoparquet_first_valid_preserves_rear_scene_when_return_mask_false_1883
     }
 
     // --- Case 3: Positive control — fully valid front scene A avoids reading rear scene B ---
-    let (st, hdrs, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/f32_full_1883/tiles/WebMercatorQuad/3/4/3.png?assets=visual&pixel_selection=first&resampling=nearest&rescale=0,255&return_mask=false",
-        &[],
-        Bytes::new(),
-    )
+    let (st, hdrs, body) = get(&engine, "/mosaic/f32_full_1883/tiles/WebMercatorQuad/3/4/3.png?assets=visual&pixel_selection=first&resampling=nearest&rescale=0,255&return_mask=false")
     .await;
     assert_eq!(st, StatusCode::OK);
     let assets = parse_x_assets(&hdrs);
@@ -1475,13 +1264,7 @@ async fn geoparquet_first_valid_preserves_rear_scene_when_return_mask_false_1883
             .all(|p| p[0] == 17 && p[1] == 17 && p[2] == 17)
     );
 
-    let (st, hdrs, body) = send_req(
-        &engine,
-        Method::GET,
-        "/mosaic/u32_full_1883/tiles/WebMercatorQuad/3/4/3.npy?assets=visual&pixel_selection=first&resampling=nearest&return_mask=false",
-        &[],
-        Bytes::new(),
-    )
+    let (st, hdrs, body) = get(&engine, "/mosaic/u32_full_1883/tiles/WebMercatorQuad/3/4/3.npy?assets=visual&pixel_selection=first&resampling=nearest&return_mask=false")
     .await;
     assert_eq!(st, StatusCode::OK);
     let assets = parse_x_assets(&hdrs);

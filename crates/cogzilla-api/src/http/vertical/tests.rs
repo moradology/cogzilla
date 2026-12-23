@@ -1,5 +1,5 @@
 use crate::engine::TileEngine;
-use crate::http::test_support::{TempTestFile, send_req};
+use crate::http::test_support::{TempTestFile, get, send_req};
 use bytes::Bytes;
 use cogzilla_tiff::fixture_gtg::{GtgGridSpec, build_gtg};
 use cogzilla_tiler::SampleType;
@@ -41,10 +41,6 @@ fn engine() -> (Arc<TileEngine>, TempTestFile) {
         Arc::new(TileEngine::with_shift_grids_for_test(Arc::new(reg))),
         TempTestFile { path },
     )
-}
-
-async fn get(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, hyper::HeaderMap, Bytes) {
-    send_req(engine, Method::GET, uri, &[], Bytes::new()).await
 }
 
 fn npy_f32(body: &[u8]) -> Vec<f32> {
