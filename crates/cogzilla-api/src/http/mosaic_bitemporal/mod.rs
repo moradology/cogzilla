@@ -29,7 +29,7 @@ use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::TilerError;
 
 use super::Resp;
-use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
+use crate::http::band_request::resolve_resample;
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, ScientificJxlKind};
 use cogzilla_tiler::output::finalize::{FinalDestination, FinalGrid, StagedInput, finalize_staged};
 use crate::http::geo::bbox_to_wgs84;
@@ -379,7 +379,6 @@ pub(super) async fn render_temporal_mosaic_tile(
                 None,
                 || cogzilla_tiler::TilerError::Empty,
                 |cog| resolve_resample(Some(engine), &pq_owned, Some(cog), dst_epsg),
-                |b, cogs| apply_unscale_cogs(b, cogs, None),
             )
             .await?;
             let used = if comp.used_assets.is_empty() {
@@ -466,7 +465,6 @@ async fn render_temporal_mosaic_bbox(
         poly_mask,
         || cogzilla_tiler::TilerError::NotFound("no matching scenes in temporal windows".into()),
         |cog| resolve_resample(Some(engine), pq, Some(cog), dst_epsg),
-        |b, cogs| apply_unscale_cogs(b, cogs, None),
     )
     .await?;
     let (bytes, ct) = encode_temporal_selected_output(

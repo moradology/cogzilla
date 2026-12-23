@@ -5,7 +5,7 @@ use crate::api::parsing as core_parsing;
 use crate::http::query::ParsedQuery;
 
 pub(super) use cogzilla_tiler::output::select::{parse_ext_format, parse_ext_format_with_quality};
-#[cfg(any(feature = "pgstac", test))]
+#[cfg(test)]
 pub(super) use cogzilla_tiler::plan::dims::reads_whole_numbers;
 pub(crate) use core_parsing::query_key;
 

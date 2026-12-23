@@ -54,7 +54,6 @@ async fn composite_4x4(
         None,
         || TilerError::NotFound("empty".into()),
         |_| ResampleMode::Nearest,
-        |_, _| {},
     )
     .await
 }
@@ -546,7 +545,6 @@ async fn temporal_change_retains_uint32_low_bit_and_ignores_physical_alpha() {
         None,
         || TilerError::Empty,
         |_| ResampleMode::Nearest,
-        |_, _| {},
     )
     .await
     .unwrap();
@@ -635,7 +633,6 @@ async fn bitemporal_evaluation_peak_and_retry() {
             None,
             || TilerError::Empty,
             |_| ResampleMode::Nearest,
-            |_, _| {},
         )
         .await
     };
@@ -835,18 +832,9 @@ async fn issue_3015_temporal_native_window_errors_and_tolerance() {
         let mut opts = make_default_opts("t2_b1 - t1_b1");
         opts.quality_expr = quality_expr;
         opts.tolerate_asset_failure = tolerate;
-        composite_temporal_for_bbox(
-            &ctx,
-            catalog,
-            &windows,
-            &opts,
-            bbox,
-            0,
-            None,
-            None,
-            |_| ResampleMode::Nearest,
-            |_, _| {},
-        )
+        composite_temporal_for_bbox(&ctx, catalog, &windows, &opts, bbox, 0, None, None, |_| {
+            ResampleMode::Nearest
+        })
         .await
     };
     let empty = TemporalTestCatalog::new(vec![]);
@@ -915,7 +903,6 @@ async fn compute_temporal_mask_and_global_stats_native_end_to_end() {
         Some(4),
         &stats_opts,
         |_| ResampleMode::Nearest,
-        |_, _| {},
     )
     .await
     .expect("empty mask returns empty stats");
@@ -936,7 +923,6 @@ async fn compute_temporal_mask_and_global_stats_native_end_to_end() {
         Some(4),
         &stats_opts,
         |_| ResampleMode::Nearest,
-        |_, _| {},
     )
     .await
     .expect("mask stats succeed");
@@ -958,7 +944,6 @@ async fn compute_temporal_mask_and_global_stats_native_end_to_end() {
         Some(4),
         &stats_opts,
         |_| ResampleMode::Nearest,
-        |_, _| {},
     )
     .await
     .expect("global stats succeed");

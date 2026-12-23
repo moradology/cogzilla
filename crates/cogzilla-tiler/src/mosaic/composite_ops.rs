@@ -35,6 +35,7 @@ use crate::mosaic::render_ops::{
     try_open_scene_cogs, visual_rgb_fold,
 };
 use crate::plan::RenderStyle;
+use crate::plan::dims::apply_unscale_cogs;
 use crate::zonal_ext::native::compute_native_exact_mosaic_fold_stats_with_style;
 
 /// Request options for [`render_mosaic_scenes_bbox_composite`].
@@ -147,7 +148,6 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     ct: &'static str,
     build_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
     resolve_scene_fmt: impl Fn(&OpenedCog, &RenderStyle, SampleType) -> OutputFormat,
-    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
     resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormapLookup>, TilerError>,
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
     paint_fn: impl Fn(
@@ -285,7 +285,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         );
         super::fold::validate_last_band_input(method, bands.output_bands())?;
         if opts.unscale {
-            apply_unscale(&mut bands, &cogs);
+            apply_unscale_cogs(&mut bands, &cogs, None);
         }
         let custom_lut = if method.skips_custom_lut() && !opts.has_custom_colormap {
             None

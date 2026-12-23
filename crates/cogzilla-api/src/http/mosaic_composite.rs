@@ -3,7 +3,7 @@
 use crate::engine::TileEngine;
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
 use crate::http::band_request::{
-    BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, to_style_inputs,
+    BboxDimsQuery, resolve_bbox_query_dims_with_ortho, to_style_inputs,
 };
 use crate::http::format::output_inputs;
 use cogzilla_tiler::output::select::{self as core_format, ScientificJxlKind};
@@ -121,7 +121,6 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
                 mosaic_render_format(fmt, ct, pq, Some(cog), bands, st)
             }
         },
-        |bands, cogs| apply_unscale_cogs(bands, cogs, None),
         |cog, bands| look.custom_lut(cog, bands),
         |cog| look.resample_for(engine.tiler.as_ref(), cog, epsg),
         |sel, px, bands, lut| look.paint(pq.pixel_selection, sel, px, bands, lut),

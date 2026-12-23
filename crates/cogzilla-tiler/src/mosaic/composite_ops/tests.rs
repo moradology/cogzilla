@@ -167,7 +167,6 @@ async fn run_composite_styled(
         "application/octet-stream",
         |_, _| Ok(style.clone()),
         |_, _, _| fmt,
-        |_, _| {},
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
@@ -341,7 +340,6 @@ async fn bbox_composite_rejects_multiband_and_exprmulti_for_visual_output() {
             })
         },
         |_, _, _| OutputFormat::RawRgba,
-        |_, _| {},
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
@@ -375,7 +373,6 @@ async fn bbox_composite_rejects_multiband_and_exprmulti_for_visual_output() {
             })
         },
         |_, _, _| OutputFormat::RawRgba,
-        |_, _| {},
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
@@ -419,7 +416,6 @@ async fn bbox_composite_single_scene_first_fast_path_and_wrap_output() {
         "application/octet-stream",
         |_, _| Ok(single_band_style()),
         |_, _, _| OutputFormat::RawF32,
-        |_, _| {},
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
@@ -1770,7 +1766,6 @@ async fn cancelled_mosaic_fold_releases_admitted_scene() {
                 Ok(single_band_style())
             },
             |_, _, _| OutputFormat::NpyF64,
-            |_, _| {},
             |_, _| Ok(None),
             |_| ResampleMode::Nearest,
             simple_paint_fn,
@@ -1814,7 +1809,6 @@ async fn single_terrain_scene_fills_missing_heights_on_direct_render() {
             })
         },
         |_, _, _| OutputFormat::RawRgba,
-        |_, _| {},
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,

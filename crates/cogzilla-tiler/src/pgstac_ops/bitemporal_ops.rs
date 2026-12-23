@@ -1,12 +1,8 @@
 //! Multi-window temporal mosaic compositing (raster & point) for pgSTAC routes.
 
-use std::sync::Arc;
-
-use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 use serde_json::Value;
 
@@ -19,7 +15,6 @@ use crate::mosaic::bitemporal::{
 };
 use crate::mosaic::fold::SceneErrorTracker;
 use crate::ortho::OrthoOptions;
-use crate::plan::RenderStyle;
 use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
 use crate::stac::EpochFootprintMode;
 
@@ -59,8 +54,6 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     windows: &[TemporalWindowScenes],
     p: &TemporalRasterParams<'_>,
-    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-    reads_whole: impl Fn(&RenderStyle, SampleType) -> bool,
 ) -> Result<TemporalComposite, TilerError> {
     let n_epochs = windows.len().max(1);
     let limits = WindowByteLimits {
@@ -100,18 +93,11 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
         limits,
         empty_err: || TilerError::Empty,
     };
-    composite_temporal_raster_core(
-        tiler,
-        &core_windows,
-        &spec,
-        |cog| {
-            let same_crs = cog.index.geo_keys.projected_cs_type == Some(p.dst_epsg)
-                || (p.dst_epsg == 4326 && cog.index.geo_keys.projected_cs_type.is_none());
-            if same_crs { p.resampling } else { p.reproject }
-        },
-        apply_unscale,
-        reads_whole,
-    )
+    composite_temporal_raster_core(tiler, &core_windows, &spec, |cog| {
+        let same_crs = cog.index.geo_keys.projected_cs_type == Some(p.dst_epsg)
+            || (p.dst_epsg == 4326 && cog.index.geo_keys.projected_cs_type.is_none());
+        if same_crs { p.resampling } else { p.reproject }
+    })
     .await
 }
 

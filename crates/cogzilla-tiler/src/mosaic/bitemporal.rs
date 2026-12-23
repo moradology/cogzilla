@@ -21,6 +21,7 @@ use crate::error::TilerError;
 use crate::mosaic::fold::SceneErrorTracker;
 use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
+use crate::plan::dims::{apply_unscale_cogs, reads_whole_numbers};
 use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
@@ -578,8 +579,6 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
     windows: &[TemporalRasterWindow<'_>],
     spec: &TemporalRasterSpec<'_>,
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-    reads_whole: impl Fn(&RenderStyle, cogzilla_raster::SampleType) -> bool,
 ) -> Result<TemporalComposite, TilerError> {
     validate_window_quality_expr(windows.iter().map(|w| w.selection), spec.quality_expr)?;
 
@@ -680,9 +679,9 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
                 };
                 let single = [Arc::clone(cog)];
                 if spec.unscale {
-                    apply_unscale(&mut band_req, &single);
+                    apply_unscale_cogs(&mut band_req, &single, None);
                 }
-                scene_integer &= reads_whole(&band_req, full.sample_type);
+                scene_integer &= reads_whole_numbers(spec.unscale, &band_req, full.sample_type);
                 let rendered = render_bbox_with_request(
                     ctx,
                     &single,
@@ -778,7 +777,6 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     poly_mask: Option<&PolygonMask>,
     empty_err: fn() -> TilerError,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<TemporalComposite, TilerError> {
     let (mode, referenced_epochs) = inspect_temporal_window_expr(opts.expr_raw, windows.len())?;
     validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
@@ -822,15 +820,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
         limits,
         empty_err,
     };
-    composite_temporal_raster_core(
-        ctx,
-        &core_windows,
-        &spec,
-        resolve_resample_for_cog,
-        apply_unscale_for_cog,
-        |style, st| crate::plan::dims::reads_whole_numbers(opts.unscale, style, st),
-    )
-    .await
+    composite_temporal_raster_core(ctx, &core_windows, &spec, resolve_resample_for_cog).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -844,7 +834,6 @@ async fn composite_temporal_for_bbox<S: CogBlockStore>(
     width: Option<u32>,
     height: Option<u32>,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(TemporalComposite, u32, u32), TilerError> {
     validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
@@ -895,7 +884,6 @@ async fn composite_temporal_for_bbox<S: CogBlockStore>(
         None,
         empty_err,
         resolve_resample_for_cog,
-        apply_unscale_for_cog,
     )
     .await?;
     Ok((comp, out_w, out_h))
@@ -916,7 +904,6 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
     height: Option<u32>,
     stats_opts: &StatsOptions,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     validate_temporal_assets(opts.assets)?;
     if mask.is_empty() {
@@ -938,7 +925,6 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
         width,
         height,
         resolve_resample_for_cog,
-        apply_unscale_for_cog,
     )
     .await?;
     let stats = compute_temporal_feature_stats(
@@ -967,7 +953,6 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
     height: Option<u32>,
     stats_opts: &StatsOptions,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     // Global statistics use the caller's exact extent, including degenerate bboxes.
     let (comp, out_w, out_h) = composite_temporal_for_bbox(
@@ -980,7 +965,6 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
         width,
         height,
         resolve_resample_for_cog,
-        apply_unscale_for_cog,
     )
     .await?;
     let n_px = (out_w as usize).saturating_mul(out_h as usize);
