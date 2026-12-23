@@ -310,6 +310,15 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
         ));
     }
 
+    let unsupported = |variant: &str, bands: &[u16]| {
+        push_checked_slots(&mut Vec::new(), bands, assets.len(), false, "band index")
+            .err()
+            .unwrap_or_else(|| {
+                TilerError::NotImplemented(format!(
+                    "BandSelection::{variant} is not supported for mixed-asset STAC read()"
+                ))
+            })
+    };
     let mut needed_slots = Vec::new();
     let progs: Option<Vec<ExprProgram>> = match &opts.bands {
         BandSelection::All => {
@@ -327,41 +336,13 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
             None
         }
         BandSelection::Speckle { bands_1based, .. } => {
-            push_checked_slots(
-                &mut needed_slots,
-                bands_1based,
-                assets.len(),
-                false,
-                "band index",
-            )?;
-            return Err(TilerError::NotImplemented(
-                "BandSelection::Speckle is not supported for mixed-asset STAC read()".into(),
-            ));
+            return Err(unsupported("Speckle", bands_1based));
         }
         BandSelection::Complex { band_1based, .. } => {
-            push_checked_slots(
-                &mut needed_slots,
-                &[*band_1based],
-                assets.len(),
-                false,
-                "band index",
-            )?;
-            return Err(TilerError::NotImplemented(
-                "BandSelection::Complex is not supported for mixed-asset STAC read()".into(),
-            ));
+            return Err(unsupported("Complex", &[*band_1based]));
         }
         BandSelection::ComplexCoherence { bands_1based, .. } => {
-            push_checked_slots(
-                &mut needed_slots,
-                bands_1based,
-                assets.len(),
-                false,
-                "band index",
-            )?;
-            return Err(TilerError::NotImplemented(
-                "BandSelection::ComplexCoherence is not supported for mixed-asset STAC read()"
-                    .into(),
-            ));
+            return Err(unsupported("ComplexCoherence", bands_1based));
         }
         BandSelection::Pansharpen {
             bands_1based,
@@ -369,16 +350,7 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
             ..
         } => {
             let cnt = (*band_count as usize).min(5);
-            push_checked_slots(
-                &mut needed_slots,
-                &bands_1based[..cnt],
-                assets.len(),
-                false,
-                "band index",
-            )?;
-            return Err(TilerError::NotImplemented(
-                "BandSelection::Pansharpen is not supported for mixed-asset STAC read()".into(),
-            ));
+            return Err(unsupported("Pansharpen", &bands_1based[..cnt]));
         }
         BandSelection::Expr(prog) => {
             push_checked_slots(
