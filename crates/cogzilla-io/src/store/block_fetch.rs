@@ -8,7 +8,7 @@ use super::blocks::{
 };
 use super::builder::run_heavy_cpu_with_sem;
 use super::ranges::MAX_COALESCED_SPAN;
-use super::{CoarseBlockSample, OpenedCog, pick_strided_coords, sparse_tile_for_cog};
+use super::{CoarseBlockSample, OpenedCog, sparse_tile_for_cog};
 use super::{CogStore, GapStashContext, range_gap_threshold_bytes, stash_gap_blocks_indexed};
 use crate::backend::{CogSource, coalesce_ranges};
 use crate::backend::{IoError, TileByteReq};
@@ -188,58 +188,16 @@ impl CogStore {
         max_tiles: usize,
         apply_mask: bool,
     ) -> Result<CoarseBlockSample, IoError> {
-        let ifd_idx = cog.index.ifds.len().saturating_sub(1);
-        let ifd = &cog.index.ifds[ifd_idx];
-        let tile_coords =
-            pick_strided_coords(ifd.tiles_across, ifd.tiles_down, max_tiles.clamp(1, 64));
-        if tile_coords.is_empty() || bands_1based.is_empty() {
-            return Ok(CoarseBlockSample {
-                ifd_idx,
-                tile_coords: Vec::new(),
-                planar: matches!(ifd.planar_config, cogzilla_tiff::PlanarConfig::Planar),
-                planes: Vec::new(),
-                tiles: Vec::new(),
-            });
+        let (mut sample, indices) = CoarseBlockSample::plan(cog, bands_1based, max_tiles);
+        if !indices.is_empty() {
+            sample.tiles = if apply_mask {
+                self.get_blocks(cog, sample.ifd_idx, &indices).await?
+            } else {
+                self.get_blocks_unmasked(cog, sample.ifd_idx, &indices)
+                    .await?
+            };
         }
-        let planar = matches!(ifd.planar_config, cogzilla_tiff::PlanarConfig::Planar);
-        let planes: Vec<u16> = if planar {
-            let mut p: Vec<u16> = bands_1based
-                .iter()
-                .filter_map(|&b| (b >= 1 && b <= ifd.samples_per_pixel).then_some(b - 1))
-                .collect();
-            p.sort_unstable();
-            p.dedup();
-            p
-        } else {
-            vec![0]
-        };
-        if planes.is_empty() {
-            return Ok(CoarseBlockSample {
-                ifd_idx,
-                tile_coords: Vec::new(),
-                planar,
-                planes: Vec::new(),
-                tiles: Vec::new(),
-            });
-        }
-        let mut indices = Vec::with_capacity(planes.len() * tile_coords.len());
-        for &plane in &planes {
-            for &(tx, ty) in &tile_coords {
-                indices.push(Some(ifd.tile_index(tx, ty, plane) as u32));
-            }
-        }
-        let tiles = if apply_mask {
-            self.get_blocks(cog, ifd_idx, &indices).await?
-        } else {
-            self.get_blocks_unmasked(cog, ifd_idx, &indices).await?
-        };
-        Ok(CoarseBlockSample {
-            ifd_idx,
-            tile_coords,
-            planar,
-            planes,
-            tiles,
-        })
+        Ok(sample)
     }
 
     async fn get_blocks_inner<const APPLY_MASK: bool>(
