@@ -49,6 +49,29 @@ async fn read_resp_bytes(resp: Resp) -> (StatusCode, hyper::HeaderMap, Bytes) {
     (parts.status, parts.headers, bytes)
 }
 
+/// GET a `<prefix>/tiles/{tms}/{z}/{x}/{y}` path with no query string.
+async fn get_tile(
+    engine: &Arc<TileEngine>,
+    endpoint: &MosaicEndpoint,
+    path: &str,
+    pq: &ParsedQuery,
+) -> (StatusCode, hyper::HeaderMap, Bytes) {
+    let mut segs = path.rsplit('/');
+    let mut seg = || segs.next().unwrap();
+    let (ys, xs, zs, tms) = (seg(), seg(), seg(), seg());
+    let req = MosaicTileReq {
+        tms,
+        zs,
+        xs,
+        ys,
+        path,
+        raw_query: "",
+        last_seg: Some(ys),
+        if_none_match: None,
+    };
+    read_resp_bytes(render_mosaic_endpoint_tile(engine, endpoint, &req, pq).await).await
+}
+
 #[test]
 fn empty_default_bands_respects_assets_colormap_and_clamp() {
     assert_eq!(empty_default_bands(&parse_query(None)), 3);
@@ -185,23 +208,11 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     let pq = parse_query(None);
 
     // Missing ?url= for MosaicJson -> 400 Bad Request.
-    let (st, _, body) = read_resp_bytes(
-        render_mosaic_endpoint_tile(
-            &engine,
-            &MosaicEndpoint::MosaicJson { url: None },
-            &MosaicTileReq {
-                tms: "WebMercatorQuad",
-                zs: "0",
-                xs: "0",
-                ys: "0.png",
-                path: "/mosaicjson/tiles/WebMercatorQuad/0/0/0.png",
-                raw_query: "",
-                last_seg: Some("0.png"),
-                if_none_match: None,
-            },
-            &pq,
-        )
-        .await,
+    let (st, _, body) = get_tile(
+        &engine,
+        &MosaicEndpoint::MosaicJson { url: None },
+        "/mosaicjson/tiles/WebMercatorQuad/0/0/0.png",
+        &pq,
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -212,25 +223,13 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     );
 
     // Unknown named catalog -> 404 Not Found.
-    let (st, _, _) = read_resp_bytes(
-        render_mosaic_endpoint_tile(
-            &engine,
-            &MosaicEndpoint::NamedCatalog {
-                name: "missing_cat".into(),
-            },
-            &MosaicTileReq {
-                tms: "WebMercatorQuad",
-                zs: "0",
-                xs: "0",
-                ys: "0.png",
-                path: "/mosaic/missing_cat/tiles/WebMercatorQuad/0/0/0.png",
-                raw_query: "",
-                last_seg: Some("0.png"),
-                if_none_match: None,
-            },
-            &pq,
-        )
-        .await,
+    let (st, _, _) = get_tile(
+        &engine,
+        &MosaicEndpoint::NamedCatalog {
+            name: "missing_cat".into(),
+        },
+        "/mosaic/missing_cat/tiles/WebMercatorQuad/0/0/0.png",
+        &pq,
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
@@ -240,23 +239,11 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     };
 
     // Invalid coordinate syntax -> 400 Bad Request mentioning prefix.
-    let (st, _, body) = read_resp_bytes(
-        render_mosaic_endpoint_tile(
-            &engine,
-            &cat_ep,
-            &MosaicTileReq {
-                tms: "WebMercatorQuad",
-                zs: "notz",
-                xs: "0",
-                ys: "0.png",
-                path: "/mosaic/empty_cat/tiles/WebMercatorQuad/notz/0/0.png",
-                raw_query: "",
-                last_seg: Some("0.png"),
-                if_none_match: None,
-            },
-            &pq,
-        )
-        .await,
+    let (st, _, body) = get_tile(
+        &engine,
+        &cat_ep,
+        "/mosaic/empty_cat/tiles/WebMercatorQuad/notz/0/0.png",
+        &pq,
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -267,23 +254,11 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     );
 
     // Zoom > 30 -> 404 Not Found.
-    let (st, _, body) = read_resp_bytes(
-        render_mosaic_endpoint_tile(
-            &engine,
-            &cat_ep,
-            &MosaicTileReq {
-                tms: "WebMercatorQuad",
-                zs: "31",
-                xs: "0",
-                ys: "0.png",
-                path: "/mosaic/empty_cat/tiles/WebMercatorQuad/31/0/0.png",
-                raw_query: "",
-                last_seg: Some("0.png"),
-                if_none_match: None,
-            },
-            &pq,
-        )
-        .await,
+    let (st, _, body) = get_tile(
+        &engine,
+        &cat_ep,
+        "/mosaic/empty_cat/tiles/WebMercatorQuad/31/0/0.png",
+        &pq,
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
@@ -294,23 +269,11 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     );
 
     // Unknown TMS -> 404 Not Found.
-    let (st, _, body) = read_resp_bytes(
-        render_mosaic_endpoint_tile(
-            &engine,
-            &cat_ep,
-            &MosaicTileReq {
-                tms: "NoSuchTms",
-                zs: "0",
-                xs: "0",
-                ys: "0.png",
-                path: "/mosaic/empty_cat/tiles/NoSuchTms/0/0/0.png",
-                raw_query: "",
-                last_seg: Some("0.png"),
-                if_none_match: None,
-            },
-            &pq,
-        )
-        .await,
+    let (st, _, body) = get_tile(
+        &engine,
+        &cat_ep,
+        "/mosaic/empty_cat/tiles/NoSuchTms/0/0/0.png",
+        &pq,
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
@@ -321,23 +284,11 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     );
 
     // Out-of-range coordinate for non-WebMercator TMS -> 404 Not Found.
-    let (st, _, body) = read_resp_bytes(
-        render_mosaic_endpoint_tile(
-            &engine,
-            &cat_ep,
-            &MosaicTileReq {
-                tms: "WGS1984Quad",
-                zs: "0",
-                xs: "99",
-                ys: "0.png",
-                path: "/mosaic/empty_cat/tiles/WGS1984Quad/0/99/0.png",
-                raw_query: "",
-                last_seg: Some("0.png"),
-                if_none_match: None,
-            },
-            &pq,
-        )
-        .await,
+    let (st, _, body) = get_tile(
+        &engine,
+        &cat_ep,
+        "/mosaic/empty_cat/tiles/WGS1984Quad/0/99/0.png",
+        &pq,
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
@@ -392,18 +343,8 @@ async fn render_mosaic_endpoint_tile_empty_catalog_renders_webmercator_other_tms
     assert!(body304.is_empty());
 
     // 3. Auto-format (no extension, no format param) returns 200 PNG.
-    let auto_req = MosaicTileReq {
-        tms: "WebMercatorQuad",
-        zs: "0",
-        xs: "0",
-        ys: "0",
-        path: "/mosaic/empty_cat/tiles/WebMercatorQuad/0/0/0",
-        raw_query: "",
-        last_seg: Some("0"),
-        if_none_match: None,
-    };
-    let (st_auto, hdrs_auto, body_auto) =
-        read_resp_bytes(render_mosaic_endpoint_tile(&engine, &cat_ep, &auto_req, &pq).await).await;
+    let auto_path = "/mosaic/empty_cat/tiles/WebMercatorQuad/0/0/0";
+    let (st_auto, hdrs_auto, body_auto) = get_tile(&engine, &cat_ep, auto_path, &pq).await;
     assert_eq!(st_auto, StatusCode::OK);
     assert_eq!(hdrs_auto.get(CONTENT_TYPE).unwrap(), "image/png");
     assert!(body_auto.starts_with(b"\x89PNG\r\n\x1a\n"));

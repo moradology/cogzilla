@@ -20,7 +20,7 @@ use cogzilla_api::{Api, ApiBody, TileEngine};
 use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 use cogzilla_tiler::SampleType;
 use http_body_util::{BodyExt, Full};
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, VARY};
+use hyper::header::{CONTENT_TYPE, VARY};
 use hyper::{Method, Request, Response, StatusCode};
 
 static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -128,6 +128,18 @@ fn build_service_b_engine() -> Arc<TileEngine> {
     )
 }
 
+fn req(method: Method, uri: &str, headers: &[(&str, &str)]) -> Request<Full<Bytes>> {
+    let mut req = Request::builder().method(method).uri(uri);
+    for &(name, value) in headers {
+        req = req.header(name, value);
+    }
+    req.body(Full::new(Bytes::new())).unwrap()
+}
+
+fn get(uri: &str) -> Request<Full<Bytes>> {
+    req(Method::GET, uri, &[])
+}
+
 #[tokio::test]
 async fn embedded_api_serves_health_info_and_cog_preview() {
     let fixture = TempGeoTiff::create_uint8_wgs84();
@@ -137,41 +149,17 @@ async fn embedded_api_serves_health_info_and_cog_preview() {
     ))));
 
     // 1. Host-owned route coexists with the mounted Cogzilla fallback service.
-    let ping = router
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/app/ping")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .await;
+    let ping = router.oneshot(get("/app/ping")).await;
     assert_eq!(ping.status(), StatusCode::OK);
     assert_eq!(collect_body(ping).await, Bytes::from_static(b"host-ok"));
 
     // 2. Cogzilla health check.
-    let health = router
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/healthz")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .await;
+    let health = router.oneshot(get("/healthz")).await;
     assert_eq!(health.status(), StatusCode::OK);
     assert!(!collect_body(health).await.is_empty());
 
     // 3. Real COG metadata lookup.
-    let info_resp = router
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/cog/info?url={url}"))
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .await;
+    let info_resp = router.oneshot(get(&format!("/cog/info?url={url}"))).await;
     assert_eq!(info_resp.status(), StatusCode::OK);
     let info_json: serde_json::Value =
         serde_json::from_slice(&collect_body(info_resp).await).expect("valid /cog/info JSON");
@@ -180,13 +168,7 @@ async fn embedded_api_serves_health_info_and_cog_preview() {
 
     // 4. Real COG preview PNG render.
     let preview_resp = router
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/cog/preview.png?url={url}&max_size=16"))
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .oneshot(get(&format!("/cog/preview.png?url={url}&max_size=16")))
         .await;
     assert_eq!(preview_resp.status(), StatusCode::OK);
     assert_eq!(
@@ -216,25 +198,16 @@ async fn two_embedded_services_isolate_request_and_admin_policies() {
 
     // --- 1. Administration policy isolation: distinct admin tokens on POST /admin/clear-cache ---
     let unauth_a = router_a
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/admin/clear-cache")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .oneshot(req(Method::POST, "/admin/clear-cache", &[]))
         .await;
     assert_eq!(unauth_a.status(), StatusCode::UNAUTHORIZED);
 
     let wrong_token_a = router_a
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/admin/clear-cache")
-                .header(AUTHORIZATION, "Bearer tenant-b-admin-secret")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::POST,
+            "/admin/clear-cache",
+            &[("authorization", "Bearer tenant-b-admin-secret")],
+        ))
         .await;
     assert_eq!(
         wrong_token_a.status(),
@@ -243,26 +216,20 @@ async fn two_embedded_services_isolate_request_and_admin_policies() {
     );
 
     let ok_a = router_a
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/admin/clear-cache")
-                .header(AUTHORIZATION, "Bearer tenant-a-admin-secret")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::POST,
+            "/admin/clear-cache",
+            &[("authorization", "Bearer tenant-a-admin-secret")],
+        ))
         .await;
     assert_eq!(ok_a.status(), StatusCode::OK);
 
     let wrong_token_b = router_b
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/admin/clear-cache")
-                .header("x-admin-token", "tenant-a-admin-secret")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::POST,
+            "/admin/clear-cache",
+            &[("x-admin-token", "tenant-a-admin-secret")],
+        ))
         .await;
     assert_eq!(
         wrong_token_b.status(),
@@ -271,43 +238,24 @@ async fn two_embedded_services_isolate_request_and_admin_policies() {
     );
 
     let ok_b = router_b
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/admin/clear-cache")
-                .header("x-admin-token", "tenant-b-admin-secret")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::POST,
+            "/admin/clear-cache",
+            &[("x-admin-token", "tenant-b-admin-secret")],
+        ))
         .await;
     assert_eq!(ok_b.status(), StatusCode::OK);
 
     // --- 2. Request policy isolation: disable_html_ui (Service A disabled, Service B enabled) ---
     for html_path in ["/", "/docs"] {
-        let resp_a = router_a
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(html_path)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .await;
+        let resp_a = router_a.oneshot(get(html_path)).await;
         assert_eq!(
             resp_a.status(),
             StatusCode::NOT_FOUND,
             "Service A has disable_html_ui=true so {html_path} must return 404"
         );
 
-        let resp_b = router_b
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(html_path)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .await;
+        let resp_b = router_b.oneshot(get(html_path)).await;
         assert_eq!(
             resp_b.status(),
             StatusCode::OK,
@@ -317,29 +265,22 @@ async fn two_embedded_services_isolate_request_and_admin_policies() {
 
     // API/raster routes remain enabled on Service A despite disable_html_ui=true.
     let preview_a = router_a
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/cog/preview.png?url={url}&max_size=16"))
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .oneshot(get(&format!("/cog/preview.png?url={url}&max_size=16")))
         .await;
     assert_eq!(preview_a.status(), StatusCode::OK);
 
     // --- 3. Proxy header & public URL policy isolation on TileJSON ---
     let tilejson_uri = format!("/cog/WebMercatorQuad/tilejson.json?url={url}");
     let tj_a = router_a
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(&tilejson_uri)
-                .header(HOST, "internal.local")
-                .header("x-forwarded-host", "tenant-a.example.com")
-                .header("x-forwarded-proto", "https")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::GET,
+            &tilejson_uri,
+            &[
+                ("host", "internal.local"),
+                ("x-forwarded-host", "tenant-a.example.com"),
+                ("x-forwarded-proto", "https"),
+            ],
+        ))
         .await;
     assert_eq!(tj_a.status(), StatusCode::OK);
     let vary_a = vary_tokens(&tj_a);
@@ -356,16 +297,15 @@ async fn two_embedded_services_isolate_request_and_admin_policies() {
     );
 
     let tj_b = router_b
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(&tilejson_uri)
-                .header(HOST, "internal.local")
-                .header("x-forwarded-host", "evil.example.com")
-                .header("x-forwarded-proto", "http")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::GET,
+            &tilejson_uri,
+            &[
+                ("host", "internal.local"),
+                ("x-forwarded-host", "evil.example.com"),
+                ("x-forwarded-proto", "http"),
+            ],
+        ))
         .await;
     assert_eq!(tj_b.status(), StatusCode::OK);
     let vary_b = vary_tokens(&tj_b);
@@ -399,15 +339,6 @@ mod tower_axum_adapter {
     struct NonSyncBody {
         inner: Full<Bytes>,
         _not_sync: PhantomData<Cell<()>>,
-    }
-
-    impl NonSyncBody {
-        fn empty() -> Self {
-            Self {
-                inner: Full::new(Bytes::new()),
-                _not_sync: PhantomData,
-            }
-        }
     }
 
     impl hyper::body::Body for NonSyncBody {
@@ -450,7 +381,11 @@ mod tower_axum_adapter {
             Self { fallback }
         }
 
-        async fn oneshot(&self, req: Request<NonSyncBody>) -> Response<ApiBody> {
+        async fn oneshot(&self, req: Request<Full<Bytes>>) -> Response<ApiBody> {
+            let req = req.map(|inner| NonSyncBody {
+                inner,
+                _not_sync: PhantomData,
+            });
             let mut svc = self.fallback.clone();
             poll_fn(|cx| svc.poll_ready(cx))
                 .await
@@ -468,25 +403,11 @@ mod tower_axum_adapter {
         let router_b = AxumLikeRouter::fallback_service(Api::from(build_service_b_engine()));
 
         // 1. Health check and COG preview through the Tower/Axum fallback service adapter.
-        let health = router_a
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/healthz")
-                    .body(NonSyncBody::empty())
-                    .unwrap(),
-            )
-            .await;
+        let health = router_a.oneshot(get("/healthz")).await;
         assert_eq!(health.status(), StatusCode::OK);
 
         let preview = router_a
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(format!("/cog/preview.png?url={url}&max_size=16"))
-                    .body(NonSyncBody::empty())
-                    .unwrap(),
-            )
+            .oneshot(get(&format!("/cog/preview.png?url={url}&max_size=16")))
             .await;
         assert_eq!(preview.status(), StatusCode::OK);
         let png = collect_body(preview).await;
@@ -494,64 +415,41 @@ mod tower_axum_adapter {
 
         // 2. Admin token isolation across the two Tower-mounted services.
         let cross_token = router_a
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/clear-cache")
-                    .header(AUTHORIZATION, "Bearer tenant-b-admin-secret")
-                    .body(NonSyncBody::empty())
-                    .unwrap(),
-            )
+            .oneshot(req(
+                Method::POST,
+                "/admin/clear-cache",
+                &[("authorization", "Bearer tenant-b-admin-secret")],
+            ))
             .await;
         assert_eq!(cross_token.status(), StatusCode::UNAUTHORIZED);
 
         let own_token_b = router_b
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/clear-cache")
-                    .header(AUTHORIZATION, "Bearer tenant-b-admin-secret")
-                    .body(NonSyncBody::empty())
-                    .unwrap(),
-            )
+            .oneshot(req(
+                Method::POST,
+                "/admin/clear-cache",
+                &[("authorization", "Bearer tenant-b-admin-secret")],
+            ))
             .await;
         assert_eq!(own_token_b.status(), StatusCode::OK);
 
         // 3. Request policy isolation (HTML UI + public_url / proxy headers).
-        let docs_a = router_a
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/docs")
-                    .body(NonSyncBody::empty())
-                    .unwrap(),
-            )
-            .await;
+        let docs_a = router_a.oneshot(get("/docs")).await;
         assert_eq!(docs_a.status(), StatusCode::NOT_FOUND);
 
-        let docs_b = router_b
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/docs")
-                    .body(NonSyncBody::empty())
-                    .unwrap(),
-            )
-            .await;
+        let docs_b = router_b.oneshot(get("/docs")).await;
         assert_eq!(docs_b.status(), StatusCode::OK);
 
         let tj_uri = format!("/cog/WebMercatorQuad/tilejson.json?url={url}");
         let tj_a = router_a
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(&tj_uri)
-                    .header(HOST, "internal.local")
-                    .header("x-forwarded-host", "tenant-a.example.com")
-                    .header("x-forwarded-proto", "https")
-                    .body(NonSyncBody::empty())
-                    .unwrap(),
-            )
+            .oneshot(req(
+                Method::GET,
+                &tj_uri,
+                &[
+                    ("host", "internal.local"),
+                    ("x-forwarded-host", "tenant-a.example.com"),
+                    ("x-forwarded-proto", "https"),
+                ],
+            ))
             .await;
         assert_eq!(tj_a.status(), StatusCode::OK);
         let tj_a_json: serde_json::Value =
@@ -564,16 +462,15 @@ mod tower_axum_adapter {
         );
 
         let tj_b = router_b
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(&tj_uri)
-                    .header(HOST, "internal.local")
-                    .header("x-forwarded-host", "evil.example.com")
-                    .header("x-forwarded-proto", "http")
-                    .body(NonSyncBody::empty())
-                    .unwrap(),
-            )
+            .oneshot(req(
+                Method::GET,
+                &tj_uri,
+                &[
+                    ("host", "internal.local"),
+                    ("x-forwarded-host", "evil.example.com"),
+                    ("x-forwarded-proto", "http"),
+                ],
+            ))
             .await;
         assert_eq!(tj_b.status(), StatusCode::OK);
         let tj_b_json: serde_json::Value =
