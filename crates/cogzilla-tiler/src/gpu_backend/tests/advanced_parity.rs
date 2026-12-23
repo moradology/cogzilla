@@ -920,6 +920,59 @@ async fn zarr_temporal_device_loss_falls_back_to_cpu_and_is_counted() {
     }
 }
 
+/// A temporal session is GPU work from start until `finish_grid` or drop (#3539).
+#[cfg(feature = "zarr")]
+#[test]
+fn zarr_temporal_session_is_counted_in_flight_3539() {
+    use cogzilla_zarr::{TemporalCubeGpu, TemporalGpuSlotBatch, TemporalOp};
+
+    // A private backend: `in_flight` is exact, and device loss must not reach the shared one.
+    let Some(gpu) = GpuBackend::try_init_always_fresh(16 * 1024 * 1024) else {
+        return;
+    };
+    let batch = || TemporalGpuSlotBatch {
+        state_base: 0,
+        state_row_stride: 2,
+        vw: 2,
+        vh: 1,
+        slices_f32: &[1., 4.],
+        t_vals: &[0.],
+        is_last: &[true],
+        merge: false,
+    };
+
+    let mut finished = gpu.start_session(2).unwrap();
+    assert_eq!(gpu.in_flight(), 1);
+    let abandoned = gpu.start_session(2).unwrap();
+    assert_eq!(gpu.in_flight(), 2);
+    finished.push_slot_batch(batch()).unwrap();
+    assert_eq!(gpu.in_flight(), 2);
+    drop(abandoned);
+    assert_eq!(gpu.in_flight(), 1);
+    assert_eq!(finished.finish_grid(TemporalOp::Mean, 2).unwrap(), [1., 4.]);
+    assert_eq!(gpu.in_flight(), 0);
+
+    assert!(gpu.start_session(0).is_err());
+    assert_eq!(gpu.in_flight(), 0);
+
+    let mut failed_push = gpu.start_session(2).unwrap();
+    let failed_finish = gpu.start_session(2).unwrap();
+    gpu.ctx.mark_unhealthy("test device loss");
+    assert!(failed_push.push_slot_batch(batch()).is_err());
+    assert!(failed_finish.finish_grid(TemporalOp::Mean, 2).is_err());
+    assert_eq!(gpu.in_flight(), 1);
+    drop(failed_push);
+    assert_eq!(gpu.in_flight(), 0);
+
+    // An unhealthy device is declined at admission.
+    let before = gpu.fallback_snapshot().fallbacks;
+    assert!(gpu.start_session(2).is_err());
+    assert_eq!(gpu.in_flight(), 0);
+    let mut expected = before;
+    expected[GpuFallbackReason::Unhealthy.index()] += 1;
+    assert_eq!(gpu.fallback_snapshot().fallbacks, expected);
+}
+
 #[tokio::test]
 async fn horizon_dem_cpu_gpu_parity() {
     let Some(gpu) = GpuBackend::try_init_always_async(64 * 1024 * 1024).await else {
