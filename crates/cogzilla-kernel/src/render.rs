@@ -75,11 +75,11 @@ pub use self::dem::{
 };
 #[cfg(feature = "expr-vm")]
 pub use self::expr::render_expr_vm;
+use self::expr::render_plane_single;
 pub use self::expr::{
     render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3, render_bandmath4,
     render_sar_rgb,
 };
-use self::expr::{render_eval_fn, render_plane_single};
 pub use self::horizon::{
     HorizonModulateParams, HorizonPlaneGrid, eval_horizon_plane, eval_horizon_plane_with_clean,
     eval_shaded_relief_horizon_plane, oklab_modulate_rgb_horizon,
@@ -117,7 +117,7 @@ pub use self::viewshed::{
     compute_viewshed,
 };
 use self::widened::{
-    AxisTapTable, SeparableTables, lanczos3_lut, plan_separable_conv_scale,
+    AxisTapTable, SeparableTables, lanczos3_lut, plan_separable_conv_scale, widened_plane_into,
     widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
 };
 pub use self::widened::{
