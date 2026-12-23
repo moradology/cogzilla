@@ -1040,24 +1040,6 @@ pub fn compute_temporal_feature_stats(
     )?)
 }
 
-/// Encode raw f32 / NPY output bytes from a temporal [`Selected`] composite.
-pub fn encode_temporal_raw_f32_or_npy(
-    selected: &Selected,
-    out_w: u32,
-    out_h: u32,
-    is_npy: bool,
-    return_mask: bool,
-) -> bytes::Bytes {
-    crate::encode::encode_raw_f32_or_npy(
-        &selected.values,
-        selected.bands,
-        out_w,
-        out_h,
-        is_npy,
-        return_mask,
-    )
-}
-
 /// Resolved TMS geometry and per-window scene URLs for a temporal mosaic tile request.
 #[derive(Debug)]
 pub struct TemporalTilePlan {

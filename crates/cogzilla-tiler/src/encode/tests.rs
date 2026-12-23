@@ -109,7 +109,7 @@ fn encode_f32_plane_rgba_and_png_match_render_f32_array() {
 #[test]
 fn encode_raw_f32_or_npy_writes_chw_shape_for_rectangular_rasters() {
     let values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-    let npy = encode_raw_f32_or_npy(&values, 1, 3, 2, true, false);
+    let npy = encode_raw_f32_or_npy(&values, 1, 3, 2, true, None, false);
     let (shape, _) = cogzilla_raster::f32_npy_shape(&npy).expect("valid f32 npy");
     assert_eq!(shape, vec![1, 2, 3]);
     assert_eq!(&npy[..6], b"\x93NUMPY");
@@ -121,7 +121,7 @@ fn encode_raw_f32_or_npy_writes_chw_shape_for_rectangular_rasters() {
     );
     assert_eq!(npy.len(), 10 + hdr_len + values.len() * 4);
 
-    let npy_masked = encode_raw_f32_or_npy(&values, 1, 3, 2, true, true);
+    let npy_masked = encode_raw_f32_or_npy(&values, 1, 3, 2, true, None, true);
     let hdr_len_m = u16::from_le_bytes([npy_masked[8], npy_masked[9]]) as usize;
     let hdr_m = std::str::from_utf8(&npy_masked[10..10 + hdr_len_m]).unwrap();
     assert!(

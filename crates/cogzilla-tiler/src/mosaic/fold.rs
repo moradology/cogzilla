@@ -1463,36 +1463,6 @@ pub(super) fn encode_f64_raw_or_npy_with_alpha(
     }
 }
 
-/// Encode an `f32` CHW buffer as either `OutputFormat::Npy` or raw `f32` LE bytes,
-/// optionally carrying a continuous `0.0..=255.0` alpha plane when `fmt == OutputFormat::Npy`.
-#[cfg(any(
-    test,
-    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
-))]
-pub(super) fn encode_f32_raw_or_npy(
-    values: &[f32],
-    bands: usize,
-    width: u32,
-    height: u32,
-    fmt: OutputFormat,
-    alpha_mask: Option<&[f32]>,
-    return_mask: bool,
-) -> Bytes {
-    let raw = crate::encode::f32_slice_to_le_bytes(values);
-    if matches!(fmt, OutputFormat::Npy) {
-        cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
-            raw,
-            bands,
-            height,
-            width,
-            alpha_mask,
-            return_mask,
-        )
-    } else {
-        raw
-    }
-}
-
 /// Encode an RGBA buffer using the GPU backend when available, falling back to CPU encoding.
 #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 pub(super) fn encode_rgba_with_gpu_fallback<S: CogBlockStore>(

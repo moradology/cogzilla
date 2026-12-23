@@ -27,8 +27,7 @@ pub use self::algorithms_eval::{crop, gradient};
 pub use self::bitemporal_ops::{
     TemporalRasterParams, TemporalTileGeom, TemporalWindowScenes, TemporalWindowSig,
     composite_windows_point, composite_windows_raster, compute_temporal_feature_stats,
-    encode_raw_f32_or_npy, resolve_temporal_part_dims, resolve_temporal_tile_geom,
-    temporal_window_cache_sig,
+    resolve_temporal_part_dims, resolve_temporal_tile_geom, temporal_window_cache_sig,
 };
 #[cfg(feature = "native-io")]
 pub use self::crs_mosaic::{

@@ -224,7 +224,6 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     Ok((out_vals, names, descs, used_assets))
 }
 
-pub use crate::encode::encode_raw_f32_or_npy;
 pub use crate::mosaic::bitemporal::compute_temporal_feature_stats;
 
 /// One temporal window's contribution to the tile cache signature: the normalised datetime key,

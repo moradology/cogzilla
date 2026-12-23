@@ -291,7 +291,8 @@ fn encode_temporal_raw_f32_and_npy_outputs() {
         bands: 2,
         values: vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
     };
-    let raw = encode_temporal_raw_f32_or_npy(&sel, 2, 2, false, false);
+    let raw =
+        crate::encode::encode_raw_f32_or_npy(&sel.values, sel.bands, 2, 2, false, None, false);
     assert_eq!(raw.len(), 2 * 4 * 4);
     let decoded: Vec<f32> = raw
         .chunks_exact(4)
@@ -299,7 +300,7 @@ fn encode_temporal_raw_f32_and_npy_outputs() {
         .collect();
     assert_eq!(decoded, sel.values);
 
-    let npy = encode_temporal_raw_f32_or_npy(&sel, 2, 2, true, false);
+    let npy = crate::encode::encode_raw_f32_or_npy(&sel.values, sel.bands, 2, 2, true, None, false);
     assert!(npy.starts_with(b"\x93NUMPY"));
     assert!(npy.len() > raw.len());
 }

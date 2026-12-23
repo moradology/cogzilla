@@ -17,12 +17,12 @@ use crate::array_type::{DtypeRule, SceneRounding, wider_type_many};
 use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use crate::block_store::{CogBlockStore, next_block_store_cog_id};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
-use crate::encode::{encode_mosaic_rgba_output, encode_rgba_output};
+use crate::encode::{encode_mosaic_rgba_output, encode_raw_f32_or_npy, encode_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
 use crate::mosaic::engine::{MAX_MOSAIC_SCENES_PER_TILE, is_skippable_scene_error, on_one_grid};
 use crate::mosaic::fold::{
-    FirstCanvas, FoldStep, MosaicFoldState, OpenFold, SceneErrorTracker, encode_f32_raw_or_npy,
+    FirstCanvas, FoldStep, MosaicFoldState, OpenFold, SceneErrorTracker,
     encode_f64_raw_or_npy_with_alpha, encode_rgba_with_gpu_fallback, promote_by_last_band_style,
     resolve_f64_npy_sample_type, scene_absent_f64, scene_samples, style_is_full_identity_bands,
 };
@@ -1261,12 +1261,12 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                 let vals_f64: Vec<f64> = selected.values.iter().map(|&v| f64::from(v)).collect();
                 return Ok(encode_f64_tile(&vals_f64, selected.bands));
             }
-            return Ok(encode_f32_raw_or_npy(
+            return Ok(encode_raw_f32_or_npy(
                 &selected.values,
                 selected.bands,
                 out_dim,
                 out_dim,
-                treq.format,
+                treq.format == OutputFormat::Npy,
                 None,
                 opts.return_mask,
             ));
@@ -1550,12 +1550,12 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
             let (nb, vals, _, _) = acc.into_f32(default_nb);
-            let bytes = encode_f32_raw_or_npy(
+            let bytes = encode_raw_f32_or_npy(
                 &vals,
                 nb,
                 out_dim,
                 out_dim,
-                treq.format,
+                treq.format == OutputFormat::Npy,
                 alpha_out.as_deref(),
                 opts.return_mask,
             );

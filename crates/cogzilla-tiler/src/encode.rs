@@ -36,18 +36,27 @@ pub(crate) fn f32_slice_to_le_bytes(values: &[f32]) -> Bytes {
     out.freeze()
 }
 
-/// Encode raw `f32` band values into little-endian bytes, optionally wrapped as `.npy`.
+/// Encode raw `f32` band values into little-endian bytes, optionally wrapped as `.npy`, which can
+/// carry a continuous `0.0..=255.0` `alpha_mask` plane.
 pub fn encode_raw_f32_or_npy(
     values: &[f32],
     bands: usize,
     w: u32,
     h: u32,
     is_npy: bool,
+    alpha_mask: Option<&[f32]>,
     return_mask: bool,
 ) -> Bytes {
     let raw = f32_slice_to_le_bytes(values);
     if is_npy {
-        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, bands, h, w, return_mask)
+        cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
+            raw,
+            bands,
+            h,
+            w,
+            alpha_mask,
+            return_mask,
+        )
     } else {
         raw
     }
@@ -145,6 +154,7 @@ pub(crate) fn encode_numeric_f32_planes(
                 width as u32,
                 height as u32,
                 true,
+                None,
                 return_mask,
             )
         }

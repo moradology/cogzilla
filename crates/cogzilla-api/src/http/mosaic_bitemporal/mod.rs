@@ -13,7 +13,7 @@ use cogzilla_tiler::SampleType;
 use cogzilla_tiler::Selected;
 use cogzilla_tiler::mosaic::bitemporal::{
     TemporalRasterOpts, TemporalWindow, cache_key_for_windows, composite_temporal_windows_raster,
-    encode_temporal_raw_f32_or_npy, prepare_temporal_tile_plan,
+    prepare_temporal_tile_plan,
 };
 use cogzilla_tiler::mosaic::catalog_ops::{
     resolve_catalog_from_uri, resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid,
@@ -196,11 +196,13 @@ pub(in crate::http) fn encode_temporal_selected_output(
         tiff_options: pq.geotiff_write_options(),
     };
     if matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
-        let data = encode_temporal_raw_f32_or_npy(
-            &selected,
+        let data = cogzilla_tiler::encode::encode_raw_f32_or_npy(
+            &selected.values,
+            selected.bands,
             out_w,
             out_h,
-            matches!(fmt, OutputFormat::Npy),
+            fmt == OutputFormat::Npy,
+            None,
             pq.return_mask,
         );
         let jxl_kind = (ct == "image/jxl").then_some(if fmt == OutputFormat::Npy {
