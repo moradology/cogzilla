@@ -1435,7 +1435,7 @@ pub fn stitch_patches_with_budget(
             ];
             let grid = if cfg.blend == BlendMode::CenterCrop && cfg.isoband_increment.is_none() {
                 let values = blend_center_crop_band0_f64(patches, &layout)?;
-                ContourGrid::from_pixel_classes(
+                ContourGrid::from_pixel_classes_values(
                     bbox,
                     layout.width as usize,
                     layout.height as usize,
@@ -1464,7 +1464,7 @@ pub fn stitch_patches_with_budget(
                 };
                 let pixels = (layout.width as usize) * (layout.height as usize);
                 blended.truncate(pixels);
-                ContourGrid::from_pixel_classes_f32(
+                ContourGrid::from_pixel_classes_values(
                     bbox,
                     layout.width as usize,
                     layout.height as usize,

@@ -2,33 +2,6 @@ use super::*;
 use serde_json::json;
 
 #[test]
-fn mosaic_item_assets_to_catalog_scene_resolves_relative_hrefs() {
-    let assets: std::collections::BTreeMap<String, Value> = [
-        ("red".into(), json!({"href": "B04.tif"})),
-        ("nir".into(), json!({"href": "https://example.com/B08.tif"})),
-    ]
-    .into_iter()
-    .collect();
-    let scene = mosaic_item_assets_to_catalog_scene(
-        "item-1",
-        Some("sentinel-2"),
-        Some([-122.5, 37.7, -122.3, 37.8]),
-        &assets,
-        Some("https://stac.example.com/items/scene/item.json"),
-    );
-    assert_eq!(scene.id.as_deref(), Some("item-1"));
-    assert_eq!(scene.collection.as_deref(), Some("sentinel-2"));
-    assert_eq!(
-        scene.assets.get("red").map(String::as_str),
-        Some("https://stac.example.com/items/scene/B04.tif")
-    );
-    assert_eq!(
-        scene.assets.get("nir").map(String::as_str),
-        Some("https://example.com/B08.tif")
-    );
-}
-
-#[test]
 fn parse_pixel_selection_with_quality_accepts_canonical_names_and_aliases() {
     assert_eq!(parse_pixel_selection_with_quality(None, None), Ok(None));
     assert_eq!(

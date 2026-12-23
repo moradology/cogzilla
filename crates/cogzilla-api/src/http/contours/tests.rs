@@ -128,16 +128,16 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
     assert_eq!(values, grid_vals);
 
     let spec = ContourExtractSpec::from_opts(Some(step), None, None).unwrap();
-    let (gj_bytes, ct) = encode_pixel_center_contours(PixelCenterContourRequest {
-        dst_bbox: bbox,
-        dst_crs: &CrsModel::WGS84,
-        out_w: w,
-        out_h: h,
+    let (gj_bytes, ct) = encode_pixel_center_contours_values(
+        bbox,
+        &CrsModel::WGS84,
+        w,
+        h,
         values,
-        mode: VectorExtractMode::Contours,
-        spec: &spec,
-        fmt: VectorTileFormat::GeoJson,
-    })
+        VectorExtractMode::Contours,
+        &spec,
+        VectorTileFormat::GeoJson,
+    )
     .unwrap();
     assert_eq!(ct, "application/geo+json");
     let fc: serde_json::Value = serde_json::from_slice(&gj_bytes).unwrap();

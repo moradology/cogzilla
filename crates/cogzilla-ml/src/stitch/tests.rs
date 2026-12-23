@@ -636,9 +636,13 @@ fn vector_coordinates_apply_nad27_shift_and_isobands_report_limit() {
     let [lon, lat] = polygons[0][0][0];
     assert!((lon + 100.00041762).abs() < 1e-8 && (lat - 40.00000948).abs() < 1e-8);
 
-    let grid =
-        ContourGrid::from_pixel_classes([-0.5, -0.5, 1.5, 1.5], 2, 2, vec![0.0, 300.0, 0.0, 300.0])
-            .unwrap();
+    let grid = ContourGrid::from_pixel_classes_values(
+        [-0.5, -0.5, 1.5, 1.5],
+        2,
+        2,
+        vec![0.0, 300.0, 0.0, 300.0],
+    )
+    .unwrap();
     let cfg = StitchConfig {
         isoband_increment: Some(1.0),
         ..Default::default()
@@ -726,7 +730,7 @@ fn stitch_isobands_and_ignore_class_vector_outputs() {
 
 #[test]
 fn vectorize_isobands_rejects_f64_step_overflow() {
-    let grid = ContourGrid::from_pixel_classes(
+    let grid = ContourGrid::from_pixel_classes_values(
         [-122.5, 37.78, -122.48, 37.8],
         2,
         2,

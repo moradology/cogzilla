@@ -205,44 +205,9 @@ pub fn encode_vector_tile_bytes(
     Ok((Bytes::from(bytes), fmt.content_type()))
 }
 
-/// Inputs for [`encode_pixel_center_contours`].
-#[derive(Debug)]
-pub struct PixelCenterContourRequest<'a> {
-    /// Destination bounding box in `dst_crs` coordinates (`[minx, miny, maxx, maxy]`).
-    pub dst_bbox: [f64; 4],
-    /// Destination CRS for the pixel-center scalar grid.
-    pub dst_crs: &'a CrsModel,
-    /// Grid width in pixels.
-    pub out_w: u32,
-    /// Grid height in pixels.
-    pub out_h: u32,
-    /// Row-major scalar grid values (`out_w * out_h`).
-    pub values: Vec<f64>,
-    /// Extraction mode (contours, isobands, or polygonize).
-    pub mode: VectorExtractMode,
-    /// Extraction level, smoothing, and simplification specification.
-    pub spec: &'a ContourExtractSpec,
-    /// Output vector format (GeoJSON or MVT).
-    pub fmt: VectorTileFormat,
-}
-
-/// Extract and encode contours, isobands, or polygonized features from a pixel-center scalar grid.
-pub fn encode_pixel_center_contours(
-    req: PixelCenterContourRequest<'_>,
-) -> Result<(Bytes, &'static str), TilerError> {
-    encode_pixel_center_values(
-        req.dst_bbox,
-        req.dst_crs,
-        req.out_w,
-        req.out_h,
-        req.values.into(),
-        req.mode,
-        req.spec,
-        req.fmt,
-    )
-}
-
-/// Like [`encode_pixel_center_contours`], accepting either `Vec<f32>` or `Vec<f64>` samples.
+/// Extract and encode contours, isobands, or polygonized features from a row-major
+/// `out_w * out_h` pixel-center scalar grid of `f32` or `f64` samples over `dst_bbox`
+/// (in `dst_crs` coordinates).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_pixel_center_contours_values(
     dst_bbox: [f64; 4],
@@ -250,29 +215,6 @@ pub fn encode_pixel_center_contours_values(
     out_w: u32,
     out_h: u32,
     values: impl Into<ScalarGridValues>,
-    mode: VectorExtractMode,
-    spec: &ContourExtractSpec,
-    fmt: VectorTileFormat,
-) -> Result<(Bytes, &'static str), TilerError> {
-    encode_pixel_center_values(
-        dst_bbox,
-        dst_crs,
-        out_w,
-        out_h,
-        values.into(),
-        mode,
-        spec,
-        fmt,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_pixel_center_values(
-    dst_bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    out_w: u32,
-    out_h: u32,
-    values: ScalarGridValues,
     mode: VectorExtractMode,
     spec: &ContourExtractSpec,
     fmt: VectorTileFormat,
@@ -306,16 +248,6 @@ pub fn decode_scalar_f32_vec(
         .iter()
         .map(|&c| f32::from_le_bytes(c))
         .collect())
-}
-
-/// Decode tightly packed little-endian `f32` raster bytes into an `f64` scalar grid.
-pub fn decode_scalar_f32_bytes(
-    raw: &[u8],
-    out_w: u32,
-    out_h: u32,
-    label: &str,
-) -> Result<Vec<f64>, TilerError> {
-    decode_scalar_f32_vec(raw, out_w, out_h, label).map(|v| v.into_iter().map(f64::from).collect())
 }
 
 /// Resolve both WGS84 and destination-CRS bounding boxes for a contour extraction request.
@@ -383,7 +315,7 @@ pub async fn extract_cog_contours<S: CogBlockStore>(
         },
     )
     .await?;
-    encode_pixel_center_values(dst_bbox, dst_crs, out_w, out_h, values, mode, spec, fmt)
+    encode_pixel_center_contours_values(dst_bbox, dst_crs, out_w, out_h, values, mode, spec, fmt)
 }
 
 /// Sample one or more COGs for a TMS tile and encode vector features according to `plan`.
