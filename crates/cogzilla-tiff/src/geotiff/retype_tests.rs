@@ -6,6 +6,11 @@ fn f32s(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+/// [`retype_f32_geotiff_with_options`] with no nodata fill, preparation or write options.
+pub(super) fn retype_f32_geotiff(tif: &[u8], kind: T, mask: bool) -> Option<Bytes> {
+    retype_f32_geotiff_with_options(tif, kind, mask, None, |v| v, GeoTiffWriteOptions::default())
+}
+
 /// The file `write_geotiff` makes of these samples in this type, as the retyped one must be.
 fn made(
     sample: GeoTiffSample,

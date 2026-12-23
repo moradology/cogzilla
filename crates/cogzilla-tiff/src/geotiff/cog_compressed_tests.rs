@@ -2246,7 +2246,7 @@ fn auto_bigtiff_counts_overview_pyramid_payload_2836() {
         GeoTiffLayout::Chunky,
         None,
     );
-    assert_eq!(spec.pixel_bytes_u64(), 13 << 28);
+    assert_eq!(spec.pixel_bytes(), 13 << 28);
     assert!(!auto_bigtiff_2836(
         &spec,
         sizing_options_2836(Some(512), false),
@@ -2368,10 +2368,9 @@ fn classic_size_estimate_bounds_real_writer_output_2836() {
                         };
                         let pixels: Vec<u8> = (0..spec.pixel_bytes()).map(|_| noise()).collect();
                         let mask: Vec<u8> = (0..dims.0 * dims.1).map(|_| noise() & 1).collect();
-                        let (pixel_size, corner) = spec.pixel_size_and_corner();
                         let file = try_write_geotiff_placed_with_options_and_mask(
                             &TiffValidityPlan::declared(&spec),
-                            GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+                            GeoTiffPlacement::for_spec(&spec),
                             options,
                             OverviewValidity::default(),
                             has_mask.then_some(mask),
@@ -2788,10 +2787,9 @@ fn forced_bigtiff_aligns_ifds_and_out_of_line_values() {
             bigtiff: BigTiffMode::Force,
             ..sizing_options_2836(tiled.then_some(16), tiled)
         };
-        let (pixel_size, corner) = spec.pixel_size_and_corner();
         let file = write_geotiff_placed_with_options_and_mask(
             &TiffValidityPlan::declared(&spec),
-            GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+            GeoTiffPlacement::for_spec(&spec),
             options,
             OverviewValidity::default(),
             mask.then(|| vec![1; (size * size) as usize]),
