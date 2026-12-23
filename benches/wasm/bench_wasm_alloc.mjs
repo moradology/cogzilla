@@ -21,6 +21,7 @@ import { deflateSync, gzipSync, brotliCompressSync, constants as zlibConstants }
 import { execFileSync } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { buildShardedZarrV3Fixture, createCountingOrigin } from './bench_wasm_io.mjs';
+import { writeWorldGeoTiff } from './synthetic_geotiff.mjs';
 
 function parseArgs(argv) {
   const args = {
@@ -347,13 +348,9 @@ function measureBinarySizes(rawWasm) {
 }
 
 function buildSyntheticCog({ width = 512, height = 512, tileSize = 256, isF32 = true, bands = 1, seed = 1 }) {
-  const bps = isF32 ? 32 : 8;
-  const sampleFormat = isF32 ? 3 : 1;
-  const photo = bands === 3 ? 2 : 1;
-  const bytesPerSample = bps / 8;
+  const bytesPerSample = isF32 ? 4 : 1;
   const tilesX = Math.ceil(width / tileSize);
   const tilesY = Math.ceil(height / tileSize);
-  const numTiles = tilesX * tilesY;
   const encodedTiles = [];
 
   for (let ty = 0; ty < tilesY; ty++) {
@@ -378,59 +375,7 @@ function buildSyntheticCog({ width = 512, height = 512, tileSize = 256, isF32 = 
     }
   }
 
-  const HALF = 20037508.342789244;
-  const pixelScale = new Float64Array([(2 * HALF) / width, (2 * HALF) / height, 0.0]);
-  const tiepoint = new Float64Array([0, 0, 0, -HALF, HALF, 0]);
-  const geoKeys = new Uint16Array([1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857]);
-  const extraBuffers = [];
-  const addExtra = (u8) => { extraBuffers.push(u8); return extraBuffers.length - 1; };
-  const entries = [];
-  const pushTag = (tag, type, count, val, isExtra = false) => entries.push({ tag, type, count, val, isExtra });
-  pushTag(256, 4, 1, width);
-  pushTag(257, 4, 1, height);
-  if (bands === 1) pushTag(258, 3, 1, bps);
-  else pushTag(258, 3, bands, addExtra(new Uint8Array(new Uint16Array(bands).fill(bps).buffer)), true);
-  pushTag(259, 3, 1, 8);
-  pushTag(262, 3, 1, photo);
-  pushTag(277, 3, 1, bands);
-  pushTag(284, 3, 1, 1);
-  pushTag(317, 3, 1, 1);
-  pushTag(322, 4, 1, tileSize);
-  pushTag(323, 4, 1, tileSize);
-  const tileOffsetsIdx = addExtra(new Uint8Array(numTiles * 4));
-  const tileCountsIdx = addExtra(new Uint8Array(new Uint32Array(encodedTiles.map((t) => t.byteLength)).buffer));
-  pushTag(324, 4, numTiles, tileOffsetsIdx, true);
-  pushTag(325, 4, numTiles, tileCountsIdx, true);
-  if (bands === 1) pushTag(339, 3, 1, sampleFormat);
-  else pushTag(339, 3, bands, addExtra(new Uint8Array(new Uint16Array(bands).fill(sampleFormat).buffer)), true);
-  pushTag(33550, 12, 3, addExtra(new Uint8Array(pixelScale.buffer)), true);
-  pushTag(33922, 12, 6, addExtra(new Uint8Array(tiepoint.buffer)), true);
-  pushTag(34735, 3, geoKeys.length, addExtra(new Uint8Array(geoKeys.buffer)), true);
-  entries.sort((a, b) => a.tag - b.tag);
-
-  const ifdOffset = 8;
-  let cursor = ifdOffset + 2 + entries.length * 12 + 4;
-  const extraOffsets = extraBuffers.map((b) => { cursor = (cursor + 3) & ~3; const o = cursor; cursor += b.byteLength; return o; });
-  const tileOffsetsArr = new Uint32Array(numTiles);
-  for (let i = 0; i < numTiles; i++) { cursor = (cursor + 3) & ~3; tileOffsetsArr[i] = cursor; cursor += encodedTiles[i].byteLength; }
-  extraBuffers[tileOffsetsIdx] = new Uint8Array(tileOffsetsArr.buffer);
-  const totalBytes = new Uint8Array(cursor);
-  const dv = new DataView(totalBytes.buffer);
-  totalBytes[0] = 0x49; totalBytes[1] = 0x49;
-  dv.setUint16(2, 42, true); dv.setUint32(4, ifdOffset, true);
-  let p = ifdOffset;
-  dv.setUint16(p, entries.length, true); p += 2;
-  for (const e of entries) {
-    dv.setUint16(p, e.tag, true); dv.setUint16(p + 2, e.type, true); dv.setUint32(p + 4, e.count, true);
-    if (e.isExtra) dv.setUint32(p + 8, extraOffsets[e.val], true);
-    else if (e.type === 3 && e.count === 1) { dv.setUint16(p + 8, e.val, true); dv.setUint16(p + 10, 0, true); }
-    else dv.setUint32(p + 8, e.val, true);
-    p += 12;
-  }
-  dv.setUint32(p, 0, true);
-  for (let i = 0; i < extraBuffers.length; i++) totalBytes.set(extraBuffers[i], extraOffsets[i]);
-  for (let i = 0; i < numTiles; i++) totalBytes.set(encodedTiles[i], tileOffsetsArr[i]);
-  return totalBytes;
+  return writeWorldGeoTiff({ width, height, tileSize, bands, isF32, compression: 8, predictor: 1, encodedTiles });
 }
 
 async function runStressSuite(pkgDir, rawWasm, fixtures, { instrument = false, compiledModule = null, runIdx = 0 } = {}) {
