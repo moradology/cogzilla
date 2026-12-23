@@ -43,17 +43,26 @@ fn header_bytes_missing_and_contains() {
     assert!(h.missing(br(0, 10)).is_empty());
 }
 
+#[cfg(feature = "writer")]
 #[test]
-fn parse_gdal_nodata_matches_gdal_atof() {
-    assert_eq!(parse_gdal_nodata("-9999"), Some(-9999.0));
-    assert_eq!(parse_gdal_nodata("  1.5e3xyz"), Some(1500.0));
-    assert_eq!(parse_gdal_nodata("1e"), Some(1.0));
-    assert!(parse_gdal_nodata("nan").unwrap().is_nan());
-    assert_eq!(parse_gdal_nodata("-inf"), Some(f64::NEG_INFINITY));
-    assert_eq!(parse_gdal_nodata("info"), None);
-    assert_eq!(parse_gdal_nodata("none"), None);
-    assert_eq!(parse_gdal_nodata(""), None);
-    assert_eq!(parse_gdal_nodata("12\0junk"), Some(12.0));
+fn gdal_nodata_tag_matches_gdal_atof() {
+    for (text, want) in [
+        ("-9999", Some(-9999.0)),
+        ("  1.5e3xyz", Some(1500.0)),
+        ("1e", Some(1.0)),
+        ("nan", Some(f64::NAN)),
+        ("-inf", Some(f64::NEG_INFINITY)),
+        ("info", None),
+        ("none", None),
+        ("", None),
+        ("12\0junk", Some(12.0)),
+    ] {
+        let tif = crate::fixture::GeoTiffBuilder::new(1, 1)
+            .nodata_str(text)
+            .build_raw_ifd(1, 64, 3, &[0; 8]);
+        let got = parse_cog(&tif).unwrap().nodata_f64;
+        assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "{text:?}");
+    }
 }
 
 #[cfg(feature = "writer")]
