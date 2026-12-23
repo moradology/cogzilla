@@ -8,6 +8,7 @@ use crate::pgstac_http::mosaic_meta::{
 };
 use crate::pgstac_http::query_params::query_value;
 use crate::pgstac_http::search_meta::{build_collection_search, pgstac_tile_matrix_set_limits};
+use crate::pgstac_http::track_pgstac_wait;
 use bytes::Bytes;
 use cogzilla_pgstac::{PgStac, SearchRecord};
 use cogzilla_tiler::pgstac_ops::tms_tilejson_extent;
@@ -84,7 +85,7 @@ pub(super) async fn collection_mosaic(
     id: &str,
     pairs: &[(String, String)],
 ) -> Result<Arc<SearchRecord>, Resp> {
-    let collection = match pg.get_collection_cached(id).await {
+    let collection = match track_pgstac_wait(pg.get_collection_cached(id)).await {
         Ok(Some(c)) => c,
         Ok(None) => {
             return Err(detail(
@@ -96,7 +97,7 @@ pub(super) async fn collection_mosaic(
     };
     let (search, metadata) = collection_search(id, &collection, pairs)?;
     let key = collection_compiled_search_key(id, pairs, &search, &metadata);
-    pg.compile_search_cached(&key, &search, &metadata)
+    track_pgstac_wait(pg.compile_search_cached(&key, &search, &metadata))
         .await
         .map_err(|e| db_error(&e))
 }
