@@ -2649,139 +2649,6 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
     }
 }
 
-#[derive(Clone)]
-struct VersionedMemoryByteStore {
-    objects: Arc<std::sync::RwLock<HashMap<String, (cogzilla_io::Bytes, String)>>>,
-}
-
-impl VersionedMemoryByteStore {
-    fn new() -> Self {
-        Self {
-            objects: Arc::new(std::sync::RwLock::new(HashMap::new())),
-        }
-    }
-
-    fn insert(&self, uri: impl Into<String>, bytes: impl Into<cogzilla_io::Bytes>, etag: &str) {
-        self.objects
-            .write()
-            .unwrap()
-            .insert(uri.into(), (bytes.into(), etag.to_string()));
-    }
-}
-
-impl ByteStore for VersionedMemoryByteStore {
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl std::future::Future<Output = Result<cogzilla_io::RangeResponse, cogzilla_io::IoError>>
-    + cogzilla_io::MaybeSend {
-        let objects = Arc::clone(&self.objects);
-        let uri_owned = uri.to_string();
-        async move {
-            let guard = objects.read().unwrap();
-            let Some((data, etag)) = guard.get(&uri_owned) else {
-                return Err(cogzilla_io::IoError::HttpStatus {
-                    status: 404,
-                    url: uri_owned,
-                });
-            };
-            let total = data.len() as u64;
-            let s = usize::try_from(offset)
-                .unwrap_or(usize::MAX)
-                .min(data.len());
-            let e = usize::try_from(offset.saturating_add(len))
-                .unwrap_or(usize::MAX)
-                .min(data.len());
-            let slice = if s < e {
-                data.slice(s..e)
-            } else {
-                cogzilla_io::Bytes::new()
-            };
-            Ok(cogzilla_io::RangeResponse {
-                bytes: slice,
-                etag: Some(etag.clone()),
-                last_modified: None,
-                total_size: Some(total),
-            })
-        }
-    }
-
-    fn get_suffix(
-        &self,
-        uri: &str,
-        suffix_len: u64,
-    ) -> impl std::future::Future<
-        Output = Result<Option<cogzilla_io::RangeResponse>, cogzilla_io::IoError>,
-    > + cogzilla_io::MaybeSend {
-        let objects = Arc::clone(&self.objects);
-        let uri_owned = uri.to_string();
-        async move {
-            let guard = objects.read().unwrap();
-            let Some((data, etag)) = guard.get(&uri_owned) else {
-                return Err(cogzilla_io::IoError::HttpStatus {
-                    status: 404,
-                    url: uri_owned,
-                });
-            };
-            let total = data.len() as u64;
-            let n = usize::try_from(suffix_len)
-                .unwrap_or(usize::MAX)
-                .min(data.len());
-            let slice = data.slice(data.len() - n..);
-            Ok(Some(cogzilla_io::RangeResponse {
-                bytes: slice,
-                etag: Some(etag.clone()),
-                last_modified: None,
-                total_size: Some(total),
-            }))
-        }
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl std::future::Future<Output = Result<Option<u64>, cogzilla_io::IoError>>
-    + cogzilla_io::MaybeSend {
-        let objects = Arc::clone(&self.objects);
-        let uri_owned = uri.to_string();
-        async move {
-            Ok(objects
-                .read()
-                .unwrap()
-                .get(&uri_owned)
-                .map(|(b, _)| b.len() as u64))
-        }
-    }
-
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl std::future::Future<Output = Result<cogzilla_io::Bytes, cogzilla_io::IoError>>
-    + cogzilla_io::MaybeSend {
-        let objects = Arc::clone(&self.objects);
-        let uri_owned = uri.to_string();
-        async move {
-            let guard = objects.read().unwrap();
-            let Some((data, _)) = guard.get(&uri_owned) else {
-                return Err(cogzilla_io::IoError::HttpStatus {
-                    status: 404,
-                    url: uri_owned,
-                });
-            };
-            if data.len() > max_bytes {
-                return Err(cogzilla_io::IoError::ResponseTooLarge {
-                    limit: max_bytes,
-                    actual: Some(data.len() as u64),
-                });
-            }
-            Ok(data.clone())
-        }
-    }
-}
-
 fn build_large_geoparquet_outside_tail(bbox: [f64; 4], tag: &str, pad_byte: u8) -> Vec<u8> {
     use crate::parquet_fixture::writer::{
         GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
@@ -2907,13 +2774,13 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
 
     // Case 1: Pause after opening A, replace with equal-sized B (different row values),
     // resume read outside cached tail -> must surface SourceChanged, never splice A and B.
-    let store = Arc::new(VersionedMemoryByteStore::new());
-    store.insert(uri, bytes_a.clone(), "\"etag-a\"");
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    store.insert(uri, bytes_a.clone());
     let cat = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
         .await
         .unwrap();
 
-    store.insert(uri, bytes_b_equal, "\"etag-b\"");
+    store.insert(uri, bytes_b_equal);
     let err = cat
         .query_wgs84([1.0, 1.0, 5.0, 5.0], None)
         .await
@@ -2962,7 +2829,7 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
         &["red", "nir"],
         b'C',
     );
-    store.insert(uri, bytes_a_assets, "\"etag-a2\"");
+    store.insert(uri, bytes_a_assets);
     let cat2 = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
         .await
         .unwrap();
@@ -2970,7 +2837,7 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
     assert_eq!(cat2.len(), 1);
     assert_eq!(cat2.asset_names(), vec!["visual"]);
 
-    store.insert(uri, bytes_c_moved, "\"etag-c\"");
+    store.insert(uri, bytes_c_moved);
     let err2 = cat2
         .query_wgs84([1.0, 1.0, 5.0, 5.0], None)
         .await
@@ -3046,8 +2913,8 @@ async fn geoparquet_source_changed_rotates_generation_and_evicts_warm_cache_1701
     );
     assert_eq!(bytes_a.len(), bytes_b.len());
 
-    let store = Arc::new(VersionedMemoryByteStore::new());
-    store.insert(uri, bytes_a, "\"etag-a\"");
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    store.insert(uri, bytes_a);
     let cat = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
         .await
         .unwrap();
@@ -3058,7 +2925,7 @@ async fn geoparquet_source_changed_rotates_generation_and_evicts_warm_cache_1701
     assert_eq!(warm_a1, vec!["https://cdn.example/scene-a1.tif"]);
 
     // Replace A with B, then trigger mismatch on bbox 2 WITHOUT manually calling invalidate().
-    store.insert(uri, bytes_b, "\"etag-b\"");
+    store.insert(uri, bytes_b);
     let err = cat
         .query_wgs84([21.0, 21.0, 25.0, 25.0], None)
         .await
@@ -3140,8 +3007,8 @@ async fn geoparquet_local_filesystem_equal_size_replacement_outside_tail_detecte
 async fn geoparquet_concurrent_cold_opens_share_winning_partition_1701() {
     let uri = "https://catalog.example/shared-cold.parquet";
     let bytes = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "cold1", b'A');
-    let store = Arc::new(VersionedMemoryByteStore::new());
-    store.insert(uri, bytes, "\"etag-1\"");
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    store.insert(uri, bytes);
     let cat = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
         .await
         .unwrap();
