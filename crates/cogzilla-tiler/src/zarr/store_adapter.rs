@@ -5,6 +5,7 @@
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq};

@@ -1082,3 +1082,210 @@ fn parquet_bridge_preserves_store_and_work_errors() {
     assert_eq!(err.kind(), K::Cancelled);
     assert!(matches!(err, ZarrError::Work(WorkError::Cancelled)));
 }
+
+/// A rewritten `refs.<N>.parq` leaves `.zmetadata`, and so the root revision, unchanged.
+#[cfg(feature = "native-io")]
+#[tokio::test]
+async fn parquet_refs_rewrite_rereads_external_targets_at_the_same_offsets_3472() {
+    use crate::zarr::{cache::ZarrCaches, store_open::open_store_and_hierarchy_url};
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+
+    let files = Arc::new(Mutex::new(HashMap::<String, (Vec<u8>, u32)>::new()));
+    let data_requests = Arc::new(AtomicUsize::new(0));
+    let (served, counter) = (Arc::clone(&files), Arc::clone(&data_requests));
+    let srv = MockHttpServer::spawn(move |req| {
+        counter.fetch_add(usize::from(req.path == "/data.bin"), Ordering::Relaxed);
+        match served.lock().unwrap().get(&req.path) {
+            Some((body, version)) => {
+                MockResponse::range_bytes(&req, body).header("ETag", format!("\"{version}\""))
+            }
+            None => MockResponse::status(404, ""),
+        }
+    })
+    .await;
+    let refs = build_one_ref_parquet(&format!("{}/data.bin", srv.url()), 16);
+    let guard = crate::zarr::store_open::tests::TempDirGuard::new("parquet_refs_rewrite");
+    let dir = &guard.0;
+    std::fs::create_dir_all(dir.join("v")).unwrap();
+    std::fs::write(dir.join(".zmetadata"), single_var_zmetadata()).unwrap();
+
+    let mut store = cogzilla_io::CogStore::new(1024 * 1024);
+    store.remote_cache_ttl = std::time::Duration::ZERO;
+    let remote = format!("{}/s.parq", srv.url());
+    let put = |path: &str, body: Vec<u8>, version| {
+        files.lock().unwrap().insert(path.into(), (body, version));
+    };
+    put("/s.parq/.zmetadata", single_var_zmetadata(), 0);
+
+    for url in [dir.to_str().unwrap(), remote.as_str()] {
+        let caches = Arc::new(ZarrCaches::default());
+        for version in [1u8, 2] {
+            put("/data.bin", vec![version; 16], version.into());
+            put("/s.parq/v/refs.0.parq", refs.clone(), version.into());
+            // Same content with a new inode or mtime, as an atomic rewrite would leave.
+            std::fs::write(dir.join("tmp"), &refs).unwrap();
+            std::fs::rename(dir.join("tmp"), dir.join("v/refs.0.parq")).unwrap();
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (adapter, _, _) = open_store_and_hierarchy_url(&store, &caches, url)
+                    .await
+                    .unwrap();
+                let got = adapter.get("v/0.0").await.unwrap().unwrap();
+                assert_eq!(got, [version; 16], "{url}");
+                requests.push(data_requests.load(Ordering::Relaxed));
+            }
+            assert_eq!(
+                requests[0], requests[1],
+                "{url}: refetched unchanged target"
+            );
+        }
+    }
+}
+
+const REFS_BASE: &str = "https://origin.example/s.parq";
+const REFS_DATA: &str = "https://origin.example/data.bin";
+
+/// Write `version` to the external target and rewrite partition `file_idx` pointing at it.
+fn put_refs_version(origin: &cogzilla_io::MemoryByteStore, file_idx: usize, version: u8) {
+    let row = (REFS_DATA, 0, 16, None);
+    origin.insert(REFS_DATA, vec![version; 16]);
+    origin.insert(
+        format!("{REFS_BASE}/v/refs.{file_idx}.parq"),
+        build_two_rg_parquet(&[row; 4]),
+    );
+}
+
+/// Store of a 4-chunk array `v` whose adapter caches external reads per refs generation.
+fn scoped_ref_store(
+    origin: &cogzilla_io::MemoryByteStore,
+    record_size: u64,
+) -> ParquetRefStore<ByteStoreZarrAdapter<cogzilla_io::MemoryByteStore>> {
+    use crate::zarr::cache::{OpenId, ZarrCaches, ZarrRootRevision, ZarrSourceRevision};
+    let zmeta = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "record_size": record_size,
+        "metadata": {
+            ".zgroup": { "zarr_format": 2 },
+            "v/.zarray": {
+                "zarr_format": 2, "shape": [4, 4], "chunks": [2, 2], "dtype": "<f4",
+                "fill_value": "NaN", "order": "C", "filters": null, "compressor": null
+            }
+        }
+    });
+    let adapter =
+        ByteStoreZarrAdapter::from_url(REFS_BASE, origin.clone(), Arc::new(ZarrCaches::default()))
+            .unwrap()
+            .with_revision(&ZarrSourceRevision::Root(ZarrRootRevision::Memory(OpenId(
+                0,
+            ))))
+            .uncached_ranges();
+    let validator = Arc::new(adapter.clone());
+    ParquetRefStore::from_zmetadata_bytes(adapter, REFS_BASE, &serde_json::to_vec(&zmeta).unwrap())
+        .unwrap()
+        .with_key_validator(validator)
+        .scope_external_reads()
+}
+
+#[tokio::test]
+async fn source_changed_and_revalidation_never_reuse_a_refs_generation_3472() {
+    let origin = cogzilla_io::MemoryByteStore::new();
+    put_refs_version(&origin, 0, 1);
+    let store = scoped_ref_store(&origin, 4);
+    let opened = store.refs_generation();
+    assert_eq!(store.get("v/0.0").await.unwrap().unwrap(), [1; 16]);
+
+    // `v/1.0` is in a row group not read yet, so its read finds the replaced partition.
+    put_refs_version(&origin, 0, 2);
+    let err = store.get("v/1.0").await.unwrap_err();
+    assert!(matches!(err, ZarrError::SourceChanged { .. }), "{err:?}");
+    let recovered = store.refs_generation();
+    assert!(recovered > opened);
+    assert_eq!(store.get("v/1.0").await.unwrap().unwrap(), [2; 16]);
+
+    put_refs_version(&origin, 0, 3);
+    assert!(store.revalidate_refs().await);
+    assert!(store.refs_generation() > recovered);
+    assert_eq!(store.get("v/1.0").await.unwrap().unwrap(), [3; 16]);
+}
+
+#[tokio::test]
+async fn footer_eviction_invalidates_cached_external_reads_3472() {
+    let origin = cogzilla_io::MemoryByteStore::new();
+    for file_idx in 0..3 {
+        put_refs_version(&origin, file_idx, 1);
+    }
+    let mut store = scoped_ref_store(&origin, 1);
+    store.footers = Mutex::new(BoundedCache::new(2));
+    let opened = store.refs_generation();
+    for key in ["v/0.0", "v/0.1", "v/0.0"] {
+        assert_eq!(store.get(key).await.unwrap().unwrap(), [1; 16]);
+    }
+    assert_eq!(store.refs_generation(), opened, "cache at capacity");
+
+    assert_eq!(store.get("v/1.0").await.unwrap().unwrap(), [1; 16]);
+    assert!(store.refs_generation() > opened, "evicted a footer");
+
+    // The evicted partition has no cached footer left for revalidation to compare, so
+    // `revalidate_refs` retires any external bytes that may have been cached without a validator.
+    put_refs_version(&origin, 0, 2);
+    assert!(store.revalidate_refs().await);
+    assert_eq!(store.get("v/0.0").await.unwrap().unwrap(), [2; 16]);
+}
+
+#[tokio::test]
+async fn batch_footer_eviction_retires_untracked_and_tracks_later_partitions_3472() {
+    use cogzilla_zarr::reader::read_chunk_window;
+
+    let origin = cogzilla_io::MemoryByteStore::new();
+    let val_bytes = |v: f32| [v; 4].map(f32::to_le_bytes).concat();
+    let row = (REFS_DATA, 0, 16, None);
+    origin.insert(REFS_DATA, val_bytes(1.0));
+    let keys = ["v/0.0", "v/0.1", "v/1.0", "v/1.1"];
+    for file_idx in 0..keys.len() {
+        origin.insert(
+            format!("{REFS_BASE}/v/refs.{file_idx}.parq"),
+            build_two_rg_parquet(&[row; 4]),
+        );
+    }
+
+    let mut store = scoped_ref_store(&origin, 1);
+    // Capacity 2 across 4 partitions resolved in one batch: regardless of HashMap iteration order,
+    // at least 2 positive footers are evicted during resolution before external reads execute.
+    store.footers = Mutex::new(BoundedCache::new(2));
+    let meta = store.hierarchy().array("v").unwrap().clone();
+    let w1 = read_chunk_window(&store, "v", &meta, 0, 0, 4, 4)
+        .await
+        .unwrap();
+    for i in 0..4 {
+        assert_eq!(w1.blocks[i].as_ref().unwrap().data.get_f32(0), 1.0);
+    }
+    assert!(
+        store.evicted_positive_footer.load(Ordering::Acquire),
+        "batch must have evicted positive footers"
+    );
+
+    // Pick a partition whose footer was evicted during the batch (guaranteed by capacity 2 < 4).
+    let evicted_idx = (0..keys.len())
+        .find(|i| {
+            store
+                .footers
+                .lock()
+                .unwrap()
+                .get(&format!("v/refs.{i}.parq"))
+                .is_none()
+        })
+        .expect("at least one positive footer must be evicted");
+
+    // Rewrite only that evicted partition and the external target at the same URI/offsets.
+    // Revalidation must retire both untracked external bytes and cached row groups.
+    origin.insert(REFS_DATA, val_bytes(2.0));
+    origin.insert(
+        format!("{REFS_BASE}/v/refs.{evicted_idx}.parq"),
+        build_two_rg_parquet(&[row; 4]),
+    );
+    assert!(store.revalidate_refs().await);
+    assert_eq!(
+        store.get(keys[evicted_idx]).await.unwrap().unwrap(),
+        val_bytes(2.0)
+    );
+}

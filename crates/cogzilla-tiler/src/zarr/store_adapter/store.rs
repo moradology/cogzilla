@@ -35,7 +35,12 @@ impl<S: ByteStore> crate::zarr::kerchunk_parquet::ParquetKeyValidator for ByteSt
             } => {
                 let uri = format!("{base_uri}/{trimmed}");
                 let store = store.clone();
-                Box::pin(async move { store.head_validator(&uri).await })
+                // Footers store the validator of a ranged GET, and `HEAD` tokens are encoded
+                // differently, so probe with a ranged GET too.
+                Box::pin(async move {
+                    let rr = store.get_range_validated(&uri, 0, 1, None).await.ok()?;
+                    Some(range_validator(&rr).unwrap_or_else(|| "unvalidated".into()))
+                })
             }
             Self::Virtual(_) => Box::pin(async { None }),
         }
@@ -922,15 +927,10 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         uri: &'a str,
         ranges: &'a [(u64, u64)],
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        let (store, caches, revision) = match self {
+        let (store, caches) = match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            Self::Local { store, caches, .. } => (store, caches, None),
-            Self::ByteStore {
-                store,
-                caches,
-                revision,
-                ..
-            } => (store, caches, revision.as_deref()),
+            Self::Local { store, caches, .. } => (store, caches),
+            Self::ByteStore { store, caches, .. } => (store, caches),
             Self::Virtual(vs) => return vs.get_external_ranges(uri, ranges),
         };
         Box::pin(async move {
@@ -941,7 +941,8 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
             {
                 return fs.get_external_ranges(uri, ranges).await;
             }
-            store_get_ranges(store, caches, uri, revision, ranges, false).await
+            let revision = self.external_revision();
+            store_get_ranges(store, caches, uri, revision.as_deref(), ranges, false).await
         })
     }
 
@@ -997,15 +998,10 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         uri: &'a str,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        let (store, caches, revision) = match self {
+        let (store, caches) = match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            Self::Local { store, caches, .. } => (store, caches, None),
-            Self::ByteStore {
-                store,
-                caches,
-                revision,
-                ..
-            } => (store, caches, revision.as_deref()),
+            Self::Local { store, caches, .. } => (store, caches),
+            Self::ByteStore { store, caches, .. } => (store, caches),
             Self::Virtual(vs) => return vs.get_external_object(uri, max_bytes),
         };
         Box::pin(async move {
@@ -1016,7 +1012,8 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
             {
                 return fs.get_external_object(uri, max_bytes).await;
             }
-            store_get_object(store, caches, uri, revision, max_bytes).await
+            let revision = self.external_revision();
+            store_get_object(store, caches, uri, revision.as_deref(), max_bytes).await
         })
     }
 }

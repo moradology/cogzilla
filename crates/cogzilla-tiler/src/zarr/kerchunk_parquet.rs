@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use parqour::{DecodeOptions, ParquetError, ParquetFile, ReadError};
@@ -38,6 +38,7 @@ use cogzilla_zarr::virtual_store::{ChunkLocation, ChunkTarget, VirtualChunkResol
 use cogzilla_zarr::{ChunkKeyEncoding, ZarrError};
 
 use super::cache::ParquetRefsRevalidator;
+use super::store_adapter::ByteStoreZarrAdapter;
 pub use super::store_open::is_kerchunk_parquet_store;
 
 pub const DEFAULT_PARQUET_RECORD_SIZE: u64 = 100_000;
@@ -86,18 +87,21 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
         self.map.get(key).cloned()
     }
 
-    fn insert(&mut self, key: K, val: V) {
+    /// Insert `val`, returning the entry evicted to make room for it.
+    fn insert(&mut self, key: K, val: V) -> Option<V> {
         if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key.clone()) {
             e.insert(val);
-            return;
+            return None;
         }
+        let mut evicted = None;
         while self.map.len() >= self.cap
             && let Some(old) = self.order.pop_front()
         {
-            self.map.remove(&old);
+            evicted = self.map.remove(&old);
         }
         self.order.push_back(key.clone());
         self.map.insert(key, val);
+        evicted
     }
 
     fn retain_keys(&mut self, mut keep: impl FnMut(&K) -> bool) {
@@ -129,7 +133,17 @@ pub struct ParquetRefStore<S> {
     footers: Mutex<BoundedCache<String, Option<Arc<CachedFooter>>>>,
     row_groups: Mutex<RowGroupCache>,
     key_validator: Option<Arc<dyn ParquetKeyValidator>>,
-    generation: AtomicU64,
+    /// Advances on invalidation (`revalidate_refs` / `SourceChanged`) and footer eviction; keys
+    /// cached external target bytes and decoded chunks.
+    generation: Arc<AtomicU64>,
+    /// Advances only on true invalidation (`revalidate_refs` / `SourceChanged`), so footer
+    /// capacity eviction during a multi-partition batch does not prevent later footers in the same
+    /// batch from caching their freshness validators.
+    invalidation_gen: AtomicU64,
+    /// Set whenever a loaded `Some(_)` footer is evicted by capacity pressure, so the next
+    /// [`Self::revalidate_refs`] retires external bytes that may have been cached for an evicted
+    /// partition after its validator was dropped.
+    evicted_positive_footer: AtomicBool,
     publish_lock: RwLock<()>,
 }
 
@@ -145,7 +159,12 @@ impl<S> std::fmt::Debug for ParquetRefStore<S> {
 
 /// Process-global monotonic sequence for Parquet reference generations so reopening after a
 /// hierarchy eviction can never collide with an earlier `ParquetRefStore` instance's revision.
+/// Every generation comes from [`next_refs_generation`], so no two transitions share one.
 static PARQUET_REFS_GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_refs_generation() -> u64 {
+    PARQUET_REFS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 impl<S: ZarrStore> ParquetRefStore<S> {
     /// Construct a [`ParquetRefStore`] from an already-fetched `.zmetadata` JSON payload.
@@ -207,7 +226,9 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             footers: Mutex::new(BoundedCache::new(MAX_CACHED_FOOTERS)),
             row_groups: Mutex::new(BoundedCache::new(MAX_CACHED_ROW_GROUPS)),
             key_validator: None,
-            generation: AtomicU64::new(PARQUET_REFS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed)),
+            generation: Arc::new(AtomicU64::new(next_refs_generation())),
+            invalidation_gen: AtomicU64::new(0),
+            evicted_positive_footer: AtomicBool::new(false),
             publish_lock: RwLock::new(()),
         })
     }
@@ -219,10 +240,47 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         self
     }
 
-    /// Monotonic generation bumped whenever [`Self::revalidate_refs`] invalidates one or more
-    /// cached `refs.<N>.parq` partition files.
+    /// Monotonic generation bumped whenever a cached `refs.<N>.parq` partition is found to have
+    /// changed, or its footer is evicted so that a later change could not be detected.
     pub fn refs_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Move to a never-used generation. Callers hold `publish_lock` exclusively, or shared with
+    /// the `footers` lock, so concurrent bumps cannot publish out of order.
+    fn bump_refs_generation(&self) -> u64 {
+        let next = next_refs_generation();
+        self.generation.store(next, Ordering::Release);
+        next
+    }
+
+    /// Record a real partition invalidation (`revalidate_refs` or `SourceChanged`): rejects any
+    /// pre-invalidation footer/row-group loads and retires cached external target bytes.
+    fn bump_invalidation(&self) {
+        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+        self.bump_refs_generation();
+    }
+
+    /// Cache `footer` unless an invalidation occurred after `pinned_invalidation_gen`.
+    ///
+    /// Evicting a loaded footer drops the validator that [`Self::revalidate_refs`] compares, so
+    /// bytes cached under the current generation could no longer be invalidated: retire them
+    /// without bumping `invalidation_gen`, so later partitions in the same batch still record
+    /// their validators.
+    fn cache_footer(
+        &self,
+        key: &str,
+        footer: Option<Arc<CachedFooter>>,
+        pinned_invalidation_gen: u64,
+    ) {
+        let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        let mut footers = self.footers.lock().unwrap_or_else(|e| e.into_inner());
+        if self.invalidation_gen.load(Ordering::Acquire) == pinned_invalidation_gen
+            && let Some(Some(_)) = footers.insert(key.to_string(), footer)
+        {
+            self.evicted_positive_footer.store(true, Ordering::Release);
+            self.bump_refs_generation();
+        }
     }
 
     /// Revalidate every cached `refs.<N>.parq` partition against the backing store.
@@ -260,24 +318,39 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             }
         }
 
-        if stale.is_empty() && drop_negatives.is_empty() {
+        if stale.is_empty()
+            && drop_negatives.is_empty()
+            && !self.evicted_positive_footer.load(Ordering::Acquire)
+        {
             return false;
         }
 
         let _publish_guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-        self.footers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain_keys(|k| !stale.contains(k) && !drop_negatives.contains(k));
-        if stale.is_empty() {
+        let had_eviction = self.evicted_positive_footer.swap(false, Ordering::AcqRel);
+        if !stale.is_empty() || !drop_negatives.is_empty() {
+            self.footers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain_keys(|k| !stale.contains(k) && !drop_negatives.contains(k));
+        }
+        if stale.is_empty() && !had_eviction {
             return false;
         }
-        self.row_groups
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain_keys(|(k, _, _)| !stale.contains(k));
-        let next_gen = PARQUET_REFS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
-        self.generation.store(next_gen, Ordering::Release);
+        if had_eviction {
+            // A positive footer was evicted, so its `(parq_key, None, rg_idx)` row groups could
+            // otherwise survive on validatorless backends; drop all cached row groups alongside
+            // retiring the generation.
+            self.row_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain_keys(|_| false);
+        } else if !stale.is_empty() {
+            self.row_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain_keys(|(k, _, _)| !stale.contains(k));
+        }
+        self.bump_invalidation();
         true
     }
 
@@ -336,13 +409,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 .get_suffix_with_size_and_validator(cand, ParquetFile::TAIL_HINT)
                 .await?
             else {
-                let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-                if self.refs_generation() == pinned_gen {
-                    self.footers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(cand.clone(), None);
-                }
+                self.cache_footer(cand, None, pinned_gen);
                 continue;
             };
             // Only attach a validator captured atomically on the suffix range response itself.
@@ -389,15 +456,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 file,
                 rg_row_starts,
             });
-            {
-                let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-                if self.refs_generation() == pinned_gen {
-                    self.footers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(cand.clone(), Some(Arc::clone(&entry)));
-                }
-            }
+            self.cache_footer(cand, Some(Arc::clone(&entry)), pinned_gen);
             return Ok(Some(entry));
         }
 
@@ -482,7 +541,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .retain_keys(|(k, _, _)| k != &footer.parq_key);
-                    self.generation.fetch_add(1, Ordering::AcqRel);
+                    self.bump_invalidation();
                     return Err(ZarrError::SourceChanged { key });
                 }
                 Err(err) => return Err(err),
@@ -596,7 +655,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         let arc = Arc::new(locations);
         {
             let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-            if self.refs_generation() == pinned_gen {
+            if self.invalidation_gen.load(Ordering::Acquire) == pinned_gen {
                 self.row_groups
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -604,6 +663,15 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             }
         }
         Ok(arc)
+    }
+}
+
+impl<S: cogzilla_io::ByteStore> ParquetRefStore<ByteStoreZarrAdapter<S>> {
+    /// Key the adapter's cached external reads on [`Self::refs_generation`].
+    pub(super) fn scope_external_reads(mut self) -> Self {
+        self.inner
+            .track_refs_generation(Arc::clone(&self.generation));
+        self
     }
 }
 
@@ -669,10 +737,11 @@ impl<S: ZarrStore> VirtualChunkResolver for ParquetRefStore<S> {
                     .push((slot, row_in_file));
             }
 
-            // Pin `refs_generation()` once for this resolution batch so concurrent
-            // `revalidate_refs()` cannot allow generation-N footers/row-groups to publish under
-            // generation-(N+1) (#1703).
-            let pinned_gen = self.refs_generation();
+            // Pin `invalidation_gen` once for this resolution batch so concurrent
+            // `revalidate_refs()` / `SourceChanged` cannot allow pre-invalidation footers or
+            // row-groups to publish after invalidation (#1703), while footer capacity eviction
+            // during the batch still allows later partitions to cache their freshness validators.
+            let pinned_gen = self.invalidation_gen.load(Ordering::Acquire);
 
             // Deduplicate footer loads per distinct partition file, then group slots by (footer, rg_idx).
             for (candidates, slots) in file_groups {

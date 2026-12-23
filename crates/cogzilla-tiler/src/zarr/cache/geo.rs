@@ -187,9 +187,22 @@ impl ZarrCaches {
             .map(Arc::new)
     }
 
+    /// Cache for values derived from coordinate chunks, or `None` when they must be read afresh.
+    ///
+    /// Local mutable stores only track metadata mtimes, so they bypass coordinate caching to
+    /// observe in-place coordinate chunk replacements immediately.
+    fn coord_cache_for(
+        &self,
+        url: Option<&str>,
+        revision: &ZarrSourceRevision,
+    ) -> Option<Arc<ZarrGeoCache>> {
+        url.filter(|u| !u.is_empty() && !revision.is_local_mutable())
+            .and_then(|u| self.hierarchies.geo_cache_for(u, revision))
+    }
+
     /// Resolve [`ZarrGeo`] for `(group_path, variable)` using the per-store `ZarrGeoCache`
     /// inside `ZarrHierarchyCache` so 1D rectilinear tables and 2D curvilinear 16x16-patch
-    /// BVHs are built once per store validator.
+    /// BVHs are built once per store validator. Local mutable stores bypass the cache.
     pub(crate) async fn resolve_geo_cached<Z: ZarrStore>(
         &self,
         params: &ZarrGeoResolveParams<'_, Z>,
@@ -203,7 +216,7 @@ impl ZarrCaches {
             variable,
             meta,
         } = *params;
-        let Some(gc) = url.and_then(|u| self.hierarchies.geo_cache_for(u, revision)) else {
+        let Some(gc) = self.coord_cache_for(url, revision) else {
             self.metrics
                 .geo_cache_misses
                 .fetch_add(1, Ordering::Relaxed);
@@ -310,14 +323,7 @@ impl ZarrCaches {
         coord_prefix: &str,
         coord_meta: &ArrayMeta,
     ) -> Result<Arc<CoordValues>, ZarrError> {
-        // Local mutable stores only track root metadata mtime; bypass coordinate caching so
-        // in-place coordinate chunk replacements are observed immediately.
-        let Some(gc) = (!revision.is_local_mutable())
-            .then_some(url)
-            .flatten()
-            .filter(|u| !u.is_empty())
-            .and_then(|u| self.hierarchies.geo_cache_for(u, revision))
-        else {
+        let Some(gc) = self.coord_cache_for(url, revision) else {
             return Ok(Arc::new(
                 read_coord_1d_values(store, coord_prefix, coord_meta).await?,
             ));

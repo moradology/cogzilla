@@ -21,7 +21,11 @@ paths:
   - crates/cogzilla-pgstac/src/lean.rs
   - crates/cogzilla-pgstac/src/lib.rs
   - crates/cogzilla-zarr/src/virtual_bridge.rs
+  - crates/cogzilla-tiler/src/zarr/cache/geo.rs
+  - crates/cogzilla-tiler/src/zarr/kerchunk_parquet.rs
+  - crates/cogzilla-tiler/src/zarr/store_adapter/adapter.rs
   - crates/cogzilla-tiler/src/zarr/store_adapter/store.rs
+  - crates/cogzilla-tiler/src/zarr/store_open.rs
   - crates/cogzilla-io/src/cache.rs
   - crates/cogzilla-io/src/store.rs
   - crates/cogzilla-server/tests/http_suite/cache_generation_linearizability_oracle.rs
@@ -39,6 +43,11 @@ enforced_by:
   - crates/cogzilla-pgstac/src/lean/tests.rs::issue_2955_zero_partition_ttl_discovers_on_every_walk
   - crates/cogzilla-zarr/src/virtual_bridge/tests.rs::icechunk_manifest_validator_survives_bridge_and_window_decode
   - crates/cogzilla-tiler/src/zarr/store_adapter/tests.rs::external_icechunk_reads_capture_the_target_etag
+  - crates/cogzilla-tiler/src/zarr/store_open/tests.rs::local_coordinate_chunk_rewrite_updates_geo_without_metadata_change_3472
+  - crates/cogzilla-tiler/src/zarr/store_open/tests.rs::local_kerchunk_rewrite_rereads_external_targets_at_the_same_offsets_3472
+  - crates/cogzilla-tiler/src/zarr/kerchunk_parquet/tests.rs::parquet_refs_rewrite_rereads_external_targets_at_the_same_offsets_3472
+  - crates/cogzilla-tiler/src/zarr/kerchunk_parquet/tests.rs::source_changed_and_revalidation_never_reuse_a_refs_generation_3472
+  - crates/cogzilla-tiler/src/zarr/kerchunk_parquet/tests.rs::footer_eviction_invalidates_cached_external_reads_3472
   - crates/cogzilla-server/tests/http_suite/cache_generation_linearizability_oracle.rs::cache_generation_linearizability_412_range_and_inflight_invalidation
   - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_block_cache_1224
   - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::scoped_invalidation_drops_auto_rescale_sketches_of_the_source
@@ -84,6 +93,15 @@ range translation and batched window decoding. A bare resolved location omits
 the checksum. Use the manifest store's conditional reads and propagate
 `SourceChanged` when the external object no longer matches.
 
+Kerchunk references carry no checksum, so cached target bytes are keyed on the
+manifest's revision: the root revision for JSON, plus the refs generation for
+Parquet. Every refs generation comes from one process-wide sequence, and evicting a
+partition's footer advances it because the evicted validator can no longer be
+compared. Rewriting a target without its manifest is not detected.
+
+Local Zarr revisions cover metadata only. Never cache values derived from their
+coordinate chunks.
+
 ## pgSTAC partition discovery
 
 Compiled predicates and ordering use the [search plan identity](pgstac-search-cache-identity.md)
@@ -111,6 +129,7 @@ RUST_MIN_STACK=8388608 cargo test -p cogzilla-io --test bytestore_middleware --l
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-pgstac --lib --locked partition_
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-zarr --lib --locked icechunk_manifest_validator
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-api --lib --locked moved_asset_href
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-tiler --lib --locked 3472
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-tiler --lib --locked temporal_window_cache_sig
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-server --test http_suite cache_generation_linearizability --locked
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-server --test http_suite scoped_invalidation --locked
