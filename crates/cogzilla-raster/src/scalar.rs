@@ -6,8 +6,6 @@
 
 use std::fmt;
 
-use crate::SampleValue;
-
 /// Exact real scalar value preserving `i64`, `u64`, and `f64` domains (#3304).
 ///
 /// Complex samples intentionally do not convert into [`ScalarValue`] (use explicit
@@ -20,25 +18,6 @@ pub enum ScalarValue {
 }
 
 impl ScalarValue {
-    /// Convert a real [`SampleValue`] into an exact [`ScalarValue`].
-    /// Returns `None` for complex variants so imaginary components are never silently dropped.
-    #[inline]
-    pub fn from_sample(sample: SampleValue) -> Option<Self> {
-        match sample {
-            SampleValue::U8(v) => Some(Self::U64(u64::from(v))),
-            SampleValue::U16(v) => Some(Self::U64(u64::from(v))),
-            SampleValue::U32(v) => Some(Self::U64(u64::from(v))),
-            SampleValue::U64(v) => Some(Self::U64(v)),
-            SampleValue::I8(v) => Some(Self::I64(i64::from(v))),
-            SampleValue::I16(v) => Some(Self::I64(i64::from(v))),
-            SampleValue::I32(v) => Some(Self::I64(i64::from(v))),
-            SampleValue::I64(v) => Some(Self::I64(v)),
-            SampleValue::F32(v) => Some(Self::F64(f64::from(v))),
-            SampleValue::F64(v) => Some(Self::F64(v)),
-            SampleValue::ComplexF32(_, _) | SampleValue::ComplexF64(_, _) => None,
-        }
-    }
-
     /// Convert to `f64` for floating-point computation (may round integers > `2^53`).
     #[inline]
     pub const fn as_f64(self) -> f64 {
@@ -199,15 +178,5 @@ mod tests {
         // NaN nodata matches NaN, never matches finite integer.
         assert!(ScalarValue::F64(f64::NAN).matches_nodata(ScalarValue::F64(f64::NAN)));
         assert!(!ScalarValue::I64(0).matches_nodata(ScalarValue::F64(f64::NAN)));
-
-        // Complex samples must not silently coerce to real component.
-        assert_eq!(
-            ScalarValue::from_sample(SampleValue::ComplexF32(1.0, 2.0)),
-            None
-        );
-        assert_eq!(
-            ScalarValue::from_sample(SampleValue::I32(16_777_217)),
-            Some(ScalarValue::I64(16_777_217))
-        );
     }
 }

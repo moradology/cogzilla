@@ -71,10 +71,6 @@ impl TemporalOp {
         matches!(self, Self::CountAbove | Self::CountBelow | Self::DegreeDays)
     }
 
-    pub const fn requires_cf_time(self) -> bool {
-        self.is_harmonic()
-    }
-
     /// All [`TemporalOp`] variants in declaration order.
     pub const ALL: [Self; 14] = [
         Self::Mean,
