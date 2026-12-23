@@ -789,7 +789,8 @@ pub(super) async fn handle_mosaic_get(
                 nodata_override: pq.nodata,
                 ortho: cogzilla_tiler::ortho::OrthoOptions::default(),
             };
-            let raw_pts = reader.point_assets(lon, lat, mx, my, &opts).await?;
+            let (raw_pts, failed) = reader.point_assets(lon, lat, mx, my, &opts).await?;
+            meta.failed_assets = failed;
             let mut assets_out = Vec::with_capacity(raw_pts.len());
             for ap in raw_pts {
                 let mut pt = serde_json::json!({

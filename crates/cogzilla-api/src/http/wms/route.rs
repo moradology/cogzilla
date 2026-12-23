@@ -147,7 +147,8 @@ pub(in crate::http) async fn handle_route_wms(
                 .await;
                 let status = resp.status();
                 let off_data = resp.extensions().get::<OutOfCoverage>().is_some();
-                let body = collect(resp).await;
+                let (parts, body) = resp.into_parts();
+                let body = collect_body(body).await;
                 let point = if status.is_success() {
                     serde_json::from_slice(&body).unwrap_or_default()
                 } else if off_data {
@@ -168,7 +169,11 @@ pub(in crate::http) async fn handle_route_wms(
                 } else {
                     feature_info_text(&text_point, SampleType::Int32)
                 };
-                return plain_resp(StatusCode::OK, Bytes::from(body), info_format);
+                let mut resp = plain_resp(StatusCode::OK, Bytes::from(body), info_format);
+                if status.is_success() {
+                    copy_result_headers(&parts.headers, &mut resp);
+                }
+                return resp;
             }
             let picture = matches!(
                 fmt,
@@ -257,22 +262,26 @@ pub(in crate::http) async fn handle_route_wms(
             }
             let data = encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, !opaque);
             let mut resp = plain_resp(StatusCode::OK, data, ct);
-            // What the route said about the pixels still holds once they are re-encoded. Its
-            // ETag does not: these are other bytes.
             if status.is_success() {
-                for name in [
-                    "cache-control",
-                    "x-failed-assets",
-                    "x-assets",
-                    "content-bbox",
-                    "content-crs",
-                ] {
-                    if let Some(value) = parts.headers.get(name) {
-                        resp.headers_mut().insert(name, value.clone());
-                    }
-                }
+                copy_result_headers(&parts.headers, &mut resp);
             }
             resp
+        }
+    }
+}
+
+/// What a route said about its pixels or values still holds once WMS re-encodes them. Its
+/// ETag does not: these are other bytes.
+fn copy_result_headers(from: &hyper::HeaderMap, resp: &mut Resp) {
+    for name in [
+        "cache-control",
+        "x-failed-assets",
+        "x-assets",
+        "content-bbox",
+        "content-crs",
+    ] {
+        if let Some(value) = from.get(name) {
+            resp.headers_mut().insert(name, value.clone());
         }
     }
 }
