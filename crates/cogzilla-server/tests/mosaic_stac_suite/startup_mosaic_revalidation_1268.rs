@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
+use cogzilla_server::engine::TileEngine;
 use common::{
     MockHttpRangeServer, center_f32_pixel, get, get_ok_json, mk_single_band_tif, run_with_stack,
     send,
@@ -57,6 +58,77 @@ fn boot_cfg_64mb() -> cogzilla_api::EngineBootConfig {
     }
 }
 
+/// Write one scene of 1000s and one of 3000s, both over `[0, 0, 45, 45]`.
+fn write_scenes(root: &std::path::Path) -> (String, String) {
+    let write = |name: &str, value: f32| {
+        let path = root.join(name);
+        std::fs::write(
+            &path,
+            mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, value),
+        )
+        .unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    (
+        write("scene_1000.tif", 1000.0),
+        write("scene_3000.tif", 3000.0),
+    )
+}
+
+/// The catalog named `name` answers 1000 until `replace_catalog` renames a new file over it, and
+/// 3000 right after.
+async fn check_rename_revalidates(
+    engine: &Arc<TileEngine>,
+    name: &str,
+    point_uri: &str,
+    tile_uri: &str,
+    replace_catalog: impl FnOnce(),
+) {
+    // 1. Before replacement: read point and tile twice (second tile hits 64 MiB TileCache).
+    let p1 = Box::pin(get_ok_json(engine, point_uri)).await;
+    assert!(
+        (first_point_value(&p1) - 1000.0).abs() < 1e-3,
+        "expected 1000, got {p1}"
+    );
+
+    let t1 = Box::pin(get(engine, tile_uri)).await;
+    assert_eq!(t1.status, StatusCode::OK);
+    assert!((center_f32_pixel(&t1.body) - 1000.0).abs() < 1e-3);
+    let etag_v1 = t1.header("etag").map(str::to_string);
+
+    let t1_cached = Box::pin(get(engine, tile_uri)).await;
+    assert_eq!(t1_cached.status, StatusCode::OK);
+    assert!((center_f32_pixel(&t1_cached.body) - 1000.0).abs() < 1e-3);
+
+    // 2. Atomically replace the catalog via rename to point at scene_3000.tif.
+    replace_catalog();
+
+    // 3. Immediately after rename: both point and tile must return 3000.
+    let p2 = Box::pin(get_ok_json(engine, point_uri)).await;
+    assert!(
+        (first_point_value(&p2) - 3000.0).abs() < 1e-3,
+        "point must return 3000 immediately after {name} rename, got {p2}"
+    );
+
+    let t2 = Box::pin(get(engine, tile_uri)).await;
+    assert_eq!(t2.status, StatusCode::OK);
+    assert!(
+        (center_f32_pixel(&t2.body) - 3000.0).abs() < 1e-3,
+        "tile must return 3000 immediately after {name} rename, got {}",
+        center_f32_pixel(&t2.body)
+    );
+    assert_ne!(
+        etag_v1.as_deref(),
+        t2.header("etag"),
+        "tile ETag must change after {name} replacement"
+    );
+
+    // 4. Startup catalog remains protected against DELETE /mosaic/{name} (#1209).
+    let uri = format!("/mosaic/{name}");
+    let del = Box::pin(send(engine, "DELETE", &uri, &[], None)).await;
+    assert_eq!(del.status, StatusCode::FORBIDDEN);
+}
+
 #[test]
 fn startup_local_json_catalog_revalidates_on_atomic_rename_with_tile_cache() {
     run_with_stack(startup_local_json_catalog_revalidates_impl);
@@ -64,82 +136,29 @@ fn startup_local_json_catalog_revalidates_on_atomic_rename_with_tile_cache() {
 
 async fn startup_local_json_catalog_revalidates_impl() {
     let root = temp_test_dir("json");
-    let cog_1000 = root.join("scene_1000.tif");
-    let cog_3000 = root.join("scene_3000.tif");
-    std::fs::write(
-        &cog_1000,
-        mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 1000.0),
-    )
-    .unwrap();
-    std::fs::write(
-        &cog_3000,
-        mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 3000.0),
-    )
-    .unwrap();
-
+    let (cog_1000, cog_3000) = write_scenes(&root);
     let json_path = root.join("sm_doc.json");
-    let v1_doc = json!([
-        { "url": cog_1000.to_str().unwrap(), "bbox": [0.0, 0.0, 45.0, 45.0] }
-    ])
-    .to_string();
-    std::fs::write(&json_path, &v1_doc).unwrap();
+    let doc = |url: &str| json!([{ "url": url, "bbox": [0.0, 0.0, 45.0, 45.0] }]).to_string();
+    std::fs::write(&json_path, doc(&cog_1000)).unwrap();
 
     let spec = format!("sm_doc={}", json_path.display());
     let engine = cogzilla_api::boot_engine(Some(boot_cfg_64mb()), &[spec], true)
         .await
         .expect("boot_engine should register startup JSON mosaic");
 
-    let point_uri = "/mosaic/sm_doc/point/22.5,22.5";
     let tile_uri = "/mosaic/sm_doc/tiles/WebMercatorQuad/3/4/3.f32?return_mask=false";
-
-    // 1. Before replacement: read point and tile twice (second tile hits 64 MiB TileCache).
-    let p1 = Box::pin(get_ok_json(&engine, point_uri)).await;
-    assert!(
-        (first_point_value(&p1) - 1000.0).abs() < 1e-3,
-        "expected 1000, got {p1}"
-    );
-
-    let t1 = Box::pin(get(&engine, tile_uri)).await;
-    assert_eq!(t1.status, StatusCode::OK);
-    assert!((center_f32_pixel(&t1.body) - 1000.0).abs() < 1e-3);
-    let etag_v1 = t1.header("etag").map(str::to_string);
-
-    let t1_cached = Box::pin(get(&engine, tile_uri)).await;
-    assert_eq!(t1_cached.status, StatusCode::OK);
-    assert!((center_f32_pixel(&t1_cached.body) - 1000.0).abs() < 1e-3);
-
-    // 2. Atomically replace sm_doc.json via rename to point at scene_3000.tif.
-    let v2_doc = json!([
-        { "url": cog_3000.to_str().unwrap(), "bbox": [0.0, 0.0, 45.0, 45.0] }
-    ])
-    .to_string();
-    let tmp_path = root.join("sm_doc.json.tmp");
-    std::fs::write(&tmp_path, &v2_doc).unwrap();
-    std::fs::rename(&tmp_path, &json_path).unwrap();
-
-    // 3. Immediately after rename: both point and tile must return 3000.
-    let p2 = Box::pin(get_ok_json(&engine, point_uri)).await;
-    assert!(
-        (first_point_value(&p2) - 3000.0).abs() < 1e-3,
-        "point must return 3000 immediately after JSON catalog rename, got {p2}"
-    );
-
-    let t2 = Box::pin(get(&engine, tile_uri)).await;
-    assert_eq!(t2.status, StatusCode::OK);
-    assert!(
-        (center_f32_pixel(&t2.body) - 3000.0).abs() < 1e-3,
-        "tile must return 3000 immediately after JSON catalog rename, got {}",
-        center_f32_pixel(&t2.body)
-    );
-    assert_ne!(
-        etag_v1.as_deref(),
-        t2.header("etag"),
-        "tile ETag must change after JSON catalog replacement"
-    );
-
-    // 4. Startup catalog remains protected against DELETE /mosaic/{name} (#1209).
-    let del = Box::pin(send(&engine, "DELETE", "/mosaic/sm_doc", &[], None)).await;
-    assert_eq!(del.status, StatusCode::FORBIDDEN);
+    check_rename_revalidates(
+        &engine,
+        "sm_doc",
+        "/mosaic/sm_doc/point/22.5,22.5",
+        tile_uri,
+        || {
+            let tmp_path = root.join("sm_doc.json.tmp");
+            std::fs::write(&tmp_path, doc(&cog_3000)).unwrap();
+            std::fs::rename(&tmp_path, &json_path).unwrap();
+        },
+    )
+    .await;
 
     // 5. POST /admin/clear-cache succeeds and subsequent requests continue to work.
     let clear = Box::pin(send(&engine, "POST", "/admin/clear-cache", &[], None)).await;
@@ -158,78 +177,28 @@ fn startup_local_geoparquet_catalog_revalidates_on_atomic_rename_with_tile_cache
 
 async fn startup_local_geoparquet_catalog_revalidates_impl() {
     let root = temp_test_dir("parquet");
-    let cog_1000 = root.join("scene_1000.tif");
-    let cog_3000 = root.join("scene_3000.tif");
-    std::fs::write(
-        &cog_1000,
-        mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 1000.0),
-    )
-    .unwrap();
-    std::fs::write(
-        &cog_3000,
-        mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 3000.0),
-    )
-    .unwrap();
-
+    let (cog_1000, cog_3000) = write_scenes(&root);
     let parquet_path = root.join("sp_doc.parquet");
-    let (p_v1, _) =
-        build_custom_stac_geoparquet(&[([0.0, 0.0, 45.0, 45.0], cog_1000.to_str().unwrap())]);
-    std::fs::write(&parquet_path, p_v1).unwrap();
+    let doc = |url: &str| build_custom_stac_geoparquet(&[([0.0, 0.0, 45.0, 45.0], url)]).0;
+    std::fs::write(&parquet_path, doc(&cog_1000)).unwrap();
 
     let spec = format!("sp_doc={}", parquet_path.display());
     let engine = cogzilla_api::boot_engine(Some(boot_cfg_64mb()), &[spec], true)
         .await
         .expect("boot_engine should register startup GeoParquet mosaic");
 
-    let point_uri = "/mosaic/sp_doc/point/22.5,22.5?assets=visual";
-    let tile_uri = "/mosaic/sp_doc/tiles/WebMercatorQuad/3/4/3.f32?assets=visual&return_mask=false";
-
-    // 1. Before replacement: read point and tile twice (warming 64 MiB TileCache).
-    let p1 = Box::pin(get_ok_json(&engine, point_uri)).await;
-    assert!(
-        (first_point_value(&p1) - 1000.0).abs() < 1e-3,
-        "expected 1000, got {p1}"
-    );
-
-    let t1 = Box::pin(get(&engine, tile_uri)).await;
-    assert_eq!(t1.status, StatusCode::OK);
-    assert!((center_f32_pixel(&t1.body) - 1000.0).abs() < 1e-3);
-    let etag_v1 = t1.header("etag").map(str::to_string);
-
-    let t1_cached = Box::pin(get(&engine, tile_uri)).await;
-    assert_eq!(t1_cached.status, StatusCode::OK);
-    assert!((center_f32_pixel(&t1_cached.body) - 1000.0).abs() < 1e-3);
-
-    // 2. Atomically replace sp_doc.parquet via rename to point at scene_3000.tif.
-    let (p_v2, _) =
-        build_custom_stac_geoparquet(&[([0.0, 0.0, 45.0, 45.0], cog_3000.to_str().unwrap())]);
-    let tmp_path = root.join("sp_doc.parquet.tmp");
-    std::fs::write(&tmp_path, p_v2).unwrap();
-    std::fs::rename(&tmp_path, &parquet_path).unwrap();
-
-    // 3. Immediately after rename: both point and tile must return 3000.
-    let p2 = Box::pin(get_ok_json(&engine, point_uri)).await;
-    assert!(
-        (first_point_value(&p2) - 3000.0).abs() < 1e-3,
-        "point must return 3000 immediately after GeoParquet rename, got {p2}"
-    );
-
-    let t2 = Box::pin(get(&engine, tile_uri)).await;
-    assert_eq!(t2.status, StatusCode::OK);
-    assert!(
-        (center_f32_pixel(&t2.body) - 3000.0).abs() < 1e-3,
-        "tile must return 3000 immediately after GeoParquet rename, got {}",
-        center_f32_pixel(&t2.body)
-    );
-    assert_ne!(
-        etag_v1.as_deref(),
-        t2.header("etag"),
-        "tile ETag must change after GeoParquet replacement"
-    );
-
-    // 4. Startup catalog remains protected against DELETE /mosaic/{name} (#1209).
-    let del = Box::pin(send(&engine, "DELETE", "/mosaic/sp_doc", &[], None)).await;
-    assert_eq!(del.status, StatusCode::FORBIDDEN);
+    check_rename_revalidates(
+        &engine,
+        "sp_doc",
+        "/mosaic/sp_doc/point/22.5,22.5?assets=visual",
+        "/mosaic/sp_doc/tiles/WebMercatorQuad/3/4/3.f32?assets=visual&return_mask=false",
+        || {
+            let tmp_path = root.join("sp_doc.parquet.tmp");
+            std::fs::write(&tmp_path, doc(&cog_3000)).unwrap();
+            std::fs::rename(&tmp_path, &parquet_path).unwrap();
+        },
+    )
+    .await;
 
     // 5. POST /admin/clear-cache clears geoparquet_cache and tile_cache.
     assert!(!engine.geoparquet_cache.is_empty());
