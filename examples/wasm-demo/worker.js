@@ -69,6 +69,10 @@ function installSharedFetchProxy(wasmMod) {
   const proxyFetch = createSharedFetchTransport();
   if (wasmMod && typeof wasmMod.set_fetch === 'function') {
     wasmMod.set_fetch(proxyFetch);
+    // Messages are ordered, so the pool detaches old fetches before this worker's next read.
+    wasmMod.set_fetch_invalidation?.((scope, url) => {
+      self.postMessage({ type: 'proxy_fetch_invalidate', scope, url });
+    });
   } else {
     globalThis.fetch = proxyFetch;
   }

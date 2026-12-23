@@ -106,3 +106,85 @@ async fn wasm_byte_store_reload_once_semantics_and_transient_error_retry() {
     let _ = store.get_bytes_capped(&chunk, 1024).await.unwrap();
     assert!(store.reload_uris().is_empty());
 }
+
+#[tokio::test]
+async fn invalidation_reaches_the_transport_hook_from_every_entry_point_3513() {
+    let store = WasmByteStore::new();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    // Clones made before the hook is installed share it too.
+    let early_clone = store.without_prefix_reload();
+    store.set_invalidation_hook(Some(Arc::new(move |what: Invalidation<'_>| {
+        log.lock().unwrap().push(match what {
+            Invalidation::Uri(uri) => format!("uri {uri}"),
+            Invalidation::Prefix(prefix) => format!("prefix {prefix}"),
+            Invalidation::All => "all".to_string(),
+        });
+    })));
+    let take = || std::mem::take(&mut *seen.lock().unwrap());
+
+    store.invalidate_uri("https://example.test/a.tif?sig=1");
+    early_clone.invalidate_source("https://example.test/b.tif");
+    store
+        .with_cache_reload()
+        .invalidate_uri("https://example.test/c.tif");
+    assert_eq!(
+        take(),
+        [
+            "uri https://example.test/a.tif?sig=1",
+            "uri https://example.test/b.tif",
+            "uri https://example.test/c.tif",
+        ]
+    );
+
+    store.invalidate_all();
+    ByteStore::invalidate_all_sources(&store);
+    assert_eq!(take(), ["all", "all"]);
+
+    store.mark_prefix_needs_reload("https://example.test/live.zarr/?sig=1");
+    assert_eq!(take(), ["prefix https://example.test/live.zarr"]);
+
+    // Reads are not invalidations.
+    store.insert_remote("https://example.test/a.tif", Bytes::from_static(b"abcd"));
+    let _ = store
+        .get_range("https://example.test/a.tif", 0, 4)
+        .await
+        .unwrap();
+    assert!(take().is_empty());
+
+    store.set_invalidation_hook(None);
+    store.invalidate_all();
+    assert!(take().is_empty());
+}
+
+#[test]
+fn invalidation_hook_follows_its_transport_3513() {
+    let store = WasmByteStore::new();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let install = || {
+        let count = Arc::clone(&count);
+        store.set_invalidation_hook(Some(Arc::new(move |_: Invalidation<'_>| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })));
+    };
+    let seen = || count.swap(0, std::sync::atomic::Ordering::Relaxed);
+
+    // `clear_caches()` swaps in this store: same transport, same hook.
+    store.set_fetch(Some(FetchFn));
+    install();
+    let next = store.fresh_with_same_config();
+    assert_eq!(next.custom_fetch(), Some(FetchFn));
+    next.invalidate_all();
+    assert_eq!(seen(), 1);
+
+    // Replacing or clearing the transport drops the old hook and releases its closure.
+    for fetch in [Some(FetchFn), None] {
+        install();
+        store.set_fetch(fetch);
+        assert!(store.invalidation_hook().is_none());
+        store.invalidate_all();
+        assert_eq!(seen(), 0);
+    }
+    drop(next);
+    assert_eq!(Arc::strong_count(&count), 1);
+}

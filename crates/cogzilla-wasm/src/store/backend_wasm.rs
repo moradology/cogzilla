@@ -328,7 +328,9 @@ impl WasmByteStore {
             ReloadTrigger::PrefixOnce(_) => self.backend.inner.with_cache_reload(),
         };
         if self.reload_policy != ReloadPolicy::ReloadEvictedCog {
-            self.invalidate_uri(uri);
+            // Local only: the GET below carries `cache: "reload"`, which retires the URL in
+            // `SharedFetchPool` while still letting concurrent workers share one reload.
+            self.backend.invalidate_uri(uri);
         }
         self.telemetry.write(|t| t.cache_misses += 1);
         let val = fetch(reload_inner).await?;
@@ -469,7 +471,7 @@ impl ByteStore for WasmByteStore {
     }
 
     fn invalidate_all_sources(&self) {
-        self.backend.invalidate_all();
+        self.invalidate_all();
     }
 
     fn get_range(
@@ -678,6 +680,8 @@ impl ByteStore for WasmByteStore {
                         &reval_key,
                         trigger,
                         |inner| {
+                            // The transport never pools a HEAD, so report this one explicitly.
+                            store.notify_invalidation(Invalidation::Uri(&uri_owned));
                             let uri = uri_owned.clone();
                             async move { inner.get_size_with_signal(&uri, None).await }
                         },

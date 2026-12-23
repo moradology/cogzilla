@@ -402,3 +402,261 @@ test('body-hedged streaming waits for EOF, body delay does not reset expiry, and
     assert.equal(resp.headers.get('cache-control'), 'max-age=3');
   }
 });
+
+// Origin whose responses the test settles by hand, in any order.
+function gatedOrigin() {
+  const calls = [];
+  const baseFetch = (input, init) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const range = init.headers.get('range');
+    const [start, end] = range.slice(6).split('-').map(Number);
+    calls.push({ url: input, range: `${start}-${end}`, init, reject,
+      reply: (fill, etag = `"${fill}"`, headers = {}) => resolve(partial(fill.repeat(end - start + 1),
+        `${start}-${end}/100`, { ...(etag && { ETag: etag }), ...headers })) });
+    return promise;
+  };
+  return { calls, baseFetch };
+}
+const text = async response => (await response).text();
+async function dispatched(calls, count) {
+  for (let i = 0; calls.length < count && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 1));
+  assert.equal(calls.length, count, 'origin GETs dispatched');
+}
+const other = 'https://example.test/other';
+const getOther = (pool, range) => pool.fetch(other, { headers: { Range: 'bytes=' + range } });
+const invalidations = {
+  invalidateUrl: pool => pool.invalidateUrl(url),
+  invalidatePrefix: pool => pool.invalidatePrefix('https://example.test/data'),
+  invalidateAll: pool => pool.invalidateAll(),
+};
+
+for (const [name, invalidate] of Object.entries(invalidations)) {
+  for (const [shape, before, after] of [['exact-match', '0-9', '0-9'], ['covering-span', '0-9', '2-5']]) {
+    test(`${name} detaches an in-flight ${shape} fetch and keeps its successor joinable (#3513)`, async () => {
+      const { calls, baseFetch } = gatedOrigin();
+      const pool = new SharedFetchPool({ baseFetch });
+      const old = text(get(pool, before));
+      invalidate(pool);
+      const fresh = text(get(pool, after));
+      assert.deepEqual(calls.map(c => c.range), [before, after]);
+      assert.equal(calls[0].init.signal.aborted, false, 'the old caller keeps its fetch');
+
+      // The retired fetch settles while its successor is still pending.
+      calls[0].reply('a');
+      assert.equal(await old, 'a'.repeat(10));
+      assert.equal(pool.stats().cachedSpans, 0, 'retired bytes are not cached');
+      const joined = text(get(pool, after));
+      assert.equal(calls.length, 2, 'the successor is still joinable');
+
+      calls[1].reply('b');
+      assert.match(await fresh, /^b+$/);
+      assert.match(await joined, /^b+$/);
+      assert.match(await text(get(pool, after)), /^b+$/);
+      assert.equal(calls.length, 2, 'the successor was cached');
+    });
+  }
+
+  for (const headerFastPath of [false, true]) {
+    test(`${name} detaches a pending batch (microtask flush: ${headerFastPath}) (#3513)`, async () => {
+      const { calls, baseFetch } = gatedOrigin();
+      const pool = new SharedFetchPool({ baseFetch });
+      pool.setAdaptiveCoalesce({ headerFastPath, initialMs: 5, maxDeadlineMs: 20 });
+      const old = text(get(pool, '0-9'));
+      invalidate(pool);
+      const fresh = text(get(pool, '10-19'));
+      await dispatched(calls, 2);
+      assert.deepEqual(calls.map(c => c.range), ['0-9', '10-19'], 'the two batches never merge');
+      calls[0].reply('a');
+      calls[1].reply('b');
+      assert.equal(await old, 'a'.repeat(10));
+      assert.equal(await fresh, 'b'.repeat(10));
+    });
+  }
+}
+
+for (const outcome of ['error', 'abort']) {
+  test(`a retired fetch that ends in ${outcome} leaves its successor joinable (#3513)`, async () => {
+    const { calls, baseFetch } = gatedOrigin();
+    const pool = new SharedFetchPool({ baseFetch });
+    const controller = new AbortController();
+    const old = pool.fetch(url, { headers: { Range: 'bytes=0-9' }, signal: controller.signal });
+    pool.invalidateUrl(url);
+    const fresh = text(get(pool, '0-9'));
+    if (outcome === 'abort') controller.abort();
+    else calls[0].reject(new TypeError('network'));
+    await assert.rejects(old, { name: outcome === 'abort' ? 'AbortError' : 'TypeError' });
+    assert.equal(calls[0].init.signal.aborted, outcome === 'abort');
+    const joined = text(get(pool, '2-5'));
+    assert.equal(calls.length, 2);
+    calls[1].reply('b');
+    assert.equal(await fresh, 'b'.repeat(10));
+    assert.equal(await joined, 'bbbb');
+  });
+}
+
+test('invalidateUrl leaves in-flight and pending work of other URLs shared (#3513)', async () => {
+  const { calls, baseFetch } = gatedOrigin();
+  const pool = new SharedFetchPool({ baseFetch });
+  const inFlight = text(getOther(pool, '0-9'));
+  pool.invalidateUrl(url);
+  const covered = text(getOther(pool, '2-5'));
+  assert.equal(calls.length, 1);
+  calls[0].reply('o');
+  assert.equal(await inFlight, 'o'.repeat(10));
+  assert.equal(await covered, 'oooo');
+
+  pool.setAdaptiveCoalesce({ initialMs: 5, maxDeadlineMs: 20 });
+  const batch = [text(getOther(pool, '20-29'))];
+  pool.invalidateUrl(url);
+  batch.push(text(getOther(pool, '30-39')));
+  await dispatched(calls, 2);
+  assert.equal(calls[1].range, '20-39');
+  calls[1].reply('o');
+  assert.deepEqual(await Promise.all(batch), ['o'.repeat(10), 'o'.repeat(10)]);
+  assert.equal(calls.length, 2);
+});
+
+test('invalidation matches the normalized URL a Request carries (#3513)', async () => {
+  const raw = 'HTTPS://Example.test:443/a b/../data dir/x.tif?sig=1';
+  for (const invalidate of [p => p.invalidateUrl(raw), p => p.invalidatePrefix('HTTPS://Example.test/data dir')]) {
+    const { calls, baseFetch } = gatedOrigin();
+    const pool = new SharedFetchPool({ baseFetch });
+    const init = { headers: { Range: 'bytes=0-9' } };
+    const old = text(pool.fetch(new Request(raw, init)));
+    invalidate(pool);
+    const fresh = text(pool.fetch(new Request(raw, init)));
+    assert.equal(calls.length, 2);
+    calls[0].reply('a');
+    calls[1].reply('b');
+    assert.equal(await old, 'a'.repeat(10));
+    assert.equal(await fresh, 'b'.repeat(10));
+  }
+});
+
+test('retired split responses neither disable splitting nor reload over the successor (#3513)', async () => {
+  for (const etags of [[null, null], ['"x"', '"y"']]) {
+    const { calls, baseFetch } = gatedOrigin();
+    const pool = new SharedFetchPool({ baseFetch });
+    pool.setAdaptiveCoalesce({ headerFastPath: false, initialMs: 1, minSplitSpanBytes: 8, targetParallelSpans: 2 });
+    const old = text(get(pool, '0-9'));
+    await dispatched(calls, 2);
+    pool.invalidateUrl(url);
+    pool.setAdaptiveCoalesce(null);
+    const fresh = text(get(pool, '0-99'));
+    assert.equal(calls.length, 3);
+    calls.slice(0, 2).forEach((call, i) => call.reply('a', etags[i]));
+    await dispatched(calls, 4);
+    assert.notEqual(calls[3].init.cache, 'reload');
+    assert.equal(pool._noStrongEtagUrls.size, 0);
+    const joined = text(get(pool, '50-59'));
+    assert.equal(calls.length, 4, 'the successor is still joinable');
+    calls[2].reply('b');
+    calls[3].reply('b');
+    assert.equal(await old, 'b'.repeat(10));
+    assert.equal(await fresh, 'b'.repeat(100));
+    assert.equal(await joined, 'b'.repeat(10));
+  }
+});
+
+// Requests that invalidation catches before they dispatch.
+const waits = {
+  'pending batch': () => ({ adaptive: { headerFastPath: false, initialMs: 5, maxDeadlineMs: 20 } }),
+  'header batch': () => ({ adaptive: { initialMs: 5, maxDeadlineMs: 20 } }),
+  'queue delay': () => ({ options: { queueDelayMs: 5 } }),
+};
+for (const [name, invalidate] of Object.entries(invalidations)) {
+  for (const [wait, config] of Object.entries(waits)) {
+    for (const [shape, after] of [['identical', '0-9'], ['covered', '2-5']]) {
+      test(`${name} isolates a request in a ${wait} from ${shape} later reads (#3513)`, async () => {
+        for (const order of ['old first', 'new first']) {
+          const { calls, baseFetch } = gatedOrigin();
+          const { adaptive, options } = config();
+          const pool = new SharedFetchPool({ baseFetch, ...options });
+          if (adaptive) pool.setAdaptiveCoalesce(adaptive);
+          const old = text(get(pool, '0-9'));
+          invalidate(pool);
+          const fresh = text(get(pool, after));
+          await dispatched(calls, 2);
+          assert.deepEqual(calls.map(c => c.range), ['0-9', after]);
+          const [first, second] = order === 'old first' ? [0, 1] : [1, 0];
+          calls[first].reply(first ? 'b' : 'a');
+          await (first ? fresh : old);
+          assert.equal(pool.stats().cachedSpans, first, 'only the new read is cached');
+          const joined = text(get(pool, after));
+          calls[second].reply(second ? 'b' : 'a');
+          assert.equal(await old, 'a'.repeat(10));
+          assert.match(await fresh, /^b+$/);
+          assert.match(await joined, /^b+$/);
+          assert.match(await text(get(pool, after)), /^b+$/);
+          assert.equal(calls.length, 2);
+          assert.equal(pool.stats().cachedSpans, 1);
+        }
+      });
+    }
+  }
+}
+
+for (const [wait, config] of Object.entries(waits)) {
+  test(`a request retired in a ${wait} ignores a newer cached read and its metadata (#3513)`, async () => {
+    const { calls, baseFetch } = gatedOrigin();
+    const { adaptive, options } = config();
+    const pool = new SharedFetchPool({ baseFetch, ...options });
+    if (adaptive) pool.setAdaptiveCoalesce(adaptive);
+    const old = text(get(pool, '0-9'));
+    pool.invalidateUrl(url);
+    pool.queueDelayMs = 0;
+    pool.setAdaptiveCoalesce(null);
+    const fresh = text(get(pool, '0-19'));
+    calls.find(c => c.range === '0-19').reply('b');
+    assert.equal(await fresh, 'b'.repeat(20));
+    await dispatched(calls, 2);
+    // A no-store reply from the retired request must not evict the newer bytes.
+    calls.find(c => c.range === '0-9').reply('a', '"a"', { 'Cache-Control': 'no-store' });
+    assert.equal(await old, 'a'.repeat(10));
+    assert.equal(await text(get(pool, '0-9')), 'b'.repeat(10));
+    assert.equal(calls.length, 2);
+  });
+}
+
+test('a retired queued reload does not detach the newer read (#3513)', async () => {
+  const { calls, baseFetch } = gatedOrigin();
+  const pool = new SharedFetchPool({ baseFetch, queueDelayMs: 5 });
+  const old = text(pool.fetch(url, { headers: { Range: 'bytes=0-9' }, cache: 'reload' }));
+  pool.invalidateUrl(url);
+  pool.queueDelayMs = 0;
+  const fresh = text(get(pool, '0-9'));
+  await dispatched(calls, 2);
+  const joined = text(get(pool, '2-5'));
+  assert.equal(calls.length, 2);
+  calls[1].reply('a');
+  calls[0].reply('b');
+  assert.equal(await old, 'a'.repeat(10));
+  assert.equal(await fresh, 'b'.repeat(10));
+  assert.equal(await joined, 'bbbb');
+  assert.equal(pool.stats().inFlight, 0);
+  assert.equal(pool._pendingRequests.size, 0);
+  assert.equal(pool._originFlights.size, 0);
+});
+
+test('a retired split batch falls back without touching the newer read (#3513)', async () => {
+  for (const etags of [[null, null], ['"x"', '"y"']]) {
+    const { calls, baseFetch } = gatedOrigin();
+    const pool = new SharedFetchPool({ baseFetch });
+    pool.setAdaptiveCoalesce({ headerFastPath: false, initialMs: 1, minSplitSpanBytes: 8, targetParallelSpans: 2 });
+    const old = text(get(pool, '0-9'));
+    pool.invalidateUrl(url);
+    pool.setAdaptiveCoalesce(null);
+    const fresh = text(get(pool, '0-99'));
+    await dispatched(calls, 3);
+    calls[0].reply('b');
+    assert.equal(await fresh, 'b'.repeat(100));
+    calls.slice(1).forEach((call, i) => call.reply('a', etags[i]));
+    await dispatched(calls, 4);
+    assert.notEqual(calls[3].init.cache, 'reload');
+    calls[3].reply('a');
+    assert.equal(await old, 'a'.repeat(10));
+    assert.equal(pool._noStrongEtagUrls.size, 0);
+    assert.equal(await text(get(pool, '0-9')), 'b'.repeat(10));
+    assert.equal(calls.length, 4);
+  }
+});

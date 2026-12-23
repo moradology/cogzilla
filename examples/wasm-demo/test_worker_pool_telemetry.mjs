@@ -376,3 +376,34 @@ test('clearCaches() resets both worker and broker telemetry deltas cleanly', asy
     pool.terminate();
   }
 });
+
+test('a worker invalidation detaches in-flight fetches shared with other workers (#3513)', async () => {
+  const settle = [];
+  const fetchPool = new SharedFetchPool({
+    baseFetch: () => new Promise((resolve) => {
+      settle.push((body) => resolve(new Response(body, {
+        status: 206, headers: { 'content-range': 'bytes 0-1/8' },
+      })));
+    }),
+  });
+  const replies = new Map();
+  const worker = (name) => {
+    const w = { postMessage: (msg) => replies.set(name + msg.fetchId, Buffer.from(msg.body).toString()) };
+    new WorkerClient(w, fetchPool);
+    return w;
+  };
+  const [a, b] = [worker('a'), worker('b')];
+  const read = (w, fetchId) => w.onmessage({
+    data: { type: 'proxy_fetch', fetchId, url: COG_URL, method: 'GET', headers: { Range: 'bytes=0-1' } },
+  });
+  read(a, 1);
+  read(b, 1);
+  a.onmessage({ data: { type: 'proxy_fetch_invalidate', scope: 'url', url: COG_URL } });
+  read(a, 2);
+  read(b, 2);
+  assert.equal(settle.length, 2);
+  settle[0]('v1');
+  settle[1]('v2');
+  while (replies.size < 4) await new Promise(setImmediate);
+  assert.deepEqual(Object.fromEntries(replies), { a1: 'v1', b1: 'v1', a2: 'v2', b2: 'v2' });
+});

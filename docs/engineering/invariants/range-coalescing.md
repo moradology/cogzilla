@@ -18,8 +18,12 @@ paths:
   - crates/cogzilla-io/src/store.rs
   - crates/cogzilla-wasm/src/coalescer.rs
   - crates/cogzilla-wasm/src/coalescer/tests.rs
+  - crates/cogzilla-wasm/src/store.rs
+  - crates/cogzilla-wasm/src/store/backend_wasm.rs
   - examples/wasm-demo/shared-fetch-pool.js
+  - examples/wasm-demo/worker.js
   - examples/wasm-demo/worker-pool.js
+  - packages/cogzilla-wasm/src/index.js
   - packages/cogzilla-wasm/src/shared-fetch-pool.js
 enforced_by:
   - crates/cogzilla-tiler/src/bbox/geom/tests.rs::metatile_overview_threshold_on_adjacent_reprojected_grids
@@ -55,6 +59,13 @@ enforced_by:
   - crates/cogzilla-io/tests/bytestore_middleware.rs::invalidation_retires_coalesced_gets_through_the_middleware_stack
   - crates/cogzilla-io/tests/bytestore_middleware.rs::retired_generation_drop_keeps_its_successor_joinable
   - crates/cogzilla-wasm/src/coalescer/tests.rs::coalescing_near_u64_max_does_not_wrap_or_panic_1665
+  - crates/cogzilla-wasm/src/store/tests.rs::invalidation_reaches_the_transport_hook_from_every_entry_point_3513
+  - crates/cogzilla-wasm/src/store/tests.rs::invalidation_hook_follows_its_transport_3513
+  - crates/cogzilla-wasm/src/engine/tests.rs::source_change_found_while_rendering_reaches_the_transport_hook_3513
+  - packages/cogzilla-wasm/test/shared-fetch-pool.test.mjs
+  - packages/cogzilla-wasm/test/package.test.mjs
+  - examples/wasm-demo/test_worker_pool_telemetry.mjs
+  - examples/wasm-demo/test_fetch_response.mjs
   - examples/wasm-demo/test_shared_fetch_pool.mjs
   - benches/wasm/test_fetch_pool_adversarial.mjs
   - unenforced
@@ -94,6 +105,11 @@ The COG tile handler enables dynamic metatiles when `COGZILLA_DYNAMIC_METATILE_M
 3. **Disjoint wire spans & oversized isolation:** Wave-packer splitting partitions merged ranges into strictly disjoint wire spans (zero duplicate bytes over the wire) and keeps individual requests exceeding `maxSpanBytes` isolated on the single-fetch path.
 4. **Strong ETag identity for split reassembly:** Reassembling an item across multiple split wire spans requires a matching strong `ETag` (rejecting weak `W/` tags and `Last-Modified`-only responses). Missing strong ETags fall back to a plain single GET and disable future splitting for that URL; mismatched strong ETags invalidate the URL and fall back to a `cache: 'reload'` GET.
 5. **Per-origin 6-socket hedge budget:** Speculative header and stalled-body hedges count active flights plus active hedges per origin against `MAX_ORIGIN_CONNECTIONS` (6), and retryable hedge HTTP errors (`429` / `5xx`) never abort a live primary.
+6. **Invalidation reaches the JS pool (#3513):** `WasmByteStore::invalidate_uri`, `invalidate_all`, and `mark_prefix_needs_reload` call the transport's invalidation hook before they retire Rust state, so no later read can join an older `SharedFetchPool` fetch. Any transport that shares fetches must install the hook next to `set_fetch` (`set_fetch_invalidation((scope, url) => pool.handleInvalidation(scope, url))`; the demo worker posts `proxy_fetch_invalidate`). The hook must not call back into WASM. `clear_caches` reports `all` and carries the hook to the new store.
+     `set_fetch` clears the hook, so install the hook after it.
+   - Invalidated fetches keep running for their current callers. They leave every join path (exact, covering span, reload, pending batch), are never cached, and cannot remove or detach a successor when they settle.
+   - Requests that have not dispatched yet are retired too (`queueDelayMs`, pending batch, preflight gate). They later run isolated: no cache reads or writes, no joining or being joined, and no changes to URL metadata. A new wait before dispatch must keep honoring `request.retired`.
+   - A `cache: "reload"` GET is not reported, because the pool retires the URL when that request arrives. This keeps concurrent workers sharing one reload GET. A reload `HEAD` bypasses the pool, so it is reported.
 
 ## Verify
 
@@ -101,5 +117,6 @@ The COG tile handler enables dynamic metatiles when `COGZILLA_DYNAMIC_METATILE_M
 cargo test -p cogzilla-io --locked
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-wasm --locked coalescing
 node --test examples/wasm-demo/test_shared_fetch_pool.mjs
+node --test packages/cogzilla-wasm/test/shared-fetch-pool.test.mjs
 node benches/wasm/test_fetch_pool_adversarial.mjs
 ```

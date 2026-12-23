@@ -215,7 +215,11 @@ export async function createRenderer(options = {}) {
     const n = options[key];
     requireValue(n === undefined || (Number.isInteger(n) && n >= 0 && n <= 0xffffffff), 'Invalid ' + key);
   }
-  requireValue(options.fetch === undefined || typeof options.fetch === 'function', 'Invalid fetch');
+  // A pool passed as an object also receives source invalidations; a bare function cannot.
+  const callerPool = typeof options.fetch?.fetch === 'function' &&
+    typeof options.fetch.handleInvalidation === 'function' ? options.fetch : undefined;
+  const callerFetch = callerPool ? (input, init) => callerPool.fetch(input, init) : options.fetch;
+  requireValue(callerFetch === undefined || typeof callerFetch === 'function', 'Invalid fetch');
   const bindings = options.wasmModule ?? await import('../pkg/cogzilla_wasm.js');
   let wasm = bindings.createSessionBindings?.() ?? bindings;
   const input = options.module ?? options.wasmUrl;
@@ -235,7 +239,7 @@ export async function createRenderer(options = {}) {
   // A native block-cache waiter may issue its range only after the cancelled
   // reader releases its decode lock. Keep that range joinable for the waiter.
   if (bindings.createSessionBindings) {
-    const pool = new SharedFetchPool({ baseFetch: options.fetch });
+    const pool = new SharedFetchPool({ baseFetch: callerFetch });
     wasm.set_fetch(async (input, init) => {
       const request = new Request(input, init);
       // COG headers and Zarr reload probes run directly in the open's poll.
@@ -259,7 +263,15 @@ export async function createRenderer(options = {}) {
         request.signal.removeEventListener('abort', detach);
       }
     });
-  } else if (options.fetch) wasm.set_fetch(options.fetch);
+    // After set_fetch, which clears the hook of the transport it replaces.
+    wasm.set_fetch_invalidation?.((scope, url) => {
+      callerPool?.handleInvalidation(scope, url);
+      pool.handleInvalidation(scope, url);
+    });
+  } else if (callerFetch) {
+    wasm.set_fetch(callerFetch);
+    if (callerPool) wasm.set_fetch_invalidation?.((scope, url) => callerPool.handleInvalidation(scope, url));
+  }
 
   function ready() {
     if (!wasm) throw new CogzillaError('DISPOSED', 'Renderer has been disposed');

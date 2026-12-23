@@ -252,6 +252,7 @@ self.onmessage = async (ev) => {
     });
     pool.setAdaptiveCoalesce(strat.poolAdaptive);
     globalThis.fetch = (input, init) => pool.fetch(input, init);
+    wasm.set_fetch_invalidation?.((scope, url) => pool.handleInvalidation(scope, url));
 
     wasm.set_range_coalescer_config(...strat.wasmCoalesce);
     wasm.set_range_coalescer_streaming(true);

@@ -1,7 +1,9 @@
-import { createRenderer, type WasmBindings } from "../src/index.js";
+import { SharedFetchPool, createRenderer, type WasmBindings } from "../src/index.js";
 
 export async function checkPublicTypes() {
   const renderer = await createRenderer();
+  await createRenderer({ fetch: new SharedFetchPool() });
+  await createRenderer({ fetch });
   const signal = new AbortController().signal;
   const cog = await renderer.openCog(new File([], "scene.tif"), { signal });
   const tile = { z: 0, x: 0, y: 0 };
@@ -33,6 +35,7 @@ export function checkBindings(wasm: WasmBindings) {
   wasm.set_fetch();
   wasm.set_fetch(null);
   wasm.set_fetch(fetch);
+  wasm.set_fetch_invalidation?.((scope, url) => new SharedFetchPool().handleInvalidation(scope, url));
   wasm.open_cog("scene", 1);
   wasm.open_zarr("store", "t", "[]", true, 2);
   const direct = {

@@ -628,3 +628,118 @@ test('packaged bindings return effective budgets and cancel metadata by ID', asy
   assert.equal((await open(false)).time_steps, 2);
   assert.equal((await open(true)).time_steps, 3);
 });
+
+// A session whose binding layer reports a source invalidation the way WasmByteStore does.
+function invalidatingSession() {
+  const session = mock();
+  // Like the real binding, replacing the transport drops the old transport's hook.
+  session.set_fetch = f => { session.transport = f; session.invalidated = undefined; };
+  session.set_fetch_invalidation = hook => { session.invalidated = hook; };
+  return { session, bindings: { ...session, createSessionBindings: () => session } };
+}
+
+for (const wiring of ['owned pool', 'caller pool', 'caller pool without sessions']) {
+  test('Rust invalidation detaches in-flight fetches of the ' + wiring + ' (#3513)', async () => {
+    const sessions = !wiring.endsWith('without sessions');
+    const { session, bindings } = invalidatingSession();
+    const calls = [];
+    const origin = (input, init) => {
+      const call = Promise.withResolvers();
+      calls.push(call);
+      return call.promise;
+    };
+    const reply = (i, body) => calls[i].resolve(new Response(body, { status: 206, headers: { 'Content-Range': 'bytes 0-1/8' } }));
+    const pool = new SharedFetchPool({ baseFetch: origin });
+    const renderer = await createRenderer({ wasmModule: sessions ? bindings : session,
+      fetch: wiring === 'owned pool' ? origin : pool });
+    const url = 'https://example.test/a.tif';
+    const read = async source => (await session.transport(source, { headers: { Range: 'bytes=0-1' } })).text();
+    try {
+      let n = 0;
+      for (const report of [['url', url], ['prefix', 'https://example.test'], ['all']]) {
+        const old = read(url);
+        await new Promise(setImmediate);
+        session.invalidated?.(...report);
+        const fresh = read(url);
+        await new Promise(setImmediate);
+        reply(n, 'v1');
+        if (calls[n + 1]) reply(n + 1, 'v2');
+        assert.equal(await old, 'v1');
+        assert.equal(await fresh, 'v2', report[0] + ' invalidation served stale bytes');
+        n += 2;
+        session.invalidated('all');
+      }
+    } finally { renderer.dispose(); }
+  });
+}
+
+test('real WASM reports invalidations so later reads never join older fetches (#3513)', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { createSessionBindings } = await import('../pkg/cogzilla_wasm.js');
+  const { geotiff, payloadOffset } = await import('./fixtures.mjs');
+  const module = await WebAssembly.compile(await readFile(new URL('../pkg/cogzilla_wasm_bg.wasm', import.meta.url)));
+  const url = 'https://fixtures.test/scene.tif';
+  const reports = [];
+  let session, version = 1, hold = null;
+  const held = Promise.withResolvers();
+  const origin = async (input, init) => {
+    const [, start, last] = /^bytes=(\d+)-(\d+)$/.exec(new Request(input, init).headers.get('range')).map(Number);
+    const bytes = geotiff(16, version === 1 ? 37 : 193), etag = '"v' + version + '"';
+    const end = Math.min(last, bytes.length - 1);
+    if (hold && start >= payloadOffset) { const gate = hold; hold = null; held.resolve(); await gate; }
+    return new Response(bytes.subarray(start, end + 1), { status: 206, headers: { ETag: etag,
+      'Cache-Control': 'max-age=3600', 'Content-Range': `bytes ${start}-${end}/${bytes.length}` } });
+  };
+  const bindings = { createSessionBindings() {
+    session = createSessionBindings();
+    const install = session.set_fetch_invalidation;
+    if (install) session.set_fetch_invalidation = hook => install((...args) => { reports.push(args); hook(...args); });
+    return session;
+  } };
+  const renderer = await createRenderer({ module, wasmModule: bindings, fetch: origin });
+  const reference = createSessionBindings();
+  await reference.default({ module_or_path: module });
+  reference.set_fetch(origin);
+  // JSON options, because clear_caches() drops compiled handles.
+  const png = async (wasm = session) =>
+    Buffer.from(await wasm.render_tile(url, 0, 0, 0, JSON.stringify({ bidx: 1, rescale: [0, 255] })));
+  try {
+    const gate = Promise.withResolvers();
+    hold = gate.promise;
+    const old = png();
+    await held.promise;
+    version = 2;
+    session.clear_caches();
+    const fresh = png();
+    // Give the second render time to either join the held payload or fetch its own.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    gate.resolve();
+    const [stale, current] = await Promise.all([old, fresh]);
+    assert.notDeepEqual(current, stale, 'render after clear_caches() returned pre-invalidation pixels');
+    assert.deepEqual(current, await png(reference));
+    assert.deepEqual(reports.map(r => r[0]), ['all']);
+
+    // An ETag rotation is detected inside Rust and reported for that URL alone.
+    session.clear_caches();
+    await renderer.openCog(url);
+    version = 1;
+    reports.length = 0;
+    assert.deepEqual(await png(), stale);
+    assert.ok(reports.length > 0);
+    for (const report of reports) assert.deepEqual(report, ['url', url]);
+
+    // The hook survives clear_caches() but not a new transport.
+    let calls = 0;
+    for (const fetch of [origin, null]) {
+      session.set_fetch(origin);
+      session.set_fetch_invalidation(() => ++calls);
+      session.clear_caches();
+      session.clear_caches();
+      assert.equal(calls, 2);
+      session.set_fetch(fetch);
+      session.clear_caches();
+      assert.equal(calls, 2);
+      calls = 0;
+    }
+  } finally { renderer.dispose(); }
+});
