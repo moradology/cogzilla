@@ -2,12 +2,13 @@
 //! the WMS request, then answers it from the route's own `/bounds`, `/bbox` and `/point`.
 
 use http_body_util::{BodyExt, Full};
+use hyper::http::response::Parts;
 use hyper::{Request, StatusCode};
 
 use super::*;
 use crate::api::wms::wms_dataset_query;
 use crate::http::RespBody;
-use crate::http::responses::OutOfCoverage;
+use crate::http::responses::{OutOfCoverage, RetryOnSourceChanged};
 
 /// The layer name of a WMS endpoint the adapter serves, or `None` for any other path: the
 /// route family (`stac`, `zarr`, `mosaicjson`), the catalog name, or the pgSTAC id.
@@ -87,9 +88,9 @@ pub(in crate::http) async fn handle_route_wms(
             } else {
                 "bounds"
             };
-            let (status, body) = internal_get(engine, &format!("{base}/{route}?{query}")).await;
-            if !status.is_success() {
-                return engine_fault(status, &body, version);
+            let (parts, body) = internal_get(engine, &format!("{base}/{route}?{query}")).await;
+            if !parts.status.is_success() {
+                return engine_fault(&parts, &body, version);
             }
             let doc: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let bounds = ["bounds", "bbox"]
@@ -154,7 +155,7 @@ pub(in crate::http) async fn handle_route_wms(
                 } else if off_data {
                     serde_json::json!({ "values": [null] })
                 } else {
-                    return engine_fault(status, &body, version);
+                    return engine_fault(&parts, &body, version);
                 };
                 let mut flat = Vec::new();
                 flatten_values(&point, &mut flat);
@@ -244,10 +245,9 @@ pub(in crate::http) async fn handle_route_wms(
                 match cogzilla_tiler::decode_png_rgba(&body) {
                     Ok((_, _, rgba)) if rgba.len() == pixels * 4 => rgba,
                     _ => {
-                        return engine_fault(
+                        return outcome_resp(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            b"undecodable map",
-                            version,
+                            WmsFault::uncoded("undecodable map".to_string()).report(version),
                         );
                     }
                 }
@@ -255,7 +255,7 @@ pub(in crate::http) async fn handle_route_wms(
                 // A box off the layer gets a blank map (WMS 1.3.0 §7.3.3.6).
                 vec![0u8; pixels * 4]
             } else {
-                return engine_fault(status, &body, version);
+                return engine_fault(&parts, &body, version);
             };
             if opaque {
                 lay_on_background(&mut rgba, bgcolor);
@@ -409,12 +409,17 @@ fn outcome_resp(status: StatusCode, outcome: WmsOutcome) -> Resp {
 
 /// A route's error as a service exception report, keeping its status (a missing dataset stays
 /// a 404).
-fn engine_fault(status: StatusCode, body: &[u8], version: WmsVersion) -> Resp {
+fn engine_fault(parts: &Parts, body: &[u8], version: WmsVersion) -> Resp {
     let detail = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|doc| doc["detail"].as_str().map(str::to_string))
         .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
-    outcome_resp(status, WmsFault::uncoded(detail).report(version))
+    let mut resp = outcome_resp(parts.status, WmsFault::uncoded(detail).report(version));
+    // The router only sees this response, so it must still ask for the route's replay.
+    if let Some(retry) = parts.extensions.get::<RetryOnSourceChanged>() {
+        resp.extensions_mut().insert(*retry);
+    }
+    resp
 }
 
 /// Answer `GET {uri}` through the router, as if a client had asked it. A plain function with a
@@ -441,17 +446,10 @@ pub(in crate::http) fn internal_get_resp<'a>(
     })
 }
 
-/// [`internal_get_resp`], collected: status and body.
-pub(in crate::http) async fn internal_get(
-    engine: &Arc<TileEngine>,
-    uri: &str,
-) -> (StatusCode, Bytes) {
-    let resp = internal_get_resp(engine, uri).await;
-    (resp.status(), collect(resp).await)
-}
-
-async fn collect(resp: Resp) -> Bytes {
-    collect_body(resp.into_body()).await
+/// [`internal_get_resp`], collected: response head and body.
+pub(in crate::http) async fn internal_get(engine: &Arc<TileEngine>, uri: &str) -> (Parts, Bytes) {
+    let (parts, body) = internal_get_resp(engine, uri).await.into_parts();
+    (parts, collect_body(body).await)
 }
 
 async fn collect_body(body: RespBody) -> Bytes {

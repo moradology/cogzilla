@@ -1098,38 +1098,24 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
         );
     }
 
-    // SourceChanged intentionally differs between direct Zarr (500 + Vary: Accept, no retry signal)
-    // and store-adapted TilerError::Io(SourceChanged) (502 + private RetryOnSourceChanged extension).
-    let direct_sc = zarr_error_to_response(&ZarrError::SourceChanged { key: "k".into() });
-    assert_eq!(direct_sc.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        direct_sc
-            .headers()
-            .get_all(hyper::header::VARY)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|tok| tok.trim().eq_ignore_ascii_case("accept"))
-    );
-    assert!(direct_sc.headers().get("x-cogzilla-retry").is_none());
-    assert!(
-        direct_sc
-            .extensions()
-            .get::<crate::http::responses::RetryOnSourceChanged>()
-            .is_none()
-    );
-
-    let via_tiler_sc = crate::http::responses::error_to_http_response(&zarr_err_to_tiler_err(
-        ZarrError::SourceChanged { key: "k".into() },
-    ));
-    assert_eq!(via_tiler_sc.status(), StatusCode::BAD_GATEWAY);
-    assert!(via_tiler_sc.headers().get("x-cogzilla-retry").is_none());
-    assert!(
-        via_tiler_sc
-            .extensions()
-            .get::<crate::http::responses::RetryOnSourceChanged>()
-            .is_some()
-    );
+    // #3518: direct and store-adapted SourceChanged answer alike and both ask for a replay.
+    let mk = || ZarrError::SourceChanged { key: "k".into() };
+    assert_eq!(classify_zarr_error(&mk()).status(), StatusCode::BAD_GATEWAY);
+    for resp in [
+        zarr_error_to_response(&mk()),
+        crate::http::responses::error_to_full_http_response(
+            &cogzilla_tiler::TilerError::Zarr(mk()),
+        ),
+        crate::http::responses::error_to_full_http_response(&zarr_err_to_tiler_err(mk())),
+    ] {
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert!(resp.headers().get("x-cogzilla-retry").is_none());
+        assert!(
+            resp.extensions()
+                .get::<crate::http::responses::RetryOnSourceChanged>()
+                .is_some()
+        );
+    }
 }
 
 #[test]
@@ -1471,5 +1457,121 @@ async fn auto_rescale_reports_origin_timeout_like_fixed_rescale_3484() {
             "{query}: {}",
             String::from_utf8_lossy(&body)
         );
+    }
+}
+
+/// A 1024×1024 global float32 store in one shard of four 512×512 inner chunks, all `value`.
+/// The shard exceeds the whole-shard probe, so inner chunks are fetched with `If-Match`.
+fn sharded_global_store_3518(value: f32) -> HashMap<String, Vec<u8>> {
+    use cogzilla_zarr::fixture::{ZarrFixtureBuilder, shard_bytes};
+    let xs: Vec<f64> = (0..1024)
+        .map(|i| -180.0 + (f64::from(i) + 0.5) * 360.0 / 1024.0)
+        .collect();
+    let ys: Vec<f64> = (0..1024)
+        .map(|i| 85.0 - (f64::from(i) + 0.5) * 170.0 / 1024.0)
+        .collect();
+    let inner: Vec<u8> = value.to_le_bytes().repeat(512 * 512);
+    let meta = serde_json::json!({
+        "zarr_format": 3, "node_type": "array", "data_type": "float32",
+        "shape": [1024, 1024], "dimension_names": ["y", "x"], "fill_value": "NaN",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1024, 1024]}},
+        "chunk_key_encoding": {"name": "default"},
+        "codecs": [{"name": "sharding_indexed", "configuration": {
+            "chunk_shape": [512, 512],
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
+        }}]
+    });
+    ZarrFixtureBuilder::v3()
+        .consolidated(true)
+        .group_attrs(serde_json::json!({"crs": "EPSG:4326"}))
+        .coord_f64("x", &xs, serde_json::json!({}))
+        .coord_f64("y", &ys, serde_json::json!({}))
+        .meta_file("band/zarr.json", meta)
+        .raw_file("band/c/0/0", shard_bytes(&[Some(inner.as_slice()); 4]))
+        .build_files()
+        .into_iter()
+        .collect()
+}
+
+/// Serve [`sharded_global_store_3518`] with `before`, replacing the shard with `after` under a new
+/// `ETag` on each of the first `changes` conditional reads (`412`).
+async fn spawn_changing_shard_server_3518(
+    before: f32,
+    after: f32,
+    changes: usize,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    cogzilla_io::test_http::MockHttpServer,
+) {
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+    let old = sharded_global_store_3518(before);
+    let new = sharded_global_store_3518(after);
+    let changed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&changed);
+    let srv = MockHttpServer::spawn(move |req| {
+        let key = req.path.trim_start_matches('/');
+        let is_shard = key == "band/c/0/0";
+        let mut n = seen.load(Ordering::SeqCst);
+        let conflict = is_shard && n < changes && req.header("if-match").is_some();
+        if conflict {
+            n = seen.fetch_add(1, Ordering::SeqCst) + 1;
+        }
+        let files = if n == 0 { &old } else { &new };
+        let Some(blob) = files.get(key) else {
+            return MockResponse::status(404, "");
+        };
+        let resp = if conflict {
+            MockResponse::status(412, [])
+        } else {
+            MockResponse::range_bytes(&req, blob)
+        };
+        resp.header("ETag", format!("\"v{n}\""))
+    })
+    .await;
+    (srv.url(), changed, srv)
+}
+
+/// #3518: a shard that keeps changing through the sharding layer's own retry surfaces
+/// `SourceChanged`; the router must then replay the request and serve the new data.
+#[tokio::test]
+async fn zarr_get_retries_when_shard_changes_mid_read_3518() {
+    for route in [
+        "/zarr/point/10,10?",
+        "/zarr/tiles/WebMercatorQuad/0/0/0.npy?",
+        "/zarr/bbox/-20,-20,20,20/16x16.npy?",
+        "/zarr/preview.npy?max_size=64&",
+        "/zarr/statistics?",
+        "/zarr/coverage?",
+        "/zarr/wms?service=WMS&version=1.3.0&request=GetFeatureInfo&layers=zarr&query_layers=zarr\
+         &styles=&crs=EPSG:4326&bbox=-20,-20,20,20&width=16&height=16&format=image/png&i=8&j=8\
+         &info_format=application/json&",
+        "/zarr/wms?service=WMS&version=1.3.0&request=GetMap&layers=zarr&styles=&crs=EPSG:4326\
+         &bbox=-20,-20,20,20&width=16&height=16&format=image/png&rescale=0,10&",
+    ] {
+        let get = async |url: &str| {
+            let engine = Arc::new(crate::TileEngine::new(1024 * 1024));
+            zarr_get(&engine, &format!("{route}url={url}&variable=band")).await
+        };
+        let (fresh_url, _, _fresh_srv) = spawn_changing_shard_server_3518(7.0, 7.0, 0).await;
+        let (fresh_status, _, fresh_body) = get(&fresh_url).await;
+        let msg = String::from_utf8_lossy(&fresh_body);
+        assert_eq!(fresh_status, StatusCode::OK, "{route}: {msg}");
+
+        let (url, changed, _srv) = spawn_changing_shard_server_3518(1.0, 7.0, 2).await;
+        let (status, _, body) = get(&url).await;
+        assert_eq!(
+            changed.load(Ordering::SeqCst),
+            2,
+            "{route}: shard never changed"
+        );
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{route}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(body, fresh_body, "{route}: stale data after retry");
     }
 }

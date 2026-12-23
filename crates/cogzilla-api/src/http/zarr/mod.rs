@@ -61,9 +61,10 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::UnsupportedVersion(_)
         | ZarrError::IrregularGrid { .. }
         | ZarrError::UnsupportedCrs { .. } => HttpErrorClass::ClientFault,
-        ZarrError::MissingChunk { .. } | ZarrError::Io { .. } => HttpErrorClass::UpstreamFault,
-        ZarrError::SourceChanged { .. }
-        | ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. }) => HttpErrorClass::Internal,
+        ZarrError::MissingChunk { .. } | ZarrError::Io { .. } | ZarrError::SourceChanged { .. } => {
+            HttpErrorClass::UpstreamFault
+        }
+        ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. }) => HttpErrorClass::Internal,
         _ => HttpErrorClass::from_kind(err.kind()),
     }
 }
@@ -153,6 +154,15 @@ pub(super) fn record_zarr_cap_refusal(caches: &ZarrCaches, err: &ZarrError) {
 }
 
 pub(super) fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
+    // Answer as the store-adapted `IoError::SourceChanged` does, so the router replays it too.
+    if let ZarrError::SourceChanged { key } = err {
+        let io_err = cogzilla_tiler::zarr::zarr_err_to_tiler_err(ZarrError::SourceChanged {
+            key: key.clone(),
+        });
+        let mut resp = super::responses::error_to_full_http_response(&io_err);
+        append_vary_accept(resp.headers_mut());
+        return resp;
+    }
     if let ZarrError::Work(work_err) = err {
         super::responses::log_working_mem_rejection(work_err);
     }

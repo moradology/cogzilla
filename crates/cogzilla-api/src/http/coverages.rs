@@ -5,10 +5,11 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use hyper::StatusCode;
+use http_body_util::Full;
+use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
 
-use super::Resp;
+use super::{Resp, RespBody};
 use crate::api::ogc_docs::CRS84_URI as CRS84;
 use crate::api::representation::{COVERAGES, NPY_ALIAS, Representation, TIFF};
 use crate::engine::TileEngine;
@@ -447,9 +448,12 @@ async fn bounds_of(
 
 /// The JSON a route answers `uri` with, or its error response.
 async fn fetch_json(engine: &Arc<TileEngine>, uri: &str) -> Result<Value, Box<Resp>> {
-    let (status, body) = internal_get(engine, uri).await;
-    if !status.is_success() {
-        return Err(Box::new(plain_resp(status, body, "application/json")));
+    let (parts, body) = internal_get(engine, uri).await;
+    if !parts.status.is_success() {
+        return Err(Box::new(Response::from_parts(
+            parts,
+            RespBody::Full(Full::new(body)),
+        )));
     }
     Ok(serde_json::from_slice(&body).unwrap_or_default())
 }
