@@ -1858,8 +1858,10 @@ fn decode_jpeg_into_buf(
     }
     let _decoded_jpeg_bytes = validate_jpeg_tile_bytes(jw, jh, bands_in_tile)?;
     dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
+    // Photometric=6 (YCbCr) overrides the stream's own color hints, as in libtiff.
+    // zune-jpeg reports RGB for component IDs "RGB" and CMYK for Adobe transform 0.
     if out_cs == ColorSpace::RGB
-        && dec.input_colorspace() == Some(ColorSpace::YCbCr)
+        && (photometric == 6 || dec.input_colorspace() == Some(ColorSpace::YCbCr))
         && jpeg420::decode(jpeg_bytes, jw, jh, raw_slice, tile_w).is_some()
     {
         return Ok(());

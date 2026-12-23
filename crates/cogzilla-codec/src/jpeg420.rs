@@ -1,4 +1,5 @@
-//! Interleaved baseline YCbCr 4:2:0 only (#2995). zune-jpeg 0.4.21
+//! Sequential baseline YCbCr 4:2:0 only (#2995), in any division into
+//! scans and with any component IDs (#3342). zune-jpeg 0.4.21
 //! reverses the last horizontal weights and rounds between filter passes.
 //! Its public YCbCr output is already upsampled, and its 12-bit IDCT
 //! constants can leave two RGB levels of error even with correct filtering.
@@ -61,7 +62,7 @@ struct Bits<'a> {
     left: u8,
 }
 
-impl Bits<'_> {
+impl<'a> Bits<'a> {
     #[inline]
     fn refill(&mut self) {
         if self.left >= 27 {
@@ -90,6 +91,21 @@ impl Bits<'_> {
             self.word |= u64::from(byte) << (56 - self.left);
             self.left += 8;
         }
+    }
+
+    /// End an entropy-coded segment, dropping at most seven padding bits.
+    /// Refilling stops at markers, so none can be buffered in `word`. Whole
+    /// bytes left there or ahead of the marker are surplus data.
+    fn finish(&self) -> Option<&'a [u8]> {
+        (self.left < 8 && self.data.first() == Some(&0xff)).then_some(self.data)
+    }
+
+    /// Step over the restart marker due after `index` earlier ones in the scan.
+    fn restart(&mut self, index: usize) -> Option<()> {
+        self.data = self.finish()?;
+        self.word = 0;
+        self.left = 0;
+        (marker(&mut self.data)? == 0xd0 + (index % 8) as u8).then_some(())
     }
 
     fn consume(&mut self, n: u8) -> Option<()> {
@@ -256,35 +272,99 @@ impl Component<'_> {
     }
 }
 
-fn scan(
+/// Skip the fill bytes allowed before any marker, and return its code.
+fn marker(src: &mut &[u8]) -> Option<u8> {
+    *src = src.strip_prefix(&[0xff])?;
+    while let Some(rest) = src.strip_prefix(&[0xff]) {
+        *src = rest;
+    }
+    src.split_off_first().copied()
+}
+
+/// The caller has already checked the frame dimensions and RGB byte limit.
+/// Return None to let the original decoder handle unsupported or incomplete
+/// streams. On None, `dst` is either untouched or, if any samples may have been
+/// stored, all zero. zune-jpeg can succeed without writing every pixel, so
+/// partial output must not survive into the fallback.
+pub(super) fn decode(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    dst: &mut [u8],
+    stride: usize,
+) -> Option<()> {
+    let mut touched = false;
+    let decoded = decode_scans(src, width, height, dst, stride, &mut touched);
+    if decoded.is_none() && touched {
+        dst.fill(0);
+    }
+    decoded
+}
+
+/// Sets `touched` before the first write to `dst`.
+fn decode_scans(
     mut src: &[u8],
     width: usize,
     height: usize,
-) -> Option<([Component<'_>; 3], Bits<'_>, usize)> {
+    dst: &mut [u8],
+    stride: usize,
+    touched: &mut bool,
+) -> Option<()> {
+    if stride == 0 {
+        return None;
+    }
     src = src.strip_prefix(&[0xff, 0xd8])?;
+    // Tables and the restart interval persist until redefined, and may
+    // change between scans.
     let mut quant = [None; 4];
     let mut dc = [None, None, None, None];
     let mut ac = dc.clone();
-    let mut frame = None;
     let mut restart = 0;
+    let mut frame = None;
+    let mut decoded = [false; 3];
     loop {
-        src = src.strip_prefix(&[0xff])?;
-        while src.first() == Some(&0xff) {
-            src = &src[1..];
+        let marker = marker(&mut src)?;
+        if marker == 0xd9 {
+            break;
         }
-        let marker = *src.split_off_first()?;
         let len = u16::from_be_bytes(src.split_off(..2)?.try_into().ok()?);
         let mut body = src.split_off(..usize::from(len.checked_sub(2)?))?;
         match marker {
-            0xc0 if frame.is_none()
-                && matches!(body, [8, _, _, _, _, 3, 1, 0x22, _, 2, 0x11, _, 3, 0x11, _]) =>
-            {
-                let h = u16::from_be_bytes([body[1], body[2]]);
-                let w = u16::from_be_bytes([body[3], body[4]]);
-                if (usize::from(w), usize::from(h)) != (width, height) {
+            0xc0 if frame.is_none() => {
+                let &[
+                    8,
+                    h1,
+                    h0,
+                    w1,
+                    w0,
+                    3,
+                    y,
+                    0x22,
+                    qy,
+                    cb,
+                    0x11,
+                    qcb,
+                    cr,
+                    0x11,
+                    qcr,
+                ] = body
+                else {
+                    return None;
+                };
+                let h = u16::from_be_bytes([h1, h0]);
+                let w = u16::from_be_bytes([w1, w0]);
+                if (usize::from(w), usize::from(h)) != (width, height)
+                    || y == cb
+                    || y == cr
+                    || cb == cr
+                {
                     return None;
                 }
-                frame = Some(body)
+                *touched = true;
+                frame = Some((
+                    [(y, qy), (cb, qcb), (cr, qcr)],
+                    Planes::new(width, height, &mut *dst, stride),
+                ));
             }
             0xdb => {
                 while !body.is_empty() {
@@ -310,103 +390,167 @@ fn scan(
                 }
             }
             0xdd => restart = usize::from(u16::from_be_bytes(body.try_into().ok()?)),
-            0xda if matches!(body, [3, 1, _, 2, _, 3, _, 0, 63, 0]) => {
-                let component = |i: usize| {
-                    let selector = body[2 + i * 2];
-                    Some(Component {
-                        quant: (*quant.get(frame?[8 + i * 3] as usize)?)?,
-                        dc: dc.get((selector >> 4) as usize)?.clone()?,
-                        ac: ac.get((selector & 15) as usize)?.clone()?,
+            0xda => {
+                let (specs, planes) = frame.as_mut()?;
+                // Resolve a selector to its frame position, at most once per image.
+                // T.81 A.2 requires scans to keep the frame's component order.
+                // Accept any order as an extension, as libjpeg does.
+                let mut component = |id: u8, tables: u8| {
+                    let i = specs.iter().position(|spec| spec.0 == id)?;
+                    if std::mem::replace(&mut decoded[i], true) {
+                        return None;
+                    }
+                    let component = Component {
+                        quant: (*quant.get(specs[i].1 as usize)?)?,
+                        dc: dc.get((tables >> 4) as usize)?.clone()?,
+                        ac: ac.get((tables & 15) as usize)?.clone()?,
                         predictor: 0,
-                    })
+                    };
+                    Some((i, component))
                 };
-                return Some((
-                    [component(0)?, component(1)?, component(2)?],
-                    Bits {
-                        data: src,
-                        word: 0,
-                        left: 0,
-                    },
-                    restart,
-                ));
+                src = match *body {
+                    [1, a, ta, 0, 63, 0] => planes.scan([component(a, ta)?], src, restart)?,
+                    [2, a, ta, b, tb, 0, 63, 0] => {
+                        planes.scan([component(a, ta)?, component(b, tb)?], src, restart)?
+                    }
+                    [3, a, ta, b, tb, c, tc, 0, 63, 0] => planes.scan(
+                        [component(a, ta)?, component(b, tb)?, component(c, tc)?],
+                        src,
+                        restart,
+                    )?,
+                    _ => return None,
+                };
             }
             0xe0..=0xef | 0xfe => (),
             _ => return None,
         }
     }
-}
-
-/// The caller has already checked the frame dimensions and RGB byte limit.
-/// Return None to let the original decoder handle unsupported or incomplete
-/// streams. The caller must overwrite the destination on fallback.
-pub(super) fn decode(
-    src: &[u8],
-    width: usize,
-    height: usize,
-    dst: &mut [u8],
-    stride: usize,
-) -> Option<()> {
-    if stride == 0 {
+    if decoded != [true; 3] {
         return None;
     }
-    let (mut components, mut bits, restart) = scan(src, width, height)?;
-    // Store luma directly in the destination's R slots. Keep both chroma
-    // planes at native resolution so the filter crosses MCU boundaries.
-    let cw = width.div_ceil(2);
-    let mut uv = vec![[0; 2]; cw * height.div_ceil(2)];
-    if stride > width || dst.len() > height * stride * 3 {
-        dst.fill(0);
+    let (_, planes) = frame?;
+    render(&planes.uv, width, height, planes.dst, stride);
+    Some(())
+}
+
+/// Decoded samples. Luma goes directly in the destination's R slots. Both
+/// chroma planes stay at native resolution so the filter crosses MCU boundaries.
+struct Planes<'a> {
+    width: usize,
+    height: usize,
+    uv: Vec<[u8; 2]>,
+    dst: &'a mut [u8],
+    stride: usize,
+}
+
+impl<'d> Planes<'d> {
+    fn new(width: usize, height: usize, dst: &'d mut [u8], stride: usize) -> Self {
+        if stride > width || dst.len() > height * stride * 3 {
+            dst.fill(0);
+        }
+        Self {
+            width,
+            height,
+            uv: vec![[0; 2]; width.div_ceil(2) * height.div_ceil(2)],
+            dst,
+            stride,
+        }
     }
-    let rows = height.min(dst.len() / (stride * 3));
-    let mut mcu = 0;
-    for top in (0..height).step_by(16) {
-        for left in (0..width).step_by(16) {
-            if restart != 0 && mcu != 0 && mcu % restart == 0 {
-                if bits.left >= 8 {
-                    return None;
-                }
-                bits.word = 0;
-                bits.left = 0;
-                bits.data = bits
-                    .data
-                    .strip_prefix(&[0xff, 0xd0 + ((mcu / restart - 1) % 8) as u8])?;
-                for c in &mut components {
-                    c.predictor = 0;
+
+    /// Decode one scan of (frame position, component) pairs in scan order,
+    /// and return the input from the marker that ends it.
+    fn scan<'a, const N: usize>(
+        &mut self,
+        mut components: [(usize, Component<'a>); N],
+        src: &'a [u8],
+        restart: usize,
+    ) -> Option<&'a [u8]> {
+        let (width, height, stride) = (self.width, self.height, self.stride);
+        let (dst, uv) = (&mut *self.dst, &mut self.uv[..]);
+        let cw = width.div_ceil(2);
+        let ch = height.div_ceil(2);
+        let rows = height.min(dst.len() / (stride * 3));
+        let mut store_luma = |x: usize, y: usize, block: &[u8; 64]| {
+            let cols = width.min(stride).saturating_sub(x).min(8);
+            if cols == 0 {
+                return;
+            }
+            for j in 0..rows.saturating_sub(y).min(8) {
+                let start = 3 * ((y + j) * stride + x);
+                for (pixel, &luma) in dst[start..start + 3 * cols]
+                    .chunks_exact_mut(3)
+                    .zip(&block[j * 8..])
+                {
+                    pixel[0] = luma;
                 }
             }
-            mcu += 1;
-            for k in 0..4 {
-                let block = components[0].block(&mut bits)?;
-                let x = left + k % 2 * 8;
-                let y = top + k / 2 * 8;
-                let cols = width.min(stride).saturating_sub(x).min(8);
-                if cols == 0 {
-                    continue;
-                }
-                for j in 0..rows.saturating_sub(y).min(8) {
-                    let start = 3 * ((y + j) * stride + x);
-                    for (pixel, &luma) in dst[start..start + 3 * cols]
-                        .chunks_exact_mut(3)
-                        .zip(&block[j * 8..])
-                    {
-                        pixel[0] = luma;
+        };
+        let mut bits = Bits {
+            data: src,
+            word: 0,
+            left: 0,
+        };
+        let mut mcu = 0;
+        // The usual order, storing both chroma planes in one pass.
+        if let [(0, luma), (1, cb), (2, cr)] = &mut components[..] {
+            for top in (0..height).step_by(16) {
+                for left in (0..width).step_by(16) {
+                    if restart != 0 && mcu != 0 && mcu % restart == 0 {
+                        bits.restart(mcu / restart - 1)?;
+                        for c in [&mut *luma, &mut *cb, &mut *cr] {
+                            c.predictor = 0;
+                        }
+                    }
+                    mcu += 1;
+                    for k in 0..4 {
+                        let block = luma.block(&mut bits)?;
+                        store_luma(left + k % 2 * 8, top + k / 2 * 8, &block);
+                    }
+                    let cb = cb.block(&mut bits)?;
+                    let cr = cr.block(&mut bits)?;
+                    for j in 0..(ch - top / 2).min(8) {
+                        for i in 0..(cw - left / 2).min(8) {
+                            uv[(top / 2 + j) * cw + left / 2 + i] = [cb[j * 8 + i], cr[j * 8 + i]];
+                        }
                     }
                 }
             }
-            let cb = components[1].block(&mut bits)?;
-            let cr = components[2].block(&mut bits)?;
-            for j in 0..(height - top).div_ceil(2).min(8) {
-                for i in 0..(width - left).div_ceil(2).min(8) {
-                    uv[(top / 2 + j) * cw + left / 2 + i] = [cb[j * 8 + i], cr[j * 8 + i]];
+            return bits.finish();
+        }
+        // Interleaved scans cover whole 16x16 MCUs. A component on its own has
+        // one block per MCU, and only the blocks its samples reach (T.81 A.2).
+        let (unit, luma_blocks) = match components[..] {
+            [(0, _)] => (8, 1),
+            _ => (16, 4),
+        };
+        for top in (0..height).step_by(unit) {
+            for left in (0..width).step_by(unit) {
+                if restart != 0 && mcu != 0 && mcu % restart == 0 {
+                    bits.restart(mcu / restart - 1)?;
+                    for (_, c) in &mut components {
+                        c.predictor = 0;
+                    }
+                }
+                mcu += 1;
+                for (index, c) in &mut components {
+                    if *index == 0 {
+                        for k in 0..luma_blocks {
+                            let block = c.block(&mut bits)?;
+                            store_luma(left + k % 2 * 8, top + k / 2 * 8, &block);
+                        }
+                        continue;
+                    }
+                    let block = c.block(&mut bits)?;
+                    for j in 0..(ch - top / 2).min(8) {
+                        for i in 0..(cw - left / 2).min(8) {
+                            uv[(top / 2 + j) * cw + left / 2 + i][*index - 1] = block[j * 8 + i];
+                        }
+                    }
                 }
             }
         }
+        bits.finish()
     }
-    if bits.left >= 8 || !bits.data.starts_with(&[0xff, 0xd9]) {
-        return None;
-    }
-    render(&uv, width, height, dst, stride);
-    Some(())
 }
 
 fn render(uv: &[[u8; 2]], width: usize, height: usize, dst: &mut [u8], stride: usize) {
@@ -467,36 +611,4 @@ fn convert(rgb: &mut [u8], [cb, cr]: [u16; 2]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frame_dimensions_must_match() {
-        let src = include_bytes!("../tests/data/2995/53x37.jpg");
-        assert!(scan(src, 53, 37).is_some());
-        assert!(scan(src, 52, 37).is_none());
-        assert!(scan(src, 53, 38).is_none());
-    }
-
-    #[test]
-    fn ac_run_at_last_coefficient() {
-        // DC zero (0), three ZRLs (00 each), then 01/+1 and 10/+1.
-        // After the ZRLs k=49. A run of 12 leaves k=62 for 0x11,
-        // which writes index 63. A run of 13 pushes that write to 64.
-        for (first, valid) in [(0xc1, true), (0xd1, false)] {
-            let symbols = [0xf0, first, 0x11];
-            let mut component = Component {
-                quant: &[1; 64],
-                dc: Rc::new(Huffman::new(&[1], &[0]).unwrap()),
-                ac: Rc::new(Huffman::new(&[0, 3], &symbols).unwrap()),
-                predictor: 0,
-            };
-            let mut bits = Bits {
-                data: &[0, 0xe8],
-                word: 0,
-                left: 0,
-            };
-            assert_eq!(component.block(&mut bits).is_some(), valid);
-        }
-    }
-}
+mod tests;
