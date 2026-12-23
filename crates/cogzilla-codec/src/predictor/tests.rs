@@ -431,6 +431,74 @@ fn complex_float_predictor3_decodes_with_component_stride() {
     }
 }
 
+/// Every decoded band must hold its samples of the pixel-interleaved `raw`, compared after
+/// `got` and `want` map both sides to a common type.
+fn assert_bands<T: Copy, V: PartialEq + std::fmt::Debug>(
+    decoded: &[DecodedBand],
+    bands: usize,
+    raw: &[T],
+    got: impl Fn(&BandData, usize) -> V,
+    want: impl Fn(T) -> V,
+    ctx: &str,
+) {
+    assert_eq!(decoded.len(), bands, "{ctx}");
+    for (i, &sample) in raw.iter().enumerate() {
+        let (p, b) = (i / bands, i % bands);
+        assert_eq!(
+            got(&decoded[b].data, p),
+            want(sample),
+            "{ctx} band={b} p={p}"
+        );
+    }
+}
+
+fn u16_at(data: &BandData, p: usize) -> u16 {
+    let BandData::U16 { data, .. } = data else {
+        panic!("expected U16");
+    };
+    data[p]
+}
+
+fn f64_at(data: &BandData, p: usize) -> f64 {
+    let BandData::F64(data) = data else {
+        panic!("expected F64");
+    };
+    data[p]
+}
+
+/// Bit pattern of `v`, with every NaN equal.
+fn f32_bits(v: f32) -> u32 {
+    if v.is_nan() { f32::NAN } else { v }.to_bits()
+}
+
+/// Bit pattern of `v`, with every NaN equal.
+fn f64_bits(v: f64) -> u64 {
+    if v.is_nan() { f64::NAN } else { v }.to_bits()
+}
+
+/// Big-endian TIFF predictor 2 over rows of `row_len` samples, written independently of
+/// [`encode_predictor2_le`].
+fn encode_predictor2_be<T: Copy, const N: usize>(
+    raw: &[T],
+    row_len: usize,
+    bands: usize,
+    wrapping_sub: fn(T, T) -> T,
+    to_be_bytes: fn(T) -> [u8; N],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() * N);
+    for row in raw.chunks_exact(row_len) {
+        for i in 0..row.len() {
+            let v = if i >= bands {
+                wrapping_sub(row[i], row[i - bands])
+            } else {
+                row[i]
+            };
+            out.extend_from_slice(&to_be_bytes(v));
+        }
+    }
+    out
+}
+
 #[test]
 fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
     for &(w, h) in &[
@@ -444,6 +512,13 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
     ] {
         let pixels = (w * h) as usize;
         for bands in [1usize, 2, 3, 4, 5] {
+            let ctx = |ty| format!("{ty} w={w} h={h} bands={bands}");
+            let spec = |byte_order| ReconstructTileSpec {
+                tile_w: w,
+                tile_h: h,
+                bands_in_tile: bands,
+                byte_order,
+            };
             // u8
             let raw_u8: Vec<u8> = (0..pixels * bands)
                 .map(|i| ((i.wrapping_mul(73) ^ (i >> 2)) & 0xFF) as u8)
@@ -451,17 +526,14 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
             let mut enc_u8 = raw_u8.clone();
             encode_predictor2_le(&mut enc_u8, w, h, bands, 1).unwrap();
             let dec_u8 = reconstruct_u8(&enc_u8, w, h, bands, true, None).unwrap();
-            assert_eq!(dec_u8.len(), bands);
-            for b in 0..bands {
-                for p in 0..pixels {
-                    let expected = raw_u8[p * bands + b] as f32;
-                    assert_eq!(
-                        dec_u8[b].data.get_f32(p),
-                        expected,
-                        "u8 w={w} bands={bands}"
-                    );
-                }
-            }
+            assert_bands(
+                &dec_u8,
+                bands,
+                &raw_u8,
+                BandData::get_f32,
+                f32::from,
+                &ctx("u8"),
+            );
 
             // u16
             let raw_u16: Vec<u16> = (0..pixels * bands)
@@ -471,14 +543,7 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
             encode_predictor2_le(&mut enc_u16, w, h, bands, 2).unwrap();
             let dec_u16 =
                 reconstruct_u16(&enc_u16, w, h, bands, ByteOrder::Little, true, None).unwrap();
-            for b in 0..bands {
-                let BandData::U16 { ref data, .. } = dec_u16[b].data else {
-                    panic!("expected U16");
-                };
-                for p in 0..pixels {
-                    assert_eq!(data[p], raw_u16[p * bands + b], "u16 w={w} bands={bands}");
-                }
-            }
+            assert_bands(&dec_u16, bands, &raw_u16, u16_at, |v| v, &ctx("u16"));
 
             // i16
             let raw_i16: Vec<i16> = (0..pixels * bands)
@@ -488,15 +553,14 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
             encode_predictor2_le(&mut enc_i16, w, h, bands, 2).unwrap();
             let dec_i16 =
                 reconstruct_i16(&enc_i16, w, h, bands, ByteOrder::Little, true, None).unwrap();
-            for b in 0..bands {
-                for p in 0..pixels {
-                    assert_eq!(
-                        dec_i16[b].data.get_f32(p),
-                        raw_i16[p * bands + b] as f32,
-                        "i16 w={w} bands={bands}"
-                    );
-                }
-            }
+            assert_bands(
+                &dec_i16,
+                bands,
+                &raw_i16,
+                BandData::get_f32,
+                f32::from,
+                &ctx("i16"),
+            );
 
             // u32 & i32 via reconstruct_int32
             let raw_i32: Vec<i32> = (0..pixels * bands)
@@ -504,28 +568,16 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
                 .collect();
             let mut enc_i32: Vec<u8> = raw_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor2_le(&mut enc_i32, w, h, bands, 4).unwrap();
-            let dec_i32 = reconstruct_int32(
-                &enc_i32,
-                ReconstructTileSpec {
-                    tile_w: w,
-                    tile_h: h,
-                    bands_in_tile: bands,
-                    byte_order: ByteOrder::Little,
-                },
-                true,
-                true,
-                None,
-            )
-            .unwrap();
-            for b in 0..bands {
-                for p in 0..pixels {
-                    assert_eq!(
-                        dec_i32[b].data.get_f64(p),
-                        raw_i32[p * bands + b] as f64,
-                        "i32 w={w} bands={bands}"
-                    );
-                }
-            }
+            let dec_i32 =
+                reconstruct_int32(&enc_i32, spec(ByteOrder::Little), true, true, None).unwrap();
+            assert_bands(
+                &dec_i32,
+                bands,
+                &raw_i32,
+                BandData::get_f64,
+                f64::from,
+                &ctx("i32"),
+            );
 
             // u64 & i64 via reconstruct_int64 (including values within exact f64 range)
             let raw_i64: Vec<i64> = (0..pixels * bands)
@@ -537,28 +589,16 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
                 .collect();
             let mut enc_i64: Vec<u8> = raw_i64.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor2_le(&mut enc_i64, w, h, bands, 8).unwrap();
-            let dec_i64 = reconstruct_int64(
-                &enc_i64,
-                ReconstructTileSpec {
-                    tile_w: w,
-                    tile_h: h,
-                    bands_in_tile: bands,
-                    byte_order: ByteOrder::Little,
-                },
-                true,
-                true,
-                None,
-            )
-            .unwrap();
-            for b in 0..bands {
-                for p in 0..pixels {
-                    assert_eq!(
-                        dec_i64[b].data.get_f64(p),
-                        raw_i64[p * bands + b] as f64,
-                        "i64 w={w} bands={bands}"
-                    );
-                }
-            }
+            let dec_i64 =
+                reconstruct_int64(&enc_i64, spec(ByteOrder::Little), true, true, None).unwrap();
+            assert_bands(
+                &dec_i64,
+                bands,
+                &raw_i64,
+                BandData::get_f64,
+                |v| v as f64,
+                &ctx("i64"),
+            );
         }
     }
 }
@@ -576,6 +616,7 @@ fn encode_predictor3_roundtrips_bit_exact_across_widths_and_bands() {
     ] {
         let pixels = (w * h) as usize;
         for bands in [1usize, 2, 3, 4, 5] {
+            let ctx = |ty| format!("{ty} w={w} h={h} bands={bands}");
             // f32
             let raw_f32: Vec<f32> = (0..pixels * bands)
                 .map(|i| {
@@ -591,18 +632,14 @@ fn encode_predictor3_roundtrips_bit_exact_across_widths_and_bands() {
             let mut enc_f32: Vec<u8> = raw_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor3_f32(&mut enc_f32, w, h, bands).unwrap();
             let dec_f32 = reconstruct_predictor3(&mut enc_f32, w, h, bands, None).unwrap();
-            assert_eq!(dec_f32.len(), bands);
-            for b in 0..bands {
-                for p in 0..pixels {
-                    let exp = raw_f32[p * bands + b];
-                    let got = dec_f32[b].data.get_f32(p);
-                    if exp.is_nan() {
-                        assert!(got.is_nan(), "f32 NaN mismatch w={w} bands={bands}");
-                    } else {
-                        assert_eq!(got.to_bits(), exp.to_bits(), "f32 bits w={w} bands={bands}");
-                    }
-                }
-            }
+            assert_bands(
+                &dec_f32,
+                bands,
+                &raw_f32,
+                |d, p| f32_bits(d.get_f32(p)),
+                f32_bits,
+                &ctx("f32"),
+            );
 
             // f64
             let raw_f64: Vec<f64> = (0..pixels * bands)
@@ -626,20 +663,14 @@ fn encode_predictor3_roundtrips_bit_exact_across_widths_and_bands() {
                 None,
             )
             .unwrap();
-            for b in 0..bands {
-                let BandData::F64(ref slice) = dec_f64[b].data else {
-                    panic!("expected F64");
-                };
-                for p in 0..pixels {
-                    let exp = raw_f64[p * bands + b];
-                    let got = slice[p];
-                    if exp.is_nan() {
-                        assert!(got.is_nan(), "f64 NaN mismatch w={w} bands={bands}");
-                    } else {
-                        assert_eq!(got.to_bits(), exp.to_bits(), "f64 bits w={w} bands={bands}");
-                    }
-                }
-            }
+            assert_bands(
+                &dec_f64,
+                bands,
+                &raw_f64,
+                |d, p| f64_bits(f64_at(d, p)),
+                f64_bits,
+                &ctx("f64"),
+            );
 
             // f16
             let raw_f16: Vec<u16> = (0..pixels * bands)
@@ -663,17 +694,14 @@ fn encode_predictor3_roundtrips_bit_exact_across_widths_and_bands() {
                 None,
             )
             .unwrap();
-            for b in 0..bands {
-                for p in 0..pixels {
-                    let exp = f16_to_f32(raw_f16[p * bands + b]);
-                    let got = dec_f16[b].data.get_f32(p);
-                    if exp.is_nan() {
-                        assert!(got.is_nan(), "f16 NaN mismatch w={w} bands={bands}");
-                    } else {
-                        assert_eq!(got, exp, "f16 mismatch w={w} bands={bands}");
-                    }
-                }
-            }
+            assert_bands(
+                &dec_f16,
+                bands,
+                &raw_f16,
+                |d, p| Some(d.get_f32(p)).filter(|v| !v.is_nan()),
+                |v| Some(f16_to_f32(v)).filter(|v| !v.is_nan()),
+                &ctx("f16"),
+            );
         }
     }
 }
@@ -1712,6 +1740,13 @@ fn predictor2_roundtrips_u8_u16_i16_u32_i32_odd_widths_single_pixel_and_big_endi
     for &(w, h) in &[(1u32, 1u32), (1, 5), (5, 1), (3, 3), (17, 3)] {
         let pixels = (w * h) as usize;
         for bands in [1usize, 3] {
+            let ctx = |ty| format!("{ty} w={w} h={h} bands={bands}");
+            let spec = |byte_order| ReconstructTileSpec {
+                tile_w: w,
+                tile_h: h,
+                bands_in_tile: bands,
+                byte_order,
+            };
             // u8 single-pixel and odd-width horizontal differencing
             let raw_u8: Vec<u8> = (0..pixels * bands)
                 .map(|i| ((i.wrapping_mul(53) ^ (i >> 1)) & 0xFF) as u8)
@@ -1719,74 +1754,51 @@ fn predictor2_roundtrips_u8_u16_i16_u32_i32_odd_widths_single_pixel_and_big_endi
             let mut enc_u8 = raw_u8.clone();
             encode_predictor2_le(&mut enc_u8, w, h, bands, 1).unwrap();
             let dec_u8 = reconstruct_u8(&enc_u8, w, h, bands, true, None).unwrap();
-            for b in 0..bands {
-                for p in 0..pixels {
-                    assert_eq!(
-                        dec_u8[b].data.get_f32(p),
-                        f32::from(raw_u8[p * bands + b]),
-                        "u8 w={w} h={h} bands={bands}"
-                    );
-                }
-            }
+            assert_bands(
+                &dec_u8,
+                bands,
+                &raw_u8,
+                BandData::get_f32,
+                f32::from,
+                &ctx("u8"),
+            );
 
             // u16 Big-Endian horizontal differencing
             let raw_u16: Vec<u16> = (0..pixels * bands)
                 .map(|i| (i.wrapping_mul(1021) ^ (i << 3)) as u16)
                 .collect();
-            let mut enc_u16_be = Vec::with_capacity(raw_u16.len() * 2);
-            for y in 0..h as usize {
-                let row = &raw_u16[y * w as usize * bands..(y + 1) * w as usize * bands];
-                for i in 0..row.len() {
-                    let v = if i >= bands {
-                        row[i].wrapping_sub(row[i - bands])
-                    } else {
-                        row[i]
-                    };
-                    enc_u16_be.extend_from_slice(&v.to_be_bytes());
-                }
-            }
+            let enc_u16_be = encode_predictor2_be(
+                &raw_u16,
+                w as usize * bands,
+                bands,
+                u16::wrapping_sub,
+                u16::to_be_bytes,
+            );
             let dec_u16 =
                 reconstruct_u16(&enc_u16_be, w, h, bands, ByteOrder::Big, true, None).unwrap();
-            for b in 0..bands {
-                let BandData::U16 { ref data, .. } = dec_u16[b].data else {
-                    panic!("expected U16");
-                };
-                for p in 0..pixels {
-                    assert_eq!(
-                        data[p],
-                        raw_u16[p * bands + b],
-                        "u16 BE w={w} h={h} bands={bands}"
-                    );
-                }
-            }
+            assert_bands(&dec_u16, bands, &raw_u16, u16_at, |v| v, &ctx("u16 BE"));
 
             // i16 Big-Endian horizontal differencing
             let raw_i16: Vec<i16> = (0..pixels * bands)
                 .map(|i| (i.wrapping_mul(733) as i16).wrapping_sub(12_000))
                 .collect();
-            let mut enc_i16_be = Vec::with_capacity(raw_i16.len() * 2);
-            for y in 0..h as usize {
-                let row = &raw_i16[y * w as usize * bands..(y + 1) * w as usize * bands];
-                for i in 0..row.len() {
-                    let v = if i >= bands {
-                        row[i].wrapping_sub(row[i - bands])
-                    } else {
-                        row[i]
-                    };
-                    enc_i16_be.extend_from_slice(&v.to_be_bytes());
-                }
-            }
+            let enc_i16_be = encode_predictor2_be(
+                &raw_i16,
+                w as usize * bands,
+                bands,
+                i16::wrapping_sub,
+                i16::to_be_bytes,
+            );
             let dec_i16 =
                 reconstruct_i16(&enc_i16_be, w, h, bands, ByteOrder::Big, true, None).unwrap();
-            for b in 0..bands {
-                for p in 0..pixels {
-                    assert_eq!(
-                        dec_i16[b].data.get_f32(p),
-                        f32::from(raw_i16[p * bands + b]),
-                        "i16 BE w={w} h={h} bands={bands}"
-                    );
-                }
-            }
+            assert_bands(
+                &dec_i16,
+                bands,
+                &raw_i16,
+                BandData::get_f32,
+                f32::from,
+                &ctx("i16 BE"),
+            );
 
             // u32 LE + BE horizontal differencing
             let raw_u32: Vec<u32> = (0..pixels * bands)
@@ -1794,67 +1806,38 @@ fn predictor2_roundtrips_u8_u16_i16_u32_i32_odd_widths_single_pixel_and_big_endi
                 .collect();
             let mut enc_u32_le: Vec<u8> = raw_u32.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor2_le(&mut enc_u32_le, w, h, bands, 4).unwrap();
-            let dec_u32_le = reconstruct_int32(
-                &enc_u32_le,
-                ReconstructTileSpec {
-                    tile_w: w,
-                    tile_h: h,
-                    bands_in_tile: bands,
-                    byte_order: ByteOrder::Little,
-                },
-                false,
-                true,
-                None,
-            )
-            .unwrap();
-            for b in 0..bands {
-                for p in 0..pixels {
-                    assert_eq!(
-                        dec_u32_le[b].data.get_f64(p),
-                        f64::from(raw_u32[p * bands + b]),
-                        "u32 LE w={w} h={h} bands={bands}"
-                    );
-                }
-            }
+            let dec_u32_le =
+                reconstruct_int32(&enc_u32_le, spec(ByteOrder::Little), false, true, None).unwrap();
+            assert_bands(
+                &dec_u32_le,
+                bands,
+                &raw_u32,
+                BandData::get_f64,
+                f64::from,
+                &ctx("u32 LE"),
+            );
 
             // i32 Big-Endian horizontal differencing
             let raw_i32: Vec<i32> = (0..pixels * bands)
                 .map(|i| (i as i32).wrapping_mul(250_007).wrapping_sub(1_000_000))
                 .collect();
-            let mut enc_i32_be = Vec::with_capacity(raw_i32.len() * 4);
-            for y in 0..h as usize {
-                let row = &raw_i32[y * w as usize * bands..(y + 1) * w as usize * bands];
-                for i in 0..row.len() {
-                    let v = if i >= bands {
-                        row[i].wrapping_sub(row[i - bands])
-                    } else {
-                        row[i]
-                    };
-                    enc_i32_be.extend_from_slice(&v.to_be_bytes());
-                }
-            }
-            let dec_i32_be = reconstruct_int32(
-                &enc_i32_be,
-                ReconstructTileSpec {
-                    tile_w: w,
-                    tile_h: h,
-                    bands_in_tile: bands,
-                    byte_order: ByteOrder::Big,
-                },
-                true,
-                true,
-                None,
-            )
-            .unwrap();
-            for b in 0..bands {
-                for p in 0..pixels {
-                    assert_eq!(
-                        dec_i32_be[b].data.get_f64(p),
-                        f64::from(raw_i32[p * bands + b]),
-                        "i32 BE w={w} h={h} bands={bands}"
-                    );
-                }
-            }
+            let enc_i32_be = encode_predictor2_be(
+                &raw_i32,
+                w as usize * bands,
+                bands,
+                i32::wrapping_sub,
+                i32::to_be_bytes,
+            );
+            let dec_i32_be =
+                reconstruct_int32(&enc_i32_be, spec(ByteOrder::Big), true, true, None).unwrap();
+            assert_bands(
+                &dec_i32_be,
+                bands,
+                &raw_i32,
+                BandData::get_f64,
+                f64::from,
+                &ctx("i32 BE"),
+            );
         }
     }
 }
@@ -1889,6 +1872,7 @@ fn predictor3_roundtrips_f32_and_f64_special_values_and_single_pixel_edges() {
     for &(w, h) in &[(1u32, 1u32), (1, 4), (5, 1), (7, 3)] {
         let pixels = (w * h) as usize;
         for bands in [1usize, 3] {
+            let ctx = |ty| format!("{ty} w={w} h={h} bands={bands}");
             // f32
             let vals_f32: Vec<f32> = (0..pixels * bands)
                 .map(|i| f32_specials[i % f32_specials.len()])
@@ -1896,21 +1880,14 @@ fn predictor3_roundtrips_f32_and_f64_special_values_and_single_pixel_edges() {
             let mut enc_f32: Vec<u8> = vals_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor3_f32(&mut enc_f32, w, h, bands).unwrap();
             let dec_f32 = reconstruct_predictor3(&mut enc_f32, w, h, bands, None).unwrap();
-            for b in 0..bands {
-                for p in 0..pixels {
-                    let want = vals_f32[p * bands + b];
-                    let got = dec_f32[b].data.get_f32(p);
-                    if want.is_nan() {
-                        assert!(got.is_nan(), "f32 NaN mismatch w={w} h={h} bands={bands}");
-                    } else {
-                        assert_eq!(
-                            got.to_bits(),
-                            want.to_bits(),
-                            "f32 bit mismatch w={w} h={h} bands={bands} p={p}"
-                        );
-                    }
-                }
-            }
+            assert_bands(
+                &dec_f32,
+                bands,
+                &vals_f32,
+                |d, p| f32_bits(d.get_f32(p)),
+                f32_bits,
+                &ctx("f32"),
+            );
 
             // f64
             let vals_f64: Vec<f64> = (0..pixels * bands)
@@ -1928,21 +1905,14 @@ fn predictor3_roundtrips_f32_and_f64_special_values_and_single_pixel_edges() {
                 None,
             )
             .unwrap();
-            for b in 0..bands {
-                for p in 0..pixels {
-                    let want = vals_f64[p * bands + b];
-                    let got = dec_f64[b].data.get_f64(p);
-                    if want.is_nan() {
-                        assert!(got.is_nan(), "f64 NaN mismatch w={w} h={h} bands={bands}");
-                    } else {
-                        assert_eq!(
-                            got.to_bits(),
-                            want.to_bits(),
-                            "f64 bit mismatch w={w} h={h} bands={bands} p={p}"
-                        );
-                    }
-                }
-            }
+            assert_bands(
+                &dec_f64,
+                bands,
+                &vals_f64,
+                |d, p| f64_bits(d.get_f64(p)),
+                f64_bits,
+                &ctx("f64"),
+            );
         }
     }
 }
