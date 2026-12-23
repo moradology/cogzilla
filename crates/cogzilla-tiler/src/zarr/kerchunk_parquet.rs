@@ -6,7 +6,7 @@
 //! - Resolving a chunk maps its C-order grid coordinate to `(file_idx, row_in_file)`, reads the
 //!   Parquet footer in 1 suffix Range GET (cached), binary-searches the single containing RowGroup,
 //!   fetches ONLY the projected `(path, offset, size, raw)` column ranges for that RowGroup via
-//!   [`ZarrStore::get_ranges_for_key`], and caches decoded RowGroup locations for nearby tile chunks.
+//!   [`ZarrStore::get_ranges_for_key_validated`], and caches decoded RowGroup locations for nearby tile chunks.
 
 use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]

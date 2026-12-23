@@ -219,3 +219,13 @@ impl Peak {
         self.max.load(Ordering::SeqCst)
     }
 }
+
+/// Build `(offset, len)` pairs into the requests [`ByteStore::get_ranges`] takes.
+#[cfg(test)]
+pub(crate) fn tile_reqs(ranges: &[(u64, u32)]) -> Vec<crate::TileByteReq> {
+    ranges
+        .iter()
+        .enumerate()
+        .map(|(slot, &(offset, len))| crate::TileByteReq { slot, offset, len })
+        .collect()
+}

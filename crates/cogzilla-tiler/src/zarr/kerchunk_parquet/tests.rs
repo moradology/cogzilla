@@ -1,6 +1,6 @@
 use super::*;
-use cogzilla_catalog::parquet_fixture::raw_writer::{
-    Column, ColumnData, Values, WriterOptions, write_parquet,
+use cogzilla_catalog::parquet_fixture::writer::{
+    ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
 };
 use cogzilla_zarr::codecs::hdf5_fletcher32;
 use cogzilla_zarr::hierarchy::MemoryStore;
@@ -46,33 +46,33 @@ fn single_var_zmetadata() -> Vec<u8> {
 fn build_two_rg_parquet(rows: &[(&str, i64, i64, Option<&[u8]>)]) -> Vec<u8> {
     // 2 rows per row group, 2 row groups -> 4 rows total (demonstrates RowGroup skipping!)
     assert_eq!(rows.len(), 4);
-    let cols = vec![
-        Column::new(
+    let cols = [
+        WriteColumn::optional(
             "path",
-            ColumnData::Utf8(Values::Optional(
+            WriteColumnData::Utf8(
                 rows.iter()
                     .map(|r| (!r.0.is_empty()).then(|| r.0.to_string()))
                     .collect(),
-            )),
+            ),
         ),
-        Column::new(
+        WriteColumn::required(
             "offset",
-            ColumnData::Int64(Values::Required(rows.iter().map(|r| r.1).collect())),
+            WriteColumnData::Int64(rows.iter().map(|r| Some(r.1)).collect()),
         ),
-        Column::new(
+        WriteColumn::required(
             "size",
-            ColumnData::Int64(Values::Required(rows.iter().map(|r| r.2).collect())),
+            WriteColumnData::Int64(rows.iter().map(|r| Some(r.2)).collect()),
         ),
-        Column::new(
+        WriteColumn::optional(
             "raw",
-            ColumnData::Binary(Values::Optional(
-                rows.iter().map(|r| r.3.map(|b| b.to_vec())).collect(),
-            )),
+            WriteColumnData::Binary(rows.iter().map(|r| r.3.map(|b| b.to_vec())).collect()),
         ),
     ];
-    let opts = WriterOptions::default()
-        .with_compression(CompressionCodec::Zstd)
-        .with_row_group_size(2);
+    let opts = ParquetWriterOptions {
+        compression: CompressionCodec::Zstd,
+        row_group_size: 2,
+        ..Default::default()
+    };
     write_parquet(&cols, &opts).unwrap()
 }
 
@@ -99,21 +99,15 @@ impl ZarrStore for CountingStore {
     fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
         self.inner.size(key)
     }
-    fn get_suffix_with_size<'a>(
+    fn get_suffix_with_size_and_validator<'a>(
         &'a self,
         key: &'a str,
         suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
+    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::SuffixWithSizeAndValidator>, ZarrError>>
+    {
         self.suffix_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.get_suffix_with_size(key, suffix_bytes)
-    }
-    fn get_ranges_for_key<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        self.range_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.get_ranges_for_key(key, ranges)
+        self.inner
+            .get_suffix_with_size_and_validator(key, suffix_bytes)
     }
     fn get_ranges_for_key_validated<'a>(
         &'a self,
@@ -121,7 +115,8 @@ impl ZarrStore for CountingStore {
         ranges: &'a [(u64, u64)],
         _validator: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        self.get_ranges_for_key(key, ranges)
+        self.range_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_ranges_for_key_validated(key, ranges, None)
     }
 
     fn is_remote_store(&self) -> bool {
@@ -212,7 +207,7 @@ fn parquet_ref_store_reads_single_row_group_lazily_and_decodes_virtual_chunks() 
     assert_eq!(wb.blocks.len(), 2);
     assert_eq!(wb.blocks[0].as_ref().unwrap().data.get_f32(0), 5.0);
     assert_eq!(wb.blocks[1].as_ref().unwrap().data.get_f32(3), 12.0);
-    // 1 suffix footer read + 1 get_ranges_for_key call for RowGroup 1 ONLY (RowGroup 0 untouched,
+    // 1 suffix footer read + 1 ranges call for RowGroup 1 ONLY (RowGroup 0 untouched,
     // and sst/1.1 hit cached RowGroup 1 with 0 extra reads)!
     assert_eq!(pstore.inner.suffix_calls.load(Ordering::Relaxed), 1);
     assert_eq!(pstore.inner.range_calls.load(Ordering::Relaxed), 1);
@@ -316,24 +311,6 @@ impl ZarrStore for SharedMutableStore {
         })
     }
 
-    fn get_suffix_with_size<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
-        let k = key.trim_start_matches('/').to_string();
-        Box::pin(async move {
-            self.0.suffix_calls.fetch_add(1, Ordering::Relaxed);
-            let guard = self.0.objects.lock().unwrap();
-            let Some(data) = guard.get(&k) else {
-                return Ok(None);
-            };
-            let total = data.len() as u64;
-            let start = total.saturating_sub(suffix_bytes) as usize;
-            Ok(Some((data[start..].to_vec(), total)))
-        })
-    }
-
     fn get_suffix_with_size_and_validator<'a>(
         &'a self,
         key: &'a str,
@@ -354,10 +331,11 @@ impl ZarrStore for SharedMutableStore {
         })
     }
 
-    fn get_ranges_for_key<'a>(
+    fn get_ranges_for_key_validated<'a>(
         &'a self,
         key: &'a str,
         ranges: &'a [(u64, u64)],
+        _validator: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
         let k = key.trim_start_matches('/').to_string();
         let ranges_owned = ranges.to_vec();
@@ -372,15 +350,6 @@ impl ZarrStore for SharedMutableStore {
                 .map(|(off, len)| Some(data[off as usize..(off + len) as usize].to_vec()))
                 .collect())
         })
-    }
-
-    fn get_ranges_for_key_validated<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-        _validator: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        self.get_ranges_for_key(key, ranges)
     }
 
     fn is_remote_store(&self) -> bool {
@@ -544,38 +513,21 @@ async fn parquet_ref_store_generation_advance_between_lookup_and_insert_does_not
             Box::pin(async move { SharedMutableStore(inner).get(&key).await })
         }
 
-        fn get_suffix_with_size<'a>(
+        fn get_suffix_with_size_and_validator<'a>(
             &'a self,
             key: &'a str,
             suffix_bytes: u64,
-        ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
+        ) -> BoxFuture<
+            'a,
+            Result<Option<cogzilla_zarr::store::SuffixWithSizeAndValidator>, ZarrError>,
+        > {
             let inner = Arc::clone(&self.inner);
             let key = key.to_string();
             Box::pin(async move {
-                SharedMutableStore(inner)
-                    .get_suffix_with_size(&key, suffix_bytes)
-                    .await
-            })
-        }
-
-        fn get_ranges_for_key<'a>(
-            &'a self,
-            key: &'a str,
-            ranges: &'a [(u64, u64)],
-        ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-            let inner = Arc::clone(&self.inner);
-            let key = key.to_string();
-            let ranges = ranges.to_vec();
-            let gate = self.pause_range.lock().unwrap().take();
-            Box::pin(async move {
-                let out = SharedMutableStore(inner)
-                    .get_ranges_for_key(&key, &ranges)
-                    .await?;
-                if let Some((entered, release)) = gate {
-                    entered.notify_one();
-                    release.notified().await;
-                }
-                Ok(out)
+                Ok(SharedMutableStore(inner)
+                    .get_suffix_with_size_and_validator(&key, suffix_bytes)
+                    .await?
+                    .map(|(raw, total, _)| (raw, total, None)))
             })
         }
 
@@ -585,7 +537,20 @@ async fn parquet_ref_store_generation_advance_between_lookup_and_insert_does_not
             ranges: &'a [(u64, u64)],
             _validator: Option<&'a str>,
         ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-            self.get_ranges_for_key(key, ranges)
+            let inner = Arc::clone(&self.inner);
+            let key = key.to_string();
+            let ranges = ranges.to_vec();
+            let gate = self.pause_range.lock().unwrap().take();
+            Box::pin(async move {
+                let out = SharedMutableStore(inner)
+                    .get_ranges_for_key_validated(&key, &ranges, None)
+                    .await?;
+                if let Some((entered, release)) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(out)
+            })
         }
     }
 
@@ -954,7 +919,10 @@ async fn parquet_ref_store_preserves_reference_holes_without_exposing_physical_d
     assert_eq!(pstore.size("v/0.1").await.unwrap(), None);
     assert_eq!(pstore.get_range("v/0.1", 0, 4).await.unwrap(), None);
     assert_eq!(
-        pstore.get_ranges_for_key("v/0.1", &[(0, 4)]).await.unwrap(),
+        pstore
+            .get_ranges_for_key_validated("v/0.1", &[(0, 4)], None)
+            .await
+            .unwrap(),
         vec![None]
     );
 

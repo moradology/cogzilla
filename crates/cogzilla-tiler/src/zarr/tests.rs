@@ -47,36 +47,41 @@ fn insert_v2_2d_store(mem: &MemoryByteStore, base: &str) {
     insert_fixture(mem, base, b);
 }
 
-/// Build a 3D `(time=4, y=4, x=4)` Zarr v2 consolidated store in `MemoryByteStore`.
-fn insert_v2_3d_temporal_store(mem: &MemoryByteStore, base: &str) {
-    let mut c0 = Vec::with_capacity(32);
-    for t in 0..2 {
-        c0.extend(std::iter::repeat_n(10.0 + 10.0 * (t as f32), 16));
-    }
-    let mut c1 = Vec::with_capacity(32);
-    for t in 2..4 {
-        c1.extend(std::iter::repeat_n(10.0 + 10.0 * (t as f32), 16));
-    }
-    let b = ZarrFixtureBuilder::v2()
+/// Build a 3D `(time, y=4, x=4)` Zarr v2 consolidated store of variable `temp`, `chunk_t` slices
+/// per chunk, where every pixel of slice `t` is `slice_values[t]`.
+pub(super) fn insert_v2_time_cube(
+    mem: &MemoryByteStore,
+    base: &str,
+    times: &[f64],
+    time_attrs: serde_json::Value,
+    chunk_t: usize,
+    slice_values: &[f32],
+) {
+    assert_eq!(times.len(), slice_values.len());
+    let mut b = ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .coord_f64(
-            "time",
-            &[0.0, 1.0, 2.0, 3.0],
-            json!({"units": "days since 2024-01-01"}),
-        )
+        .coord_f64("time", times, time_attrs)
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
         .array_meta(
             "temp",
-            &[4, 4, 4],
-            &[2, 4, 4],
+            &[times.len() as u64, 4, 4],
+            &[chunk_t as u64, 4, 4],
             "<f4",
             &["time", "y", "x"],
             json!("NaN"),
             json!({}),
-        )
-        .chunk("temp", &[0, 0, 0], f32_le_bytes(&c0))
-        .chunk("temp", &[1, 0, 0], f32_le_bytes(&c1));
+        );
+    for (i, chunk) in slice_values.chunks(chunk_t).enumerate() {
+        let vals: Vec<f32> = chunk.iter().flat_map(|&v| [v; 16]).collect();
+        b = b.chunk("temp", &[i, 0, 0], f32_le_bytes(&vals));
+    }
     insert_fixture(mem, base, b);
+}
+
+fn insert_v2_3d_temporal_store(mem: &MemoryByteStore, base: &str) {
+    let units = json!({"units": "days since 2024-01-01"});
+    let vals = [10.0, 20.0, 30.0, 40.0];
+    insert_v2_time_cube(mem, base, &[0.0, 1.0, 2.0, 3.0], units, 2, &vals);
 }
 
 /// Build a 2D curvilinear `(y=4, x=4)` Zarr v2 store with 2D `lon` & `lat` coordinate arrays.

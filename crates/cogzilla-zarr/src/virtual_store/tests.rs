@@ -419,9 +419,9 @@ fn virtual_wrappers_route_mid_object_shards_ignore_decoys_and_preserve_native_va
             Box::pin(async move {
                 Ok(self
                     .inner
-                    .get_suffix_with_size(key, suffix_bytes)
+                    .get_suffix_with_size_and_validator(key, suffix_bytes)
                     .await?
-                    .map(|(raw, total)| (raw, total, Some(val))))
+                    .map(|(raw, total, _)| (raw, total, Some(val))))
             })
         }
         fn get_ranges_for_key_validated<'a>(
@@ -436,7 +436,7 @@ fn virtual_wrappers_route_mid_object_shards_ignore_decoys_and_preserve_native_va
                 let k = key.to_string();
                 return Box::pin(async move { Err(ZarrError::SourceChanged { key: k }) });
             }
-            self.inner.get_ranges_for_key(key, ranges)
+            self.inner.get_ranges_for_key_validated(key, ranges, None)
         }
         fn get_external_ranges<'a>(
             &'a self,
@@ -500,7 +500,9 @@ fn virtual_wrappers_route_mid_object_shards_ignore_decoys_and_preserve_native_va
 
     // Per-URI batching preserved for multiple ranges on the virtual shard.
     let calls_before = vstore.inner.external_calls.load(Ordering::Relaxed);
-    let batched = run_async(vstore.get_ranges_for_key("arr/c/0/0", &[(0, 8), (8, 8)])).unwrap();
+    let batched =
+        run_async(vstore.get_ranges_for_key_validated("arr/c/0/0", &[(0, 8), (8, 8)], None))
+            .unwrap();
     assert_eq!(
         vstore.inner.external_calls.load(Ordering::Relaxed) - calls_before,
         1
@@ -693,7 +695,7 @@ fn store_byte_range_enforces_base_overflow_and_nonzero_base_stale_validator() {
                 let k = key.to_string();
                 return Box::pin(async move { Err(ZarrError::SourceChanged { key: k }) });
             }
-            self.inner.get_ranges_for_key(key, ranges)
+            self.inner.get_ranges_for_key_validated(key, ranges, None)
         }
     }
 
@@ -959,7 +961,7 @@ fn kerchunk_whole_object_shard_fetches_once_and_reuses_cached_object() {
     assert_eq!(object_fetches.load(Ordering::Relaxed), 1);
     assert_eq!(range_fetches.load(Ordering::Relaxed), 0);
 
-    // Batched read_chunk_window (get_ranges_for_key path) also makes 0 additional requests.
+    // Batched read_chunk_window (batched ranges path) also makes 0 additional requests.
     let blocks = run_async(read_chunk_window(&kc, "arr", &meta, 0, 0, 4, 1)).unwrap();
     assert_eq!(blocks.blocks[0].as_ref().unwrap().data.get_f32(0), 11.0);
     assert_eq!(blocks.blocks[1].as_ref().unwrap().data.get_f32(1), 22.0);

@@ -138,11 +138,15 @@ mod async_tests {
 
         // Default multiscale resolves to finest level "0"; explicit group is preserved.
         assert_eq!(
-            resolve_default_multiscale_group(&hierarchy, None, Some("temp")).as_deref(),
+            resolve_default_multiscale_target(&hierarchy, None, Some("temp"))
+                .0
+                .as_deref(),
             Some("0")
         );
         assert_eq!(
-            resolve_default_multiscale_group(&hierarchy, Some("1"), Some("temp")).as_deref(),
+            resolve_default_multiscale_target(&hierarchy, Some("1"), Some("temp"))
+                .0
+                .as_deref(),
             Some("1")
         );
 
@@ -307,9 +311,9 @@ mod async_tests {
             .expect("open");
         let group = hierarchy.group(None).expect("root group");
 
-        // Non-multiscale store returns None from resolve_default_multiscale_group.
+        // Non-multiscale store resolves to no group.
         assert_eq!(
-            resolve_default_multiscale_group(&hierarchy, None, Some("temp3d")),
+            resolve_default_multiscale_target(&hierarchy, None, Some("temp3d")).0,
             None
         );
 

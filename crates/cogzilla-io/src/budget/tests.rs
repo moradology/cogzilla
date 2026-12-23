@@ -414,7 +414,7 @@ fn byte_budget_accounting_clock_and_large_partition_eviction() {
     budget.touch_hit(&stamp);
     assert_eq!(stamp.load(Ordering::Relaxed), t2 + 1);
 
-    // Exercise >256 candidates partition path (`select_nth_unstable_by_key`) in evict_to_limit.
+    // Exercise >256 candidates partition path (`select_nth_unstable_by_key`) in the evictor.
     let target = InstrumentedTarget::new(200);
     for k in 0..300u64 {
         target.insert(k, 1);
@@ -1764,35 +1764,11 @@ fn shrink_to_zero_while_reservation_is_pending() {
     let target = InstrumentedTarget::new(100);
     target.insert(1, 40);
     let pending = target.budget.reserve(30);
-    target.budget.evict_to_limit(&target, 0);
+    target.budget.evict_with_limit(&target, || 0);
     assert_eq!(target.actual_bytes(), 0);
     assert_eq!(target.budget.current_bytes(), 30);
     drop(pending);
     assert_eq!(target.budget.current_bytes(), 0);
-}
-
-#[test]
-fn tighter_per_call_limit_is_handed_to_the_active_evictor() {
-    let target = Arc::new(InstrumentedTarget::new(100));
-    for key in 0..5 {
-        target.insert(key, 20);
-    }
-    let entered = Arc::new(std::sync::Barrier::new(2));
-    let resume = Arc::new(std::sync::Barrier::new(2));
-    let (start, end) = (entered.clone(), resume.clone());
-    *target.on_candidates.lock().unwrap() = Some(Box::new(move || {
-        start.wait();
-        end.wait();
-    }));
-    thread::scope(|scope| {
-        scope.spawn(|| target.budget.evict_to_limit(&*target, 80));
-        entered.wait();
-        target.budget.evict_to_limit(&*target, 0);
-        resume.wait();
-    });
-    assert_eq!(target.actual_bytes(), 0);
-    assert_eq!(target.budget.current_bytes(), 0);
-    assert_eq!(target.budget.max_bytes(), 100);
 }
 
 #[test]

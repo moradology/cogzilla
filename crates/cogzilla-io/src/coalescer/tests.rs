@@ -1,7 +1,9 @@
 use super::flight::{PendingItem, SpanFlight};
 use super::*;
 use crate::TileByteReq;
+use crate::byte_store::ByteStore;
 use crate::test_http::{MockHttpServer, MockResponse};
+use crate::test_store::tile_reqs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
@@ -522,37 +524,23 @@ async fn local_file_atomic_replacement_never_coalesces_stale_fd_1660() {
     let store =
         crate::CogStore::new(1024 * 1024).with_range_coalesce_window(Duration::from_secs(10));
 
-    // 1. fetch_uri_range path: start A, drop A, atomically replace with same-length B, fetch B.
+    // Start A, drop A, atomically replace with same-length B, fetch B.
+    let reqs = tile_reqs(&[(0, 8)]);
     std::fs::write(&target, b"AAAAAAAA").unwrap();
     {
-        let mut fut_a = Box::pin(store.fetch_uri_range(&uri, 0, 8));
+        let mut fut_a = Box::pin(store.get_ranges(&uri, &reqs, 8));
         let mut cx = Context::from_waker(Waker::noop());
         let _ = fut_a.as_mut().poll(&mut cx);
         drop(fut_a);
     }
     std::fs::write(&replacement, b"BBBBBBBB").unwrap();
     std::fs::rename(&replacement, &target).unwrap();
-    let got = tokio::time::timeout(
-        Duration::from_millis(500),
-        store.fetch_uri_range(&uri, 0, 8),
-    )
-    .await
-    .expect("local fetch_uri_range must bypass 10s remote coalesce window")
-    .unwrap();
-    assert_eq!(got.as_ref(), b"BBBBBBBB");
-
-    // 2. single-range fetch_uri_ranges path: same atomic replacement sequence.
-    std::fs::write(&replacement, b"CCCCCCCC").unwrap();
-    std::fs::rename(&replacement, &target).unwrap();
-    let got_multi = tokio::time::timeout(
-        Duration::from_millis(500),
-        store.fetch_uri_ranges(&uri, &[(0, 8)]),
-    )
-    .await
-    .expect("local fetch_uri_ranges must bypass 10s remote coalesce window")
-    .unwrap();
-    assert_eq!(got_multi.len(), 1);
-    assert_eq!(got_multi[0].as_ref(), b"CCCCCCCC");
+    let got = tokio::time::timeout(Duration::from_millis(500), store.get_ranges(&uri, &reqs, 8))
+        .await
+        .expect("local get_ranges must bypass 10s remote coalesce window")
+        .unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].as_ref(), b"BBBBBBBB");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1114,7 +1102,7 @@ async fn masked_block_is_decoded_while_siblings_alpha_bytes_are_outstanding() {
     .unwrap();
     assert_eq!(first[0].as_ref().unwrap().bands[0].data.get_f32(0), 7.);
     let prefix = store
-        .fetch_uri_ranges(uri, &[(4, 2), (0, 2)])
+        .get_ranges(uri, &tile_reqs(&[(4, 2), (0, 2)]), 8)
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -1151,9 +1139,11 @@ async fn uri_range_error_drops_stalled_receivers_and_preserves_shared_flight() {
         .lock()
         .extend([&exclusive, &shared, &failing].map(Arc::downgrade));
 
-    let mut neighbour = Box::pin(store.fetch_uri_range(uri, 8, 12));
+    let neighbour_reqs = tile_reqs(&[(8, 4)]);
+    let mut neighbour = Box::pin(store.get_ranges(uri, &neighbour_reqs, 8));
     assert!(neighbour.as_mut().now_or_never().is_none());
-    let mut multi = Box::pin(store.fetch_uri_ranges(uri, &[(0, 4), (8, 4), (16, 4)]));
+    let multi_reqs = tile_reqs(&[(0, 4), (8, 4), (16, 4)]);
+    let mut multi = Box::pin(store.get_ranges(uri, &multi_reqs, 8));
     assert!(multi.as_mut().now_or_never().is_none());
     failing.finish(
         &source,
@@ -1189,7 +1179,7 @@ async fn uri_range_error_drops_stalled_receivers_and_preserves_shared_flight() {
             last_modified: None,
         }),
     );
-    assert_eq!(&neighbour.await.unwrap()[..], b"live");
+    assert_eq!(neighbour.await.unwrap(), [Bytes::from_static(b"live")]);
 }
 
 #[tokio::test]
@@ -1277,12 +1267,14 @@ async fn promotion_joins_new_coverage_and_sparse_bypass_checks_the_requested_ran
     );
     let limiter = Arc::new(crate::limiter::AimdLimiter::new(1, 1));
     let _hold_permit = limiter.acquire().await;
-    let source = CogSource::open_remote_limited(
+    let source = CogSource::open_remote_with_configs(
         "http://localhost/promotion",
         reqwest::Client::new(),
         None,
+        None,
         Default::default(),
         limiter.clone(),
+        Default::default(),
     )
     .unwrap();
     let object = coalescer.object_flights(&source);

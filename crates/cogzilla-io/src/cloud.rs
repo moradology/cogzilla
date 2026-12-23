@@ -2,7 +2,6 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use bytes::Bytes;
 use cogzilla_rt::text::{
     percent_encode_component as encode_query_value, percent_encode_path as encode_path,
 };
@@ -1559,22 +1558,6 @@ async fn list_azure_page(
     crate::xml::azure_listing_page(&body)
 }
 
-/// Fetch a byte range `[start, end)` from Google Cloud Storage with AIMD concurrency control and retry.
-#[doc(hidden)]
-pub async fn fetch_gcs_range(
-    ctx: &GcsRequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    start: u64,
-    end: u64,
-) -> Result<Bytes, IoError> {
-    Ok(
-        fetch_gcs(ctx, bucket, key, Some((start, end)), None, None, None)
-            .await?
-            .bytes,
-    )
-}
-
 async fn resolve_with_deadline<T>(
     overall_deadline: tokio::time::Instant,
     fetch_deadline: Duration,
@@ -1669,28 +1652,6 @@ struct AzureSharedKeySignRequest<'a> {
 }
 
 /// Compute Azure Blob SharedKey `Authorization` header (`SharedKey {account}:{b64_hmac_sha256}`).
-pub fn sign_azure_shared_key(
-    account: &str,
-    container: &str,
-    blob: &str,
-    range_hdr: &str,
-    x_ms_date: &str,
-    access_key_b64: &str,
-) -> Option<String> {
-    sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
-        account,
-        path_prefix: "",
-        container,
-        blob,
-        range_hdr,
-        if_modified_since: "",
-        if_match: "",
-        if_none_match: "",
-        x_ms_date,
-        access_key_b64,
-    })
-}
-
 fn sign_azure_shared_key_with_conditionals(req: &AzureSharedKeySignRequest<'_>) -> Option<String> {
     let AzureSharedKeySignRequest {
         account,
@@ -1717,42 +1678,6 @@ fn sign_azure_shared_key_with_conditionals(req: &AzureSharedKeySignRequest<'_>) 
     mac.update(string_to_sign.as_bytes());
     let sig = STANDARD.encode(mac.finalize().into_bytes());
     Some(format!("SharedKey {account}:{sig}"))
-}
-
-/// Fetch a byte range `[start, end)` from Azure Blob Storage with AIMD concurrency control and retry.
-#[doc(hidden)]
-pub async fn fetch_azure_range(
-    client: &reqwest::Client,
-    target: &AzureTarget,
-    cfg: &AzureConfig,
-    start: u64,
-    end: u64,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
-) -> Result<Bytes, IoError> {
-    let token_cache = AzureTokenCache::default();
-    let ctx = AzureRequestContext {
-        client,
-        cfg,
-        token_cache: &token_cache,
-        metrics,
-        limiter,
-    };
-    fetch_azure_range_with_cache(&ctx, target, start, end).await
-}
-
-/// Fetch a byte range `[start, end)` from Azure Blob Storage using a shared [`AzureRequestContext`].
-pub async fn fetch_azure_range_with_cache(
-    ctx: &AzureRequestContext<'_>,
-    target: &AzureTarget,
-    start: u64,
-    end: u64,
-) -> Result<Bytes, IoError> {
-    Ok(
-        fetch_azure(ctx, target, Some((start, end)), None, None, None)
-            .await?
-            .bytes,
-    )
 }
 
 /// Resolve the service base URL for `target`. The endpoint override (and the credentials that go

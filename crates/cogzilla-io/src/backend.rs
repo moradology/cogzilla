@@ -13,8 +13,6 @@ use crate::cloud::{
     AzureConfig, AzureTarget, AzureTokenCache, GcsConfig, GcsTokenCache, parse_azure_uri,
     parse_gcs_uri,
 };
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub(crate) use crate::error::io_error_from_reqwest;
 pub use crate::error::{
     ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, redact_http_url,
     validate_content_range_headers,
@@ -515,41 +513,15 @@ impl CogSource {
         s3_cfg: Option<S3Config>,
         metrics: Arc<IoMetrics>,
     ) -> Result<Self, IoError> {
-        Self::open_remote_limited(
+        Self::open_remote_with_configs(
             uri,
             client,
             s3_cfg,
+            None,
             metrics,
             Arc::new(AimdLimiter::from_env()),
-        )
-    }
-
-    pub fn open_remote_limited(
-        uri: &str,
-        client: reqwest::Client,
-        s3_cfg: Option<S3Config>,
-        metrics: Arc<IoMetrics>,
-        limiter: Arc<AimdLimiter>,
-    ) -> Result<Self, IoError> {
-        Self::open_remote_with_caches(
-            uri,
-            client,
-            s3_cfg,
-            metrics,
-            limiter,
             CloudAuthCaches::default(),
         )
-    }
-
-    pub fn open_remote_with_caches(
-        uri: &str,
-        client: reqwest::Client,
-        s3_cfg: Option<S3Config>,
-        metrics: Arc<IoMetrics>,
-        limiter: Arc<AimdLimiter>,
-        caches: CloudAuthCaches,
-    ) -> Result<Self, IoError> {
-        Self::open_remote_with_configs(uri, client, s3_cfg, None, metrics, limiter, caches)
     }
 
     pub(crate) fn open_remote_with_configs(
@@ -725,11 +697,11 @@ impl CogSource {
                 CloudTarget::S3 { ctx, bucket, key } => {
                     let range_hdr = format!("bytes={start}-{}", end.saturating_sub(1));
                     let expected_len = end.saturating_sub(start).min(64 * 1024 * 1024) as usize;
-                    crate::s3::fetch_s3_range_with_meta(
+                    crate::s3::fetch_s3(
                         &ctx,
                         bucket,
                         key,
-                        &range_hdr,
+                        Some(&range_hdr),
                         expected_len,
                         validator,
                     )
@@ -872,22 +844,6 @@ impl CogSource {
             Self::Custom { uri, store } => store.get_suffix(uri, suffix_bytes).await,
             _ => unreachable!("cloud variants handled above"),
         }
-    }
-
-    /// Fetch the last `suffix_bytes` of this source AND its total byte size in a single round-trip
-    /// using HTTP `Range: bytes=-{suffix_bytes}` + `Content-Range` (supported by HTTP(S) and S3).
-    ///
-    /// Returns `Ok(None)` when the backend does not support suffix ranges, the origin rejects
-    /// suffix ranges (`416` / `RangeNotSupported`), or `Content-Range` omits the total size, so
-    /// callers can transparently fall back to `size()` + `fetch_range()`.
-    pub async fn fetch_suffix_with_size(
-        &self,
-        suffix_bytes: u64,
-    ) -> Result<Option<(Bytes, u64)>, IoError> {
-        Ok(self
-            .fetch_suffix_with_meta(suffix_bytes)
-            .await?
-            .and_then(|rr| rr.total_size.map(|tot| (rr.bytes, tot))))
     }
 
     /// Return the total byte length of this source (`Ok(None)` on `404`), using a 1-byte

@@ -83,11 +83,9 @@ impl ByteStore for CogStore {
         max_concurrency: usize,
         validator: Option<&crate::backend::RemoteValidator>,
     ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, reqs, Some(max_concurrency), validator, |r| {
-            (r.offset, u64::from(r.len))
-        })
-        .await
-        .map_err(|e| range_error(e, uri))
+        self.fetch_uri_ranges(uri, reqs, max_concurrency, validator)
+            .await
+            .map_err(|e| range_error(e, uri))
     }
 
     fn get_suffix(
@@ -263,164 +261,43 @@ impl CogStore {
             .await
     }
 
-    /// Fetch an exclusive half-open byte range `[start, end)` from any URI supported by
-    /// `cogzilla-io` (`s3://`, `gs://`, `az://`, `abfs://`, `abfss://`, `http://`, `https://`,
-    /// `/vsi*`, `file://`, or local path), reusing the shared client pool, cloud credential chain,
-    /// allowlist, AIMD concurrency limiter, and `IoMetrics`.
-    ///
-    /// Legacy scalar form. Takes half-open `[start, end)` bounds (matching `CogSource::fetch_range`), unlike
-    /// [`Self::fetch_uri_ranges`] and [`ByteStore::get_range`], which take `(offset, len)`.
-    /// Prefer [`Self::fetch_uri_byte_range`] with [`crate::ByteRange`] to avoid mixing up the
-    /// two conventions.
-    pub async fn fetch_uri_range(
+    /// Fetch `reqs` in caller order, coalescing nearby ranges into fewer upstream `Range` GETs
+    /// even when cross-request batching is disabled (the library default). Each output slot is
+    /// the request's position in `reqs`; `TileByteReq::slot` is ignored.
+    async fn fetch_uri_ranges(
         &self,
         uri: &str,
-        start: u64,
-        end: u64,
-    ) -> Result<bytes::Bytes, IoError> {
-        self.allowlist.check_url(uri)?;
-        let source = self.open_source_unchecked(uri)?;
-        let len = end.saturating_sub(start);
-        if !source.is_local()
-            && self.range_coalescer.is_enabled()
-            && len > 0
-            && len <= u32::MAX as u64
-        {
-            match self.range_coalescer.try_bypass_sparse(
-                &source,
-                None,
-                std::iter::once((start, len as u32)),
-            ) {
-                Ok(bypass) => {
-                    let resp = source.fetch_range_with_meta(start, end, None).await?;
-                    let item = crate::backend::TileByteReq {
-                        slot: 0,
-                        offset: start,
-                        len: len as u32,
-                    };
-                    let bytes =
-                        crate::byte_store::slice_coalesced_span_item(uri, start, end, item, &resp)?;
-                    bypass.finish_ok();
-                    return Ok(bytes);
-                }
-                Err(origin) => {
-                    let mut results = self
-                        .range_coalescer
-                        .fetch_uri_ranges(source, None, &[(start, len as u32)], None, origin)
-                        .await
-                        .map_err(IoError::Shared)?;
-                    return Ok(results.pop().unwrap_or_default());
-                }
-            }
-        }
-        source.fetch_range(start, end).await
-    }
-
-    /// Fetch a typed [`crate::ByteRange`] (`[range.start, range.end)`) from `uri`.
-    ///
-    /// Zero-overhead wrapper around [`Self::fetch_uri_range`] that eliminates ambiguity between
-    /// half-open `[start, end)` bounds and `(offset, len)` pairs.
-    #[inline]
-    pub async fn fetch_uri_byte_range(
-        &self,
-        uri: &str,
-        range: crate::ByteRange,
-    ) -> Result<bytes::Bytes, IoError> {
-        self.fetch_uri_range(uri, range.start, range.end).await
-    }
-
-    /// Fetch multiple `(offset, len)` byte ranges from `uri` in caller order, coalescing
-    /// nearby ranges into fewer upstream `Range` GETs via [`crate::backend::coalesce_ranges`]
-    /// even when cross-request batching is disabled (the library default).
-    ///
-    /// Legacy tuple form. Each element of `ranges` is `(offset, len)` (byte offset + byte length, matching
-    /// [`ByteStore::get_range`]), NOT half-open `[start, end)` like [`Self::fetch_uri_range`].
-    /// Prefer [`Self::fetch_uri_byte_ranges`] with [`crate::ByteRange`] to avoid mixing up the
-    /// two conventions. Ranges with `len > u32::MAX` are fetched directly via
-    /// `CogSource::fetch_range` without truncating to `u32`.
-    pub async fn fetch_uri_ranges(
-        &self,
-        uri: &str,
-        ranges: &[(u64, u64)],
-    ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, ranges, None, None, |&r| r)
-            .await
-    }
-
-    /// Validator-aware variant of [`Self::fetch_uri_ranges`].
-    ///
-    /// When `validator` is present, each coalesced span is fetched with `If-Match` / response
-    /// validator verification via `CogSource::fetch_range_with_meta`, returning
-    /// [`IoError::SourceChanged`] if the upstream object revision changed.
-    pub async fn fetch_uri_ranges_validated(
-        &self,
-        uri: &str,
-        ranges: &[(u64, u64)],
+        reqs: &[crate::backend::TileByteReq],
+        max_concurrency: usize,
         validator: Option<&crate::backend::RemoteValidator>,
-    ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, ranges, None, validator, |&r| r)
-            .await
-    }
-
-    /// Fetch multiple typed [`crate::ByteRange`]s from `uri` in caller order, coalescing
-    /// nearby ranges into fewer upstream `Range` GETs.
-    ///
-    /// Zero-overhead wrapper around the same coalesced batch path as [`Self::fetch_uri_ranges`]
-    /// that eliminates ambiguity between half-open `[start, end)` bounds and `(offset, len)` pairs.
-    pub async fn fetch_uri_byte_ranges(
-        &self,
-        uri: &str,
-        ranges: &[crate::ByteRange],
-    ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, ranges, None, None, |r| r.to_offset_len())
-            .await
-    }
-
-    async fn fetch_uri_ranges_with<T>(
-        &self,
-        uri: &str,
-        ranges: &[T],
-        max_concurrency: Option<usize>,
-        validator: Option<&crate::backend::RemoteValidator>,
-        to_offset_len: fn(&T) -> (u64, u64),
     ) -> Result<Vec<bytes::Bytes>, IoError> {
         use crate::backend::{TileByteReq, coalesce_ranges};
 
         let validator = validator.filter(|v| v.is_present());
         self.allowlist.check_url(uri)?;
-        if ranges.is_empty() {
+        if reqs.is_empty() {
             return Ok(Vec::new());
         }
 
         let source = self.cached_or_open_source(uri)?;
 
-        let mut reqs = Vec::with_capacity(ranges.len());
-        let mut oversized = Vec::new();
-        for (slot, item) in ranges.iter().enumerate() {
-            let (offset, len) = to_offset_len(item);
-            if len == 0 {
+        let mut pending = Vec::with_capacity(reqs.len());
+        for (slot, req) in reqs.iter().enumerate() {
+            if req.len == 0 {
                 continue;
             }
-            crate::byte_store::checked_range_end(offset, len)?;
-            if let Ok(len32) = u32::try_from(len) {
-                reqs.push(TileByteReq {
-                    slot,
-                    offset,
-                    len: len32,
-                });
-            } else {
-                oversized.push((slot, offset, len));
-            }
+            crate::byte_store::checked_range_end(req.offset, u64::from(req.len))?;
+            pending.push(TileByteReq { slot, ..*req });
         }
 
-        let mut out = vec![bytes::Bytes::new(); ranges.len()];
+        let mut out = vec![bytes::Bytes::new(); reqs.len()];
         let mut sparse_bypass = None;
-        if !source.is_local() && !reqs.is_empty() && self.range_coalescer.is_enabled() {
-            let bypass = if reqs.len() == 1 {
+        if !source.is_local() && !pending.is_empty() && self.range_coalescer.is_enabled() {
+            let bypass = if pending.len() == 1 {
                 self.range_coalescer.try_bypass_sparse(
                     &source,
                     validator,
-                    reqs.iter().map(|r| (r.offset, r.len)),
+                    pending.iter().map(|r| (r.offset, r.len)),
                 )
             } else {
                 Err(None)
@@ -428,26 +305,29 @@ impl CogStore {
             match bypass {
                 Ok(guard) => sparse_bypass = Some(guard),
                 Err(origin) => {
-                    let offsets = reqs.iter().map(|r| (r.offset, r.len)).collect::<Vec<_>>();
+                    let offsets = pending
+                        .iter()
+                        .map(|r| (r.offset, r.len))
+                        .collect::<Vec<_>>();
                     let slices = self
                         .range_coalescer
                         .fetch_uri_ranges(
                             source.clone(),
                             validator.cloned(),
                             &offsets,
-                            max_concurrency,
+                            Some(max_concurrency),
                             origin,
                         )
                         .await
                         .map_err(IoError::Shared)?;
-                    for (req, slice) in reqs.drain(..).zip(slices) {
+                    for (req, slice) in pending.drain(..).zip(slices) {
                         out[req.slot] = slice;
                     }
                 }
             }
         }
         let spans = coalesce_ranges(
-            reqs,
+            pending,
             self.range_coalescer.gap_threshold(),
             self.range_coalescer.max_span_bytes(),
         );
@@ -460,7 +340,7 @@ impl CogStore {
                 fetched_spans.push((span, resp));
             }
         } else {
-            let concurrency = max_concurrency.unwrap_or(8).clamp(1, spans.len());
+            let concurrency = max_concurrency.clamp(1, spans.len());
             let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
             let mut join_set = tokio::task::JoinSet::new();
             for span in spans {
@@ -497,50 +377,10 @@ impl CogStore {
             crate::byte_store::slice_coalesced_span_items(uri, span, &resp, &mut out)?;
         }
 
-        for (slot, offset, len) in oversized {
-            out[slot] = if let Some(val) = validator {
-                source
-                    .fetch_range_with_meta(offset, offset + len, Some(val))
-                    .await?
-                    .bytes
-            } else {
-                source.fetch_range(offset, offset + len).await?
-            };
-        }
-
         if let Some(bypass) = sparse_bypass {
             bypass.finish_ok();
         }
         Ok(out)
-    }
-
-    /// Fetch the last `suffix_bytes` of a URI AND its total byte size in a single round-trip
-    /// using HTTP `Range: bytes=-{suffix_bytes}` + `Content-Range` (eliminating a separate `HEAD`
-    /// RTT for Zarr v3 `sharding_indexed` footers on HTTP(S) and S3).
-    ///
-    /// Returns `Ok(None)` when the backend/origin does not support suffix ranges or omits the
-    /// total size in `Content-Range`, allowing callers to fall back to `fetch_uri_size` +
-    /// `fetch_uri_range`.
-    pub async fn fetch_uri_suffix_with_size(
-        &self,
-        uri: &str,
-        suffix_bytes: u64,
-    ) -> Result<Option<(bytes::Bytes, u64)>, IoError> {
-        self.allowlist.check_url(uri)?;
-        let source = self.open_source_unchecked(uri)?;
-        source.fetch_suffix_with_size(suffix_bytes).await
-    }
-
-    /// Fetch the last `suffix_bytes` of a URI along with total size and response validators
-    /// (`ETag` / `Last-Modified`).
-    pub async fn fetch_uri_suffix_with_meta(
-        &self,
-        uri: &str,
-        suffix_bytes: u64,
-    ) -> Result<Option<crate::backend::RangeResponse>, IoError> {
-        self.allowlist.check_url(uri)?;
-        let source = self.open_source_unchecked(uri)?;
-        source.fetch_suffix_with_meta(suffix_bytes).await
     }
 
     /// Whether a remote object still matches `validator`, at the cost of one conditional 1-byte GET.
@@ -651,77 +491,6 @@ impl CogStore {
             return Ok(crate::HeadProbe::Found(format!("cloud:{et}:{lm}:{cl}")));
         }
         Ok(crate::HeadProbe::Unsupported)
-    }
-
-    /// Return the total byte size of a URI using the shared pooled client (`HEAD` for HTTP(S),
-    /// `metadata` for local files), or `Ok(None)` on `404`.
-    pub async fn fetch_uri_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
-        self.allowlist.check_url(uri)?;
-        if let Some(store) = self.custom_scheme_store(uri) {
-            return store.get_size(uri).await;
-        }
-        let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
-        if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
-            let limiter = self.limiter_for_uri(http_uri);
-            let fetch_deadline = limiter.fetch_deadline();
-            let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
-            let permit = limiter.acquire_until(overall_deadline).await?;
-            let resp =
-                match tokio::time::timeout_at(overall_deadline, self.client.head(http_uri).send())
-                    .await
-                {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        if e.is_timeout() {
-                            permit.on_throttle();
-                        }
-                        return Err(crate::backend::io_error_from_reqwest(e));
-                    }
-                    Err(_) => {
-                        permit.on_throttle();
-                        return Err(crate::retry::deadline_exceeded_error(
-                            fetch_deadline,
-                            &crate::backend::redact_http_url(http_uri),
-                        ));
-                    }
-                };
-            let status = resp.status().as_u16();
-            if status == 404 {
-                permit.on_success();
-                return Ok(None);
-            }
-            if !resp.status().is_success() {
-                let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
-                if crate::retry::is_throttle_response(status, has_retry_after) {
-                    permit.on_throttle();
-                }
-                return Err(IoError::HttpStatus {
-                    status,
-                    url: crate::backend::redact_http_url(http_uri),
-                });
-            }
-            permit.on_success();
-            let len = resp
-                .headers()
-                .get(reqwest::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| IoError::HttpStatus {
-                    status: 502,
-                    url: crate::backend::redact_http_url(http_uri),
-                })?;
-            return Ok(Some(len));
-        }
-        if is_cloud_scheme(uri) {
-            let source = self.open_source_unchecked(uri)?;
-            return source.fetch_size().await;
-        }
-        let local = crate::backend::resolve_local_or_reject_scheme(uri)?;
-        match std::fs::metadata(local) {
-            Ok(meta) => Ok(Some(meta.len())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(IoError::Fs(e)),
-        }
     }
 
     /// List object keys (relative to `uri_prefix`, sorted lexicographically, capped at

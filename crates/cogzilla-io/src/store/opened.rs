@@ -9,6 +9,7 @@ use super::fetch_cog_blocks_with_store;
 use crate::backend::CogSource;
 use crate::cache::{BlockKey, SingleflightBlockCache};
 use cogzilla_codec::DecodedTile;
+use cogzilla_raster::grid::pick_strided_coords;
 use cogzilla_tiff::CogIndex;
 use std::sync::Arc;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -108,6 +109,55 @@ pub struct CoarseBlockSample {
 }
 
 impl CoarseBlockSample {
+    /// Plan a sample of at most `max_tiles` (clamped to `1..=64`) evenly distributed blocks from
+    /// the coarsest overview (`ifds.last()`, or `ifds[0]` without overviews). Returns the sample
+    /// with `tiles` still empty, and the tile indices to fetch into it. When there is nothing to
+    /// fetch, `tile_coords`, `planes` and the indices are all empty.
+    pub fn plan(
+        cog: &OpenedCog,
+        bands_1based: &[u16],
+        max_tiles: usize,
+    ) -> (Self, Vec<Option<u32>>) {
+        let ifd_idx = cog.index.ifds.len().saturating_sub(1);
+        let ifd = &cog.index.ifds[ifd_idx];
+        let planar = matches!(ifd.planar_config, cogzilla_tiff::PlanarConfig::Planar);
+        let mut sample = Self {
+            ifd_idx,
+            tile_coords: Vec::new(),
+            planar,
+            planes: Vec::new(),
+            tiles: Vec::new(),
+        };
+        let tile_coords =
+            pick_strided_coords(ifd.tiles_across, ifd.tiles_down, max_tiles.clamp(1, 64));
+        let planes: Vec<u16> = if bands_1based.is_empty() {
+            Vec::new()
+        } else if planar {
+            let mut p: Vec<u16> = bands_1based
+                .iter()
+                .filter(|&&b| b >= 1 && b <= ifd.samples_per_pixel)
+                .map(|&b| b - 1)
+                .collect();
+            p.sort_unstable();
+            p.dedup();
+            p
+        } else {
+            vec![0]
+        };
+        if tile_coords.is_empty() || planes.is_empty() {
+            return (sample, Vec::new());
+        }
+        let mut indices = Vec::with_capacity(planes.len() * tile_coords.len());
+        for &plane in &planes {
+            for &(tx, ty) in &tile_coords {
+                indices.push(Some(ifd.tile_index(tx, ty, plane) as u32));
+            }
+        }
+        sample.tile_coords = tile_coords;
+        sample.planes = planes;
+        (sample, indices)
+    }
+
     /// Look up the decoded band for `(coord_pos, band_1based)`.
     pub fn band_at(
         &self,
@@ -128,55 +178,6 @@ impl CoarseBlockSample {
             tile.bands.get(usize::from(band_1based - 1))
         }
     }
-}
-
-/// Choose at most `max_tiles` evenly spaced `(tx, ty)` coordinates across a `(tiles_across x tiles_down)` grid.
-pub fn pick_strided_coords(
-    tiles_across: u32,
-    tiles_down: u32,
-    max_tiles: usize,
-) -> Vec<(u32, u32)> {
-    if tiles_across == 0 || tiles_down == 0 || max_tiles == 0 {
-        return Vec::new();
-    }
-    let total = (tiles_across as usize).saturating_mul(tiles_down as usize);
-    if total <= max_tiles {
-        let mut out = Vec::with_capacity(total);
-        for ty in 0..tiles_down {
-            for tx in 0..tiles_across {
-                out.push((tx, ty));
-            }
-        }
-        return out;
-    }
-    let pick_axis = |len: u32, count: usize| -> Vec<u32> {
-        if count <= 1 {
-            return vec![len / 2];
-        }
-        let max_idx = (len - 1) as usize;
-        (0..count)
-            .map(|i| ((i * max_idx) / (count - 1)) as u32)
-            .collect()
-    };
-    let ratio = (tiles_across as f64) / (tiles_down as f64);
-    let mut ny = ((max_tiles as f64 / ratio).sqrt().round() as usize)
-        .clamp(1, (tiles_down as usize).min(max_tiles));
-    let mut nx = (max_tiles / ny).clamp(1, tiles_across as usize);
-    if nx * ny < max_tiles && (nx as u32) < tiles_across {
-        nx = (max_tiles / ny).clamp(1, tiles_across as usize);
-    }
-    if nx * ny < max_tiles && (ny as u32) < tiles_down {
-        ny = (max_tiles / nx).clamp(1, tiles_down as usize);
-    }
-    let xs = pick_axis(tiles_across, nx);
-    let ys = pick_axis(tiles_down, ny);
-    let mut out = Vec::with_capacity(xs.len() * ys.len());
-    for &ty in &ys {
-        for &tx in &xs {
-            out.push((tx, ty));
-        }
-    }
-    out
 }
 
 static NEXT_DATASET_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

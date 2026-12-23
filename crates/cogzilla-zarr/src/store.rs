@@ -437,15 +437,15 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         true
     }
 
-    /// Fetch the last `suffix_bytes` of `key` AND return `(bytes, total_size)` in a single
-    /// round-trip when supported (e.g. HTTP/S3 `Range: bytes=-N` + `Content-Range`).
-    /// Clamps `start = total_size.saturating_sub(suffix_bytes)` when the object is smaller than
-    /// `suffix_bytes`.
-    fn get_suffix_with_size<'a>(
+    /// Fetch the last `suffix_bytes` of `key` together with its total size and an optional object
+    /// revision validator, in a single round-trip when supported (e.g. HTTP/S3
+    /// `Range: bytes=-N` + `Content-Range`). An object smaller than `suffix_bytes` is returned
+    /// whole. The default reads [`Self::size`], then [`Self::get_range`], and has no validator.
+    fn get_suffix_with_size_and_validator<'a>(
         &'a self,
         key: &'a str,
         suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
+    ) -> BoxFuture<'a, Result<Option<SuffixWithSizeAndValidator>, ZarrError>> {
         Box::pin(async move {
             let Some(total_size) = self.size(key).await? else {
                 return Ok(None);
@@ -454,22 +454,7 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
             let Some(raw) = self.get_range(key, start, total_size).await? else {
                 return Ok(None);
             };
-            Ok(Some((raw, total_size)))
-        })
-    }
-
-    /// Fetch the last `suffix_bytes` of `key` together with `total_size` and an optional object
-    /// revision validator. Default delegates to [`Self::get_suffix_with_size`].
-    fn get_suffix_with_size_and_validator<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSizeAndValidator>, ZarrError>> {
-        Box::pin(async move {
-            Ok(self
-                .get_suffix_with_size(key, suffix_bytes)
-                .await?
-                .map(|(raw, total_size)| (raw, total_size, None)))
+            Ok(Some((raw, total_size, None)))
         })
     }
 
@@ -496,18 +481,6 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
 
     /// Fetch multiple `(offset, length)` byte ranges from a single store `key` in caller order.
     /// Remote backends override this to coalesce adjacent column/chunk reads into fewer HTTP GETs.
-    fn get_ranges_for_key<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        Box::pin(async move {
-            let spans = checked_spans(key, ranges)?;
-            fetch_spans_buffered(spans, |(offset, end)| self.get_range(key, offset, end)).await
-        })
-    }
-
-    /// Validator-aware variant of [`Self::get_ranges_for_key`].
     ///
     /// When `validator` is `Some(_)`, backends that support revision validation verify the object
     /// matches `validator` and return [`ZarrError::SourceChanged`] if it changed concurrently.
@@ -517,13 +490,10 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         ranges: &'a [(u64, u64)],
         validator: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        let Some(val) = validator else {
-            return self.get_ranges_for_key(key, ranges);
-        };
         Box::pin(async move {
             let spans = checked_spans(key, ranges)?;
             fetch_spans_buffered(spans, |(offset, end)| {
-                self.get_range_validated(key, offset, end, Some(val))
+                self.get_range_validated(key, offset, end, validator)
             })
             .await
         })
@@ -612,12 +582,6 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// [`Self::get_decoded_chunk_at`].
     fn get_decoded_chunk(&self, key: &str) -> Option<Arc<ValidatedChunkEntry>> {
         self.get_decoded_chunk_at(key, self.decoded_chunk_token())
-    }
-
-    /// Convenience wrapper that captures [`Self::decoded_chunk_token`] and calls
-    /// [`Self::put_decoded_chunk_at`].
-    fn put_decoded_chunk(&self, key: &str, entry: Arc<ValidatedChunkEntry>) {
-        self.put_decoded_chunk_at(key, self.decoded_chunk_token(), entry);
     }
 
     /// Atomically classify `keys` against the decoded-chunk cache and active in-flight decodes

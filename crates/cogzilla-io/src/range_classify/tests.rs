@@ -526,69 +526,6 @@ fn terminal_error_statuses_return_http_status() {
 }
 
 #[test]
-fn matches_revalidation_matrix() {
-    let both = strong_pin();
-    let lm_only = lm_only_pin();
-    let empty = RemoteValidator::default();
-
-    // Matching ETag wins even if LM differs.
-    assert!(matches_revalidation(
-        &both,
-        ValidatorHeaders {
-            etag: Some(" \"v1\" "),
-            last_modified: Some("Tue, 02 Jan 2024 00:00:00 GMT"),
-        }
-    ));
-    // Disagreeing ETag fails even if LM matches (1-second LM granularity).
-    assert!(!matches_revalidation(
-        &both,
-        ValidatorHeaders {
-            etag: Some("\"v2\""),
-            last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT"),
-        }
-    ));
-    // Missing echoed ETag when pin has ETag must NOT fall back to 1-second Last-Modified.
-    assert!(!matches_revalidation(
-        &both,
-        ValidatorHeaders {
-            etag: Some("   "),
-            last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT"),
-        }
-    ));
-    assert!(!matches_revalidation(
-        &both,
-        ValidatorHeaders {
-            etag: None,
-            last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT"),
-        }
-    ));
-    // LM-only matches exact LM, rejects changed/missing LM.
-    assert!(matches_revalidation(
-        &lm_only,
-        ValidatorHeaders {
-            etag: Some("\"v9\""),
-            last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT"),
-        }
-    ));
-    assert!(!matches_revalidation(
-        &lm_only,
-        ValidatorHeaders {
-            etag: None,
-            last_modified: Some("Tue, 02 Jan 2024 00:00:00 GMT"),
-        }
-    ));
-    assert!(!matches_revalidation(&lm_only, ValidatorHeaders::default()));
-    // Empty pin never matches.
-    assert!(!matches_revalidation(
-        &empty,
-        ValidatorHeaders {
-            etag: Some("\"v1\""),
-            last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT"),
-        }
-    ));
-}
-
-#[test]
 fn strong_etag_rejects_weak_wildcard_lists_and_malformed_3357() {
     let valid_cases = ["\"abc\"", "  \"v1-23\"  ", "\"\"", "\"a,b\""];
     for raw in valid_cases {

@@ -4,8 +4,7 @@ pub mod eval;
 pub mod text;
 
 pub use eval::{
-    ColumnStatSummary, Cql2Filter, PropertyBound, PruneDecision, RowValue,
-    datetime_contains_instant, datetime_interval_intersects, parse_datetime_param,
+    ColumnStatSummary, Cql2Filter, PropertyBound, PruneDecision, RowValue, parse_datetime_param,
     parse_rfc3339_to_utc_ns,
 };
 #[cfg(feature = "parquet")]

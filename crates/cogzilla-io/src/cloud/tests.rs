@@ -3,6 +3,28 @@ use crate::test_http::{MockHttpServer, MockResponse};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+fn sign_azure_shared_key(
+    account: &str,
+    container: &str,
+    blob: &str,
+    range_hdr: &str,
+    x_ms_date: &str,
+    access_key_b64: &str,
+) -> Option<String> {
+    sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
+        account,
+        path_prefix: "",
+        container,
+        blob,
+        range_hdr,
+        if_modified_since: "",
+        if_match: "",
+        if_none_match: "",
+        x_ms_date,
+        access_key_b64,
+    })
+}
+
 #[test]
 fn parses_gcs_and_azure_uris() {
     assert_eq!(
@@ -103,7 +125,7 @@ async fn gcs_and_azure_range_fetches_retry_503_and_send_auth_headers() {
         user_project: Some("my-gcp-proj".into()),
         max_retries: 2,
     };
-    let gcs_bytes = fetch_gcs_range(
+    let gcs_bytes = fetch_gcs(
         &GcsRequestContext {
             client: &client,
             cfg: &gcs_cfg,
@@ -113,12 +135,14 @@ async fn gcs_and_azure_range_fetches_retry_503_and_send_auth_headers() {
         },
         "gcs-bkt",
         "scene.tif",
-        0,
-        8,
+        Some((0, 8)),
+        None,
+        None,
+        None,
     )
     .await
     .unwrap();
-    assert_eq!(gcs_bytes.as_ref(), b"GCS_DATA");
+    assert_eq!(gcs_bytes.bytes.as_ref(), b"GCS_DATA");
     assert_eq!(gcs_attempts.load(Ordering::SeqCst), 2);
     assert_eq!(limiter.throttle_events(), 1);
 
@@ -136,10 +160,17 @@ async fn gcs_and_azure_range_fetches_retry_503_and_send_auth_headers() {
         container: "az-cont".into(),
         blob: "scene.tif".into(),
     };
-    let az_bytes = fetch_azure_range(&client, &az_target, &az_cfg, 0, 8, &metrics, &limiter)
+    let az_ctx = AzureRequestContext {
+        client: &client,
+        cfg: &az_cfg,
+        token_cache: &AzureTokenCache::default(),
+        metrics: &metrics,
+        limiter: &limiter,
+    };
+    let az_bytes = fetch_azure(&az_ctx, &az_target, Some((0, 8)), None, None, None)
         .await
         .unwrap();
-    assert_eq!(az_bytes.as_ref(), b"AZR_DATA");
+    assert_eq!(az_bytes.bytes.as_ref(), b"AZR_DATA");
 }
 
 #[test]
@@ -290,7 +321,7 @@ async fn ss1_azure_imds_and_gcs_hmac_and_sa_jwt_work_end_to_end() {
         user_project: None,
         max_retries: 0,
     };
-    let bytes = fetch_gcs_range(
+    let bytes = fetch_gcs(
         &GcsRequestContext {
             client: &client,
             cfg: &gcs_hmac_cfg,
@@ -300,12 +331,14 @@ async fn ss1_azure_imds_and_gcs_hmac_and_sa_jwt_work_end_to_end() {
         },
         "my-gcs-bucket",
         "tile.tif",
-        0,
-        8,
+        Some((0, 8)),
+        None,
+        None,
+        None,
     )
     .await
     .unwrap();
-    assert_eq!(bytes.as_ref(), b"HMACDATA");
+    assert_eq!(bytes.bytes.as_ref(), b"HMACDATA");
     assert_eq!(hmac_srv.hits(), 1);
 
     // 3. GCS service-account JSON key -> RS256 JWT -> OAuth2 token exchange
@@ -428,7 +461,7 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
         user_project: None,
         max_retries: 0,
     };
-    let gcs_err = fetch_gcs_range(
+    let gcs_err = fetch_gcs(
         &GcsRequestContext {
             client: &client,
             cfg: &gcs_cfg,
@@ -438,8 +471,10 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
         },
         "priv-gcs",
         "scene.tif",
-        0,
-        8,
+        Some((0, 8)),
+        None,
+        None,
+        None,
     )
     .await
     .unwrap_err();
@@ -473,7 +508,7 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
     };
     let metrics = IoMetrics::default();
     let limiter = AimdLimiter::new(4, 2);
-    let az_err = fetch_azure_range_with_cache(
+    let az_err = fetch_azure(
         &AzureRequestContext {
             client: &client,
             cfg: &az_cfg,
@@ -482,8 +517,10 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
             limiter: &limiter,
         },
         &az_target,
-        0,
-        8,
+        Some((0, 8)),
+        None,
+        None,
+        None,
     )
     .await
     .unwrap_err();
@@ -558,7 +595,7 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
         let _ = gcs_release.send(());
     });
     let gcs_err = tokio::time::timeout(Duration::from_secs(10), async {
-        let err = fetch_gcs_range(
+        let err = fetch_gcs(
             &GcsRequestContext {
                 client: &client,
                 cfg: &gcs_cfg,
@@ -568,8 +605,10 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
             },
             "priv-gcs",
             "scene.tif",
-            0,
-            8,
+            Some((0, 8)),
+            None,
+            None,
+            None,
         )
         .await
         .unwrap_err();
@@ -629,7 +668,7 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
         let _ = az_release.send(());
     });
     let az_err = tokio::time::timeout(Duration::from_secs(10), async {
-        let err = fetch_azure_range_with_cache(
+        let err = fetch_azure(
             &AzureRequestContext {
                 client: &client,
                 cfg: &az_cfg,
@@ -638,8 +677,10 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
                 limiter: &AimdLimiter::new(4, 2),
             },
             &az_target,
-            0,
-            8,
+            Some((0, 8)),
+            None,
+            None,
+            None,
         )
         .await
         .unwrap_err();

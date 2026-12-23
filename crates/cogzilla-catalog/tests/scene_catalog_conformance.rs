@@ -128,32 +128,7 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog + ?Sized>(
             sync_hits, expected_inside,
             "{name}: sync query_bbox_3857 inside footprint mismatch"
         );
-        let uri_hits: Vec<String> = catalog
-            .query_bbox_3857_uris(in_bb[0], in_bb[1], in_bb[2], in_bb[3])
-            .into_iter()
-            .map(|u| u.as_ref().to_owned())
-            .collect();
-        assert_eq!(
-            uri_hits, expected_inside,
-            "{name}: query_bbox_3857_uris inside footprint mismatch"
-        );
     }
-    let lookup_bbox = catalog.lookup_bbox_3857(in_bb[0], in_bb[1], in_bb[2], in_bb[3], None);
-    assert_eq!(
-        lookup_bbox.is_ready(),
-        spec.supports_sync_query,
-        "{name}: lookup_bbox_3857.is_ready() mismatch"
-    );
-    let lookup_bbox_hits: Vec<String> = lookup_bbox
-        .await
-        .unwrap_or_else(|e| panic!("{name}: lookup_bbox_3857 inside failed: {e}"))
-        .into_iter()
-        .map(|u| u.as_ref().to_owned())
-        .collect();
-    assert_eq!(
-        lookup_bbox_hits, expected_inside,
-        "{name}: lookup_bbox_3857 inside footprint mismatch"
-    );
     let async_hits = catalog
         .query_bbox_3857_async(in_bb[0], in_bb[1], in_bb[2], in_bb[3], None)
         .await

@@ -108,10 +108,10 @@ pub struct PreparedFeatureSlots {
     pub is_empty: bool,
 }
 
-/// Parameters for [`prepare_mask_slots`].
+/// Parameters for [`prepare_mask_slots_into_lease`].
 #[cfg(feature = "zonal")]
 #[derive(Debug)]
-pub struct ZarrMaskSlotParams<'a> {
+pub(crate) struct ZarrMaskSlotParams<'a> {
     pub meta: &'a ArrayMeta,
     pub dims: &'a ArrangedDims,
     pub geo: &'a ZarrGeo,
@@ -125,28 +125,11 @@ pub struct ZarrMaskSlotParams<'a> {
 /// Pre-rasterize a [`PolygonMask`] and merge its active `(tx, ty)` spatial chunks into
 /// `active_map` / `active_chunks` so multiple zones share decoded chunks across the entire
 /// temporal cube.
-#[cfg(feature = "zonal")]
-pub fn prepare_mask_slots(
-    params: &ZarrMaskSlotParams<'_>,
-    active_map: &mut BTreeMap<(u32, u32), usize>,
-    active_chunks: &mut Vec<(u32, u32)>,
-) -> Result<PreparedFeatureSlots, TilerError> {
-    let mut lease = cogzilla_rt::WorkingMemoryLease::inert();
-    let mut cumulative_retained = 0u64;
-    prepare_mask_slots_into_lease(
-        params,
-        None,
-        &mut lease,
-        &mut cumulative_retained,
-        active_map,
-        active_chunks,
-    )
-}
-
-/// Like [`prepare_mask_slots`], but grows a single request-level [`cogzilla_rt::WorkingMemoryLease`]
-/// cumulatively across features (`cumulative_retained + next_feature_peak` during preparation,
-/// then shrunk to the updated `cumulative_retained`) so earlier features never self-contend
-/// later features into `Busy` (503) and oversized collections cleanly return `TooLarge` (413).
+///
+/// Grows a single request-level [`cogzilla_rt::WorkingMemoryLease`] cumulatively across features
+/// (`cumulative_retained + next_feature_peak` during preparation, then shrunk to the updated
+/// `cumulative_retained`) so earlier features never self-contend later features into `Busy` (503)
+/// and oversized collections cleanly return `TooLarge` (413).
 #[cfg(feature = "zonal")]
 pub(crate) fn prepare_mask_slots_into_lease(
     params: &ZarrMaskSlotParams<'_>,
@@ -247,57 +230,6 @@ pub(crate) fn prepare_mask_slots_into_lease(
         slots: mapped,
         is_empty: false,
     })
-}
-
-/// Parameters for [`prepare_feature_slots`].
-#[cfg(feature = "zonal")]
-#[derive(Debug)]
-pub struct ZarrFeatureSlotParams<'a> {
-    pub meta: &'a ArrayMeta,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub geo: &'a ZarrGeo,
-    pub geojson: &'a Value,
-    pub coord_crs_model: Option<&'a CrsModel>,
-    pub area_weighted: bool,
-    pub empty_if_outside: bool,
-    pub tile_w: usize,
-    pub tile_h: usize,
-}
-
-/// GeoJSON convenience wrapper around [`prepare_mask_slots`].
-#[cfg(feature = "zonal")]
-pub fn prepare_feature_slots(
-    params: &ZarrFeatureSlotParams<'_>,
-    active_map: &mut BTreeMap<(u32, u32), usize>,
-    active_chunks: &mut Vec<(u32, u32)>,
-) -> Result<PreparedFeatureSlots, TilerError> {
-    let ZarrFeatureSlotParams {
-        meta,
-        sel_var,
-        geo,
-        geojson,
-        coord_crs_model,
-        area_weighted,
-        empty_if_outside,
-        tile_w,
-        tile_h,
-    } = *params;
-    let (mask, _bbox) = PolygonMask::from_geojson_in_crs(geojson, coord_crs_model)
-        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
-    prepare_mask_slots(
-        &ZarrMaskSlotParams {
-            meta,
-            dims: &sel_var.dims,
-            geo,
-            mask: &mask,
-            area_weighted,
-            empty_if_outside,
-            tile_w,
-            tile_h,
-        },
-        active_map,
-        active_chunks,
-    )
 }
 
 /// Evaluate exact zonal statistics for one temporal slice `lz` inside `slab`.

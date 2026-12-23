@@ -359,3 +359,63 @@ fn parse_request(bytes: &[u8]) -> MockRequest {
         headers,
     }
 }
+
+/// Serve one `206` whose headers match ETag `"v1"` and whose 1-byte body never arrives, keeping
+/// the listener and socket alive until the returned task is aborted. The [`tokio::sync::Notify`]
+/// fires once the headers are sent.
+#[cfg(test)]
+pub(crate) async fn spawn_stalled_206() -> (
+    SocketAddr,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let headers_sent = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::clone(&headers_sent);
+    let task = tokio::spawn(async move {
+        let _keep_listener = &listener;
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.flush().await;
+            notify.notify_one();
+            std::future::pending::<()>().await;
+        }
+    });
+    (addr, headers_sent, task)
+}
+
+/// Assert that `revalidation`, sent to a [`spawn_stalled_206`] server, holds its origin permit
+/// while the body drain is stalled and releases it as soon as it is dropped.
+#[cfg(test)]
+pub(crate) async fn assert_stalled_revalidation_holds_permit<F: Future>(
+    label: &str,
+    mut revalidation: std::pin::Pin<Box<F>>,
+    headers_sent: &tokio::sync::Notify,
+    limiter: &crate::limiter::AimdLimiter,
+) {
+    tokio::select! {
+        _ = &mut revalidation => panic!("{label} revalidation should remain stalled on 1-byte body"),
+        _ = headers_sent.notified() => {}
+    }
+    // Give reqwest a tick to receive headers and enter the body drain.
+    tokio::select! {
+        _ = &mut revalidation => panic!("{label} revalidation should remain stalled on 1-byte body"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
+    }
+    assert_eq!(
+        limiter.in_flight(),
+        1,
+        "origin AimdPermit must stay held while {label} 206 body drain is stalled"
+    );
+
+    drop(revalidation);
+    assert_eq!(
+        limiter.in_flight(),
+        0,
+        "dropping stalled {label} revalidation must release origin AimdPermit immediately"
+    );
+}

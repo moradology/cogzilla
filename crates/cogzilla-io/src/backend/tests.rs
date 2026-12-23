@@ -73,7 +73,8 @@ fn io_error_is_fatal_identifies_forbidden_through_shared_wrappers() {
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[tokio::test]
-async fn fetch_suffix_with_size_handles_206_200_416_and_404() {
+async fn get_suffix_handles_206_200_416_and_404() {
+    use crate::ByteStore;
     use crate::test_http::{MockHttpServer, MockResponse};
 
     let server = MockHttpServer::spawn(|req| match req.path.as_str() {
@@ -89,31 +90,29 @@ async fn fetch_suffix_with_size_handles_206_200_416_and_404() {
     let addr = server.addr();
 
     let store = crate::CogStore::new(1024 * 1024);
-    let (b206, sz206) = store
-        .fetch_uri_suffix_with_size(&format!("http://{addr}/partial"), 4)
+    let r206 = store
+        .get_suffix(&format!("http://{addr}/partial"), 4)
         .await
         .unwrap()
-        .expect("206 suffix should return (bytes, total_size)");
-    assert_eq!(&b206[..], b"6789");
-    assert_eq!(sz206, 10);
+        .expect("206 suffix should return a response");
+    assert_eq!(&r206.bytes[..], b"6789");
+    assert_eq!(r206.total_size, Some(10));
 
-    let (b200, sz200) = store
-        .fetch_uri_suffix_with_size(&format!("http://{addr}/full200"), 4)
+    let r200 = store
+        .get_suffix(&format!("http://{addr}/full200"), 4)
         .await
         .unwrap()
-        .expect("200 within cap should return (bytes, total_size)");
-    assert_eq!(&b200[..], b"ABCD");
-    assert_eq!(sz200, 4);
+        .expect("200 within cap should return a response");
+    assert_eq!(&r200.bytes[..], b"ABCD");
+    assert_eq!(r200.total_size, Some(4));
 
     let r416 = store
-        .fetch_uri_suffix_with_size(&format!("http://{addr}/unsatisfiable"), 4)
+        .get_suffix(&format!("http://{addr}/unsatisfiable"), 4)
         .await
         .unwrap();
     assert!(r416.is_none(), "416 should signal transparent fallback");
 
-    let r404 = store
-        .fetch_uri_suffix_with_size(&format!("http://{addr}/missing"), 4)
-        .await;
+    let r404 = store.get_suffix(&format!("http://{addr}/missing"), 4).await;
     assert!(matches!(
         r404,
         Err(super::IoError::HttpStatus { status: 404, .. })

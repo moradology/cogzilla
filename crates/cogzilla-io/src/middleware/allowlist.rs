@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use crate::allowlist::UrlAllowlist;
 use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq};
-use crate::byte_store::{ByteStore, MaybeSend, forward_byte_store};
+use crate::byte_store::{ByteStore, MaybeSend};
 
 /// [`ByteStore`] middleware that enforces a [`UrlAllowlist`] before delegating any operation to
 /// the inner store.
@@ -54,7 +54,7 @@ impl<S> AllowlistStore<S> {
 }
 
 impl<S: ByteStore> ByteStore for AllowlistStore<S> {
-    forward_byte_store!(inner; properties, invalidation);
+    crate::forward_byte_store!(inner; properties, invalidation);
 
     fn get_range(
         &self,

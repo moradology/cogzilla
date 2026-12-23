@@ -146,19 +146,31 @@ async fn default_store_range_size_and_suffix_methods_handle_bounds_and_missing_k
 
     // Suffix reads: smaller, exact, clamped larger, and missing
     assert_eq!(
-        store.get_suffix_with_size("obj", 4).await.unwrap(),
-        Some((b"6789".to_vec(), 10))
+        store
+            .get_suffix_with_size_and_validator("obj", 4)
+            .await
+            .unwrap(),
+        Some((b"6789".to_vec(), 10, None))
     );
     assert_eq!(
-        store.get_suffix_with_size("obj", 10).await.unwrap(),
-        Some((b"0123456789".to_vec(), 10))
+        store
+            .get_suffix_with_size_and_validator("obj", 10)
+            .await
+            .unwrap(),
+        Some((b"0123456789".to_vec(), 10, None))
     );
     assert_eq!(
-        store.get_suffix_with_size("obj", 50).await.unwrap(),
-        Some((b"0123456789".to_vec(), 10))
+        store
+            .get_suffix_with_size_and_validator("obj", 50)
+            .await
+            .unwrap(),
+        Some((b"0123456789".to_vec(), 10, None))
     );
     assert_eq!(
-        store.get_suffix_with_size("missing", 4).await.unwrap(),
+        store
+            .get_suffix_with_size_and_validator("missing", 4)
+            .await
+            .unwrap(),
         None
     );
 
@@ -170,12 +182,15 @@ async fn default_store_range_size_and_suffix_methods_handle_bounds_and_missing_k
 }
 
 #[tokio::test]
-async fn default_get_ranges_for_key_preserves_order_and_rejects_overflow() {
+async fn default_ranges_for_key_preserves_order_and_rejects_overflow() {
     let mut store = MinimalStore::local();
     store.insert("blob", b"abcdefghij".to_vec());
 
     let ranges = [(6, 3), (0, 2), (4, 0)];
-    let got = store.get_ranges_for_key("blob", &ranges).await.unwrap();
+    let got = store
+        .get_ranges_for_key_validated("blob", &ranges, None)
+        .await
+        .unwrap();
     assert_eq!(
         got,
         vec![
@@ -185,11 +200,14 @@ async fn default_get_ranges_for_key_preserves_order_and_rejects_overflow() {
         ]
     );
 
-    let missing = store.get_ranges_for_key("absent", &[(0, 2)]).await.unwrap();
+    let missing = store
+        .get_ranges_for_key_validated("absent", &[(0, 2)], None)
+        .await
+        .unwrap();
     assert_eq!(missing, vec![None]);
 
     let err = store
-        .get_ranges_for_key("blob", &[(u64::MAX, 1)])
+        .get_ranges_for_key_validated("blob", &[(u64::MAX, 1)], None)
         .await
         .unwrap_err();
     assert!(matches!(err, ZarrError::Io { .. }));

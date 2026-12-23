@@ -42,7 +42,7 @@ fn temporal_raster_cube_dimension_accessors() {
 #[cfg(not(target_arch = "wasm32"))]
 mod async_tests {
     use super::*;
-    use crate::zarr::tests::{f32_le_bytes, insert_fixture};
+    use crate::zarr::tests::{f32_le_bytes, insert_fixture, insert_v2_time_cube};
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::ResampleMode;
     #[cfg(feature = "zonal")]
@@ -77,29 +77,9 @@ mod async_tests {
     }
 
     fn insert_3d_single_var_store(mem: &MemoryByteStore, base: &str) {
-        let mut vals = Vec::with_capacity(48);
-        for t in 0..3 {
-            vals.extend(std::iter::repeat_n(100.0 * (t as f32 + 1.0), 16));
-        }
-        let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
-            .consolidated(true)
-            .coord_f64(
-                "time",
-                &[0.0, 1.0, 2.0],
-                json!({"units": "days since 2024-01-01"}),
-            )
-            .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-            .array_meta(
-                "temp",
-                &[3, 4, 4],
-                &[3, 4, 4],
-                "<f4",
-                &["time", "y", "x"],
-                json!("NaN"),
-                json!({}),
-            )
-            .chunk("temp", &[0, 0, 0], f32_le_bytes(&vals));
-        insert_fixture(mem, base, b);
+        let units = json!({"units": "days since 2024-01-01"});
+        let vals = [100.0, 200.0, 300.0];
+        insert_v2_time_cube(mem, base, &[0.0, 1.0, 2.0], units, 3, &vals);
     }
 
     #[tokio::test]

@@ -10,7 +10,6 @@ use cogzilla_codec::DecodedTile;
 use cogzilla_io::{
     BlockKey, ByteStore, CoarseBlockSample, IoError, MaybeSend, MemoryByteStore, OpenedCog,
     RawBlockCache, SingleflightBlockCache, fetch_cog_blocks_with_store, open_cog_with_store,
-    pick_strided_coords,
 };
 use cogzilla_tiff::PlanarConfig;
 
@@ -79,54 +78,16 @@ pub(crate) async fn generic_sample_coarse_blocks<S: ByteStore>(
     max_tiles: usize,
     apply_mask: bool,
 ) -> Result<CoarseBlockSample, IoError> {
-    let ifd_idx = cog.index.ifds.len().saturating_sub(1);
-    let ifd = &cog.index.ifds[ifd_idx];
-    let planar = matches!(ifd.planar_config, PlanarConfig::Planar);
-    let tile_coords = pick_strided_coords(ifd.tiles_across, ifd.tiles_down, max_tiles.clamp(1, 64));
-    if tile_coords.is_empty() || bands_1based.is_empty() {
-        return Ok(CoarseBlockSample {
-            ifd_idx,
-            tile_coords: Vec::new(),
-            planar,
-            planes: Vec::new(),
-            tiles: Vec::new(),
-        });
+    let (mut sample, indices) = CoarseBlockSample::plan(cog, bands_1based, max_tiles);
+    let ifd_idx = sample.ifd_idx;
+    if !indices.is_empty() {
+        sample.tiles = if apply_mask {
+            generic_get_blocks::<S, true>(store, cache, raw_cache, cog, ifd_idx, &indices).await?
+        } else {
+            generic_get_blocks::<S, false>(store, cache, raw_cache, cog, ifd_idx, &indices).await?
+        };
     }
-    let planes: Vec<u16> = if planar {
-        let mut p: Vec<u16> = bands_1based
-            .iter()
-            .filter_map(|&b| {
-                if b >= 1 && b <= ifd.samples_per_pixel {
-                    Some(b - 1)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        p.sort_unstable();
-        p.dedup();
-        p
-    } else {
-        vec![0]
-    };
-    let mut indices = Vec::with_capacity(planes.len() * tile_coords.len());
-    for &plane in &planes {
-        for &(tx, ty) in &tile_coords {
-            indices.push(Some(ifd.tile_index(tx, ty, plane) as u32));
-        }
-    }
-    let tiles = if apply_mask {
-        generic_get_blocks::<S, true>(store, cache, raw_cache, cog, ifd_idx, &indices).await?
-    } else {
-        generic_get_blocks::<S, false>(store, cache, raw_cache, cog, ifd_idx, &indices).await?
-    };
-    Ok(CoarseBlockSample {
-        ifd_idx,
-        tile_coords,
-        planar,
-        planes,
-        tiles,
-    })
+    Ok(sample)
 }
 
 /// Block-level COG storage seam extending [`ByteStore`].
@@ -534,152 +495,12 @@ impl<S> ByteStoreBlockAdapter<S> {
 }
 
 impl<S: ByteStore> ByteStore for ByteStoreBlockAdapter<S> {
-    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
-        self.0.decode_working_memory()
-    }
-
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = Result<cogzilla_io::RangeResponse, IoError>> + MaybeSend {
-        self.0.get_range(uri, offset, len)
-    }
-
-    fn get_byte_range(
-        &self,
-        uri: &str,
-        range: cogzilla_io::ByteRange,
-    ) -> impl Future<Output = Result<cogzilla_io::RangeResponse, IoError>> + MaybeSend {
-        self.0.get_byte_range(uri, range)
-    }
-
-    fn get_range_validated(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-        validator: Option<&cogzilla_io::RemoteValidator>,
-    ) -> impl Future<Output = Result<cogzilla_io::RangeResponse, IoError>> + MaybeSend {
-        self.0.get_range_validated(uri, offset, len, validator)
-    }
-
-    fn get_byte_range_validated(
-        &self,
-        uri: &str,
-        range: cogzilla_io::ByteRange,
-        validator: Option<&cogzilla_io::RemoteValidator>,
-    ) -> impl Future<Output = Result<cogzilla_io::RangeResponse, IoError>> + MaybeSend {
-        self.0.get_byte_range_validated(uri, range, validator)
-    }
-
-    fn get_suffix(
-        &self,
-        uri: &str,
-        suffix_len: u64,
-    ) -> impl Future<Output = Result<Option<cogzilla_io::RangeResponse>, IoError>> + MaybeSend {
-        self.0.get_suffix(uri, suffix_len)
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        self.0.get_size(uri)
-    }
-
-    fn get_ranges(
-        &self,
-        uri: &str,
-        reqs: &[cogzilla_io::TileByteReq],
-        max_concurrency: usize,
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        self.0.get_ranges(uri, reqs, max_concurrency)
-    }
-
-    fn get_ranges_validated(
-        &self,
-        uri: &str,
-        reqs: &[cogzilla_io::TileByteReq],
-        max_concurrency: usize,
-        validator: Option<&cogzilla_io::RemoteValidator>,
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        self.0
-            .get_ranges_validated(uri, reqs, max_concurrency, validator)
-    }
-
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        self.0.get_bytes_capped(uri, max_bytes)
-    }
-
-    fn list_prefix(
-        &self,
-        uri_prefix: &str,
-        max_keys: usize,
-    ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
-        self.0.list_prefix(uri_prefix, max_keys)
-    }
-
-    fn head_validator(&self, uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
-        self.0.head_validator(uri)
-    }
-
-    fn head_validator_probe(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<cogzilla_io::HeadProbe, IoError>> + MaybeSend {
-        self.0.head_validator_probe(uri)
-    }
-
-    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
-        self.0.provider_mount_id(uri)
-    }
-
-    fn get_object_conditional(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-        validator: Option<&cogzilla_io::RemoteValidator>,
-    ) -> impl Future<Output = Result<cogzilla_io::ConditionalBytes, IoError>> + MaybeSend {
-        self.0.get_object_conditional(uri, max_bytes, validator)
-    }
-
-    fn is_unchanged(
-        &self,
-        uri: &str,
-        validator: &cogzilla_io::RemoteValidator,
-    ) -> impl Future<Output = bool> + MaybeSend {
-        self.0.is_unchanged(uri, validator)
-    }
-
-    fn remote_cache_ttl(&self) -> std::time::Duration {
-        self.0.remote_cache_ttl()
-    }
-
-    fn max_open_uris(&self) -> usize {
-        self.0.max_open_uris()
-    }
-
-    fn is_local_fs(&self) -> bool {
-        self.0.is_local_fs()
-    }
-
-    fn handles_custom_uri(&self, uri: &str) -> bool {
-        self.0.handles_custom_uri(uri)
-    }
-
-    fn invalidate_source(&self, uri: &str) {
-        self.0.invalidate_source(uri);
-    }
-
-    fn invalidate_all_sources(&self) {
-        self.0.invalidate_all_sources();
-    }
+    cogzilla_io::forward_byte_store!(
+        inner;
+        get_range, get_byte_range, get_range_validated, get_byte_range_validated, get_suffix,
+        get_size, get_ranges, get_ranges_validated, get_bytes_capped, list_prefix, head_validator,
+        head_validator_probe, get_object_conditional, is_unchanged, properties, invalidation,
+    );
 
     fn store_id(&self) -> u64 {
         self.0.store_id()

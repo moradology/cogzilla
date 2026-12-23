@@ -19,7 +19,7 @@ use zarr_virtual as zv;
 use zv::{ErrorKind, GetOptions, GetRange, GetResult, Origin, Store as _};
 
 use crate::store::{BoxFuture, ChunkLocation, VirtualChunkResolver, ZarrStore};
-use crate::store::{ExternalRead, RangeWithValidator, SuffixWithSize, SuffixWithSizeAndValidator};
+use crate::store::{ExternalRead, RangeWithValidator, SuffixWithSizeAndValidator};
 use crate::virtual_store::ChunkTarget;
 use crate::{ZarrError, ZarrHierarchy};
 
@@ -724,19 +724,11 @@ impl<Z: zv::Store> ZarrStore for ManifestReader<Z> {
     }
 
     fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
-        Box::pin(async move { Ok(self.get_suffix_with_size(key, 0).await?.map(|(_, n)| n)) })
-    }
-
-    fn get_suffix_with_size<'a>(
-        &'a self,
-        key: &'a str,
-        n: u64,
-    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
         Box::pin(async move {
             Ok(self
-                .get_suffix_with_size_and_validator(key, n)
+                .get_suffix_with_size_and_validator(key, 0)
                 .await?
-                .map(|(b, size, _)| (b, size)))
+                .map(|(_, n, _)| n))
         })
     }
 
@@ -756,14 +748,6 @@ impl<Z: zv::Store> ZarrStore for ManifestReader<Z> {
             })?;
             Ok(Some((r.bytes.into(), total, r.validator)))
         })
-    }
-
-    fn get_ranges_for_key<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        self.get_ranges_for_key_validated(key, ranges, None)
     }
 
     fn get_ranges_for_key_validated<'a>(

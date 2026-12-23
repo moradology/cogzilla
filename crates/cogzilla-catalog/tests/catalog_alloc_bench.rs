@@ -203,21 +203,21 @@ fn in_memory_catalog_hot_query_allocations_and_interning() {
         "InMemoryCatalog miss query should do 0 allocations, got {allocs_miss}"
     );
 
-    // 3. lookup_bbox_3857: exactly 1 allocation (the output Vec<Arc<str>>).
+    // 3. query_bbox_3857_uris: exactly 1 allocation (the output Vec<Arc<str>>).
     let (bbox_res, allocs_bbox, _) = measure_allocs(|| {
-        poll_once(dyn_cat.lookup_bbox_3857(
-            hot_bbox[0],
-            hot_bbox[1],
-            hot_bbox[2],
-            hot_bbox[3],
-            None,
-        ))
-        .unwrap()
+        catalog.query_bbox_3857_uris(hot_bbox[0], hot_bbox[1], hot_bbox[2], hot_bbox[3])
     });
     assert_eq!(bbox_res.len(), first.len());
     assert_eq!(
         allocs_bbox, 1,
-        "InMemoryCatalog::lookup_bbox_3857 should do exactly 1 allocation, got {allocs_bbox}"
+        "InMemoryCatalog::query_bbox_3857_uris should do exactly 1 allocation, got {allocs_bbox}"
+    );
+    let owned = catalog.query_bbox_3857(hot_bbox[0], hot_bbox[1], hot_bbox[2], hot_bbox[3]);
+    assert!(
+        bbox_res
+            .iter()
+            .map(|u| &**u)
+            .eq(owned.iter().map(String::as_str))
     );
 
     // 4. Compare against legacy query_scenes_3857_async + resolve_hrefs (for regression tracking).
@@ -367,13 +367,16 @@ fn edge_cases_small_hits_spill_and_large_uri_pool_and_zoomed_out_order() {
     let single = SceneUris::from_vec(vec![Arc::from("s3://a.tif")]).unwrap();
     assert!(matches!(single, SceneUris::Single(_)));
     assert_eq!(single.len(), 1);
-    assert_eq!(single.to_strings(), vec!["s3://a.tif"]);
+    assert_eq!(single.as_slice(), [Arc::from("s3://a.tif")]);
 
     let multi =
         SceneUris::from_vec(vec![Arc::from("s3://a.tif"), Arc::from("s3://b.tif")]).unwrap();
     assert!(matches!(multi, SceneUris::Multi(_)));
     assert_eq!(multi.len(), 2);
-    assert_eq!(multi.to_strings(), vec!["s3://a.tif", "s3://b.tif"]);
+    assert_eq!(
+        multi.as_slice(),
+        [Arc::from("s3://a.tif"), Arc::from("s3://b.tif")]
+    );
     assert!(SceneUris::from_vec(Vec::new()).is_none());
 }
 

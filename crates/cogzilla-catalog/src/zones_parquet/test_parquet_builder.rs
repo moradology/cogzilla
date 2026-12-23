@@ -1,7 +1,12 @@
+#![allow(clippy::unwrap_used)] // test fixture code: a failure here should stop the test
+
 use std::collections::BTreeMap;
 
-use crate::parquet_fixture::PARQUET_MAGIC;
-use crate::parquet_fixture::thrift::{CompactType, CompactWriter};
+use crate::parquet_fixture::writer::{compress_page, encode_data_page_v1};
+use crate::parquet_fixture::{
+    FixtureChunk, FixtureColumnOrders, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder,
+    wrap_data_page_v2, wrap_dict_page,
+};
 use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 use cogzilla_zonal::zone_types::{ZoneGeometry, ZoneValue};
@@ -16,6 +21,19 @@ pub enum TestColKind {
     String,
     Json,
     Uuid16,
+}
+
+impl TestColKind {
+    fn physical_type(&self) -> PhysicalType {
+        match self {
+            Self::Int32 { .. } => PhysicalType::Int32,
+            Self::Int64 { .. } => PhysicalType::Int64,
+            Self::Double => PhysicalType::Double,
+            Self::Bool => PhysicalType::Boolean,
+            Self::String | Self::Json => PhysicalType::ByteArray,
+            Self::Uuid16 => PhysicalType::FixedLenByteArray,
+        }
+    }
 }
 
 pub fn encode_wkb(geom: &ZoneGeometry, little: bool, srid: Option<u32>) -> Vec<u8> {
@@ -163,85 +181,88 @@ pub fn encode_wkb_opts(
     out
 }
 
-fn compress_payload(raw: &[u8], codec: CompressionCodec) -> Vec<u8> {
-    crate::parquet_fixture::writer::compress_page(raw, codec, 3)
-        .unwrap_or_else(|e| panic!("test fixture compress_page failed: {e}"))
-}
-
-fn write_data_page_v1(
-    raw_values: &[u8],
+/// Append `raw` as one `PLAIN` v1 page of a `REQUIRED` column without statistics.
+fn push_plain_column<'c>(
+    fb: &mut ParquetFixtureBuilder,
+    chunks: &'c mut Vec<FixtureChunk>,
+    codec: CompressionCodec,
+    path: &[&str],
+    pt: PhysicalType,
+    raw: &[u8],
     num_values: usize,
-    encoding: Encoding,
-    codec: CompressionCodec,
-) -> (Vec<u8>, usize, usize) {
-    crate::parquet_fixture::writer::encode_data_page_v1(raw_values, num_values, encoding, codec)
-        .unwrap_or_else(|e| panic!("test fixture encode_data_page_v1 failed: {e}"))
+) -> &'c mut FixtureChunk {
+    let (page, uncomp, comp) =
+        encode_data_page_v1(raw, num_values, Encoding::Plain, codec).unwrap();
+    chunks.push(FixtureChunk {
+        pt,
+        path: path.iter().map(|s| (*s).to_string()).collect(),
+        codec,
+        encoding: Encoding::Plain,
+        offset: fb.write_page_bytes(&page),
+        uncomp,
+        comp,
+        num_values,
+        min_value: None,
+        max_value: None,
+        null_count: None,
+    });
+    chunks.last_mut().unwrap()
 }
 
-fn write_data_page_v2_uncompressed_rle_dict_bytes(
-    strings: &[&[u8]],
+/// Append `values` as a dictionary page plus one `RLE_DICTIONARY` `DataPageV2`, returning the
+/// dictionary page offset.
+fn push_dict_v2_column(
+    fb: &mut ParquetFixtureBuilder,
+    chunks: &mut Vec<FixtureChunk>,
     codec: CompressionCodec,
-) -> (Vec<u8>, usize, usize, usize, usize) {
-    // Build dictionary page (PLAIN) + DataPageV2 (RLE_DICTIONARY) for nullable/required BYTE_ARRAY
+    name: &str,
+    values: &[&[u8]],
+) -> i64 {
+    let n = values.len();
     let mut dict_raw = Vec::new();
-    for s in strings {
-        dict_raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        dict_raw.extend_from_slice(s);
+    for v in values {
+        dict_raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        dict_raw.extend_from_slice(v);
     }
-    let dict_comp = compress_payload(&dict_raw, codec);
-    let mut dhdr = CompactWriter::new();
-    let mut l = 0i16;
-    dhdr.write_i32_field(&mut l, 1, 2); // DICTIONARY_PAGE
-    dhdr.write_i32_field(&mut l, 2, dict_raw.len() as i32);
-    dhdr.write_i32_field(&mut l, 3, dict_comp.len() as i32);
-    dhdr.write_field_hdr(&mut l, 7, CompactType::Struct);
-    let mut dl = 0i16;
-    dhdr.write_i32_field(&mut dl, 1, strings.len() as i32);
-    dhdr.write_i32_field(&mut dl, 2, i32::from(Encoding::Plain));
-    dhdr.write_stop();
-    dhdr.write_stop();
-    let mut out = dhdr.buf;
-    out.extend_from_slice(&dict_comp);
-    let dict_total_len = out.len();
+    let dict_comp = compress_page(&dict_raw, codec).unwrap();
+    let dict_page = wrap_dict_page(dict_raw.len(), &dict_comp, n, Encoding::Plain);
 
-    // DataPageV2 values: RLE_DICTIONARY bit_width=8, bit-packed indices 0..n
-    let mut val_raw = Vec::new();
-    val_raw.push(8u8); // bit_width = 8
-    let mut i = 0usize;
-    while i < strings.len() {
-        let chunk = (strings.len() - i).min(8);
-        // bit-packed 1 group of 8 bytes
+    // Bit-packed indices 0..n at bit_width = 8, one group of 8 values per run.
+    let mut val_raw = vec![8u8];
+    for start in (0..n).step_by(8) {
         val_raw.push(0x03); // (1 << 1) | 1
-        for k in 0..8 {
-            let idx = if k < chunk { (i + k) as u8 } else { 0 };
-            val_raw.push(idx);
-        }
-        i += chunk;
+        val_raw.extend((start..start + 8).map(|i| if i < n { i as u8 } else { 0 }));
     }
-    let val_comp = compress_payload(&val_raw, codec);
+    let val_comp = compress_page(&val_raw, codec).unwrap();
+    let data_page = wrap_data_page_v2(
+        n,
+        0,
+        n,
+        Encoding::RleDictionary,
+        &[],
+        &val_comp,
+        val_raw.len(),
+        true,
+    );
 
-    let mut ph = CompactWriter::new();
-    let mut pl = 0i16;
-    ph.write_i32_field(&mut pl, 1, 3); // DATA_PAGE_V2
-    ph.write_i32_field(&mut pl, 2, val_raw.len() as i32);
-    ph.write_i32_field(&mut pl, 3, val_comp.len() as i32);
-    ph.write_field_hdr(&mut pl, 8, CompactType::Struct);
-    let mut v2 = 0i16;
-    ph.write_i32_field(&mut v2, 1, strings.len() as i32); // num_values
-    ph.write_i32_field(&mut v2, 2, 0); // num_nulls
-    ph.write_i32_field(&mut v2, 3, strings.len() as i32); // num_rows
-    ph.write_i32_field(&mut v2, 4, i32::from(Encoding::RleDictionary));
-    ph.write_i32_field(&mut v2, 5, 0); // def_levels_byte_len
-    ph.write_i32_field(&mut v2, 6, 0); // rep_levels_byte_len
-    ph.write_bool_field(&mut v2, 7, true); // is_compressed
-    ph.write_stop();
-    ph.write_stop();
-    out.extend_from_slice(&ph.buf);
-    out.extend_from_slice(&val_comp);
-    let total_uncomp = dict_raw.len() + val_raw.len();
-    let total_comp = out.len();
-    (out, dict_total_len, total_uncomp, total_comp, strings.len())
+    let dict_offset = fb.write_page_bytes(&dict_page);
+    chunks.push(FixtureChunk {
+        pt: PhysicalType::ByteArray,
+        path: vec![name.to_string()],
+        codec,
+        encoding: Encoding::RleDictionary,
+        offset: fb.write_page_bytes(&data_page),
+        uncomp: dict_raw.len() + val_raw.len(),
+        comp: dict_page.len() + data_page.len(),
+        num_values: n,
+        min_value: None,
+        max_value: None,
+        null_count: None,
+    });
+    dict_offset
 }
+
+const BBOX_FIELDS: [&str; 4] = ["xmin", "ymin", "xmax", "ymax"];
 
 #[derive(Debug)]
 pub struct RowSpec {
@@ -280,34 +301,27 @@ pub fn build_geoparquet(
     prop_cols: &[(&str, TestColKind)],
     cfg: &GeoParquetBuildConfig<'_>,
 ) -> (Vec<u8>, Vec<(u64, u64)>) {
-    let mut file = Vec::from(*PARQUET_MAGIC);
-    type ColChunkMeta = (i64, i64, Option<i64>, i64, i64, Option<(Vec<u8>, Vec<u8>)>);
-    let mut rg_metas: Vec<(Vec<ColChunkMeta>, i64)> = Vec::new();
+    let mut builder = ParquetFixtureBuilder::new();
     let mut rg_spans: Vec<(u64, u64)> = Vec::new();
 
     for (rg_i, rows) in row_groups.iter().enumerate() {
-        if rg_i > 0 && cfg.pad_between_row_groups > 0 {
-            file.resize(file.len() + cfg.pad_between_row_groups, 0u8);
+        if rg_i > 0 {
+            builder.pad(cfg.pad_between_row_groups);
         }
-        let rg_start = file.len() as u64;
+        let rg_start = builder.len() as u64;
         let n = rows.len();
-        let mut col_chunks = Vec::new();
+        let mut chunks = Vec::new();
+        let mut geom_dict_offset = None;
 
         // 1) geometry column
         if cfg.use_dict_v2_for_geom {
             let refs: Vec<&[u8]> = rows.iter().map(|r| r.wkb.as_slice()).collect();
-            let dict_off = file.len() as i64;
-            let (bytes, dict_len, uncomp, comp, _) =
-                write_data_page_v2_uncompressed_rle_dict_bytes(&refs, cfg.codec);
-            file.extend_from_slice(&bytes);
-            let data_off = dict_off + dict_len as i64;
-            col_chunks.push((
-                data_off,
-                comp as i64,
-                Some(dict_off),
-                uncomp as i64,
-                n as i64,
-                None,
+            geom_dict_offset = Some(push_dict_v2_column(
+                &mut builder,
+                &mut chunks,
+                cfg.codec,
+                cfg.geom_col,
+                &refs,
             ));
         } else {
             let mut raw = Vec::new();
@@ -315,15 +329,14 @@ pub fn build_geoparquet(
                 raw.extend_from_slice(&(r.wkb.len() as u32).to_le_bytes());
                 raw.extend_from_slice(&r.wkb);
             }
-            let off = file.len() as i64;
-            let (bytes, uncomp, comp) = write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
-            file.extend_from_slice(&bytes);
-            col_chunks.push((off, comp as i64, None, uncomp as i64, n as i64, None));
+            let pt = PhysicalType::ByteArray;
+            let path = &[cfg.geom_col];
+            push_plain_column(&mut builder, &mut chunks, cfg.codec, path, pt, &raw, n);
         }
 
         // 2) optional bbox.{xmin, ymin, xmax, ymax}
         if cfg.include_bbox_cols {
-            for axis in 0..4 {
+            for (axis, name) in BBOX_FIELDS.into_iter().enumerate() {
                 let mut raw = Vec::with_capacity(n * 8);
                 let mut min_v = f64::INFINITY;
                 let mut max_v = f64::NEG_INFINITY;
@@ -333,15 +346,19 @@ pub fn build_geoparquet(
                     max_v = max_v.max(v);
                     raw.extend_from_slice(&v.to_le_bytes());
                 }
-                let off = file.len() as i64;
-                let (bytes, uncomp, comp) = write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
-                file.extend_from_slice(&bytes);
-                let stats = if n > 0 {
-                    Some((min_v.to_le_bytes().to_vec(), max_v.to_le_bytes().to_vec()))
-                } else {
-                    None
-                };
-                col_chunks.push((off, comp as i64, None, uncomp as i64, n as i64, stats));
+                let chunk = push_plain_column(
+                    &mut builder,
+                    &mut chunks,
+                    cfg.codec,
+                    &["bbox", name],
+                    PhysicalType::Double,
+                    &raw,
+                    n,
+                );
+                if n > 0 {
+                    chunk.min_value = Some(min_v.to_le_bytes().to_vec());
+                    chunk.max_value = Some(max_v.to_le_bytes().to_vec());
+                }
             }
         }
 
@@ -413,22 +430,19 @@ pub fn build_geoparquet(
                     }
                 }
             }
-            let off = file.len() as i64;
-            let (bytes, uncomp, comp) = write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
-            file.extend_from_slice(&bytes);
-            col_chunks.push((off, comp as i64, None, uncomp as i64, n as i64, None));
+            let pt = kind.physical_type();
+            push_plain_column(&mut builder, &mut chunks, cfg.codec, &[cname], pt, &raw, n);
         }
 
-        let rg_end = file.len() as u64;
-        rg_spans.push((rg_start, rg_end));
-        rg_metas.push((col_chunks, n as i64));
+        rg_spans.push((rg_start, builder.len() as u64));
+        let mut dict_offsets = vec![None; chunks.len()];
+        dict_offsets[0] = geom_dict_offset;
+        builder.push_row_group(0, n as i64, 64, chunks);
+        if geom_dict_offset.is_some() {
+            builder.with_last_rg_dict_offsets(dict_offsets);
+        }
     }
 
-    // Build FileMetaData via ParquetFixtureBuilder
-    use crate::parquet_fixture::{
-        FixtureChunk, FixtureColumnOrders, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder,
-    };
-    let mut builder = ParquetFixtureBuilder::from_prefix(file);
     let root_children = (1 + usize::from(cfg.include_bbox_cols) + prop_cols.len()) as i32;
     let mut schema = vec![
         FixtureSchema::group("schema", Repetition::Required, root_children),
@@ -436,7 +450,7 @@ pub fn build_geoparquet(
     ];
     if cfg.include_bbox_cols {
         schema.push(FixtureSchema::group("bbox", Repetition::Required, 4));
-        for axis in ["xmin", "ymin", "xmax", "ymax"] {
+        for axis in BBOX_FIELDS {
             schema.push(FixtureSchema::leaf(
                 axis,
                 PhysicalType::Double,
@@ -503,59 +517,10 @@ pub fn build_geoparquet(
     }
     builder.set_schema(schema);
 
-    let mut leaf_specs: Vec<(Vec<String>, PhysicalType)> =
-        vec![(vec![cfg.geom_col.to_string()], PhysicalType::ByteArray)];
-    if cfg.include_bbox_cols {
-        for axis in ["xmin", "ymin", "xmax", "ymax"] {
-            leaf_specs.push((vec!["bbox".into(), axis.into()], PhysicalType::Double));
-        }
-    }
-    for (n, k) in prop_cols {
-        let pt = match k {
-            TestColKind::Int32 { .. } => PhysicalType::Int32,
-            TestColKind::Int64 { .. } => PhysicalType::Int64,
-            TestColKind::Double => PhysicalType::Double,
-            TestColKind::Bool => PhysicalType::Boolean,
-            TestColKind::String | TestColKind::Json => PhysicalType::ByteArray,
-            TestColKind::Uuid16 => PhysicalType::FixedLenByteArray,
-        };
-        leaf_specs.push((vec![(*n).to_string()], pt));
-    }
-
-    for (chunks, nrows) in &rg_metas {
-        let mut fchunks = Vec::with_capacity(chunks.len());
-        let mut dict_offs = Vec::with_capacity(chunks.len());
-        for (ci, (data_off, comp_sz, dict_off, uncomp_sz, nvals, stats)) in
-            chunks.iter().enumerate()
-        {
-            let (path, pt) = &leaf_specs[ci];
-            dict_offs.push(*dict_off);
-            fchunks.push(FixtureChunk {
-                pt: *pt,
-                path: path.clone(),
-                codec: cfg.codec,
-                encoding: if dict_off.is_some() {
-                    Encoding::RleDictionary
-                } else {
-                    Encoding::Plain
-                },
-                offset: *data_off,
-                uncomp: *uncomp_sz as usize,
-                comp: *comp_sz as usize,
-                num_values: *nvals as usize,
-                min_value: stats.as_ref().map(|(mn, _)| mn.clone()),
-                max_value: stats.as_ref().map(|(_, mx)| mx.clone()),
-                null_count: None,
-            });
-        }
-        builder.push_row_group(0, *nrows, 64, fchunks);
-        if dict_offs.iter().any(Option::is_some) {
-            builder.with_last_rg_dict_offsets(dict_offs);
-        }
-    }
     if let Some(ref geo) = cfg.geo_json {
         builder.add_kv("geo", geo);
     }
-    builder.set_column_orders(FixtureColumnOrders::TypeDefined(leaf_specs.len()));
+    let num_leaves = 1 + 4 * usize::from(cfg.include_bbox_cols) + prop_cols.len();
+    builder.set_column_orders(FixtureColumnOrders::TypeDefined(num_leaves));
     (builder.finish().0, rg_spans)
 }

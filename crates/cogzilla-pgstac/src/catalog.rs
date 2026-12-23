@@ -128,27 +128,6 @@ impl SceneCatalog for PgStacSearchCatalog {
             .collect()
     }
 
-    fn query_bbox_3857_uris(
-        &self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-    ) -> Vec<Arc<str>> {
-        self.query_dedup_uris(min_x, min_y, max_x, max_y)
-    }
-
-    fn lookup_bbox_3857<'a>(
-        &'a self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-        _grid: Option<cogzilla_catalog::SampleGrid>,
-    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
-        CatalogLookup::ok(self.query_dedup_uris(min_x, min_y, max_x, max_y))
-    }
-
     fn lookup_scenes_3857<'a>(
         &'a self,
         q: &'a CatalogQuery,

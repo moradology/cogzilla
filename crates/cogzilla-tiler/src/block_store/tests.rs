@@ -473,42 +473,16 @@ async fn generic_get_raw_block_seeds_raw_cache_on_compressible_miss_3358() {
     );
 }
 
-/// `ByteStore` reads other than ranges, forwarded to the wrapped store.
-macro_rules! delegate_unranged_reads {
-    () => {
-        fn get_suffix(
-            &self,
-            uri: &str,
-            length: u64,
-        ) -> impl std::future::Future<
-            Output = Result<Option<cogzilla_io::RangeResponse>, IoError>,
-        > + cogzilla_io::MaybeSend {
-            self.0.get_suffix(uri, length)
-        }
-
-        fn get_size(
-            &self,
-            uri: &str,
-        ) -> impl std::future::Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
-        {
-            self.0.get_size(uri)
-        }
-
-        fn get_bytes_capped(
-            &self,
-            uri: &str,
-            max_bytes: usize,
-        ) -> impl std::future::Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend
-        {
-            self.0.get_bytes_capped(uri, max_bytes)
-        }
-    };
-}
-
 #[test]
 fn byte_store_block_adapter_delegates_handles_custom_uri() {
     #[derive(Clone)]
     struct CustomUriStore(MemoryByteStore);
+
+    impl CustomUriStore {
+        fn inner(&self) -> &MemoryByteStore {
+            &self.0
+        }
+    }
 
     impl ByteStore for CustomUriStore {
         fn store_id(&self) -> u64 {
@@ -519,17 +493,7 @@ fn byte_store_block_adapter_delegates_handles_custom_uri() {
             uri.starts_with("custom-scheme://")
         }
 
-        fn get_range(
-            &self,
-            uri: &str,
-            offset: u64,
-            length: u64,
-        ) -> impl std::future::Future<Output = Result<cogzilla_io::RangeResponse, IoError>>
-        + cogzilla_io::MaybeSend {
-            self.0.get_range(uri, offset, length)
-        }
-
-        delegate_unranged_reads!();
+        cogzilla_io::forward_byte_store!(inner; get_range, get_suffix, get_size, get_bytes_capped);
     }
 
     let adapter = ByteStoreBlockAdapter(CustomUriStore(MemoryByteStore::new()));
@@ -541,6 +505,12 @@ fn byte_store_block_adapter_delegates_handles_custom_uri() {
 async fn byte_store_block_adapter_and_arc_delegate_typed_byte_ranges() {
     #[derive(Clone)]
     struct SentinelRangeStore(MemoryByteStore);
+
+    impl SentinelRangeStore {
+        fn inner(&self) -> &MemoryByteStore {
+            &self.0
+        }
+    }
 
     impl ByteStore for SentinelRangeStore {
         fn store_id(&self) -> u64 {
@@ -583,7 +553,7 @@ async fn byte_store_block_adapter_and_arc_delegate_typed_byte_ranges() {
             })
         }
 
-        delegate_unranged_reads!();
+        cogzilla_io::forward_byte_store!(inner; get_suffix, get_size, get_bytes_capped);
     }
 
     let range = cogzilla_io::ByteRange::from_start_end(0, 4).unwrap();

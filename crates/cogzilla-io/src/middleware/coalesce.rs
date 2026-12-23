@@ -10,7 +10,7 @@ use crate::backend::RangeResponse;
 use crate::backend::{IoError, RemoteValidator, TileByteReq};
 use crate::byte_store::{
     ByteStore, DEFAULT_RANGE_GAP_BYTES, DEFAULT_RANGE_MAX_SPAN_BYTES, MaybeSend,
-    fetch_coalesced_ranges, forward_byte_store, index_tile_reqs,
+    fetch_coalesced_ranges, index_tile_reqs,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::coalescer::batching::SpanBatcher;
@@ -192,7 +192,7 @@ impl<S> CoalescedStore<S> {
 
 impl<S: ByteStore> ByteStore for CoalescedStore<S> {
     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-    forward_byte_store!(inner; get_range, get_range_validated);
+    crate::forward_byte_store!(inner; get_range, get_range_validated);
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     fn get_range(
@@ -339,7 +339,7 @@ impl<S: ByteStore> ByteStore for CoalescedStore<S> {
         }
     }
 
-    forward_byte_store!(
+    crate::forward_byte_store!(
         inner;
         get_suffix, get_size, get_bytes_capped, list_prefix, head_validator, head_validator_probe,
         get_object_conditional, is_unchanged, properties,

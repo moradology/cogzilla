@@ -12,8 +12,8 @@ use futures_util::stream::{self, StreamExt};
 use crate::ZarrError;
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
 use crate::store::{
-    BoxFuture, RangeWithValidator, ShardIndexTail, SuffixWithSize, SuffixWithSizeAndValidator,
-    ZarrStore, checked_range_end,
+    BoxFuture, RangeWithValidator, ShardIndexTail, SuffixWithSizeAndValidator, ZarrStore,
+    checked_range_end,
 };
 pub use crate::store::{ChunkLocation, VirtualChunkResolver, is_local_or_non_remote_uri};
 
@@ -643,39 +643,6 @@ pub async fn fetch_target_range_with_validator(
     }
 }
 
-/// Shared [`ZarrStore::get_suffix_with_size`] implementation for a resolved [`ChunkTarget`].
-pub async fn fetch_target_suffix_with_size(
-    outer: &dyn ZarrStore,
-    inner: &dyn ZarrStore,
-    logical_key: &str,
-    target: ChunkTarget,
-    suffix_bytes: u64,
-) -> Result<Option<SuffixWithSize>, ZarrError> {
-    match target {
-        ChunkTarget::StoreKey(k) => inner.get_suffix_with_size(&k, suffix_bytes).await,
-        ChunkTarget::Inline(bytes) => {
-            let total = bytes.len() as u64;
-            let start = total.saturating_sub(suffix_bytes) as usize;
-            Ok(Some((bytes[start..].to_vec(), total)))
-        }
-        ChunkTarget::StoreByteRange { length, .. }
-        | ChunkTarget::ExternalByteRange { length, .. } => {
-            let rel_start = length.saturating_sub(suffix_bytes);
-            let raw =
-                fetch_target_range(outer, inner, logical_key, target, rel_start, length).await?;
-            Ok(raw.map(|b| (b, length)))
-        }
-        ChunkTarget::ExternalWholeObject { .. } => {
-            let Some(all) = fetch_target_get(outer, inner, logical_key, target).await? else {
-                return Ok(None);
-            };
-            let total = all.len() as u64;
-            let start = total.saturating_sub(suffix_bytes) as usize;
-            Ok(Some((all[start..].to_vec(), total)))
-        }
-    }
-}
-
 /// Shared [`ZarrStore::get_suffix_with_size_and_validator`] implementation for a resolved
 /// [`ChunkTarget`].
 pub async fn fetch_target_suffix_with_size_and_validator(
@@ -691,11 +658,26 @@ pub async fn fetch_target_suffix_with_size_and_validator(
                 .get_suffix_with_size_and_validator(&k, suffix_bytes)
                 .await
         }
-        other => Ok(
-            fetch_target_suffix_with_size(outer, inner, logical_key, other, suffix_bytes)
-                .await?
-                .map(|(raw, total)| (raw, total, None)),
-        ),
+        ChunkTarget::Inline(bytes) => {
+            let total = bytes.len() as u64;
+            let start = total.saturating_sub(suffix_bytes) as usize;
+            Ok(Some((bytes[start..].to_vec(), total, None)))
+        }
+        ChunkTarget::StoreByteRange { length, .. }
+        | ChunkTarget::ExternalByteRange { length, .. } => {
+            let rel_start = length.saturating_sub(suffix_bytes);
+            let raw =
+                fetch_target_range(outer, inner, logical_key, target, rel_start, length).await?;
+            Ok(raw.map(|b| (b, length, None)))
+        }
+        ChunkTarget::ExternalWholeObject { .. } => {
+            let Some(all) = fetch_target_get(outer, inner, logical_key, target).await? else {
+                return Ok(None);
+            };
+            let total = all.len() as u64;
+            let start = total.saturating_sub(suffix_bytes) as usize;
+            Ok(Some((all[start..].to_vec(), total, None)))
+        }
     }
 }
 
@@ -735,17 +717,6 @@ pub async fn fetch_target_shard_index_tail(
             Ok(suffix.map(ShardIndexTail::from_suffix))
         }
     }
-}
-
-/// Shared [`ZarrStore::get_ranges_for_key`] implementation for a resolved [`ChunkTarget`].
-pub fn fetch_target_ranges_for_key(
-    outer: &dyn ZarrStore,
-    inner: &dyn ZarrStore,
-    logical_key: &str,
-    target: ChunkTarget,
-    ranges: &[(u64, u64)],
-) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-    fetch_target_ranges_for_key_validated(outer, inner, logical_key, target, ranges, None)
 }
 
 /// Shared [`ZarrStore::get_ranges_for_key_validated`] implementation for a resolved
@@ -838,7 +809,7 @@ impl<S, R> VirtualZarrStore<S, R> {
     }
 }
 
-/// Implement the 10 resolved-read [`ZarrStore`] methods by delegating to a private
+/// Implement the 8 resolved-read [`ZarrStore`] methods by delegating to a private
 /// `self.prepare_read(key)` hook returning `(&dyn ZarrStore, &str, impl Future<Output = Result<Option<ChunkTarget>, ZarrError>>)`.
 #[doc(hidden)]
 #[macro_export]
@@ -944,30 +915,6 @@ macro_rules! impl_resolved_reads {
             })
         }
 
-        fn get_suffix_with_size<'a>(
-            &'a self,
-            key: &'a str,
-            suffix_bytes: u64,
-        ) -> $crate::hierarchy::BoxFuture<
-            'a,
-            Result<Option<$crate::store::SuffixWithSize>, $crate::ZarrError>,
-        > {
-            let (backing, logical_key, target_fut) = self.prepare_read(key);
-            Box::pin(async move {
-                let Some(target) = target_fut.await? else {
-                    return Ok(None);
-                };
-                $crate::virtual_store::fetch_target_suffix_with_size(
-                    self,
-                    backing,
-                    logical_key,
-                    target,
-                    suffix_bytes,
-                )
-                .await
-            })
-        }
-
         fn get_suffix_with_size_and_validator<'a>(
             &'a self,
             key: &'a str,
@@ -1017,28 +964,6 @@ macro_rules! impl_resolved_reads {
                     demanded_chunks,
                     total_inner_chunks,
                     uncompressed_shard_bytes,
-                )
-                .await
-            })
-        }
-
-        fn get_ranges_for_key<'a>(
-            &'a self,
-            key: &'a str,
-            ranges: &'a [(u64, u64)],
-        ) -> $crate::hierarchy::BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, $crate::ZarrError>> {
-            let (backing, logical_key, target_fut) = self.prepare_read(key);
-            Box::pin(async move {
-                let Some(target) = target_fut.await? else {
-                    $crate::virtual_store::check_ranges_overflow(logical_key, ranges)?;
-                    return Ok(vec![None; ranges.len()]);
-                };
-                $crate::virtual_store::fetch_target_ranges_for_key(
-                    self,
-                    backing,
-                    logical_key,
-                    target,
-                    ranges,
                 )
                 .await
             })

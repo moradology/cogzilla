@@ -6,37 +6,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone)]
 struct NoSuffixStore(MemoryByteStore);
 
-impl ByteStore for NoSuffixStore {
-    fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> impl std::future::Future<Output = Result<RangeResponse, IoError>> + Send {
-        self.0.get_range(uri, offset, len)
+impl NoSuffixStore {
+    fn inner(&self) -> &MemoryByteStore {
+        &self.0
     }
+}
 
-    fn get_suffix(
+impl ByteStore for NoSuffixStore {
+    cogzilla_io::forward_byte_store!(inner; get_range, get_size, get_bytes_capped);
+
+    async fn get_suffix(
         &self,
         _uri: &str,
         _suffix_len: u64,
-    ) -> impl std::future::Future<Output = Result<Option<RangeResponse>, IoError>> + Send {
-        std::future::ready(Ok(None))
-    }
-
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl std::future::Future<Output = Result<Option<u64>, IoError>> + Send {
-        self.0.get_size(uri)
-    }
-
-    fn get_bytes_capped(
-        &self,
-        uri: &str,
-        max_bytes: usize,
-    ) -> impl std::future::Future<Output = Result<cogzilla_io::Bytes, IoError>> + Send {
-        self.0.get_bytes_capped(uri, max_bytes)
+    ) -> Result<Option<RangeResponse>, IoError> {
+        Ok(None)
     }
 }
 

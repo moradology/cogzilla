@@ -207,6 +207,7 @@ pub mod internal {
     pub use crate::error::{find_forbidden_source, io_error_from_reqwest};
     pub use crate::error::{parse_content_range_total_str, validate_content_range_headers};
     pub use crate::store::{heavy_lane_permits, next_dataset_id};
+    pub use cogzilla_rt::WorkingMemoryBudget;
 }
 pub use budget::{
     ByteBudget, EntryBudget, EpochFlight, EpochGate, EvictTarget, FlightLockGuard,
@@ -252,8 +253,7 @@ pub use middleware::{DiskCachedStore, FreshnessPolicy, LimitedStore, Revision};
 pub use proj_grids::{GridRange, PROJ_CDN_BASE, ProjGridStore};
 pub use range_classify::{
     EofOutcome, PinPolicy, PublishHistory, ReadDecision, ReadShape, ReadSpec, ResponseHead,
-    SpanExtent, SpanPhase, SpanProtocol, ValidatorHeaders, classify_read, matches_revalidation,
-    resolve_span_extent,
+    SpanExtent, SpanPhase, SpanProtocol, ValidatorHeaders, classify_read, resolve_span_extent,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse_s3_uri};

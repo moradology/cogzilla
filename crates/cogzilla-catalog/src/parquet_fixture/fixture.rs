@@ -194,7 +194,6 @@ pub enum FixtureColumnOrders {
 struct RowGroupRecord {
     chunks: Vec<FixtureChunk>,
     dict_offsets: Vec<Option<i64>>,
-    encodings_override: Vec<Vec<Encoding>>,
     legacy_stats: bool,
     float_nan_count: Option<Option<i64>>,
     num_rows: i64,
@@ -225,19 +224,6 @@ impl ParquetFixtureBuilder {
     pub fn new() -> Self {
         Self {
             buf: Vec::from(*PARQUET_MAGIC),
-            schema: Vec::new(),
-            row_groups: Vec::new(),
-            rg_spans: Vec::new(),
-            kv_meta: Vec::new(),
-            column_orders: FixtureColumnOrders::Omit,
-        }
-    }
-
-    /// Wrap an already-assembled data prefix (starting with `PAR1`) so only the footer is emitted.
-    #[must_use]
-    pub fn from_prefix(buf: Vec<u8>) -> Self {
-        Self {
-            buf,
             schema: Vec::new(),
             row_groups: Vec::new(),
             rg_spans: Vec::new(),
@@ -370,7 +356,6 @@ impl ParquetFixtureBuilder {
         self.row_groups.push(RowGroupRecord {
             chunks,
             dict_offsets: Vec::new(),
-            encodings_override: Vec::new(),
             legacy_stats: false,
             float_nan_count: None,
             num_rows,
@@ -397,13 +382,6 @@ impl ParquetFixtureBuilder {
     pub fn with_last_rg_dict_offsets(&mut self, offsets: Vec<Option<i64>>) {
         if let Some(rg) = self.row_groups.last_mut() {
             rg.dict_offsets = offsets;
-        }
-    }
-
-    /// Override per-column encoding lists (Thrift field 2) on the most recently pushed row group.
-    pub fn with_last_rg_encodings(&mut self, encodings: Vec<Vec<Encoding>>) {
-        if let Some(rg) = self.row_groups.last_mut() {
-            rg.encodings_override = encodings;
         }
     }
 
@@ -576,15 +554,8 @@ impl ParquetFixtureBuilder {
                 let mut cm = 0i16;
                 fmd.write_i32_field(&mut cm, 1, i32::from(ch.pt));
                 fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-                if let Some(encs) = rg.encodings_override.get(ci).filter(|e| !e.is_empty()) {
-                    fmd.write_list_header(CompactType::I32, encs.len());
-                    for &enc in encs {
-                        fmd.write_i32(i32::from(enc));
-                    }
-                } else {
-                    fmd.write_list_header(CompactType::I32, 1);
-                    fmd.write_i32(i32::from(ch.encoding));
-                }
+                fmd.write_list_header(CompactType::I32, 1);
+                fmd.write_i32(i32::from(ch.encoding));
                 fmd.write_field_hdr(&mut cm, 3, CompactType::List);
                 fmd.write_list_header(CompactType::Binary, ch.path.len());
                 for seg in &ch.path {

@@ -2,13 +2,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 
-use crate::backend::{CogSource, IoMetrics};
+use crate::backend::{CloudAuthCaches, CogSource, IoMetrics};
 use crate::cloud::{
-    AzureConfig, AzureTarget, GcsConfig, GcsRequestContext, GcsTokenCache, fetch_azure_range,
-    fetch_gcs_range,
+    AzureConfig, AzureRequestContext, AzureTarget, AzureTokenCache, GcsConfig, GcsRequestContext,
+    GcsTokenCache, fetch_azure, fetch_gcs,
 };
 use crate::limiter::AimdLimiter;
-use crate::s3::{S3Config, fetch_s3_object_capped};
+use crate::s3::{S3Config, fetch_s3};
 use crate::test_http::{MockHttpServer, MockResponse};
 
 mod content_encoding {
@@ -173,7 +173,16 @@ fn revalidation_requires_matching_strong_tags_on_both_sides() {
         weak.etag.as_deref()
     ));
     assert!(!super::confirms_byte_identity(&strong, None));
+    assert!(!super::confirms_byte_identity(&strong, Some("\"other\"")));
     assert!(!super::confirms_byte_identity(&weak, weak.etag.as_deref()));
+    let last_modified_only = crate::RemoteValidator {
+        etag: None,
+        last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT".into()),
+    };
+    assert!(!super::confirms_byte_identity(
+        &last_modified_only,
+        strong.etag.as_deref()
+    ));
 }
 
 async fn spawn_flaky_server(
@@ -206,12 +215,14 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
     let ep_http = srv_http.url();
     let m_http = Arc::new(IoMetrics::default());
     let lim_http = Arc::new(AimdLimiter::new(1, 8));
-    let src_http = CogSource::open_remote_limited(
+    let src_http = CogSource::open_remote_with_configs(
         &format!("{ep_http}/tile.tif"),
         client.clone(),
         None,
+        None,
         Arc::clone(&m_http),
         Arc::clone(&lim_http),
+        CloudAuthCaches::default(),
     )
     .unwrap();
     let b = src_http.fetch_range(0, 8).await.unwrap();
@@ -229,7 +240,7 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
     s3_cfg.force_path_style = true;
     s3_cfg.no_sign_request = true;
     s3_cfg.max_retries = 3;
-    let b = fetch_s3_object_capped(
+    let b = fetch_s3(
         &crate::s3::S3RequestContext {
             client: &client,
             cfg: &s3_cfg,
@@ -241,10 +252,11 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         "tile.tif",
         Some("bytes=0-7"),
         8,
+        None,
     )
     .await
     .unwrap();
-    assert_eq!(&b[..], payload);
+    assert_eq!(&b.bytes[..], payload);
     assert_eq!(m_s3.remote_range_requests.load(Ordering::Relaxed), 3);
     assert_eq!(m_s3.remote_bytes_fetched.load(Ordering::Relaxed), 8);
 
@@ -263,7 +275,7 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         max_retries: 3,
     };
     let tc = GcsTokenCache::default();
-    let b = fetch_gcs_range(
+    let b = fetch_gcs(
         &GcsRequestContext {
             client: &client,
             cfg: &gcs_cfg,
@@ -273,12 +285,14 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         },
         "bkt",
         "tile.tif",
-        0,
-        8,
+        Some((0, 8)),
+        None,
+        None,
+        None,
     )
     .await
     .unwrap();
-    assert_eq!(&b[..], payload);
+    assert_eq!(&b.bytes[..], payload);
     assert_eq!(m_gcs.remote_range_requests.load(Ordering::Relaxed), 3);
     assert_eq!(m_gcs.remote_bytes_fetched.load(Ordering::Relaxed), 8);
 
@@ -301,10 +315,17 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         container: "cont".into(),
         blob: "tile.tif".into(),
     };
-    let b = fetch_azure_range(&client, &az_target, &az_cfg, 0, 8, &m_az, &lim_az)
+    let az_ctx = AzureRequestContext {
+        client: &client,
+        cfg: &az_cfg,
+        token_cache: &AzureTokenCache::default(),
+        metrics: &m_az,
+        limiter: &lim_az,
+    };
+    let b = fetch_azure(&az_ctx, &az_target, Some((0, 8)), None, None, None)
         .await
         .unwrap();
-    assert_eq!(&b[..], payload);
+    assert_eq!(&b.bytes[..], payload);
     assert_eq!(m_az.remote_range_requests.load(Ordering::Relaxed), 3);
     assert_eq!(m_az.remote_bytes_fetched.load(Ordering::Relaxed), 8);
 }
@@ -911,27 +932,9 @@ async fn execute_get_conditional_and_revalidate_handle_edge_cases() {
 async fn revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666() {
     use super::execute_revalidate_with_retry;
     use crate::backend::RemoteValidator;
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use crate::test_http::{assert_stalled_revalidation_holds_permit, spawn_stalled_206};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let headers_sent = Arc::new(tokio::sync::Notify::new());
-    let headers_sent_srv = headers_sent.clone();
-    let srv = tokio::spawn(async move {
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await;
-            let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
-            let _ = sock.write_all(hdr.as_bytes()).await;
-            let _ = sock.flush().await;
-            headers_sent_srv.notify_one();
-            // Intentionally withhold the 1-byte body to stall the drain.
-            std::future::pending::<()>().await;
-        }
-    });
-
+    let (addr, headers_sent, srv) = spawn_stalled_206().await;
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/trickle.tif");
     let limiter = Arc::new(AimdLimiter::new(1, 1));
@@ -941,37 +944,14 @@ async fn revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666() {
         last_modified: None,
     };
 
-    let mut reval_fut = Box::pin(execute_revalidate_with_retry(
+    let revalidation = Box::pin(execute_revalidate_with_retry(
         || Ok((client.get(&url).header("Range", "bytes=0-0"), url.clone())),
         &validator,
         0,
         &limiter,
         &metrics,
     ));
-
-    // Drive reval_fut until headers are sent and the 1-byte body drain is stalled.
-    tokio::select! {
-        _ = &mut reval_fut => panic!("revalidation should remain stalled on 1-byte body"),
-        _ = headers_sent.notified() => {}
-    }
-    // Give reqwest a tick to receive headers and enter `resp.bytes().await`.
-    tokio::select! {
-        _ = &mut reval_fut => panic!("revalidation should remain stalled on 1-byte body"),
-        _ = tokio::time::sleep(Duration::from_millis(30)) => {}
-    }
-    assert_eq!(
-        limiter.in_flight(),
-        1,
-        "origin AimdPermit must stay held while 206 body drain is stalled"
-    );
-
-    // Dropping the cancelled future must release the permit immediately.
-    drop(reval_fut);
-    assert_eq!(
-        limiter.in_flight(),
-        0,
-        "dropping stalled revalidation must release origin AimdPermit immediately"
-    );
+    assert_stalled_revalidation_holds_permit("HTTP", revalidation, &headers_sent, &limiter).await;
 
     srv.abort();
 }

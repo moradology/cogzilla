@@ -301,7 +301,7 @@ async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets
         max_retries: 0,
         ..Default::default()
     };
-    let io_err = fetch_s3_object_capped(
+    let io_err = fetch_s3(
         &S3RequestContext {
             client: &client,
             cfg: &cfg,
@@ -313,6 +313,7 @@ async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets
         "scene.tif",
         None,
         1024,
+        None,
     )
     .await
     .unwrap_err();
@@ -421,7 +422,7 @@ async fn s3_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_upda
         ..mock_endpoint_cfg(format!("http://{addr}"), 0)
     };
     let err = tokio::time::timeout(Duration::from_secs(10), async {
-        let err = fetch_s3_range_with_meta(
+        let err = fetch_s3(
             &S3RequestContext {
                 client: &client,
                 cfg: &cfg,
@@ -431,7 +432,7 @@ async fn s3_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_upda
             },
             "priv-bucket",
             "scene.tif",
-            "bytes=0-7",
+            Some("bytes=0-7"),
             8,
             None,
         )
@@ -466,30 +467,10 @@ async fn s3_revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666()
     use crate::IoMetrics;
     use crate::error::RemoteValidator;
     use crate::limiter::AimdLimiter;
+    use crate::test_http::{assert_stalled_revalidation_holds_permit, spawn_stalled_206};
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let headers_sent = Arc::new(tokio::sync::Notify::new());
-    let headers_sent_srv = Arc::clone(&headers_sent);
-    let srv = tokio::spawn(async move {
-        let _keep_listener = &listener;
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
-            let _ = sock.write_all(hdr.as_bytes()).await;
-            let _ = sock.flush().await;
-            headers_sent_srv.notify_one();
-            // Intentionally withhold the 1-byte body to stall the drain while keeping the
-            // listener and socket alive until the test aborts this task.
-            std::future::pending::<()>().await;
-        }
-        let _ = _keep_listener;
-    });
-
+    let (addr, headers_sent, srv) = spawn_stalled_206().await;
     let client = reqwest::Client::new();
     let cfg = mock_endpoint_cfg(format!("http://{addr}"), 0);
     let limiter = Arc::new(AimdLimiter::new(1, 1));
@@ -506,33 +487,13 @@ async fn s3_revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666()
         metrics: Some(&metrics),
     };
 
-    let mut reval_fut = Box::pin(revalidate_s3_object(
+    let revalidation = Box::pin(revalidate_s3_object(
         &ctx,
         "test-bucket",
         "trickle.tif",
         &validator,
     ));
-
-    tokio::select! {
-        _ = &mut reval_fut => panic!("S3 revalidation should remain stalled on 1-byte body"),
-        _ = headers_sent.notified() => {}
-    }
-    tokio::select! {
-        _ = &mut reval_fut => panic!("S3 revalidation should remain stalled on 1-byte body"),
-        _ = tokio::time::sleep(Duration::from_millis(30)) => {}
-    }
-    assert_eq!(
-        limiter.in_flight(),
-        1,
-        "origin AimdPermit must stay held while S3 206 body drain is stalled"
-    );
-
-    drop(reval_fut);
-    assert_eq!(
-        limiter.in_flight(),
-        0,
-        "dropping stalled S3 revalidation must release origin AimdPermit immediately"
-    );
+    assert_stalled_revalidation_holds_permit("S3", revalidation, &headers_sent, &limiter).await;
 
     srv.abort();
 }
@@ -543,24 +504,8 @@ async fn s3_revalidate_206_drain_respects_overall_deadline_and_releases_permit_1
     use crate::error::RemoteValidator;
     use crate::limiter::AimdLimiter;
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move {
-        let _keep_listener = &listener;
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
-            let _ = sock.write_all(hdr.as_bytes()).await;
-            let _ = sock.flush().await;
-            std::future::pending::<()>().await;
-        }
-        let _ = _keep_listener;
-    });
-
+    let (addr, _, srv) = crate::test_http::spawn_stalled_206().await;
     let client = reqwest::Client::new();
     let cfg = mock_endpoint_cfg(format!("http://{addr}"), 0);
     let limiter = Arc::new(AimdLimiter::new(1, 1).with_fetch_deadline(Duration::from_millis(120)));
@@ -652,7 +597,7 @@ async fn s3_503_stalled_error_body_drops_connection_and_releases_permit_before_r
 
     let rr = tokio::time::timeout(
         Duration::from_secs(5),
-        fetch_s3_range_with_meta(&ctx, "test-bucket", "retry.tif", "bytes=0-3", 4, None),
+        fetch_s3(&ctx, "test-bucket", "retry.tif", Some("bytes=0-3"), 4, None),
     )
     .await
     .expect("S3 503 retry test timed out")
@@ -686,7 +631,7 @@ async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
         last_modified: None,
     };
     let err = tokio::time::timeout(Duration::from_secs(10), async {
-        let err = fetch_s3_range_with_meta(
+        let err = fetch_s3(
             &S3RequestContext {
                 client: &client,
                 cfg: &cfg,
@@ -696,7 +641,7 @@ async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
             },
             "priv-bucket",
             "scene.tif",
-            "bytes=0-3",
+            Some("bytes=0-3"),
             4,
             Some(&validator),
         )
@@ -734,7 +679,7 @@ async fn pinned_range_error(
         etag: Some("\"v1\"".into()),
         last_modified: None,
     };
-    let err = fetch_s3_range_with_meta(
+    let err = fetch_s3(
         &S3RequestContext {
             client: &client,
             cfg: &cfg,
@@ -744,7 +689,7 @@ async fn pinned_range_error(
         },
         "test-bucket",
         "shrunk.tif",
-        "bytes=4096-8191",
+        Some("bytes=4096-8191"),
         4096,
         Some(&validator),
     )
@@ -798,7 +743,7 @@ async fn s3_mixed_case_and_unparseable_range_headers_reject_200_1901() {
     };
 
     for rng in ["Bytes=5-9", "items=0-9"] {
-        let err = fetch_s3_object_capped(&ctx, "test-bucket", "obj.bin", Some(rng), 1024)
+        let err = fetch_s3(&ctx, "test-bucket", "obj.bin", Some(rng), 1024, None)
             .await
             .unwrap_err();
         assert!(

@@ -107,8 +107,8 @@ pub use self::kerchunk_parquet::{DEFAULT_PARQUET_RECORD_SIZE, ParquetRefStore};
 pub use self::metadata::{
     ZarrMultiscaleTileParams, build_zarr_coordinate_json, build_zarr_dataset_dict_json,
     build_zarr_info_geojson, build_zarr_info_json, build_zarr_validate_json,
-    resolve_default_multiscale_group, resolve_default_multiscale_target,
-    resolve_multiscale_group_for_tile, resolve_multiscale_target_for_tile,
+    resolve_default_multiscale_target, resolve_multiscale_group_for_tile,
+    resolve_multiscale_target_for_tile,
 };
 #[cfg(feature = "zonal")]
 pub use self::ops::resolve_zarr_feature_bounds;
@@ -118,8 +118,8 @@ pub use self::ops::{
     compile_zarr_pointwise_expressions, eval_scalar_plane_expr_f32, eval_scalar_plane_expr_f64,
     eval_zarr_expr_plane, format_zarr_stats_json, parse_lon_lat_pair, reproject_bbox_between_crs,
     reproject_zarr_wgs84_bounds, resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
-    resolve_zarr_profile_target, validate_point_query_spec, wrap_feature_statistics,
-    zarr_bbox_to_wgs84, zarr_expression_max_band,
+    resolve_zarr_profile_target, wrap_feature_statistics, zarr_bbox_to_wgs84,
+    zarr_expression_max_band,
 };
 #[doc(hidden)]
 pub use self::render::{
@@ -146,9 +146,8 @@ pub use self::tile::{
 };
 #[cfg(feature = "zonal")]
 pub use self::timeseries::{
-    PreparedFeatureSlots, PreparedZonesTimeseries, ZarrFeatureSlotParams, ZarrMaskSlotParams,
-    ZarrZonesTimeseriesParams, eval_zone_slice_stats, prepare_feature_slots, prepare_mask_slots,
-    timeseries_over_zones,
+    PreparedFeatureSlots, PreparedZonesTimeseries, ZarrZonesTimeseriesParams,
+    eval_zone_slice_stats, timeseries_over_zones,
 };
 #[doc(hidden)]
 pub use self::timeseries::{

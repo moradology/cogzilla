@@ -314,26 +314,6 @@ pub fn classify_read(
     }
 }
 
-/// Compare echoed `ETag` / `Last-Modified` headers from a `200`/`206` revalidation probe
-/// against a pinned [`RemoteValidator`].
-///
-/// - When `pin.etag` is present, an exact echoed `ETag` match is required (never falls back to
-///   second-resolution `Last-Modified` if `ETag` is omitted).
-/// - When `pin.etag` is absent and `pin.last_modified` is present, requires an exact echoed
-///   `Last-Modified` match.
-/// - Returns `false` when the pin is empty or the required validator cannot be confirmed equal.
-pub fn matches_revalidation(pin: &RemoteValidator, echoes: ValidatorHeaders<'_>) -> bool {
-    let etag = non_empty_trimmed(echoes.etag);
-    let last_modified = non_empty_trimmed(echoes.last_modified);
-    if let Some(exp) = pin.etag.as_deref() {
-        return etag == Some(exp);
-    }
-    if let Some(exp) = pin.last_modified.as_deref() {
-        return last_modified == Some(exp);
-    }
-    false
-}
-
 /// Checked byte extent of a classified HTTP range response (`#3357`).
 ///
 /// Separates:
