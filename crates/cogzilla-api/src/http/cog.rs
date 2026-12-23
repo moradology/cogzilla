@@ -1390,7 +1390,14 @@ async fn handle_cog_map(
     } else {
         r.resolve_dims(engine, pq, &r.cogs[0], (&dst_crs, wgs_bbox, out_bbox), pq.image_max_size(), None)
     };
-    let resample = resolve_resample(Some(engine), pq, Some(&r.cogs[0]), dst_epsg.unwrap_or(0));
+    let resample = cogzilla_tiler::plan::dims::resolve_resample_for_crs(
+        Some(engine.tiler.as_ref()),
+        pq.resample,
+        pq.reproject,
+        Some(&r.cogs[0]),
+        Some(&dst_crs),
+        dst_epsg.unwrap_or(0),
+    );
     let data = r
         .render_bbox(
             engine,
