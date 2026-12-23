@@ -208,27 +208,16 @@ pub(in crate::http) fn encode_temporal_selected_output(
         } else {
             ScientificJxlKind::Float32
         });
-        let input = match fmt {
-            OutputFormat::Npy => StagedInput::Npy {
-                bytes: data,
-                width: out_w,
-                height: out_h,
-            },
-            _ => StagedInput::RawF32 {
-                bytes: data,
-                width: out_w,
-                height: out_h,
-            },
-        };
-        let dst = if ct == GEOTIFF_CONTENT_TYPE {
-            FinalDestination::GeoTiff { grid: final_grid(), nodata: None }
-        } else if ct == "image/png" {
-            FinalDestination::Png16 { return_mask: pq.return_mask }
-        } else if let Some(kind) = jxl_kind {
-            FinalDestination::ScientificJxl { kind, return_mask: pq.return_mask, nodata: None }
-        } else {
-            FinalDestination::Passthrough(ct)
-        };
+        let input = StagedInput::from_output_format(data, fmt, ct, out_w, out_h);
+        let dst = FinalDestination::from_route_output(
+            ct,
+            fmt,
+            jxl_kind,
+            false,
+            final_grid(),
+            pq.jpeg_quality,
+            None,
+        )?;
         return finalize_staged(input, dst);
     }
     if !(selected.bands == 1 || selected.bands == 3) {
