@@ -71,6 +71,33 @@ fn write_single_scene_mosaicjson(path: &Path, tile: TileCoord, cog_path: &Path) 
     fs::write(path, mj.to_string()).unwrap();
 }
 
+/// The same tile through all four route families. `ext` is empty or starts with `.`; `query` is
+/// added after each route's own `url=`.
+fn parity_routes(
+    tile: TileCoord,
+    dataset: &str,
+    cog_path: &Path,
+    mosaicjson_path: &Path,
+    ext: &str,
+    query: &str,
+) -> [(&'static str, String); 4] {
+    let zxy = format!("{}/{}/{}{ext}", tile.z, tile.x, tile.y);
+    let by_url = |family: &str, src: &Path| {
+        let sep = if query.is_empty() { "" } else { "&" };
+        format!(
+            "/{family}/tiles/WebMercatorQuad/{zxy}?url={}{sep}{query}",
+            src.display()
+        )
+    };
+    let sep = if query.is_empty() { "" } else { "?" };
+    [
+        ("cog", by_url("cog", cog_path)),
+        ("registered", format!("/tiles/{dataset}/{zxy}{sep}{query}")),
+        ("mosaicjson", by_url("mosaicjson", mosaicjson_path)),
+        ("mosaic", by_url("mosaic", cog_path)),
+    ]
+}
+
 #[tokio::test]
 async fn uint16_single_band_png_parity_across_routes() {
     let dir = TempDir::new("parity_u16_png");
@@ -105,36 +132,7 @@ async fn uint16_single_band_png_parity_across_routes() {
     let engine = test_engine();
     engine.store.register_local("u16ds", &cog_path).unwrap();
 
-    let cog_url = cog_path.to_string_lossy();
-    let mj_url = mj_path.to_string_lossy();
-
-    let routes = [
-        (
-            "cog",
-            format!(
-                "/cog/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-        (
-            "registered",
-            format!("/tiles/u16ds/{}/{}/{}.png", tile.z, tile.x, tile.y),
-        ),
-        (
-            "mosaicjson",
-            format!(
-                "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.png?url={mj_url}",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-        (
-            "mosaic",
-            format!(
-                "/mosaic/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-    ];
+    let routes = parity_routes(tile, "u16ds", &cog_path, &mj_path, ".png", "");
 
     let mut reference: Option<Vec<u8>> = None;
     for (label, uri) in &routes {
@@ -207,39 +205,14 @@ async fn rgba_alpha_zero_return_mask_false_parity_across_routes() {
     let engine = test_engine();
     engine.store.register_local("rgbads", &cog_path).unwrap();
 
-    let cog_url = cog_path.to_string_lossy();
-    let mj_url = mj_path.to_string_lossy();
-
-    let routes = [
-        (
-            "cog",
-            format!(
-                "/cog/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}&return_mask=false&resampling=nearest",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-        (
-            "registered",
-            format!(
-                "/tiles/rgbads/{}/{}/{}.png?return_mask=false&resampling=nearest",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-        (
-            "mosaicjson",
-            format!(
-                "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.png?url={mj_url}&return_mask=false&resampling=nearest",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-        (
-            "mosaic",
-            format!(
-                "/mosaic/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}&return_mask=false&resampling=nearest",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-    ];
+    let routes = parity_routes(
+        tile,
+        "rgbads",
+        &cog_path,
+        &mj_path,
+        ".png",
+        "return_mask=false&resampling=nearest",
+    );
 
     let mut ref_rgba: Option<Vec<u8>> = None;
     for (label, uri) in &routes {
@@ -281,33 +254,7 @@ async fn rgba_alpha_zero_return_mask_false_parity_across_routes() {
 
     // With omitted extension and default return_mask=true, all routes must auto-select PNG
     // because the tile has alpha=0 pixels.
-    let auto_masked_routes = [
-        (
-            "cog",
-            format!(
-                "/cog/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-        (
-            "registered",
-            format!("/tiles/rgbads/{}/{}/{}", tile.z, tile.x, tile.y),
-        ),
-        (
-            "mosaicjson",
-            format!(
-                "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}?url={mj_url}",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-        (
-            "mosaic",
-            format!(
-                "/mosaic/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-    ];
+    let auto_masked_routes = parity_routes(tile, "rgbads", &cog_path, &mj_path, "", "");
     for (label, uri) in &auto_masked_routes {
         let r = get(&engine, uri).await;
         assert_eq!(
@@ -359,36 +306,7 @@ async fn opaque_rgb_omitted_extension_auto_jpeg_parity_across_routes() {
     let engine = test_engine();
     engine.store.register_local("opaqueds", &cog_path).unwrap();
 
-    let cog_url = cog_path.to_string_lossy();
-    let mj_url = mj_path.to_string_lossy();
-
-    let routes = [
-        (
-            "cog",
-            format!(
-                "/cog/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-        (
-            "registered",
-            format!("/tiles/opaqueds/{}/{}/{}", tile.z, tile.x, tile.y),
-        ),
-        (
-            "mosaicjson",
-            format!(
-                "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}?url={mj_url}",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-        (
-            "mosaic",
-            format!(
-                "/mosaic/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}",
-                tile.z, tile.x, tile.y
-            ),
-        ),
-    ];
+    let routes = parity_routes(tile, "opaqueds", &cog_path, &mj_path, "", "");
 
     let mut ref_jpeg: Option<Vec<u8>> = None;
     for (label, uri) in &routes {

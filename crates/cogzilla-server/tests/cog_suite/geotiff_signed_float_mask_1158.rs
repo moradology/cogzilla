@@ -6,7 +6,7 @@
 //! read as all-valid.
 
 use crate::common;
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
@@ -43,163 +43,78 @@ fn decode_single_band_f64(file: &[u8], ifd: &IfdMeta) -> Vec<f64> {
     out
 }
 
-#[tokio::test]
-async fn cog_preview_signed_int16_and_float_geotiff_expose_internal_mask_ifd_1158() {
-    let tmp = TempDir::new("1158_geotiff_signed_float_mask");
-    let bbox = [0.0, 0.0, 2.0, 2.0];
-    let engine = test_engine();
+/// Preview a 2x2 one-band GeoTIFF (`pixels` little-endian) with `return_mask=true`.
+async fn preview_2x2(tag: &str, sample: GeoTiffSample, nodata: f64, pixels: &[u8]) -> Bytes {
+    let tmp = TempDir::new(&format!("1158_geotiff_mask_{tag}"));
+    let path = tmp.join("2x2.tif");
+    let tif = GeoTiffBuilder::new(2, 2)
+        .bounds([0.0, 0.0, 2.0, 2.0])
+        .nodata(Some(nodata))
+        .build_raw(1, sample, GeoTiffLayout::Chunky, |buf| {
+            buf.put_slice(pixels)
+        });
+    std::fs::write(&path, tif).expect("write fixture");
+    let uri = format!(
+        "/cog/preview/2x2.tif?url={}&return_mask=true&resampling=nearest",
+        path.display()
+    );
+    let resp = get(&test_engine(), &uri).await;
+    assert_eq!(resp.status, StatusCode::OK, "{tag}");
+    resp.body
+}
 
-    // 1. Exact #1158 reproducer: 2x2 int16 with [[-9999, 0], [25, 99]] and nodata = -9999.
-    let i16_path = tmp.join("i16_2x2.tif");
-    std::fs::write(
-        &i16_path,
-        GeoTiffBuilder::new(2, 2)
-            .bounds(bbox)
-            .nodata(Some(-9999.0))
-            .build_raw(1, GeoTiffSample::I16, GeoTiffLayout::Chunky, |buf| {
-                for v in [-9999i16, 0, 25, 99] {
-                    buf.put_i16_le(v);
-                }
-            }),
-    )
-    .expect("write i16 fixture");
-
-    let resp = get(
-        &engine,
-        &format!(
-            "/cog/preview/2x2.tif?url={}&return_mask=true&resampling=nearest",
-            i16_path.display()
-        ),
-    )
-    .await;
-    assert_eq!(resp.status, StatusCode::OK);
-    let idx = parse_cog(&resp.body).expect("parse int16 preview");
+/// One data band, no alpha band, and an internal mask hiding only the nodata pixel.
+fn assert_internal_mask(tag: &str, body: &[u8], sample_type: SampleType, valid: [f64; 3]) {
+    let idx = parse_cog(body).unwrap_or_else(|e| panic!("parse {tag} preview: {e}"));
     let ifd = idx.full_res();
-    assert_eq!(ifd.sample_type, SampleType::Int16);
+    assert_eq!(ifd.sample_type, sample_type, "{tag}");
     assert_eq!(
         ifd.samples_per_pixel, 1,
-        "no signed ExtraSamples alpha band"
+        "{tag}: no signed ExtraSamples alpha band"
     );
-    assert!(ifd.extra_samples.is_empty());
-    assert!(idx.nodata.is_none());
+    assert!(ifd.extra_samples.is_empty(), "{tag}");
     let mask_ifd = ifd
         .mask_ifd
         .as_ref()
-        .expect("int16 return_mask=true must emit internal mask IFD");
-    assert_eq!(mask_ifd.bits_per_sample, 1);
+        .unwrap_or_else(|| panic!("{tag} return_mask=true must emit internal mask IFD"));
+    assert_eq!(mask_ifd.bits_per_sample, 1, "{tag}");
     assert_eq!(
-        decode_mask_ifd(&resp.body, mask_ifd),
-        vec![0, 255, 255, 255]
+        decode_mask_ifd(body, mask_ifd),
+        vec![0, 255, 255, 255],
+        "{tag}"
     );
-    let data = decode_single_band_f64(&resp.body, ifd);
-    assert_eq!((data[1], data[2], data[3]), (0.0, 25.0, 99.0));
+    assert_eq!(decode_single_band_f64(body, ifd)[1..], valid, "{tag}");
+}
 
-    // 2. Float32 2x2 with [[-9999.0, 0.0], [25.5, 99.25]] and nodata = -9999.
-    let f32_path = tmp.join("f32_2x2.tif");
-    std::fs::write(
-        &f32_path,
-        GeoTiffBuilder::new(2, 2)
-            .bounds(bbox)
-            .nodata(Some(-9999.0))
-            .build_raw(1, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
-                for v in [-9999.0f32, 0.0, 25.5, 99.25] {
-                    buf.put_f32_le(v);
-                }
-            }),
-    )
-    .expect("write f32 fixture");
+#[tokio::test]
+async fn cog_preview_signed_int16_and_float_geotiff_expose_internal_mask_ifd_1158() {
+    // 1. Exact #1158 reproducer: 2x2 int16 with [[-9999, 0], [25, 99]] and nodata = -9999.
+    let px = [-9999i16, 0, 25, 99].map(i16::to_le_bytes).concat();
+    let body = preview_2x2("int16", GeoTiffSample::I16, -9999.0, &px).await;
+    assert_internal_mask("int16", &body, SampleType::Int16, [0.0, 25.0, 99.0]);
+    assert!(parse_cog(&body).unwrap().nodata.is_none());
 
-    let resp_f32 = get(
-        &engine,
-        &format!(
-            "/cog/preview/2x2.tif?url={}&return_mask=true&resampling=nearest",
-            f32_path.display()
-        ),
-    )
-    .await;
-    assert_eq!(resp_f32.status, StatusCode::OK);
-    let idx_f32 = parse_cog(&resp_f32.body).expect("parse f32 preview");
-    let ifd_f32 = idx_f32.full_res();
-    assert_eq!(ifd_f32.sample_type, SampleType::Float32);
-    assert_eq!(ifd_f32.samples_per_pixel, 1);
-    assert!(ifd_f32.extra_samples.is_empty());
-    let mask_f32 = ifd_f32.mask_ifd.as_ref().expect("f32 internal mask IFD");
-    assert_eq!(mask_f32.bits_per_sample, 1);
-    assert_eq!(
-        decode_mask_ifd(&resp_f32.body, mask_f32),
-        vec![0, 255, 255, 255]
-    );
-    let data_f32 = decode_single_band_f64(&resp_f32.body, ifd_f32);
-    assert_eq!((data_f32[1], data_f32[2], data_f32[3]), (0.0, 25.5, 99.25));
+    // 2. Float32 and 3. float64 with the same nodata.
+    let px = [-9999.0f32, 0.0, 25.5, 99.25]
+        .map(f32::to_le_bytes)
+        .concat();
+    let body = preview_2x2("float32", GeoTiffSample::F32, -9999.0, &px).await;
+    assert_internal_mask("float32", &body, SampleType::Float32, [0.0, 25.5, 99.25]);
 
-    // 3. Float64 2x2 with [[-9999.0, 0.0], [25.125, 99.75]] and nodata = -9999.
-    let f64_path = tmp.join("f64_2x2.tif");
-    std::fs::write(
-        &f64_path,
-        GeoTiffBuilder::new(2, 2)
-            .bounds(bbox)
-            .nodata(Some(-9999.0))
-            .build_raw(1, GeoTiffSample::F64, GeoTiffLayout::Chunky, |buf| {
-                for v in [-9999.0f64, 0.0, 25.125, 99.75] {
-                    buf.put_f64_le(v);
-                }
-            }),
-    )
-    .expect("write f64 fixture");
+    let px = [-9999.0f64, 0.0, 25.125, 99.75]
+        .map(f64::to_le_bytes)
+        .concat();
+    let body = preview_2x2("float64", GeoTiffSample::F64, -9999.0, &px).await;
+    assert_internal_mask("float64", &body, SampleType::Float64, [0.0, 25.125, 99.75]);
 
-    let resp_f64 = get(
-        &engine,
-        &format!(
-            "/cog/preview/2x2.tif?url={}&return_mask=true&resampling=nearest",
-            f64_path.display()
-        ),
-    )
-    .await;
-    assert_eq!(resp_f64.status, StatusCode::OK);
-    let idx_f64 = parse_cog(&resp_f64.body).expect("parse f64 preview");
-    let ifd_f64 = idx_f64.full_res();
-    assert_eq!(ifd_f64.sample_type, SampleType::Float64);
-    assert_eq!(ifd_f64.samples_per_pixel, 1);
-    assert!(ifd_f64.extra_samples.is_empty());
-    let mask_f64 = ifd_f64.mask_ifd.as_ref().expect("f64 internal mask IFD");
-    assert_eq!(mask_f64.bits_per_sample, 1);
-    assert_eq!(
-        decode_mask_ifd(&resp_f64.body, mask_f64),
-        vec![0, 255, 255, 255]
-    );
-    let data_f64 = decode_single_band_f64(&resp_f64.body, ifd_f64);
-    assert_eq!(
-        (data_f64[1], data_f64[2], data_f64[3]),
-        (0.0, 25.125, 99.75)
-    );
-
-    // 4. Positive controls: uint8 and uint16 keep ExtraSamples = 2 alpha band.
-    let u8_path = tmp.join("u8_2x2.tif");
-    std::fs::write(
-        &u8_path,
-        GeoTiffBuilder::new(2, 2)
-            .bounds(bbox)
-            .nodata(Some(255.0))
-            .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
-                buf.put_slice(&[255u8, 0, 25, 99]);
-            }),
-    )
-    .expect("write u8 fixture");
-    let resp_u8 = get(
-        &engine,
-        &format!(
-            "/cog/preview/2x2.tif?url={}&return_mask=true&resampling=nearest",
-            u8_path.display()
-        ),
-    )
-    .await;
-    assert_eq!(resp_u8.status, StatusCode::OK);
-    let idx_u8 = parse_cog(&resp_u8.body).expect("parse u8 preview");
-    let ifd_u8 = idx_u8.full_res();
-    assert_eq!(ifd_u8.sample_type, SampleType::Uint8);
-    assert_eq!(ifd_u8.samples_per_pixel, 2);
-    assert_eq!(ifd_u8.extra_samples, vec![2]);
-    assert!(ifd_u8.mask_ifd.is_none());
+    // 4. Positive control: uint8 keeps its ExtraSamples = 2 alpha band.
+    let body = preview_2x2("uint8", GeoTiffSample::U8, 255.0, &[255, 0, 25, 99]).await;
+    let idx = parse_cog(&body).expect("parse uint8 preview");
+    let ifd = idx.full_res();
+    assert_eq!(ifd.sample_type, SampleType::Uint8);
+    assert_eq!(ifd.samples_per_pixel, 2);
+    assert_eq!(ifd.extra_samples, vec![2]);
+    assert!(ifd.mask_ifd.is_none());
 }
 
 #[tokio::test]
