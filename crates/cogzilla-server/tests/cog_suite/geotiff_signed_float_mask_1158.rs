@@ -11,36 +11,12 @@ use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiff::{IfdMeta, PlanarConfig, parse_cog};
-use common::{TempDir, decode_mask_ifd, get, test_engine};
+use common::{TempDir, decode_ifd_bands_f64, decode_mask_ifd, get, test_engine};
 use hyper::StatusCode;
 
-/// Decode every pixel of a 1-band IFD (stripped or tiled, uncompressed or compressed) as `f64`.
+/// Decode every pixel of a 1-band IFD as `f64`.
 fn decode_single_band_f64(file: &[u8], ifd: &IfdMeta) -> Vec<f64> {
-    let w = ifd.width as usize;
-    let h = ifd.height as usize;
-    let mut out = vec![0.0f64; w * h];
-    for ty in 0..ifd.tiles_down {
-        for tx in 0..ifd.tiles_across {
-            let (off, cnt) = ifd.tile_byte_range(tx, ty, 0).expect("tile range");
-            let slice = &file[off as usize..off as usize + cnt as usize];
-            let tile_idx = ifd.tile_index(tx, ty, 0);
-            let tile_h = ifd.block_height(tile_idx as u32);
-            let decoded =
-                cogzilla_codec::decode_tile_rows_exact_unmasked(slice, &ifd.layout, None, tile_h)
-                    .expect("decode data tile");
-            let x0 = (tx as usize) * (ifd.tile_width as usize);
-            let y0 = (ty as usize) * (ifd.tile_height as usize);
-            let vw = w.saturating_sub(x0).min(ifd.tile_width as usize);
-            let vh = h.saturating_sub(y0).min(tile_h as usize);
-            for ry in 0..vh {
-                for rx in 0..vw {
-                    let src_i = ry * (ifd.tile_width as usize) + rx;
-                    out[(y0 + ry) * w + (x0 + rx)] = decoded.bands[0].data.get_f64(src_i);
-                }
-            }
-        }
-    }
-    out
+    decode_ifd_bands_f64(file, ifd).swap_remove(0)
 }
 
 /// Preview a 2x2 one-band GeoTIFF (`pixels` little-endian) with `return_mask=true`.
