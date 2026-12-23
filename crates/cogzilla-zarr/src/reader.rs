@@ -2145,6 +2145,53 @@ where
                             || store.shard_prefix_matches(shard_key, first.validator.as_deref()))
                 })
             };
+        // Fetch and decode whole inner chunks in bounded batches. An absent chunk finishes its
+        // leader, if it has one, as missing.
+        let full_batch_size =
+            crate::virtual_store::chunk_batch_size(concurrency, decoded_chunk_bytes);
+        let fetch_full_chunks = async |jobs: Vec<(ShardedJob, FlightLeader<'_>)>,
+                                       revisions: &mut FxHashMap<String, ShardRevision>,
+                                       blocks: &mut [Option<T>]|
+               -> Result<(), ZarrError> {
+            let mut jobs = jobs.into_iter();
+            loop {
+                probe.check()?;
+                let batch: Vec<_> = jobs.by_ref().take(full_batch_size).collect();
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let all_indices: Vec<Vec<u64>> =
+                    batch.iter().map(|(j, _)| j.chunk_coords.clone()).collect();
+                let (raw, shard_meta) = fetch_sharded_raw_batch_with_meta_and_prefix(
+                    store,
+                    prefix,
+                    meta,
+                    scfg,
+                    &index_cache,
+                    &all_indices,
+                    concurrency,
+                    None,
+                )
+                .await?;
+                crate::sharding::check_batch_revisions(revisions, &shard_meta)?;
+                let mut fetched = Vec::with_capacity(batch.len());
+                let mut leaders = Vec::with_capacity(batch.len());
+                for ((job, leader), raw_opt) in batch.into_iter().zip(raw) {
+                    let missing_validator = shard_meta
+                        .get(&job.shard_key)
+                        .and_then(|m| m.validator.clone());
+                    if let Some(item) = to_fetched(job, raw_opt, &shard_meta) {
+                        fetched.push(item);
+                        leaders.push(leader);
+                    } else if let Some(leader) = leader {
+                        leader.finish(crate::DecodedFlightResult::Missing {
+                            validator: missing_validator,
+                        });
+                    }
+                }
+                let _ = decode_and_store_batch(fetched, &mut leaders, blocks)?;
+            }
+        };
         let mut warm_by_shard: FxHashMap<String, Vec<WarmShardedHit<T>>> = FxHashMap::default();
         let mut revisions: FxHashMap<String, ShardRevision> = FxHashMap::default();
 
@@ -2283,48 +2330,7 @@ where
 
             // Complete any prefix-decode fallbacks with full inner-chunk fetches BEFORE awaiting
             // followers so every owned singleflight leader publishes cleanly (deadlock-free).
-            let mut prefix_retries = prefix_retry.into_iter();
-            let full_batch_size =
-                crate::virtual_store::chunk_batch_size(concurrency, decoded_chunk_bytes);
-            loop {
-                probe.check()?;
-                let retry_batch: Vec<_> = prefix_retries.by_ref().take(full_batch_size).collect();
-                if retry_batch.is_empty() {
-                    break;
-                }
-                let all_indices: Vec<Vec<u64>> = retry_batch
-                    .iter()
-                    .map(|(j, _)| j.chunk_coords.clone())
-                    .collect();
-                let (full_raw, full_meta) = fetch_sharded_raw_batch_with_meta_and_prefix(
-                    store,
-                    prefix,
-                    meta,
-                    scfg,
-                    &index_cache,
-                    &all_indices,
-                    concurrency,
-                    None,
-                )
-                .await?;
-                crate::sharding::check_batch_revisions(&mut revisions, &full_meta)?;
-                let mut fetched = Vec::with_capacity(retry_batch.len());
-                let mut leaders = Vec::with_capacity(retry_batch.len());
-                for ((job, leader), raw_opt) in retry_batch.into_iter().zip(full_raw) {
-                    let missing_validator = full_meta
-                        .get(&job.shard_key)
-                        .and_then(|m| m.validator.clone());
-                    if let Some(item) = to_fetched(job, raw_opt, &full_meta) {
-                        fetched.push(item);
-                        leaders.push(leader);
-                    } else if let Some(leader) = leader {
-                        leader.finish(crate::DecodedFlightResult::Missing {
-                            validator: missing_validator,
-                        });
-                    }
-                }
-                let _ = decode_and_store_batch(fetched, &mut leaders, &mut blocks)?;
-            }
+            fetch_full_chunks(prefix_retry, &mut revisions, &mut blocks).await?;
 
             // Await any joined follower flights ONLY AFTER all owned leaders above have finished
             // (guaranteeing deadlock freedom).
@@ -2354,38 +2360,8 @@ where
                 });
             }
 
-            let mut retries = refetch_all.into_iter();
-            loop {
-                probe.check()?;
-                let refetch_batch: Vec<_> = retries.by_ref().take(full_batch_size).collect();
-                if refetch_batch.is_empty() {
-                    break;
-                }
-                let all_indices: Vec<Vec<u64>> = refetch_batch
-                    .iter()
-                    .map(|j| j.chunk_coords.clone())
-                    .collect();
-                let (final_raw, final_meta) = fetch_sharded_raw_batch_with_meta_and_prefix(
-                    store,
-                    prefix,
-                    meta,
-                    scfg,
-                    &index_cache,
-                    &all_indices,
-                    concurrency,
-                    None,
-                )
-                .await?;
-                crate::sharding::check_batch_revisions(&mut revisions, &final_meta)?;
-                let fetched: Vec<FetchedChunkItem> = refetch_batch
-                    .into_iter()
-                    .zip(final_raw)
-                    .filter_map(|(job, raw_opt)| to_fetched(job, raw_opt, &final_meta))
-                    .collect();
-                let mut no_leaders: Vec<FlightLeader<'_>> =
-                    (0..fetched.len()).map(|_| None).collect();
-                let _ = decode_and_store_batch(fetched, &mut no_leaders, &mut blocks)?;
-            }
+            let refetches = refetch_all.into_iter().map(|job| (job, None)).collect();
+            fetch_full_chunks(refetches, &mut revisions, &mut blocks).await?;
 
             pending = retry_jobs;
         }
