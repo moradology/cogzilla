@@ -173,7 +173,16 @@ fn revalidation_requires_matching_strong_tags_on_both_sides() {
         weak.etag.as_deref()
     ));
     assert!(!super::confirms_byte_identity(&strong, None));
+    assert!(!super::confirms_byte_identity(&strong, Some("\"other\"")));
     assert!(!super::confirms_byte_identity(&weak, weak.etag.as_deref()));
+    let last_modified_only = crate::RemoteValidator {
+        etag: None,
+        last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT".into()),
+    };
+    assert!(!super::confirms_byte_identity(
+        &last_modified_only,
+        strong.etag.as_deref()
+    ));
 }
 
 async fn spawn_flaky_server(

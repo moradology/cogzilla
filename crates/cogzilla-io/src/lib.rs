@@ -252,8 +252,7 @@ pub use middleware::{DiskCachedStore, FreshnessPolicy, LimitedStore, Revision};
 pub use proj_grids::{GridRange, PROJ_CDN_BASE, ProjGridStore};
 pub use range_classify::{
     EofOutcome, PinPolicy, PublishHistory, ReadDecision, ReadShape, ReadSpec, ResponseHead,
-    SpanExtent, SpanPhase, SpanProtocol, ValidatorHeaders, classify_read, matches_revalidation,
-    resolve_span_extent,
+    SpanExtent, SpanPhase, SpanProtocol, ValidatorHeaders, classify_read, resolve_span_extent,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse_s3_uri};
