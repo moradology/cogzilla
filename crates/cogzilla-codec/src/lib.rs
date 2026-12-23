@@ -109,9 +109,7 @@ pub use layout::{
 };
 pub use png::{decode_png_image, decode_png_rgba};
 pub use predictor::{f16_to_f32, f32_to_f16_bits, quantize_f16_nodata};
-pub use varint::{
-    VarintError, decode_varint_u64, encode_varint_u64,
-};
+pub use varint::{VarintError, decode_varint_u64, encode_varint_u64};
 
 /// Unified general-purpose compression codec with consistent argument order and [`CodecError`]
 /// error reporting across all supported algorithms.
