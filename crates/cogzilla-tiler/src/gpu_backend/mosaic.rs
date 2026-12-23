@@ -1,7 +1,5 @@
 //! GPU mosaic compositing and temporal Zarr cube reduction.
 
-use std::sync::Arc;
-
 use bytes::Bytes;
 use cogzilla_gpu::{
     GpuOp, GpuPixelOutput, GpuPixelSelection, MosaicCompositeResult as GpuMosaicResult,
@@ -364,22 +362,34 @@ impl GpuBackend {
 }
 
 #[cfg(feature = "zarr")]
-struct ServerTemporalGpuSession {
-    reducer: Arc<Mutex<GpuTemporalReducer>>,
+impl GpuBackend {
+    /// Count a temporal session failure like any other CPU fallback. The reader discards the
+    /// session on its first error, so each failed request is counted once.
+    fn temporal_failure(&self, err: cogzilla_gpu::GpuError) -> String {
+        self.record_fallback(GpuFallbackReason::from_gpu_error(&err));
+        err.to_string()
+    }
+
+    fn lock_temporal(&self) -> Result<std::sync::MutexGuard<'_, GpuTemporalReducer>, String> {
+        self.lock_or_fallback(&self.temporal)
+            .ok_or_else(|| "temporal GPU mutex poisoned".to_string())
+    }
+}
+
+#[cfg(feature = "zarr")]
+struct ServerTemporalGpuSession<'a> {
+    backend: &'a GpuBackend,
     grid: GpuTemporalGrid,
 }
 
 #[cfg(feature = "zarr")]
-impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
+impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession<'_> {
     fn push_slot_batch(
         &mut self,
         batch: cogzilla_zarr::TemporalGpuSlotBatch<'_>,
     ) -> Result<(), String> {
-        let mut guard = self
-            .reducer
-            .lock()
-            .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
-        guard
+        self.backend
+            .lock_temporal()?
             .push_grid_batch(
                 &self.grid,
                 cogzilla_gpu::TemporalSlotBatch {
@@ -393,7 +403,7 @@ impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
                     merge: batch.merge,
                 },
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| self.backend.temporal_failure(e))
     }
 
     fn finish_grid(
@@ -401,19 +411,12 @@ impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
         op: cogzilla_zarr::TemporalOp,
         tw: u32,
     ) -> Result<Vec<f32>, String> {
-        let Self { reducer, grid } = *self;
-        let submitted = {
-            let mut guard = reducer
-                .lock()
-                .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
-            guard
-                .submit_finish_grid(grid, op, tw)
-                .map_err(|e| e.to_string())?
-        };
-        match submitted {
-            None => Ok(Vec::new()),
-            Some(pending) => pending.readback().map_err(|e| e.to_string()),
-        }
+        let Self { backend, grid } = *self;
+        // Release the reducer lock before blocking on readback.
+        let submitted = backend.lock_temporal()?.submit_finish_grid(grid, op, tw);
+        submitted
+            .and_then(|pending| pending.map_or(Ok(Vec::new()), |p| p.readback()))
+            .map_err(|e| backend.temporal_failure(e))
     }
 }
 
@@ -480,16 +483,13 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
     fn start_session(
         &self,
         total_state_elems: usize,
-    ) -> Result<Box<dyn cogzilla_zarr::TemporalGpuSession>, String> {
-        let guard = self
-            .temporal
-            .lock()
-            .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
-        let grid = guard
+    ) -> Result<Box<dyn cogzilla_zarr::TemporalGpuSession + '_>, String> {
+        let grid = self
+            .lock_temporal()?
             .create_grid(total_state_elems)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.temporal_failure(e))?;
         Ok(Box::new(ServerTemporalGpuSession {
-            reducer: Arc::clone(&self.temporal),
+            backend: self,
             grid,
         }))
     }

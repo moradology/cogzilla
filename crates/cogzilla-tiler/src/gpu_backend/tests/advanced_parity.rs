@@ -830,6 +830,96 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
     }
 }
 
+/// The device is lost after the session starts, before its first push or before its finish (#3474).
+#[cfg(feature = "zarr")]
+#[tokio::test]
+async fn zarr_temporal_device_loss_falls_back_to_cpu_and_is_counted() {
+    use cogzilla_zarr::{
+        TemporalCubeGpu, TemporalGpuSession, TemporalGpuSlotBatch, TemporalOp, TemporalSlice,
+    };
+
+    struct LoseDevice<'a> {
+        gpu: &'a GpuBackend,
+        at_finish: bool,
+    }
+    struct Session<'a> {
+        inner: Box<dyn TemporalGpuSession + 'a>,
+        gpu: &'a GpuBackend,
+        at_finish: bool,
+    }
+    impl TemporalCubeGpu for LoseDevice<'_> {
+        fn supports_slices(&self, op: TemporalOp, slices: &[TemporalSlice]) -> bool {
+            self.gpu.supports_slices(op, slices)
+        }
+        fn should_use_gpu(&self, op: TemporalOp, n: usize, s: usize, w: usize, h: usize) -> bool {
+            self.gpu.should_use_gpu(op, n, s, w, h)
+        }
+        fn start_session(&self, elems: usize) -> Result<Box<dyn TemporalGpuSession + '_>, String> {
+            Ok(Box::new(Session {
+                inner: self.gpu.start_session(elems)?,
+                gpu: self.gpu,
+                at_finish: self.at_finish,
+            }))
+        }
+    }
+    impl TemporalGpuSession for Session<'_> {
+        fn push_slot_batch(&mut self, batch: TemporalGpuSlotBatch<'_>) -> Result<(), String> {
+            if !self.at_finish {
+                self.gpu.ctx.mark_unhealthy("test device loss");
+            }
+            self.inner.push_slot_batch(batch)
+        }
+        fn finish_grid(self: Box<Self>, op: TemporalOp, tw: u32) -> Result<Vec<f32>, String> {
+            self.gpu.ctx.mark_unhealthy("test device loss");
+            self.inner.finish_grid(op, tw)
+        }
+    }
+
+    let meta = temporal_meta([2, 1, 2], [2, 1, 2]);
+    let dims = cogzilla_zarr::arrange_dims(&meta).unwrap();
+    let slices = cogzilla_zarr::normalize_temporal_slices(
+        &[(0, 0.), (1, 1.)],
+        cogzilla_zarr::TrendUnit::Step,
+        None,
+    )
+    .unwrap();
+    let mut store = cogzilla_zarr::MemoryStore::new();
+    store.insert(
+        "temp/c/0/0/0",
+        [1f32, 4., 2., 9.].map(f32::to_le_bytes).concat(),
+    );
+    let req = cogzilla_zarr::TemporalWindowRequest::new(
+        "temp",
+        &meta,
+        &dims,
+        TemporalOp::Mean,
+        &slices,
+        cogzilla_zarr::PixelWindow::new(0..2, 0..1).unwrap(),
+    );
+    for at_finish in [false, true] {
+        // A private backend: device loss is permanent and must not reach the shared one.
+        let Some(gpu) = GpuBackend::try_init_always_fresh(16 * 1024 * 1024) else {
+            return;
+        };
+        let before = gpu.fallback_snapshot().fallbacks;
+        let hook = LoseDevice {
+            gpu: &gpu,
+            at_finish,
+        };
+        let window = req
+            .read_temporal_window_with_gpu(&store, Some(&hook))
+            .await
+            .unwrap();
+        let refs = window.block_refs();
+        let source = crate::zarr::window_blocks_as_band_source(&window, &refs);
+        assert_eq!([0, 1].map(|x| source.sample_checked(x, 0)), [1.5, 6.5]);
+        let mut expected = before;
+        expected[GpuFallbackReason::DeviceLost.index()] += 1;
+        assert_eq!(gpu.fallback_snapshot().fallbacks, expected);
+        assert!(!gpu.is_healthy());
+    }
+}
+
 #[tokio::test]
 async fn horizon_dem_cpu_gpu_parity() {
     let Some(gpu) = GpuBackend::try_init_always_async(64 * 1024 * 1024).await else {

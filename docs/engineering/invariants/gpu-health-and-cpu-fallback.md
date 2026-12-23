@@ -22,6 +22,9 @@ enforced_by:
   - crates/cogzilla-tiler/src/gpu_backend/tests/conformance.rs::temporal_decline_precedes_narrowing
   - crates/cogzilla-tiler/src/gpu_backend/tests/conformance.rs::semantic_fallback_preserves_health
   - crates/cogzilla-tiler/src/gpu_backend/tests/advanced_parity.rs::commit4_zarr_temporal_streaming_gpu_vs_cpu_parity
+  - crates/cogzilla-tiler/src/gpu_backend/tests/advanced_parity.rs::zarr_temporal_device_loss_falls_back_to_cpu_and_is_counted
+  - crates/cogzilla-zarr/src/reader/tests.rs::temporal_gpu_failure_falls_back_to_cpu_unless_cancelled_3474
+  - crates/cogzilla-zarr/src/reader/tests.rs::temporal_gpu_fallback_reads_one_shard_revision_3474
   - crates/cogzilla-gpu/src/layout_reflection_tests.rs::all_composed_wgsl_shaders_pass_naga_validator
   - crates/cogzilla-gpu/src/context/tests.rs::uncaptured_error_marks_context_unhealthy_without_panicking
   - crates/cogzilla-gpu/src/context/tests.rs::device_destroy_marks_context_unhealthy_and_coalescer_returns_err
@@ -42,6 +45,7 @@ enforced_by:
 6. **GPU tests silently skip without an adapter:** Set `COGZILLA_REQUIRE_GPU=1` (and `COGZILLA_REQUIRE_GPU_CONFORMANCE=1` for live tiler conformance parity) (plus `COGZILLA_ALLOW_SOFTWARE_GPU=1` on Lavapipe) when verifying GPU changes so a missing adapter fails loudly instead of reporting green (#3307).
 7. **Check semantic eligibility before dispatch.** Even under `PolicyOverride::Always`, an unsupported input must return control to the CPU path. Record the reason in `GpuBackend::fallback_snapshot().fallbacks[reason.index()]`. Leave `GpuHealth`, the first device error and cost-policy counters unchanged. The next eligible request can use the same device.
 8. **Indexed-u8 GPU colormap parity (`lut_supports_indexed_u8`, #3269, #3307):** Grayscale LUTs route through `Rgba8` (matching CPU unmerged L/LA PNG), while non-grayscale LUTs route through `IndexedU8` via `styled_pixel_output_for_lut` across both `gpu_backend/tile.rs` and `gpu_backend/mosaic.rs` so GPU `PLTE`/`tRNS` output matches CPU `build_plte_nodata` bit-for-bit.
+9. **A Zarr temporal GPU failure restarts the window on CPU (#3474):** Errors from `TemporalGpuSession` are the only ones retried. The reader checks the cancel probe, then reads every chunk again with a new shard snapshot. Source, decode and cancellation errors return unchanged. The tiler session records the `GpuFallbackReason`.
 
 ## Numerical domains
 

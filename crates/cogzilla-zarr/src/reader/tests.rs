@@ -3,6 +3,7 @@ use crate::fixture::ZarrFixtureBuilder;
 use crate::{ChunkKeyEncoding, Endianness, MemoryStore, ZarrVersion};
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Decoded-chunk cache methods backed by the store's `decoded` map.
 macro_rules! decoded_map_cache {
@@ -4596,4 +4597,204 @@ async fn temporal_gpu_bypasses_warm_cpu_plane() {
         BandData::F64(_)
     ));
     assert_eq!(store.inner.get_count(), 2);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GpuStage {
+    Start,
+    Push,
+    Finish,
+}
+
+/// GPU hook that runs `hook` when a session reaches `stage`, then fails there if `fail`.
+#[derive(Clone)]
+struct ScriptedGpu {
+    stage: GpuStage,
+    fail: bool,
+    hook: Arc<dyn Fn() + Send + Sync>,
+    sessions: Arc<std::sync::atomic::AtomicUsize>,
+    failures: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ScriptedGpu {
+    fn new(stage: GpuStage, fail: bool, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            stage,
+            fail,
+            hook: Arc::new(hook),
+            sessions: Default::default(),
+            failures: Default::default(),
+        }
+    }
+
+    fn reach(&self, stage: GpuStage) -> Result<(), String> {
+        if stage == self.stage {
+            (self.hook)();
+            if self.fail {
+                self.failures.fetch_add(1, Relaxed);
+                return Err("device lost".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Sessions started and failures reported.
+    fn counts(&self) -> (usize, usize) {
+        (self.sessions.load(Relaxed), self.failures.load(Relaxed))
+    }
+}
+
+impl TemporalCubeGpu for ScriptedGpu {
+    fn should_use_gpu(&self, _: TemporalOp, _: usize, _: usize, _: usize, _: usize) -> bool {
+        true
+    }
+    fn start_session(&self, _: usize) -> Result<Box<dyn TemporalGpuSession>, String> {
+        self.sessions.fetch_add(1, Relaxed);
+        self.reach(GpuStage::Start)?;
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl TemporalGpuSession for ScriptedGpu {
+    fn push_slot_batch(&mut self, _: TemporalGpuSlotBatch<'_>) -> Result<(), String> {
+        self.reach(GpuStage::Push)
+    }
+    fn finish_grid(self: Box<Self>, _: TemporalOp, _: u32) -> Result<Vec<f32>, String> {
+        self.reach(GpuStage::Finish)?;
+        unreachable!("only failing sessions finish")
+    }
+}
+
+#[tokio::test]
+async fn temporal_gpu_failure_falls_back_to_cpu_unless_cancelled_3474() {
+    let meta = temporal_tile_meta(SampleType::Uint8);
+    let dims = arrange_dims(&meta).unwrap();
+    let slices = reduction_slices(2);
+    let req =
+        TemporalWindowRequest::from_ranges("", &meta, &dims, TemporalOp::Std, &slices, 0..4, 0..1);
+    let mut store = MemoryStore::new();
+    store.insert("c/0/0/0", vec![1, 4, 2, 9]);
+    store.insert("c/0/0/1", vec![3, 5, 8, 6]);
+    let cpu = req.read_temporal_window(&store).await.unwrap();
+
+    for stage in [GpuStage::Start, GpuStage::Push, GpuStage::Finish] {
+        let gpu = ScriptedGpu::new(stage, true, || {});
+        let got = req
+            .read_temporal_window_with_gpu(&store, Some(&gpu))
+            .await
+            .unwrap_or_else(|e| panic!("{stage:?}: {e}"));
+        for x in 0..4 {
+            assert_eq!(
+                got.sample_f64_checked(x, 0).to_bits(),
+                cpu.sample_f64_checked(x, 0).to_bits(),
+                "{stage:?} x={x}"
+            );
+        }
+        assert_eq!(gpu.counts(), (1, 1));
+
+        let trigger = cogzilla_rt::work::CancelTrigger::default();
+        let probe = trigger.probe();
+        let trigger = std::sync::Mutex::new(Some(trigger));
+        let gpu = ScriptedGpu::new(stage, true, move || drop(trigger.lock().unwrap().take()));
+        let before = store.get_count();
+        let err = req
+            .clone()
+            .with_concurrency(1)
+            .read_temporal_window_with_gpu_and_probe(&store, Some(&gpu), &probe)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ZarrError::Work(cogzilla_rt::WorkError::Cancelled)),
+            "{stage:?}: {err:?}"
+        );
+        assert_eq!(gpu.counts(), (1, 1));
+        let gpu_reads = match stage {
+            GpuStage::Start => 0,
+            GpuStage::Push => 1,
+            GpuStage::Finish => 2,
+        };
+        assert_eq!(store.get_count() - before, gpu_reads, "no CPU reads");
+    }
+
+    // A chunk the CPU cannot decode either is a source error, not a GPU failure.
+    store.insert("c/0/0/0", vec![1]);
+    let before = store.get_count();
+    let gpu = ScriptedGpu::new(GpuStage::Push, true, || {});
+    let err = req
+        .with_concurrency(1)
+        .read_temporal_window_with_gpu(&store, Some(&gpu))
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("gpu-temporal"), "{err}");
+    assert_eq!(gpu.counts(), (1, 0));
+    assert_eq!(store.get_count() - before, 1, "no CPU retry");
+}
+
+#[tokio::test]
+async fn temporal_gpu_fallback_reads_one_shard_revision_3474() {
+    let (mut meta, _) = two_chunk_shard_fixture();
+    meta.shape.insert(0, 1);
+    meta.chunk_shape.insert(0, 1);
+    meta.codecs[0].configuration["chunk_shape"] = json!([1, 2, 2]);
+    meta.dimension_names
+        .as_mut()
+        .unwrap()
+        .insert(0, Some("time".into()));
+    let dims = arrange_dims(&meta).unwrap();
+    let slices = reduction_slices(1);
+    let req =
+        TemporalWindowRequest::from_ranges("", &meta, &dims, TemporalOp::Mean, &slices, 0..4, 0..2)
+            .with_concurrency(1);
+    let store = || Arc::new(two_chunk_shard_fixture().1);
+    let replace = |store: &DecodedCachingShardStore| {
+        *store.shard.lock().unwrap() = (
+            "rev-B".into(),
+            build_two_chunk_shard(&four_f32_le(10.), &four_f32_le(20.)),
+        );
+    };
+
+    // Replaced during the GPU attempt even when the left tile is warm in the decoded-plane cache:
+    // the CPU retry bypasses the cache and reads one consistent rev-B snapshot across both tiles.
+    let s = store();
+    let warm_left =
+        TemporalWindowRequest::from_ranges("", &meta, &dims, TemporalOp::Mean, &slices, 0..2, 0..2)
+            .read_temporal_window(&*s)
+            .await
+            .unwrap();
+    assert_eq!(warm_left.sample_f64_checked(0, 0), 1.);
+    let shared = Arc::clone(&s);
+    let gpu = ScriptedGpu::new(GpuStage::Push, true, move || replace(&shared));
+    let got = req
+        .read_temporal_window_with_gpu(&*s, Some(&gpu))
+        .await
+        .unwrap();
+    assert_eq!(got.sample_f64_checked(0, 0), 10.);
+    assert_eq!(got.sample_f64_checked(2, 0), 20.);
+
+    // Replaced between the two chunks of the CPU retry.
+    let s = store();
+    let gpu = ScriptedGpu::new(GpuStage::Push, true, || {});
+    let mut read = Box::pin(req.read_temporal_window_with_gpu(&*s, Some(&gpu)));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    // The store's yields wake through the runtime, so hand control back after each poll.
+    while gpu.counts().1 == 0 {
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        tokio::task::yield_now().await;
+    }
+    // The retry has requested the index. One more poll reads the first chunk.
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    replace(&s);
+    let err = read.await.unwrap_err();
+    assert!(matches!(err, ZarrError::SourceChanged { .. }), "{err:?}");
+
+    // Replaced under a working GPU session: the caller must see it, with no CPU retry.
+    let s = store();
+    let shared = Arc::clone(&s);
+    let gpu = ScriptedGpu::new(GpuStage::Push, false, move || replace(&shared));
+    let err = req
+        .read_temporal_window_with_gpu(&*s, Some(&gpu))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ZarrError::SourceChanged { .. }), "{err:?}");
+    assert_eq!(gpu.counts(), (1, 0));
 }

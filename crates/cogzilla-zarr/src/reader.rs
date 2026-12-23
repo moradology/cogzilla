@@ -3309,6 +3309,9 @@ pub struct TemporalGpuSlotBatch<'a> {
 /// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory, fetching and decoding each
 /// unique `(tz, ty, tx)` chunk at most once after validating `caps` up front (#729).
 /// Per-request streaming GPU accumulator handle returned by [`TemporalCubeGpu::start_session`].
+///
+/// An error from either method discards the session, and the reader reduces the window again on
+/// CPU. The implementation records the failure in its own metrics.
 pub trait TemporalGpuSession: crate::store::MaybeSend {
     fn push_slot_batch(&mut self, batch: TemporalGpuSlotBatch<'_>) -> Result<(), String>;
 
@@ -3335,7 +3338,41 @@ pub trait TemporalCubeGpu: crate::store::MaybeSync {
     fn start_session(
         &self,
         total_state_elems: usize,
-    ) -> Result<Box<dyn TemporalGpuSession>, String>;
+    ) -> Result<Box<dyn TemporalGpuSession + '_>, String>;
+}
+
+/// Why one pass over a temporal window stopped. Only a GPU failure may be retried on CPU.
+enum TemporalPassError {
+    Gpu(ZarrError),
+    Zarr(ZarrError),
+}
+
+impl From<TemporalPassError> for ZarrError {
+    fn from(err: TemporalPassError) -> Self {
+        let (TemporalPassError::Gpu(err) | TemporalPassError::Zarr(err)) = err;
+        err
+    }
+}
+
+impl From<ZarrError> for TemporalPassError {
+    fn from(err: ZarrError) -> Self {
+        Self::Zarr(err)
+    }
+}
+
+impl From<cogzilla_rt::WorkError> for TemporalPassError {
+    fn from(err: cogzilla_rt::WorkError) -> Self {
+        Self::Zarr(err.into())
+    }
+}
+
+type TemporalBlocks = Vec<Option<Arc<DecodedBand>>>;
+
+/// Shard indices and versions seen while reducing one temporal window.
+#[derive(Default)]
+struct ShardSnapshot {
+    indices: ShardIndexCache,
+    revisions: FxHashMap<String, ShardRevision>,
 }
 
 /// Request parameters for streaming temporal reductions over a 3-D or N-D Zarr window.
@@ -3627,10 +3664,10 @@ impl<'a> TemporalWindowRequest<'a> {
         let slot_plane = tw.checked_mul(th).unwrap_or(0);
         let total_state_elems = slot_dims.len().checked_mul(slot_plane).unwrap_or(0);
         const MAX_BATCH_ELEMS: usize = 16 * 1024 * 1024;
-        enum Backend {
+        enum Backend<'g> {
             Cpu(Vec<TileTemporalAccumulator>),
             Gpu {
-                session: Box<dyn TemporalGpuSession>,
+                session: Box<dyn TemporalGpuSession + 'g>,
                 started: Vec<bool>,
             },
         }
@@ -3649,11 +3686,16 @@ impl<'a> TemporalWindowRequest<'a> {
             })
             .filter(|g| g.supports_slices(op, slices))
             .filter(|g| g.should_use_gpu(op, slices.len(), slot_dims.len(), tw, th));
-        let session = can_gpu.and_then(|g| g.start_session(total_state_elems).ok());
+        let session = match can_gpu.map(|g| g.start_session(total_state_elems)) {
+            Some(Ok(session)) => Some(session),
+            Some(Err(_)) => {
+                probe.check()?;
+                None
+            }
+            None => None,
+        };
         let prefix = array_prefix.trim_matches('/');
         let concurrency = max_concurrency.max(1);
-        let index_cache = Arc::new(ShardIndexCache::new());
-        let mut revisions = FxHashMap::default();
         let decode = decode_row_fn(&plan.validity);
         let fold = fold_row_fn(op);
         let exact_count = matches!(op, TemporalOp::CountAbove | TemporalOp::CountBelow)
@@ -3667,8 +3709,11 @@ impl<'a> TemporalWindowRequest<'a> {
         // Compact active slots so cache hits and followers need no accumulator
         // or fetch job. GPU sessions always process the full grid in order.
         let mut reduce_slots = async |active: &[usize],
-                                      session: Option<Box<dyn TemporalGpuSession>>|
-               -> Result<Vec<Option<Arc<DecodedBand>>>, ZarrError> {
+                                      session: Option<Box<dyn TemporalGpuSession + '_>>,
+                                      snapshot: &mut ShardSnapshot|
+               -> Result<TemporalBlocks, TemporalPassError> {
+            let ShardSnapshot { indices, revisions } = snapshot;
+            let indices = &*indices;
             let mut backend = match session {
                 Some(session) => Backend::Gpu {
                     session,
@@ -3709,7 +3754,6 @@ impl<'a> TemporalWindowRequest<'a> {
 
             let make_job = |seq: usize, tz_pos: usize, slot: usize, idx: Vec<u64>| {
                 let sharding = plan.sharding.clone();
-                let index_cache = Arc::clone(&index_cache);
                 let has_fill = plan.has_fill;
                 async move {
                     probe.check()?;
@@ -3718,7 +3762,7 @@ impl<'a> TemporalWindowRequest<'a> {
                         prefix,
                         meta,
                         sharding.as_deref(),
-                        &index_cache,
+                        indices,
                         &idx,
                         has_fill,
                     )
@@ -3752,7 +3796,7 @@ impl<'a> TemporalWindowRequest<'a> {
             while let Some(res) = in_flight.next().await {
                 probe.check()?;
                 let (seq, tz_pos, slot, decoded, observed) = res?;
-                crate::sharding::check_batch_revisions(&mut revisions, &observed)?;
+                crate::sharding::check_batch_revisions(revisions, &observed)?;
                 ready.insert(seq, (tz_pos, slot, decoded));
 
                 while let Some((tz_pos, slot, decoded)) = ready.remove(&next_seq) {
@@ -3765,7 +3809,7 @@ impl<'a> TemporalWindowRequest<'a> {
                     }
                     let source = match decoded.as_deref() {
                         Some(bytes) if bytes.len() < plan.chunk_bytes => {
-                            return Err(ZarrError::Codec {
+                            return Err(TemporalPassError::Zarr(ZarrError::Codec {
                                 codec: "chunk".into(),
                                 chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
                                 detail: format!(
@@ -3773,7 +3817,7 @@ impl<'a> TemporalWindowRequest<'a> {
                                     bytes.len(),
                                     plan.chunk_bytes
                                 ),
-                            });
+                            }));
                         }
                         Some(bytes) => Samples::Decoded(bytes),
                         None => {
@@ -3826,10 +3870,12 @@ impl<'a> TemporalWindowRequest<'a> {
                                         is_last: &last_flags,
                                         merge: started[slot],
                                     })
-                                    .map_err(|detail| ZarrError::Codec {
-                                        codec: "gpu-temporal".into(),
-                                        chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
-                                        detail,
+                                    .map_err(|detail| {
+                                        TemporalPassError::Gpu(ZarrError::Codec {
+                                            codec: "gpu-temporal".into(),
+                                            chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                                            detail,
+                                        })
                                     })?;
                                 started[slot] = true;
                             }
@@ -3901,14 +3947,13 @@ impl<'a> TemporalWindowRequest<'a> {
             probe.check()?;
             let blocks = match backend {
                 Backend::Gpu { session, .. } => {
-                    let gpu_out =
-                        session
-                            .finish_grid(op, tw as u32)
-                            .map_err(|detail| ZarrError::Codec {
-                                codec: "gpu-temporal".into(),
-                                chunk_key: prefix.into(),
-                                detail,
-                            })?;
+                    let gpu_out = session.finish_grid(op, tw as u32).map_err(|detail| {
+                        TemporalPassError::Gpu(ZarrError::Codec {
+                            codec: "gpu-temporal".into(),
+                            chunk_key: prefix.into(),
+                            detail,
+                        })
+                    })?;
                     slot_dims
                         .iter()
                         .enumerate()
@@ -3942,12 +3987,25 @@ impl<'a> TemporalWindowRequest<'a> {
         };
 
         let mut active: Vec<usize> = (0..slot_dims.len()).collect();
-        let blocks = if session.is_some()
-            || !store.has_decoded_chunk_cache()
-            || slot_plane > 16 * 1024 * 1024 / 8
-        {
-            reduce_slots(&active, session).await?
+        let blocks = if let Some(session) = session {
+            // A failed GPU pass leaves nothing behind. Retry directly on CPU with a fresh shard
+            // snapshot, bypassing the decoded-plane cache so a warm cached tile cannot mix with
+            // a newer shard revision.
+            let mut snapshot = ShardSnapshot::default();
+            match reduce_slots(&active, Some(session), &mut snapshot).await {
+                Ok(blocks) => blocks,
+                Err(TemporalPassError::Gpu(_)) => {
+                    probe.check()?;
+                    let mut retry_snapshot = ShardSnapshot::default();
+                    reduce_slots(&active, None, &mut retry_snapshot).await?
+                }
+                Err(TemporalPassError::Zarr(err)) => return Err(err),
+            }
+        } else if !store.has_decoded_chunk_cache() || slot_plane > 16 * 1024 * 1024 / 8 {
+            let mut snapshot = ShardSnapshot::default();
+            reduce_slots(&active, None, &mut snapshot).await?
         } else {
+            let mut snapshot = ShardSnapshot::default();
             use crate::{DecodedChunkClaim, DecodedFlightResult, ValidatedChunkEntry};
             let token = store.decoded_chunk_token();
             let base = self.plane_key_prefix(&plan);
@@ -3995,7 +4053,7 @@ impl<'a> TemporalWindowRequest<'a> {
             // windows can each lead one tile and follow the other.
             loop {
                 if !active.is_empty() {
-                    let reduced = reduce_slots(&active, None).await?;
+                    let reduced = reduce_slots(&active, None, &mut snapshot).await?;
                     for ((i, band), leader) in active.drain(..).zip(reduced).zip(leaders.drain(..))
                     {
                         probe.check()?;

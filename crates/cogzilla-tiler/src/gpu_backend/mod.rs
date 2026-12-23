@@ -310,7 +310,7 @@ pub struct GpuBackend {
     jpeg: Mutex<GpuJpegEncoder>,
     stats: Mutex<GpuStatsReducer>,
     weighted_stats: Mutex<GpuWeightedStatsReducer>,
-    temporal: Arc<Mutex<GpuTemporalReducer>>,
+    temporal: Mutex<GpuTemporalReducer>,
     in_flight: AtomicUsize,
     policy_declines: [AtomicU64; 3],
     fallbacks: [AtomicU64; GpuFallbackReason::ALL.len()],
@@ -1186,7 +1186,7 @@ impl GpuBackend {
         let jpeg = Mutex::new(GpuJpegEncoder::with_pipeline(&ctx, jpeg_pipeline));
         let stats = Mutex::new(GpuStatsReducer::with_pipeline(&ctx, stats_pipeline));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
-        let temporal = Arc::new(Mutex::new(GpuTemporalReducer::new(&ctx)));
+        let temporal = Mutex::new(GpuTemporalReducer::new(&ctx));
         Ok(Arc::new(Self {
             ctx,
             policy,
