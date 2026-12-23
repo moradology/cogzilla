@@ -1350,7 +1350,7 @@ async fn compute_mosaic_empty_polygon_stats_probed_and_fallbacks() {
     let mosaic_probed = ResolvedMosaic::Catalog {
         catalog: Arc::new(probed_cat),
     };
-    let (v_probed, used) = compute_mosaic_empty_polygon_stats(
+    let (v_probed, used, _) = compute_mosaic_empty_polygon_stats_with_failures(
         &tiler,
         &mosaic_probed,
         &filter,
@@ -1376,7 +1376,7 @@ async fn compute_mosaic_empty_polygon_stats_probed_and_fallbacks() {
     // 1) orig_expr_raw fallback
     let mut opts_expr = default_stats_opts(Selection::First);
     opts_expr.orig_expr_raw = Some("ndvi ; ndwi");
-    let (v_expr, _) = compute_mosaic_empty_polygon_stats(
+    let (v_expr, _, _) = compute_mosaic_empty_polygon_stats_with_failures(
         &tiler,
         &mosaic_empty,
         &filter,
@@ -1393,7 +1393,7 @@ async fn compute_mosaic_empty_polygon_stats_probed_and_fallbacks() {
     // 2) bidx fallback
     let mut opts_bidx = default_stats_opts(Selection::First);
     opts_bidx.bidx = &[2, 4];
-    let (v_bidx, _) = compute_mosaic_empty_polygon_stats(
+    let (v_bidx, _, _) = compute_mosaic_empty_polygon_stats_with_failures(
         &tiler,
         &mosaic_empty,
         &filter,
@@ -1413,7 +1413,7 @@ async fn compute_mosaic_empty_polygon_stats_probed_and_fallbacks() {
     let assets = vec!["red".to_string(), "nir".to_string()];
     let mut opts_assets = default_stats_opts(Selection::First);
     opts_assets.assets = &assets;
-    let (v_assets, _) = compute_mosaic_empty_polygon_stats(
+    let (v_assets, _, _) = compute_mosaic_empty_polygon_stats_with_failures(
         &tiler,
         &mosaic_empty,
         &filter,
@@ -1428,7 +1428,7 @@ async fn compute_mosaic_empty_polygon_stats_probed_and_fallbacks() {
     assert_eq!(v_assets["b2"]["description"], "nir");
 
     // 4) default single-band fallback
-    let (v_def, _) = compute_mosaic_empty_polygon_stats(
+    let (v_def, _, _) = compute_mosaic_empty_polygon_stats_with_failures(
         &tiler,
         &mosaic_empty,
         &filter,

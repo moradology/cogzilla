@@ -188,15 +188,6 @@ pub(crate) async fn query_catalog_window_with_assets_wgs84(
     }
 }
 
-pub async fn query_catalog_windows(
-    catalog: &dyn SceneCatalog,
-    windows: &[TemporalWindow],
-    bbox_3857: [f64; 4],
-    grid: Option<SampleGrid>,
-) -> Result<Vec<Vec<String>>, TilerError> {
-    query_catalog_windows_with_assets(catalog, windows, bbox_3857, grid, &[]).await
-}
-
 pub(crate) async fn query_catalog_windows_with_assets_wgs84(
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],

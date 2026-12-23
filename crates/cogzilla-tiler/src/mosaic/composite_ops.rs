@@ -1419,30 +1419,9 @@ fn build_empty_mosaic_stats_json(
 /// Build empty per-band statistics for a mosaic polygon/mask that intersects no scenes,
 /// matching the band keys, descriptions, histogram dtype, and geometry fields of an
 /// intersecting feature on the same mosaic.
-pub async fn compute_mosaic_empty_polygon_stats<S: CogBlockStore>(
-    tiler: &TilerContext<S>,
-    mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,
-    params: &crate::mosaic::catalog_ops::CatalogFilterParams,
-    mask: &PolygonMask,
-    opts: &MosaicStatsOpts<'_>,
-    stats_opts: &StatsOptions,
-    build_expr_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
-) -> Result<(Value, Vec<String>), TilerError> {
-    let (json, used, _) = compute_mosaic_empty_polygon_stats_with_failures(
-        tiler,
-        mosaic,
-        params,
-        mask,
-        opts,
-        stats_opts,
-        build_expr_bands,
-    )
-    .await?;
-    Ok((json, used))
-}
-
-/// Like [`compute_mosaic_empty_polygon_stats`], also returning failed schema-probe assets when
-/// probe failures forced fallback metadata (empty when a probe succeeded or no probes failed).
+///
+/// Also returns failed schema-probe assets when probe failures forced fallback metadata
+/// (empty when a probe succeeded or no probes failed).
 pub async fn compute_mosaic_empty_polygon_stats_with_failures<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,

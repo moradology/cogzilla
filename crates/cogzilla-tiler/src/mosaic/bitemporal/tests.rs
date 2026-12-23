@@ -351,7 +351,7 @@ async fn query_catalog_windows_forwards_grid_only_for_first_and_propagates_error
         make_window("2024-07", Selection::Mean),
     ];
     let grid = SampleGrid::for_image(256, 256, true);
-    let res = query_catalog_windows(&cat, &windows, bbox_3857, grid)
+    let res = query_catalog_windows_with_assets(&cat, &windows, bbox_3857, grid, &[])
         .await
         .expect("catalog query succeeds");
     assert_eq!(res.len(), 2);
@@ -370,9 +370,15 @@ async fn query_catalog_windows_forwards_grid_only_for_first_and_propagates_error
     );
 
     // Catalog without datetime support wraps CatalogError::BadRequest as TilerError::Catalog.
-    let err = query_catalog_windows(&UnsupportedDatetimeCatalog, &windows, bbox_3857, grid)
-        .await
-        .unwrap_err();
+    let err = query_catalog_windows_with_assets(
+        &UnsupportedDatetimeCatalog,
+        &windows,
+        bbox_3857,
+        grid,
+        &[],
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, TilerError::Catalog(_)));
 }
 

@@ -853,7 +853,7 @@ pub struct MosaicTileRenderOpts<'a> {
     pub quality_expr: Option<&'a str>,
 }
 
-/// Tile target & styling parameters for [`render_mosaic_scenes_styled`].
+/// Tile target & styling parameters for [`render_mosaic_scenes_styled_with_coverage`].
 #[derive(Debug, Clone)]
 pub struct MosaicTileSpec {
     pub tile: cogzilla_proj::TileCoord,
@@ -1300,30 +1300,6 @@ pub struct MosaicStyledTile {
     /// Populated for [`Selection::First`]; always `false` for non-`First` selections,
     /// which do not use two-phase coverage-pruning fallback.
     pub has_unfilled_pixels: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
-    tiler: &TilerContext<S>,
-    scenes: &[Vec<String>],
-    treq: MosaicTileSpec,
-    opts: &MosaicTileRenderOpts<'_>,
-    first_has_colormap: bool,
-    first_on_one_grid: bool,
-    failed_out: &mut Vec<String>,
-) -> Result<Bytes, TilerError> {
-    render_mosaic_scenes_styled_with_coverage(
-        tiler,
-        scenes,
-        treq,
-        opts,
-        first_has_colormap,
-        first_on_one_grid,
-        false,
-        failed_out,
-    )
-    .await
-    .map(|out| out.bytes)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -295,16 +295,7 @@ fn fold_scene_unscale(cog: &OpenedCog, style: &RenderStyle, unscale: bool) -> Op
 
 impl<S: CogBlockStore> TilerContext<S> {
     /// Render a dynamic front-to-back mosaic across pre-grouped multi-asset scenes.
-    pub async fn render_mosaic_scenes_with_report(
-        &self,
-        scenes: &[Vec<String>],
-        req: &TileRequest,
-    ) -> Result<(Bytes, Vec<String>), TilerError> {
-        let dispatch = req.dispatch(&req.bands);
-        self.render_mosaic_scenes_style_with_report(scenes, dispatch)
-            .await
-    }
-
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
     pub(crate) async fn render_mosaic_scenes_style_with_report(
         &self,
         scenes: &[Vec<String>],
@@ -509,58 +500,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok((planes, sample_type))
     }
 
-    /// Stream each contributing scene's raw `f64` CHW values over the tile to `each`,
-    /// merging every opened scene's sample-type rule into `opened_rule` regardless of pixel content.
-    pub async fn mosaic_scene_values_f64(
-        &self,
-        scenes: &[Vec<String>],
-        req: &TileRequest,
-        opened_rule: &mut crate::array_type::DtypeRule,
-        mut each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
-    ) -> Result<(), TilerError> {
-        self.stream_mosaic_values(
-            scenes,
-            req,
-            OutputFormat::RawF64,
-            None,
-            opened_rule,
-            |bytes, kind, _| each(bytes, kind),
-        )
-        .await
-    }
-
-    /// Stream each contributing scene's raw `f32` CHW values over the tile to `each`.
-    pub async fn mosaic_scene_values(
-        &self,
-        scenes: &[Vec<String>],
-        req: &TileRequest,
-        each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
-    ) -> Result<(), TilerError> {
-        let mut ignored = crate::array_type::DtypeRule::default();
-        self.mosaic_scene_values_with_rule(scenes, req, &mut ignored, each)
-            .await
-    }
-
-    /// Like [`Self::mosaic_scene_values`], also merging every opened scene's sample-type rule
-    /// into `opened_rule` regardless of pixel content.
-    pub async fn mosaic_scene_values_with_rule(
-        &self,
-        scenes: &[Vec<String>],
-        req: &TileRequest,
-        opened_rule: &mut crate::array_type::DtypeRule,
-        mut each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
-    ) -> Result<(), TilerError> {
-        self.stream_mosaic_values(
-            scenes,
-            req,
-            OutputFormat::RawF32,
-            None,
-            opened_rule,
-            |bytes, kind, _| each(bytes, kind),
-        )
-        .await
-    }
-
+    /// Stream each contributing scene's raw CHW values over the tile to `each` in `format`
+    /// ([`OutputFormat::RawF32`] or [`OutputFormat::RawF64`]), merging every opened scene's
+    /// sample-type rule into `opened_rule` regardless of pixel content.
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
     pub(crate) async fn stream_mosaic_values(
         &self,
         scenes: &[Vec<String>],

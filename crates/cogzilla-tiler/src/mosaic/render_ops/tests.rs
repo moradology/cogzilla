@@ -71,7 +71,10 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
 
     // 1) engine.rs fast path
     let err_engine = tiler
-        .render_mosaic_scenes_with_report(&bad_req_scenes, &band3_req)
+        .render_mosaic_scenes_style_with_report(
+            &bad_req_scenes,
+            band3_req.dispatch(&band3_req.bands),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -85,7 +88,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         buffer: 1.0,
         ..tile_opts(Selection::First, plain_look(true))
     };
-    let err_styled_rgba = render_mosaic_scenes_styled(
+    let err_styled_rgba = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &bad_req_scenes,
         MosaicTileSpec {
@@ -99,6 +102,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         &opts_buf,
         false,
         true,
+        false,
         &mut failed,
     )
     .await
@@ -109,7 +113,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     );
 
     // 3) render_ops.rs needs_bbox_mosaic Npy path
-    let err_styled_npy = render_mosaic_scenes_styled(
+    let err_styled_npy = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &bad_req_scenes,
         MosaicTileSpec {
@@ -123,6 +127,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         &opts_buf,
         false,
         true,
+        false,
         &mut failed,
     )
     .await
@@ -135,7 +140,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     // 4) render_ops.rs pixel_selection=Mean path
     let mut opts_mean = opts_buf.clone();
     opts_mean.pixel_selection = Selection::Mean;
-    let err_mean = render_mosaic_scenes_styled(
+    let err_mean = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &bad_req_scenes,
         MosaicTileSpec {
@@ -149,6 +154,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         &opts_mean,
         false,
         true,
+        false,
         &mut failed,
     )
     .await
@@ -215,14 +221,17 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     };
 
     let (ok_engine, failed_engine) = tiler
-        .render_mosaic_scenes_with_report(&skippable_scenes, &band1_req)
+        .render_mosaic_scenes_style_with_report(
+            &skippable_scenes,
+            band1_req.dispatch(&band1_req.bands),
+        )
         .await
         .unwrap();
     assert!(!ok_engine.is_empty());
     assert_eq!(failed_engine.len(), 1);
 
     let mut failed_styled = Vec::new();
-    let ok_styled = render_mosaic_scenes_styled(
+    let ok_styled = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &skippable_scenes,
         MosaicTileSpec {
@@ -236,10 +245,12 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         &opts_buf,
         false,
         true,
+        false,
         &mut failed_styled,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .bytes;
     assert!(!ok_styled.is_empty());
     assert_eq!(failed_styled.len(), 1);
 
@@ -339,7 +350,7 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
         vec![s2_i32.to_string_lossy().into_owned()],
     ];
     let mut failed = Vec::new();
-    let npy_i32 = render_mosaic_scenes_styled(
+    let npy_i32 = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &scenes_i32,
         MosaicTileSpec {
@@ -353,10 +364,12 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
         &opts,
         false,
         true,
+        false,
         &mut failed,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .bytes;
     assert!(npy_i32.starts_with(b"\x93NUMPY"), "must have NPY header");
     let hdr_len = usize::from(u16::from_le_bytes([npy_i32[8], npy_i32[9]]));
     let hdr = std::str::from_utf8(&npy_i32[10..10 + hdr_len]).unwrap();
@@ -385,7 +398,7 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
 
     // 2. Single-scene Float64 RawF64 with nodata=-9999 -> top half NaN, bottom half exact f64.
     let scenes_f64 = vec![vec![s1_f64.to_string_lossy().into_owned()]];
-    let raw_f64 = render_mosaic_scenes_styled(
+    let raw_f64 = render_mosaic_scenes_styled_with_coverage(
         &tiler,
         &scenes_f64,
         MosaicTileSpec {
@@ -399,10 +412,12 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
         &opts,
         false,
         true,
+        false,
         &mut failed,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .bytes;
     assert_eq!(raw_f64.len(), 2 * n_px * 8);
     let f_top = f64::from_le_bytes(raw_f64[0..8].try_into().unwrap());
     let f_bot_b1 = f64::from_le_bytes(raw_f64[bot_idx * 8..bot_idx * 8 + 8].try_into().unwrap());
