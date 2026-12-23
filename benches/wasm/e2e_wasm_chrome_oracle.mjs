@@ -18,6 +18,14 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
+import {
+  COMPARE_RGBA_SOURCE,
+  findChrome,
+  isWithinRoot,
+  parseByteRange,
+  readFileOrReplyError,
+  safeResolveUnder,
+} from './chrome_e2e_lib.mjs';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -50,38 +58,6 @@ function parseArgs(argv) {
   return out;
 }
 
-function findChrome(override) {
-  const candidates = [
-    override,
-    process.env.CHROME_BIN,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ].filter(Boolean);
-  for (const c of candidates) if (existsSync(c)) return c;
-  throw new Error('Could not find Chrome/Chromium binary. Pass --chrome /path/to/chrome.');
-}
-
-function isWithinRoot(candidatePath, rootDir) {
-  const r = resolve(rootDir);
-  const p = resolve(candidatePath);
-  return p === r || p.startsWith(r.endsWith(sep) ? r : r + sep);
-}
-
-function safeResolveUnder(rootDir, relPath) {
-  let decoded;
-  try {
-    decoded = decodeURIComponent(relPath);
-  } catch {
-    return null;
-  }
-  if (decoded.includes('\0')) return null;
-  const target = resolve(rootDir, decoded);
-  return isWithinRoot(target, rootDir) ? target : null;
-}
-
 function commonParentDir(paths) {
   if (!paths.length) return null;
   const split = paths.map((p) => resolve(p).split(sep));
@@ -95,23 +71,6 @@ function commonParentDir(paths) {
   if (!common.length) return sep;
   const joined = common.join(sep) || sep;
   return joined === resolve(paths[0]) ? dirname(joined) : joined;
-}
-
-function parseByteRange(rangeHeader, total) {
-  const suf = /^bytes=-(\d+)$/.exec(rangeHeader);
-  if (suf) {
-    const n = Number(suf[1]);
-    if (!Number.isSafeInteger(n) || n <= 0 || total === 0) return null;
-    const start = Math.max(0, total - n);
-    return { start, end: total - 1 };
-  }
-  const m = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader);
-  if (!m) return null;
-  const start = Number(m[1]);
-  const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return null;
-  if (start >= total || start > end) return null;
-  return { start, end };
 }
 
 const args = parseArgs(process.argv);
@@ -143,17 +102,6 @@ for (const entry of manifest) {
     process.exit(1);
   }
   fileBySlug.set(entry.slug, resolvedPath);
-}
-
-function readFileOrReplyError(res, filePath) {
-  try {
-    return readFileSync(filePath);
-  } catch (err) {
-    const status = err && err.code === 'ENOENT' ? 404 : 500;
-    res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end(status === 404 ? 'Not Found' : 'Internal Server Error');
-    return null;
-  }
 }
 
 function serveRange(req, res, filePath) {
@@ -190,60 +138,7 @@ function serveRange(req, res, filePath) {
 const HTML = `<!doctype html><html><body><script type="module">
 import initWasm, * as wasm from '/pkg/cogzilla_wasm.js';
 
-const EXPECTED_BYTES = 256 * 256 * 4;
-
-function compareRgba(w, o) {
-  if (!w || !o || w.length !== EXPECTED_BYTES || o.length !== EXPECTED_BYTES) {
-    return {
-      lengthMismatch: true,
-      wLen: w ? w.length : -1,
-      oLen: o ? o.length : -1,
-    };
-  }
-  const n = 256 * 256;
-  let oracleOpaque = 0, wasmOpaque = 0, bothOpaque = 0;
-  let alphaDiffCount = 0, alphaSumAbs = 0, alphaMaxDiff = 0;
-  let rgbSumAbs = 0, rgbMaxDiff = 0;
-  for (let i = 0; i < n; i++) {
-    const k = i * 4;
-    const waVal = w[k + 3], oaVal = o[k + 3];
-    const wa = waVal > 0, oa = oaVal > 0;
-    if (oa) oracleOpaque++;
-    if (wa) wasmOpaque++;
-    const da = Math.abs(waVal - oaVal);
-    if (da > 0) {
-      alphaDiffCount++;
-      alphaSumAbs += da;
-      if (da > alphaMaxDiff) alphaMaxDiff = da;
-    }
-    if (wa && oa) {
-      bothOpaque++;
-      const dr = Math.abs(w[k] - o[k]);
-      const dg = Math.abs(w[k + 1] - o[k + 1]);
-      const db = Math.abs(w[k + 2] - o[k + 2]);
-      rgbSumAbs += dr + dg + db;
-      const md = Math.max(dr, dg, db);
-      if (md > rgbMaxDiff) rgbMaxDiff = md;
-    }
-  }
-  const coverageLossPct = oracleOpaque > 0
-    ? +(((oracleOpaque - bothOpaque) / oracleOpaque) * 100).toFixed(3)
-    : (wasmOpaque > 0 ? 100 : 0);
-  return {
-    lengthMismatch: false,
-    oracleOpaque,
-    wasmOpaque,
-    bothOpaque,
-    coverageLossPct,
-    alphaDiffCount,
-    alphaMismatchPct: +((alphaDiffCount / n) * 100).toFixed(3),
-    alphaMae: +(alphaSumAbs / n).toFixed(3),
-    alphaMaxDiff,
-    rgbMae: bothOpaque ? +(rgbSumAbs / (bothOpaque * 3)).toFixed(3) : 0,
-    rgbMaxDiff,
-  };
-}
-
+${COMPARE_RGBA_SOURCE}
 async function fetchChecked(url) {
   const resp = await fetch(url);
   if (!resp.ok) {

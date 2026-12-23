@@ -13,9 +13,16 @@
 
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { extname, join, resolve, sep } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
+import {
+  COMPARE_RGBA_SOURCE,
+  findChrome,
+  parseByteRange,
+  readFileOrReplyError,
+  safeResolveUnder,
+} from './chrome_e2e_lib.mjs';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -45,67 +52,6 @@ function parseArgs(argv) {
   return out;
 }
 
-function findChrome(override) {
-  for (const c of [
-    override,
-    process.env.CHROME_BIN,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ].filter(Boolean)) {
-    if (existsSync(c)) return c;
-  }
-  throw new Error('Could not find Chrome/Chromium binary. Pass --chrome /path/to/chrome.');
-}
-
-function isWithinRoot(candidatePath, rootDir) {
-  const r = resolve(rootDir);
-  const p = resolve(candidatePath);
-  return p === r || p.startsWith(r.endsWith(sep) ? r : r + sep);
-}
-
-function safeResolveUnder(rootDir, relPath) {
-  let decoded;
-  try {
-    decoded = decodeURIComponent(relPath);
-  } catch {
-    return null;
-  }
-  if (decoded.includes('\0')) return null;
-  const target = resolve(rootDir, decoded);
-  return isWithinRoot(target, rootDir) ? target : null;
-}
-
-function parseByteRange(rangeHeader, total) {
-  const suf = /^bytes=-(\d+)$/.exec(rangeHeader);
-  if (suf) {
-    const n = Number(suf[1]);
-    if (!Number.isSafeInteger(n) || n <= 0 || total === 0) return null;
-    const start = Math.max(0, total - n);
-    return { start, end: total - 1 };
-  }
-  const m = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader);
-  if (!m) return null;
-  const start = Number(m[1]);
-  const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return null;
-  if (start >= total || start > end) return null;
-  return { start, end };
-}
-
-function readFileOrReplyError(res, filePath) {
-  try {
-    return readFileSync(filePath);
-  } catch (err) {
-    const status = err && err.code === 'ENOENT' ? 404 : 500;
-    res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end(status === 404 ? 'Not Found' : 'Internal Server Error');
-    return null;
-  }
-}
-
 const args = parseArgs(process.argv);
 const chromeBin = findChrome(args.chrome);
 const manifestPath = join(args.oracleDir, 'manifest.json');
@@ -125,60 +71,7 @@ let injected503Hits = 0;
 const HTML = `<!doctype html><html><body><script type="module">
 import initWasm, * as wasm from '/pkg/cogzilla_wasm.js';
 
-const EXPECTED_BYTES = 256 * 256 * 4;
-
-function cmp(w, o) {
-  if (!w || !o || w.length !== EXPECTED_BYTES || o.length !== EXPECTED_BYTES) {
-    return {
-      lengthMismatch: true,
-      wLen: w ? w.length : -1,
-      oLen: o ? o.length : -1,
-    };
-  }
-  const n = 256 * 256;
-  let oracleOpaque = 0, wasmOpaque = 0, bothOpaque = 0;
-  let alphaDiffCount = 0, alphaSumAbs = 0, alphaMaxDiff = 0;
-  let rgbSumAbs = 0, rgbMaxDiff = 0;
-  for (let i = 0; i < n; i++) {
-    const k = i * 4;
-    const waVal = w[k + 3], oaVal = o[k + 3];
-    const wa = waVal > 0, oa = oaVal > 0;
-    if (oa) oracleOpaque++;
-    if (wa) wasmOpaque++;
-    const da = Math.abs(waVal - oaVal);
-    if (da > 0) {
-      alphaDiffCount++;
-      alphaSumAbs += da;
-      if (da > alphaMaxDiff) alphaMaxDiff = da;
-    }
-    if (wa && oa) {
-      bothOpaque++;
-      const dr = Math.abs(w[k] - o[k]);
-      const dg = Math.abs(w[k + 1] - o[k + 1]);
-      const db = Math.abs(w[k + 2] - o[k + 2]);
-      rgbSumAbs += dr + dg + db;
-      const md = Math.max(dr, dg, db);
-      if (md > rgbMaxDiff) rgbMaxDiff = md;
-    }
-  }
-  const coverageLossPct = oracleOpaque > 0
-    ? +(((oracleOpaque - bothOpaque) / oracleOpaque) * 100).toFixed(3)
-    : (wasmOpaque > 0 ? 100 : 0);
-  return {
-    lengthMismatch: false,
-    oracleOpaque,
-    wasmOpaque,
-    bothOpaque,
-    coverageLossPct,
-    alphaDiffCount,
-    alphaMismatchPct: +((alphaDiffCount / n) * 100).toFixed(3),
-    alphaMae: +(alphaSumAbs / n).toFixed(3),
-    alphaMaxDiff,
-    rgbMae: bothOpaque ? +(rgbSumAbs / (bothOpaque * 3)).toFixed(3) : 0,
-    rgbMaxDiff,
-  };
-}
-
+${COMPARE_RGBA_SOURCE}
 function checkMetrics(res, exact) {
   if (res.lengthMismatch) return 'length_mismatch';
   if (res.oracleOpaque > 0 && res.bothOpaque === 0) return 'empty_overlap';
@@ -226,7 +119,7 @@ async function run() {
       await wasm.open_zarr(url, c.variable, JSON.stringify(c.opts.sel || []));
       const w = await wasm.render_zarr_tile_rgba(url, c.z, c.x, c.y, JSON.stringify(c.opts));
       const o = new Uint8Array(await (await fetchChecked('/zarr/' + c.oracle)).arrayBuffer());
-      const res = cmp(w, o);
+      const res = compareRgba(w, o);
       results[c.name] = res;
       const errReason = checkMetrics(res, Boolean(c.exact));
       if (errReason) failures.push({ name: c.name, reason: errReason, res });
@@ -246,7 +139,7 @@ async function run() {
         const hits = ctrl.hits ?? 0;
         const mentions503 = /503/.test(err503Msg);
         const w2 = await wasm.render_zarr_tile_rgba(url, c.z, c.x, c.y, JSON.stringify(c.opts));
-        const res2 = cmp(w2, o);
+        const res2 = compareRgba(w2, o);
         results[c.name + '_503_recovery'] = { rejected, injected503Hits: hits, mentions503, err503Msg, ...res2 };
         const recReason = checkMetrics(res2, Boolean(c.exact));
         if (!rejected || hits <= 0 || !mentions503 || recReason) {

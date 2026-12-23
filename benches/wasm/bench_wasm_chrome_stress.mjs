@@ -27,18 +27,11 @@ import { extname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { MIME, findChrome } from './chrome_e2e_lib.mjs';
 
 const __dirname = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const REPO_ROOT = resolve(__dirname, '../..');
 const DEMO_DIR = join(REPO_ROOT, 'examples/wasm-demo');
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.tif': 'image/tiff',
-};
 
 function parseArgs(argv) {
   const out = {
@@ -59,23 +52,6 @@ function parseArgs(argv) {
     else if (a === '--timeout-ms' && argv[i + 1]) out.timeoutMs = Math.max(10_000, Number(argv[++i]) | 0);
   }
   return out;
-}
-
-function findChrome(override) {
-  const candidates = [
-    override,
-    process.env.CHROME_BIN,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ].filter(Boolean);
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  throw new Error('Could not find Chrome/Chromium binary. Pass --chrome /path/to/chrome.');
 }
 
 function loadFixtures(dir) {
