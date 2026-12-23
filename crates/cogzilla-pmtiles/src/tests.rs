@@ -138,7 +138,7 @@ fn compression_other_one_normalizes_in_codec_helpers() {
 }
 
 #[test]
-fn lookup_entry_byte_range_and_tile_step_use_distinct_base_offsets() {
+fn leaf_and_tile_lookups_use_distinct_base_offsets() {
     let mut b = PmTilesBuilder::new(TileType::Png)
         .with_internal_compression(Compression::None)
         .with_tile_compression(Compression::None)
@@ -159,13 +159,20 @@ fn lookup_entry_byte_range_and_tile_step_use_distinct_base_offsets() {
     )
     .unwrap();
 
-    // Verify lookup_entry_byte_range directly on a leaf entry vs tile entry.
+    // A leaf entry resolves against leaf_dirs_offset, not tile_data_offset.
     let leaf_entry = root
         .iter()
         .find(|e| e.run_length == 0)
         .expect("expected leaf entry");
     assert_eq!(
-        lookup_entry_byte_range(&hdr, leaf_entry).unwrap(),
+        resolve_dir_lookup(
+            &hdr,
+            DirLookup::Leaf {
+                offset: leaf_entry.offset,
+                length: leaf_entry.length,
+            }
+        )
+        .unwrap(),
         TileLookupStep::Leaf {
             start: hdr.leaf_dirs_offset + leaf_entry.offset,
             end: hdr.leaf_dirs_offset + leaf_entry.offset + leaf_entry.length,
@@ -195,26 +202,22 @@ fn lookup_entry_byte_range_and_tile_step_use_distinct_base_offsets() {
     );
 
     // Out-of-bounds entry past tile_data_bytes is rejected safely.
-    let oob_entry = DirEntry {
-        tile_id: 0,
+    let oob = DirLookup::Tile {
         offset: hdr.tile_data_bytes,
         length: 4,
-        run_length: 1,
     };
     assert!(matches!(
-        lookup_entry_byte_range(&hdr, &oob_entry),
+        resolve_dir_lookup(&hdr, oob),
         Err(PmTilesError::InvalidDirectory(_))
     ));
 
     // Zero-length tile entry resolves to Missing.
-    let empty_tile = DirEntry {
-        tile_id: 0,
+    let empty_tile = DirLookup::Tile {
         offset: 0,
         length: 0,
-        run_length: 1,
     };
     assert_eq!(
-        lookup_entry_byte_range(&hdr, &empty_tile).unwrap(),
+        resolve_dir_lookup(&hdr, empty_tile).unwrap(),
         TileLookupStep::Missing
     );
 }

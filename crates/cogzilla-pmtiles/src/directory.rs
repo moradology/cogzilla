@@ -428,28 +428,6 @@ pub fn resolve_dir_lookup(
     }
 }
 
-/// Compute the exact absolute archive byte range for a single [`DirEntry`] using `header`'s
-/// `tile_data_offset` (when `run_length > 0`) or `leaf_dirs_offset` (when `run_length == 0`).
-pub fn lookup_entry_byte_range(
-    header: &PmTilesHeader,
-    entry: &DirEntry,
-) -> Result<TileLookupStep, PmTilesError> {
-    let lookup = if entry.run_length == 0 {
-        DirLookup::Leaf {
-            offset: entry.offset,
-            length: entry.length,
-        }
-    } else if entry.length == 0 {
-        DirLookup::Missing
-    } else {
-        DirLookup::Tile {
-            offset: entry.offset,
-            length: entry.length,
-        }
-    };
-    resolve_dir_lookup(header, lookup)
-}
-
 /// Binary-search `entries` for `tile_id` and immediately resolve the resulting relative offset
 /// against `header` into an absolute archive byte range [`TileLookupStep`].
 pub fn lookup_tile_step(
