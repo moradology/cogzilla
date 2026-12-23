@@ -696,6 +696,14 @@ macro_rules! int_accessors {
     };
 }
 
+/// `s[idx]` with a panic location of its own. Within [`float_readers`] every index reports the macro
+/// call, so the arms' panic paths merge. The complex `f64` arm then also shares its conversion with the
+/// `F64` arm, which costs `f64` loops a jump per pixel.
+#[inline(always)]
+fn f64_at(s: &[f64], idx: usize) -> f64 {
+    s[idx]
+}
+
 /// Per-pixel readers of [`BandData`] in one float width.
 ///
 /// The arms of `$get` are expanded in place rather than routed through helpers such as
@@ -846,8 +854,8 @@ macro_rules! float_readers {
                     }
                 }
                 Self::ComplexF64 { re, im } => {
-                    let r = re[idx];
-                    let i = im[idx];
+                    let r = f64_at(re, idx);
+                    let i = f64_at(im, idx);
                     if r.is_finite() && i.is_finite() {
                         r.hypot(i) as $f
                     } else {

@@ -1,9 +1,10 @@
 //! Predictor 2 (horizontal differencing) decoders, integer reconstructors, and forward encoders.
 
 use super::{
-    BandStatAcc, ReconstructTileSpec, complex_le_bytes, deltiff_p2_decode_in_place,
+    BandStatAcc, ReconstructTileSpec, Sample, check_val, deltiff_p2_decode_in_place,
     finalize_deltiff_stats, finalize_stats, map_deltiff_err, map_deltiff_err_at, per_byte_order,
-    read_word, reconstruct_complex_words, reconstruct_words, validate_tile_buf,
+    read_complex_word, read_word, reconstruct_complex_words, reconstruct_words, single_pass,
+    stats_of_seen, validate_tile_buf,
 };
 use crate::ByteOrder;
 use crate::CodecError;
@@ -92,10 +93,7 @@ pub fn reconstruct_u16(
     #[cfg(target_endian = "little")]
     if bands_in_tile == 1 && byte_order == ByteOrder::Little && horizontal_diff {
         let mut data = vec![0u16; pixels].into_boxed_slice();
-        let mut any_valid = false;
-        let mut any_nodata = false;
-        let mut min_u = u16::MAX;
-        let mut max_u = u16::MIN;
+        let mut s = BandStatAcc::<u16>::EMPTY;
         if pixels > 0 {
             let row_layout = deltiff::Layout::new(w, 1, 1).map_err(map_deltiff_err)?;
             let codec = deltiff::Predictor2::new(
@@ -113,31 +111,7 @@ pub fn reconstruct_u16(
                 codec
                     .decode_row_in_place(dst_bytes)
                     .map_err(map_deltiff_err)?;
-                if let Some(nd) = nd_u16 {
-                    for &v in dst_row.iter() {
-                        if v == nd {
-                            any_nodata = true;
-                        } else {
-                            any_valid = true;
-                            if v < min_u {
-                                min_u = v;
-                            }
-                            if v > max_u {
-                                max_u = v;
-                            }
-                        }
-                    }
-                } else {
-                    any_valid = true;
-                    for &v in dst_row.iter() {
-                        if v < min_u {
-                            min_u = v;
-                        }
-                        if v > max_u {
-                            max_u = v;
-                        }
-                    }
-                }
+                s.record_ints(dst_row, nd_u16);
             }
         }
         return Ok(vec![DecodedBand {
@@ -147,46 +121,18 @@ pub fn reconstruct_u16(
             },
             width: tile_w,
             height: tile_h,
-            stats: finalize_stats(any_valid, any_nodata, min_u as f32, max_u as f32),
+            stats: finalize_stats(s.any_valid, s.any_nodata, s.min as f32, s.max as f32),
         }]);
     }
 
-    // Fast path: 1-band Little-Endian Predictor 1 (`!horizontal_diff`) with integer min/max.
-    if bands_in_tile == 1 && !horizontal_diff && matches!(byte_order, ByteOrder::Little) {
+    // Fast path: 1-band little-endian Predictor 1 copies and measures in one pass.
+    if bands_in_tile == 1
+        && !horizontal_diff
+        && byte_order == ByteOrder::Little
+        && (nd_u16.is_none() || single_pass::<u16>())
+    {
         let mut data = vec![0u16; pixels].into_boxed_slice();
-        let mut any_valid = false;
-        let mut any_nodata = false;
-        let mut min_u = u16::MAX;
-        let mut max_u = u16::MIN;
-        if let Some(nd) = nd_u16 {
-            for (dst, chunk) in data.iter_mut().zip(raw.chunks_exact(2)) {
-                let v = u16::from_le_bytes([chunk[0], chunk[1]]);
-                *dst = v;
-                if v == nd {
-                    any_nodata = true;
-                } else {
-                    any_valid = true;
-                    if v < min_u {
-                        min_u = v;
-                    }
-                    if v > max_u {
-                        max_u = v;
-                    }
-                }
-            }
-        } else {
-            for (dst, chunk) in data.iter_mut().zip(raw.chunks_exact(2)) {
-                let v = u16::from_le_bytes([chunk[0], chunk[1]]);
-                *dst = v;
-                if v < min_u {
-                    min_u = v;
-                }
-                if v > max_u {
-                    max_u = v;
-                }
-            }
-            any_valid = pixels > 0;
-        }
+        let s = copy_u16_le(raw, &mut data, nd_u16);
         return Ok(vec![DecodedBand {
             data: BandData::U16 {
                 data,
@@ -194,7 +140,7 @@ pub fn reconstruct_u16(
             },
             width: tile_w,
             height: tile_h,
-            stats: finalize_stats(any_valid, any_nodata, min_u as f32, max_u as f32),
+            stats: finalize_stats(s.any_valid, s.any_nodata, s.min as f32, s.max as f32),
         }]);
     }
 
@@ -206,8 +152,6 @@ pub fn reconstruct_u16(
         bands_in_tile,
         horizontal_diff,
         nd_u16,
-        u16::MAX,
-        u16::MIN,
         |bytes| read_word!(u16, bytes, BO),
         u16::wrapping_add,
         |v| v as f32,
@@ -215,17 +159,63 @@ pub fn reconstruct_u16(
     )))
 }
 
+/// Copy little-endian words into `dst` and measure them. Kept out of line, since inside its large
+/// caller the loop runs short of registers on WebAssembly.
+#[inline(never)]
+fn copy_u16_le(raw: &[u8], dst: &mut [u16], nodata: Option<u16>) -> BandStatAcc<u16> {
+    let mut any_valid = false;
+    let mut any_nodata = false;
+    let mut min = u16::MAX.key();
+    let mut max = u16::MIN.key();
+    let words = dst.iter_mut().zip(raw.chunks_exact(2));
+    if let Some(nd) = nodata.map(Sample::key) {
+        for (out, word) in words {
+            let v = u16::from_le_bytes([word[0], word[1]]);
+            *out = v;
+            let v = v.key();
+            if v == nd {
+                any_nodata = true;
+            } else {
+                any_valid = true;
+                if v < min {
+                    min = v;
+                }
+                if v > max {
+                    max = v;
+                }
+            }
+        }
+    } else {
+        for (out, word) in words {
+            let v = u16::from_le_bytes([word[0], word[1]]);
+            *out = v;
+            let v = v.key();
+            if v < min {
+                min = v;
+            }
+            if v > max {
+                max = v;
+            }
+        }
+        any_valid = !dst.is_empty();
+    }
+    BandStatAcc {
+        any_valid,
+        any_nodata,
+        min: u16::from_key(min),
+        max: u16::from_key(max),
+    }
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn reconstruct_compact_int<const N: usize, T: Copy + Default + Ord>(
+fn reconstruct_compact_int<const N: usize, T: Sample>(
     raw: &[u8],
     tile_w: u32,
     tile_h: u32,
     bands_in_tile: usize,
     horizontal_diff: bool,
     nd: Option<T>,
-    init_min: T,
-    init_max: T,
     from_bytes: impl Fn([u8; N]) -> T,
     wrapping_add: impl Fn(T, T) -> T,
     to_f32: impl Fn(T) -> f32,
@@ -238,27 +228,36 @@ fn reconstruct_compact_int<const N: usize, T: Copy + Default + Ord>(
     let mut slabs: Vec<Box<[T]>> = (0..bands_in_tile)
         .map(|_| vec![T::default(); w * h].into_boxed_slice())
         .collect();
-    let mut stats = vec![BandStatAcc::new(init_min, init_max); bands_in_tile];
+    let mut stats = vec![BandStatAcc::<T>::EMPTY; bands_in_tile];
 
     for y in 0..h {
         let row = &samples[y * samples_per_row..(y + 1) * samples_per_row];
         // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
         for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
             let dst = &mut slab[y * w..(y + 1) * w];
-            let mut s = *stat;
             let mut acc = T::default();
-            for (x, out) in dst.iter_mut().enumerate() {
-                let sample = from_bytes(row[x * bands_in_tile + b]);
-                let val = if horizontal_diff {
+            let mut sample = |bytes| {
+                let sample = from_bytes(bytes);
+                if horizontal_diff {
                     acc = wrapping_add(acc, sample);
                     acc
                 } else {
                     sample
-                };
-                *out = val;
-                s.record(val, nd == Some(val));
+                }
+            };
+            if single_pass::<T>() {
+                // Indexed, since the bounds check keeps 64-bit extrema from being emulated in vectors.
+                let samples = dst.iter_mut().enumerate().map(|(x, out)| {
+                    *out = sample(row[x * bands_in_tile + b]);
+                    *out
+                });
+                stat.record_each(samples, nd);
+                continue;
             }
-            *stat = s;
+            for (out, pixel) in dst.iter_mut().zip(row.chunks_exact(bands_in_tile)) {
+                *out = sample(pixel[b]);
+            }
+            stat.record_ints(dst, nd);
         }
     }
 
@@ -310,21 +309,40 @@ pub fn reconstruct_i8(
     horizontal_diff: bool,
     nodata: Option<f32>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let tile = ReconstructTileSpec {
-        tile_w,
-        tile_h,
-        bands_in_tile,
-        byte_order: ByteOrder::Little,
-    };
-    reconstruct_words(
-        raw,
-        tile,
-        horizontal_diff,
-        nodata.filter(|v| !v.is_nan()),
-        i8::from_le_bytes,
-        i8::wrapping_add,
-        f32::from,
-    )
+    let (pixels, samples_per_row, _) =
+        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 1)?;
+    let finite_nodata = nodata.filter(|v| !v.is_nan());
+    let sample = |byte: usize| check_val(f32::from(byte as u8 as i8), finite_nodata);
+    let values: [f32; 256] = std::array::from_fn(|byte| sample(byte).0);
+    let w = tile_w as usize;
+    let mut bands: Vec<_> = (0..bands_in_tile)
+        .map(|_| (AlignedF32Slab::new_uninit(pixels), [false; 256]))
+        .collect();
+    for y in 0..tile_h as usize {
+        let row = &raw[y * samples_per_row..(y + 1) * samples_per_row];
+        for (b, (slab, seen)) in bands.iter_mut().enumerate() {
+            let dst = &mut slab[y * w..(y + 1) * w];
+            let mut acc = 0u8;
+            for (out, pixel) in dst.iter_mut().zip(row.chunks_exact(bands_in_tile)) {
+                acc = if horizontal_diff {
+                    acc.wrapping_add(pixel[b])
+                } else {
+                    pixel[b]
+                };
+                *out = values[usize::from(acc)];
+                seen[usize::from(acc)] = true;
+            }
+        }
+    }
+    Ok(bands
+        .into_iter()
+        .map(|(slab, seen)| DecodedBand {
+            data: BandData::F32(slab),
+            width: tile_w,
+            height: tile_h,
+            stats: stats_of_seen(&seen, sample),
+        })
+        .collect())
 }
 
 /// Reconstruct `uint32` or `int32` Predictor 1 or Predictor 2 -> `BandData::F64`.
@@ -379,8 +397,6 @@ pub fn reconstruct_int64_exact(
                 bands_in_tile,
                 horizontal_diff,
                 $nodata,
-                $t::MAX,
-                $t::MIN,
                 |bytes| read_word!($t, bytes, BO),
                 $t::wrapping_add,
                 |v| (v as f32).clamp(f32::MIN, f32::MAX),
@@ -392,11 +408,18 @@ pub fn reconstruct_int64_exact(
             ))
         };
     }
-    Ok(if signed {
+    let mut bands = if signed {
         exact_bands!(i64, I64, nodata_i64)
     } else {
         exact_bands!(u64, U64, nodata_u64)
-    })
+    };
+    if tile_w == 0 || tile_h == 0 {
+        // An empty 64-bit tile holds no nodata either.
+        for band in &mut bands {
+            band.stats.no_nodata = true;
+        }
+    }
+    Ok(bands)
 }
 
 /// Reconstruct 64-bit unsigned (`Uint64`) or signed (`Int64`) integer tiles into exact
@@ -432,7 +455,7 @@ pub fn reconstruct_complex_int(
             horizontal_diff,
             nd,
             false,
-            |bytes| u64::from_le_bytes(complex_le_bytes(bytes, BO, horizontal_diff)),
+            |bytes| read_complex_word!(u64, bytes, BO, horizontal_diff),
             u64::wrapping_add,
             |word| (f64::from(word as i32), f64::from((word >> 32) as i32)),
         ))
@@ -443,7 +466,7 @@ pub fn reconstruct_complex_int(
             horizontal_diff,
             nd.map(|v| v as f32),
             false,
-            |bytes| u32::from_le_bytes(complex_le_bytes(bytes, BO, horizontal_diff)),
+            |bytes| read_complex_word!(u32, bytes, BO, horizontal_diff),
             u32::wrapping_add,
             |word| (f32::from(word as i16), f32::from((word >> 16) as i16)),
         ))
@@ -558,35 +581,8 @@ pub fn reconstruct_u8(
                 false,
             )?;
         }
-        let mut any_valid = false;
-        let mut any_nodata = false;
-        let mut min_u = u8::MAX;
-        let mut max_u = u8::MIN;
-        if let Some(nd) = nd_u8 {
-            for &v in data.iter() {
-                if v == nd {
-                    any_nodata = true;
-                } else {
-                    any_valid = true;
-                    if v < min_u {
-                        min_u = v;
-                    }
-                    if v > max_u {
-                        max_u = v;
-                    }
-                }
-            }
-        } else {
-            for &v in data.iter() {
-                if v < min_u {
-                    min_u = v;
-                }
-                if v > max_u {
-                    max_u = v;
-                }
-            }
-            any_valid = pixels > 0;
-        }
+        let mut s = BandStatAcc::<u8>::EMPTY;
+        s.record_ints(&data, nd_u8);
         return Ok(vec![DecodedBand {
             data: BandData::U8 {
                 data,
@@ -594,7 +590,7 @@ pub fn reconstruct_u8(
             },
             width: tile_w,
             height: tile_h,
-            stats: finalize_stats(any_valid, any_nodata, min_u as f32, max_u as f32),
+            stats: finalize_stats(s.any_valid, s.any_nodata, s.min as f32, s.max as f32),
         }]);
     }
 
@@ -605,8 +601,6 @@ pub fn reconstruct_u8(
         bands_in_tile,
         horizontal_diff,
         nd_u8,
-        u8::MAX,
-        u8::MIN,
         u8::from_le_bytes,
         u8::wrapping_add,
         |v| v as f32,

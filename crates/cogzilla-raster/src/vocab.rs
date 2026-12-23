@@ -48,11 +48,16 @@ macro_rules! impl_enum_text {
 pub(crate) use impl_enum_text;
 
 /// `s` in ASCII lowercase, written to `buf` without allocating (`None` when it does not fit).
+#[inline]
 pub fn ascii_lower<'b, const N: usize>(s: &str, buf: &'b mut [u8; N]) -> Option<&'b str> {
-    let out = buf.get_mut(..s.len())?;
-    out.copy_from_slice(s.as_bytes());
-    out.make_ascii_lowercase();
-    std::str::from_utf8(out).ok()
+    let bytes = s.as_bytes();
+    if bytes.len() > N {
+        return None;
+    }
+    for (dst, src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
 }
 
 impl std::fmt::Display for ParseEnumError {

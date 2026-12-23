@@ -42,25 +42,6 @@ pub struct ReconstructTileSpec {
     pub byte_order: ByteOrder,
 }
 
-/// Convert a complex sample to a little-endian word with the real component in its low half.
-/// LibTIFF swaps the entire Predictor 2 difference word. Raw samples swap each component.
-fn complex_le_bytes<const N: usize>(
-    mut bytes: [u8; N],
-    byte_order: ByteOrder,
-    horizontal: bool,
-) -> [u8; N] {
-    if byte_order == ByteOrder::Big {
-        if horizontal {
-            bytes.reverse();
-        } else {
-            let (re, im) = bytes.split_at_mut(N / 2);
-            re.reverse();
-            im.reverse();
-        }
-    }
-    bytes
-}
-
 /// Validate tile dimensions and input buffer length once before entering any reconstruction loop.
 ///
 /// Returns `(pixels, samples_per_row, row_bytes)` on success, or `CodecError::SizeMismatch` on
@@ -133,16 +114,6 @@ pub(super) struct BandStatAcc<T> {
 }
 
 impl<T: Copy + PartialOrd> BandStatAcc<T> {
-    /// Empty accumulator whose running `min`/`max` start at `init_min`/`init_max`.
-    pub(super) const fn new(init_min: T, init_max: T) -> Self {
-        Self {
-            any_valid: false,
-            any_nodata: false,
-            min: init_min,
-            max: init_max,
-        }
-    }
-
     #[inline(always)]
     pub(super) fn record(&mut self, v: T, is_nd: bool) {
         if is_nd {
@@ -159,8 +130,101 @@ impl<T: Copy + PartialOrd> BandStatAcc<T> {
     }
 }
 
+/// Sample whose range is taken over an integer key, since only integer extrema vectorize.
+pub(crate) trait Sample: Copy + Default + PartialOrd {
+    type Key: Copy + Ord + From<bool> + std::ops::BitOrAssign;
+    const MIN: Self;
+    const MAX: Self;
+    /// Order-preserving for every value but `NaN`; `-0.0` sorts below `0.0`.
+    fn key(self) -> Self::Key;
+    fn from_key(key: Self::Key) -> Self;
+}
+
+macro_rules! int_sample {
+    ($($t:ty => $key:ty),*) => {$(
+        impl Sample for $t {
+            type Key = $key;
+            const MIN: $t = <$t>::MIN;
+            const MAX: $t = <$t>::MAX;
+            #[inline(always)]
+            fn key(self) -> $key {
+                self as $key
+            }
+            #[inline(always)]
+            fn from_key(key: $key) -> $t {
+                key as $t
+            }
+        }
+    )*};
+}
+int_sample!(i64 => i64, u64 => u64);
+// WebAssembly has no narrow registers and would mask every comparison. Elsewhere the narrow key gives
+// a vector more lanes.
+#[cfg(target_arch = "wasm32")]
+int_sample!(u8 => u32, u16 => u32);
+#[cfg(not(target_arch = "wasm32"))]
+int_sample!(u8 => u8, u16 => u16);
+
+impl<T: Sample> BandStatAcc<T> {
+    /// Record `samples` in a single scalar loop.
+    #[inline(always)]
+    pub(super) fn record_each(&mut self, samples: impl Iterator<Item = T>, nodata: Option<T>) {
+        let mut s = BandStatAcc {
+            any_valid: self.any_valid,
+            any_nodata: self.any_nodata,
+            min: self.min.key(),
+            max: self.max.key(),
+        };
+        for v in samples {
+            s.record(v.key(), nodata == Some(v));
+        }
+        *self = Self {
+            any_valid: s.any_valid,
+            any_nodata: s.any_nodata,
+            min: T::from_key(s.min),
+            max: T::from_key(s.max),
+        };
+    }
+
+    /// [`Self::record_row`] for integers, whose only nodata is `nodata` itself.
+    #[inline(always)]
+    pub(super) fn record_ints(&mut self, row: &[T], nodata: Option<T>) {
+        if single_pass::<T>() {
+            return self.record_each(row.iter().copied(), nodata);
+        }
+        match nodata {
+            Some(nd) => self.record_row(row, |v| v == nd),
+            None => self.record_row(row, |_| false),
+        };
+    }
+}
+
 impl<F: FloatSample> BandStatAcc<F> {
-    pub(super) const EMPTY: Self = Self::new(F::INFINITY, F::NEG_INFINITY);
+    /// Fill `dst` with `samples` in a single pass, with a loop of its own when there is no nodata.
+    #[inline(always)]
+    pub(super) fn fill_row(
+        &mut self,
+        dst: &mut [F],
+        samples: impl Iterator<Item = F>,
+        finite_nodata: Option<F>,
+    ) {
+        let mut s = *self;
+        let rows = dst.iter_mut().zip(samples);
+        if finite_nodata.is_some() {
+            for (out, sample) in rows {
+                let (v, is_nd) = sample.check(finite_nodata);
+                *out = v;
+                s.record(v, is_nd);
+            }
+        } else {
+            for (out, sample) in rows {
+                let (v, is_nd) = sample.check(None);
+                *out = v;
+                s.record(v, is_nd);
+            }
+        }
+        *self = s;
+    }
 
     #[inline(always)]
     pub(super) fn finalize(self) -> BlockStats {
@@ -174,10 +238,8 @@ impl<F: FloatSample> BandStatAcc<F> {
 }
 
 /// Decoded output in one float width: its slab, nodata rules and band variants.
-pub(crate) trait FloatSample: Copy + PartialOrd {
+pub(crate) trait FloatSample: Sample {
     type Slab: std::ops::DerefMut<Target = [Self]>;
-    const INFINITY: Self;
-    const NEG_INFINITY: Self;
 
     /// The value as a [`BlockStats`] extremum.
     fn to_stat(self) -> f32;
@@ -196,17 +258,17 @@ pub(crate) trait FloatSample: Copy + PartialOrd {
 }
 
 macro_rules! float_sample {
-    ($f:ident, $check_val:ident, $check_complex:ident, $slab:ty, $new_slab:expr, $to_stat:expr,
+    ($f:ident, $key:ident, $check_val:ident, $check_complex:ident, $slab:ty, $new_slab:expr, $to_stat:expr,
      |$d:ident| $band:expr, |$re:ident, $im:ident| $complex_band:expr) => {
         #[inline(always)]
         pub(super) fn $check_val(v: $f, finite_nodata: Option<$f>) -> ($f, bool) {
-            if v.is_nan() {
-                ($f::NAN, true)
-            } else if let Some(nd) = finite_nodata {
-                if v == nd { ($f::NAN, true) } else { (v, false) }
+            let is_nd = if single_pass::<$f>() {
+                v.is_nan() || finite_nodata.is_some_and(|nd| v == nd)
             } else {
-                (v, false)
-            }
+                // Without branches, for loops to vectorize. `NaN` equals nothing, so means "none".
+                v.is_nan() | (v == finite_nodata.unwrap_or($f::NAN))
+            };
+            (if is_nd { $f::NAN } else { v }, is_nd)
         }
 
         /// Normalize complex `(re, im)` against `finite_nodata` and update `BlockStats` on
@@ -240,10 +302,23 @@ macro_rules! float_sample {
             }
         }
 
+        impl Sample for $f {
+            type Key = $key;
+            const MIN: $f = $f::NEG_INFINITY;
+            const MAX: $f = $f::INFINITY;
+            #[inline(always)]
+            fn key(self) -> $key {
+                let bits = self.to_bits() as $key;
+                bits ^ ((bits >> ($key::BITS - 1)) & $key::MAX)
+            }
+            #[inline(always)]
+            fn from_key(key: $key) -> $f {
+                $f::from_bits((key ^ ((key >> ($key::BITS - 1)) & $key::MAX)) as _)
+            }
+        }
+
         impl FloatSample for $f {
             type Slab = $slab;
-            const INFINITY: Self = $f::INFINITY;
-            const NEG_INFINITY: Self = $f::NEG_INFINITY;
 
             #[inline(always)]
             fn to_stat(self) -> f32 {
@@ -288,6 +363,7 @@ macro_rules! float_sample {
 
 float_sample!(
     f32,
+    i32,
     check_val,
     check_complex_f32,
     AlignedF32Slab,
@@ -298,6 +374,7 @@ float_sample!(
 );
 float_sample!(
     f64,
+    i64,
     check_val_f64,
     check_complex_f64,
     Vec<f64>,
@@ -326,9 +403,7 @@ pub(crate) fn mask_complex_nodata<F: FloatSample>(
     finite_nodata: Option<F>,
 ) -> BlockStats {
     let mut stat = BandStatAcc::<F>::EMPTY;
-    for (r, i) in re.iter_mut().zip(im) {
-        (*r, *i) = F::check_complex(*r, *i, finite_nodata, &mut stat);
-    }
+    normalize_complex_row(re, im, finite_nodata, false, &mut stat);
     stat.finalize()
 }
 
@@ -343,6 +418,20 @@ macro_rules! read_word {
     }};
 }
 use read_word;
+
+/// Read a complex sample as one `$t` with the real component in its low half. LibTIFF swaps the
+/// entire Predictor 2 difference word, but raw samples swap each component.
+macro_rules! read_complex_word {
+    ($t:ident, $bytes:expr, $byte_order:expr, $horizontal:expr) => {{
+        let word = read_word!($t, $bytes, $byte_order);
+        if $byte_order == ByteOrder::Big && !$horizontal {
+            word.rotate_left($t::BITS / 2)
+        } else {
+            word
+        }
+    }};
+}
+use read_complex_word;
 
 /// Evaluate `$call` with `$bo` bound to the constant byte order, so each order gets its own loop. A
 /// swap chosen per sample inside a shared loop slows most sample types.
@@ -392,17 +481,34 @@ fn reconstruct_words<const N: usize, T: Copy + Default, F: FloatSample>(
         let row = &samples[y * samples_per_row..(y + 1) * samples_per_row];
         // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
         for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+            let dst = &mut slab[y * w..(y + 1) * w];
             let mut acc = T::default();
-            let samples = row.chunks_exact(bands_in_tile).map(|pixel| {
-                let sample = from_bytes(pixel[b]);
+            let mut sample = |bytes| {
+                let sample = from_bytes(bytes);
                 to_float(if horizontal_diff {
                     acc = wrapping_add(acc, sample);
                     acc
                 } else {
                     sample
                 })
+            };
+            if single_pass::<F>() {
+                // Each loop has the form that runs faster on WebAssembly.
+                if finite_nodata.is_some() {
+                    let pixels = row.chunks_exact(bands_in_tile);
+                    stat.fill_row(dst, pixels.map(|pixel| sample(pixel[b])), finite_nodata);
+                } else {
+                    let samples = (0..w).map(|x| sample(row[x * bands_in_tile + b]));
+                    stat.fill_row(dst, samples, None);
+                }
+                continue;
+            }
+            fill_row(dst, stat, finite_nodata, |x, block| {
+                let pixels = row[x * bands_in_tile..].chunks_exact(bands_in_tile);
+                for (out, pixel) in block.iter_mut().zip(pixels) {
+                    *out = sample(pixel[b]);
+                }
             });
-            fill_row(&mut slab[y * w..(y + 1) * w], stat, finite_nodata, samples);
         }
     }
     Ok(float_bands::<F>(slabs, stats, tile_w, tile_h))
@@ -451,6 +557,27 @@ fn reconstruct_complex_words<const N: usize, T: Copy + Default, F: FloatSample>(
     Ok(bands.finish())
 }
 
+/// Normalize one decoded complex row and record its amplitudes. On WebAssembly one copy serves every
+/// predictor and byte order: V8 inlines `hypot` where a loop was hot when it optimized it, which
+/// leaves a loop per predictor slow for all but the first.
+#[inline(never)]
+fn normalize_complex_row<F: FloatSample>(
+    re: &mut [F],
+    im: &mut [F],
+    finite_nodata: Option<F>,
+    preserve_components: bool,
+    stat: &mut BandStatAcc<F>,
+) {
+    let mut s = *stat;
+    for (re, im) in re.iter_mut().zip(im) {
+        let normalized = F::check_complex(*re, *im, finite_nodata, &mut s);
+        if !preserve_components {
+            (*re, *im) = normalized;
+        }
+    }
+    *stat = s;
+}
+
 /// Paired `(re, im)` slabs and amplitude statistics of the bands of one complex tile.
 struct ComplexBands<F: FloatSample> {
     tile: ReconstructTileSpec,
@@ -483,6 +610,13 @@ impl<F: FloatSample> ComplexBands<F> {
         let (re, im, stat) = &mut self.bands[b];
         let re_row = &mut re[y * w..(y + 1) * w];
         let im_row = &mut im[y * w..(y + 1) * w];
+        if cfg!(target_arch = "wasm32") {
+            for (x, (re, im)) in re_row.iter_mut().zip(im_row.iter_mut()).enumerate() {
+                (*re, *im) = sample(x);
+            }
+            normalize_complex_row(re_row, im_row, finite_nodata, preserve_components, stat);
+            return;
+        }
         let mut s = *stat;
         for (x, (re_out, im_out)) in re_row.iter_mut().zip(im_row).enumerate() {
             let (re, im) = sample(x);
@@ -509,21 +643,88 @@ impl<F: FloatSample> ComplexBands<F> {
     }
 }
 
-/// Fill one band's row from `samples`, normalizing nodata and recording statistics.
+/// Statistics of a band of small samples from the set of values it contains. Marking a value takes one
+/// store per sample, cheaper than any comparison. `sample(i)` gives value `i` and whether it is nodata.
+fn stats_of_seen(seen: &[bool], sample: impl Fn(usize) -> (f32, bool)) -> BlockStats {
+    let mut stat = BandStatAcc::<f32>::EMPTY;
+    for (i, _) in seen.iter().enumerate().filter(|(_, seen)| **seen) {
+        let (v, is_nd) = sample(i);
+        stat.record(v, is_nd);
+    }
+    stat.finalize()
+}
+
+/// Whether samples of type `T` are decoded, checked and measured in one scalar loop, rather than in
+/// separate loops that vectorize. WebAssembly is linked for size, which leaves separate loops scalar
+/// too, and baseline x86-64 has vector extrema for the narrow integers only.
+const fn single_pass<T>() -> bool {
+    cfg!(target_arch = "wasm32") || (cfg!(not(target_arch = "aarch64")) && size_of::<T>() > 2)
+}
+
+/// Samples decoded at a time, few enough for a serial prefix sum to overlap the vector loops that
+/// normalize and measure its output.
+const BLOCK: usize = 48;
+
+/// Fill one band's row, normalizing nodata and recording statistics. `decode(x, block)` decodes the
+/// samples from column `x` on, called in column order.
 #[inline(always)]
 fn fill_row<F: FloatSample>(
     dst: &mut [F],
     stat: &mut BandStatAcc<F>,
     finite_nodata: Option<F>,
-    samples: impl Iterator<Item = F>,
+    mut decode: impl FnMut(usize, &mut [F]),
 ) {
-    let mut s = *stat;
-    for (out, sample) in dst.iter_mut().zip(samples) {
-        let (v, is_nd) = sample.check(finite_nodata);
-        *out = v;
-        s.record(v, is_nd);
+    let mut block = [F::default(); BLOCK];
+    for (i, dst) in dst.chunks_mut(BLOCK).enumerate() {
+        let block = &mut block[..dst.len()];
+        decode(i * BLOCK, block);
+        if stat.record_row(block, |v| v.check(finite_nodata).1) {
+            for (out, v) in dst.iter_mut().zip(&*block) {
+                *out = v.check(finite_nodata).0;
+            }
+        } else {
+            dst.copy_from_slice(block);
+        }
     }
-    *stat = s;
+}
+
+impl<T: Sample> BandStatAcc<T> {
+    pub(super) const EMPTY: Self = Self {
+        any_valid: false,
+        any_nodata: false,
+        min: T::MAX,
+        max: T::MIN,
+    };
+
+    /// Record samples and return whether `is_nd` marks any of them as nodata. Nodata counts in the
+    /// range as a sample known to be valid, which leaves a loop without branches that vectorizes.
+    #[inline(always)]
+    pub(super) fn record_row(&mut self, row: &[T], is_nd: impl Fn(T) -> bool) -> bool {
+        let valid = if self.any_valid {
+            self.min.key()
+        } else if let Some(v) = row.iter().find(|v| !is_nd(**v)) {
+            v.key()
+        } else {
+            self.any_nodata |= !row.is_empty();
+            return !row.is_empty();
+        };
+        let (mut min, mut max) = (self.min.key(), self.max.key());
+        // As wide as the key, so the flag needs no conversion between lane widths.
+        let mut any_nodata = T::Key::from(false);
+        for &v in row {
+            let nd = is_nd(v);
+            let key = if nd { valid } else { v.key() };
+            min = min.min(key);
+            max = max.max(key);
+            any_nodata |= T::Key::from(nd);
+        }
+        self.min = T::from_key(min);
+        self.max = T::from_key(max);
+        self.any_valid = true;
+        let any_nodata = any_nodata != T::Key::from(false);
+        self.any_nodata |= any_nodata;
+        any_nodata
+    }
 }
 
 /// Wrap planar slabs and their running statistics as decoded bands.

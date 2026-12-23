@@ -239,7 +239,13 @@ fn sample_nearest_block_run(
             if v == *nd { f32::NAN } else { v as f32 }
         }),
         BandData::F64(s) => {
-            return gather_run(&s[row], lx, dst, move |&v| transform_wide(v, nd_ov, sc_off));
+            // Written out: through `gather_run` this loop takes 6% more instructions.
+            let row = &s[row];
+            for (o, &x) in dst.iter_mut().zip(lx.iter()) {
+                // SAFETY: `x <= max_lx`, and `row` was sliced to `max_lx + 1` samples.
+                *o = transform_wide(unsafe { *row.get_unchecked(x as usize) }, nd_ov, sc_off);
+            }
+            return;
         }
         BandData::RgbU8Channel {
             rgb,

@@ -248,23 +248,30 @@ impl<'a> FbTable<'a> {
 
     /// Read a vector of `u32` values (empty if absent).
     pub fn get_u32_vec(&self, slot: usize) -> Result<Vec<u32>, FbError> {
-        self.get_num_vec(slot, "u32 vec", u32::from_le_bytes)
+        let Some((_, slice)) = self.follow_vec_bytes(slot, 4, "u32 vec")? else {
+            return Ok(Vec::new());
+        };
+        Ok(slice
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect())
     }
 
     /// Read a vector of `f64` values (empty if absent).
     pub fn get_f64_vec(&self, slot: usize) -> Result<Vec<f64>, FbError> {
-        self.get_num_vec(slot, "f64 vec", f64::from_le_bytes)
-    }
-
-    fn get_num_vec<const N: usize, T>(
-        &self,
-        slot: usize,
-        kind: &str,
-        from_le: impl Fn([u8; N]) -> T,
-    ) -> Result<Vec<T>, FbError> {
-        let found = self.follow_vec_bytes(slot, N, kind)?;
-        let words = found.map_or(&[][..], |(_, bytes)| bytes.as_chunks::<N>().0);
-        Ok(words.iter().copied().map(from_le).collect())
+        let Some((_, slice)) = self.follow_vec_bytes(slot, 8, "f64 vec")? else {
+            return Ok(Vec::new());
+        };
+        Ok(slice
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(f64::from_le_bytes)
+            .collect())
     }
 
     /// Read a vector of nested tables (empty if absent).

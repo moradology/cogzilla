@@ -5,9 +5,9 @@ use crate::ByteOrder;
 
 use super::pred1::{f16_to_f32, quantize_f16_nodata, reconstruct_f16_words, reconstruct_f64_words};
 use super::{
-    BandStatAcc, ComplexBands, FloatSample, ReconstructTileSpec, complex_le_bytes,
-    deltiff_prefix_sum_row, fill_row, finalize_deltiff_stats, float_bands, map_deltiff_err,
-    map_deltiff_err_at, per_byte_order, reconstruct_complex_words, validate_tile_buf,
+    BandStatAcc, ComplexBands, FloatSample, ReconstructTileSpec, deltiff_prefix_sum_row, fill_row,
+    finalize_deltiff_stats, float_bands, map_deltiff_err, map_deltiff_err_at, per_byte_order,
+    read_complex_word, read_word, reconstruct_complex_words, single_pass, validate_tile_buf,
 };
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
@@ -118,8 +118,17 @@ fn reconstruct_float_planes<const N: usize, F: FloatSample>(
         let planes = byte_planes(row, samples_per_row);
         // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
         for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-            let samples = (0..w).map(|x| from_planes(planes, x * bands_in_tile + b));
-            fill_row(&mut slab[y * w..(y + 1) * w], stat, finite_nodata, samples);
+            let dst = &mut slab[y * w..(y + 1) * w];
+            let sample = |x| from_planes(planes, x * bands_in_tile + b);
+            if single_pass::<F>() {
+                stat.fill_row(dst, (0..w).map(sample), finite_nodata);
+                continue;
+            }
+            fill_row(dst, stat, finite_nodata, |x, block| {
+                for (i, out) in block.iter_mut().enumerate() {
+                    *out = sample(x + i);
+                }
+            });
         }
     }
     Ok(float_bands::<F>(slabs, stats, tile_w, tile_h))
@@ -271,7 +280,7 @@ pub(crate) fn reconstruct_complex_float_impl(
             horizontal,
             nd,
             preserve_components,
-            |bytes| u128::from_le_bytes(complex_le_bytes(bytes, BO, horizontal)),
+            |bytes| read_complex_word!(u128, bytes, BO, horizontal),
             u128::wrapping_add,
             |w| (f64::from_bits(w as u64), f64::from_bits((w >> 64) as u64)),
         ))
@@ -282,7 +291,7 @@ pub(crate) fn reconstruct_complex_float_impl(
             horizontal,
             nd_f32,
             preserve_components,
-            |bytes| u64::from_le_bytes(complex_le_bytes(bytes, BO, horizontal)),
+            |bytes| read_complex_word!(u64, bytes, BO, horizontal),
             u64::wrapping_add,
             |w| (f32::from_bits(w as u32), f32::from_bits((w >> 32) as u32)),
         ))
