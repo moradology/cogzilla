@@ -13,10 +13,8 @@ fn cpu_params<'a>(cog: &'a OpenedCog, opts: &'a StatsOptions) -> CpuStatsParams<
     CpuStatsParams {
         cog,
         ifd_idx: 0,
-        poly_mask: None,
         unscale: false,
         nodata_override: None,
-        step: 1,
         sample_dims: None,
         opts,
         gpu: None,
@@ -50,10 +48,6 @@ fn make_opened_cog(
         .scales_offsets(scales, offsets)
         .build();
     OpenedCog::from_index(id, format!("mem://stats_cpu_{id}.tif"), index)
-}
-
-fn dummy_poly_mask() -> PolygonMask {
-    PolygonMask::empty()
 }
 
 #[test]
@@ -111,8 +105,6 @@ fn chunky_unmasked_clips_edge_tiles_skips_missing_and_all_nodata() {
         &cpu_params(&cog, &opts),
         StatsTiles::Chunky {
             tiles: vec![Some(t00), Some(t10), None, Some(t11)],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
 
@@ -130,7 +122,7 @@ fn chunky_unmasked_clips_edge_tiles_skips_missing_and_all_nodata() {
 }
 
 #[test]
-fn chunky_masked_strided_and_sample_dims_paths() {
+fn chunky_sample_dims_picks_target_grid_centers() {
     // 8x4 image, 2x1 tiles of 4x4.
     let cog = make_opened_cog(
         9002,
@@ -154,50 +146,7 @@ fn chunky_masked_strided_and_sample_dims_paths() {
     });
     let opts = StatsOptions::default();
 
-    // 1. Masked path with poly_mask: only first 4 pixels of tile 0 masked in; tile 1 has None mask.
-    let mut mask0 = vec![0u8; 16];
-    mask0[0] = 1;
-    mask0[1] = 1;
-    mask0[2] = 1;
-    mask0[3] = 1;
-    let poly = dummy_poly_mask();
-    let json_masked = compute_statistics_cpu(
-        &CpuStatsParams {
-            poly_mask: Some(&poly),
-            ..cpu_params(&cog, &opts)
-        },
-        StatsTiles::Chunky {
-            tiles: vec![Some(Arc::clone(&t0)), Some(Arc::clone(&t1))],
-            tile_masks: Some(vec![Some(mask0), None]),
-            mask_total_pixels: 4,
-        },
-    );
-    assert_eq!(json_masked["b1"]["valid_pixels"].as_u64(), Some(4));
-    assert_eq!(json_masked["b1"]["masked_pixels"].as_u64(), Some(0));
-    assert_eq!(json_masked["b1"]["min"].as_f64(), Some(1.0));
-    assert_eq!(json_masked["b1"]["max"].as_f64(), Some(4.0));
-
-    // 2. Strided path (step = 3) with phase offset on tile 1:
-    //    cols sampled: 0, 3 (in tile 0: lx=0,3), 6 (in tile 1: x0=4, lx0=2 -> col 6)
-    //    rows sampled: 0, 3 -> 3 * 2 = 6 total pixels.
-    let json_strided = compute_statistics_cpu(
-        &CpuStatsParams {
-            step: 3,
-            ..cpu_params(&cog, &opts)
-        },
-        StatsTiles::Chunky {
-            tiles: vec![Some(Arc::clone(&t0)), Some(Arc::clone(&t1))],
-            tile_masks: None,
-            mask_total_pixels: 0,
-        },
-    );
-    assert_eq!(json_strided["b1"]["valid_pixels"].as_u64(), Some(6));
-    assert_eq!(json_strided["b1"]["masked_pixels"].as_u64(), Some(0));
-    // Tile 0 (lx,ly): (0,0)=1, (3,0)=4, (0,3)=13, (3,3)=16; Tile 1: (2,0)=19, (2,3)=31
-    // Sum = 1 + 4 + 13 + 16 + 19 + 31 = 84.
-    assert!((json_strided["b1"]["sum"].as_f64().unwrap() - 84.0).abs() < 1e-5);
-
-    // 3. sample_dims = Some((2, 1)):
+    // sample_dims = Some((2, 1)):
     //    px=0 -> col = floor(0.5 * 8 / 2) = 2 (tile 0, lx=2)
     //    px=1 -> col = floor(1.5 * 8 / 2) = 6 (tile 1, lx=2)
     //    py=0 -> row = floor(0.5 * 4 / 1) = 2 (ly=2)
@@ -209,8 +158,6 @@ fn chunky_masked_strided_and_sample_dims_paths() {
         },
         StatsTiles::Chunky {
             tiles: vec![Some(t0), Some(t1)],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     assert_eq!(json_sampled["b1"]["valid_pixels"].as_u64(), Some(2));
@@ -219,7 +166,7 @@ fn chunky_masked_strided_and_sample_dims_paths() {
 }
 
 #[test]
-fn planar_layout_covers_unmasked_masked_strided_and_sample_dims() {
+fn planar_layout_covers_unmasked_and_sample_dims() {
     let cog = make_opened_cog(
         9003,
         4,
@@ -253,8 +200,6 @@ fn planar_layout_covers_unmasked_masked_strided_and_sample_dims() {
                 vec![Some(Arc::clone(&b1_tile))],
                 vec![Some(Arc::clone(&b2_tile))],
             ],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     assert_eq!(json_unmasked["b1"]["valid_pixels"].as_u64(), Some(16));
@@ -262,50 +207,7 @@ fn planar_layout_covers_unmasked_masked_strided_and_sample_dims() {
     assert_eq!(json_unmasked["b1"]["max"].as_f64(), Some(16.0));
     assert_eq!(json_unmasked["b2"]["mean"].as_f64(), Some(100.0));
 
-    // 2. Masked planar
-    let mut mask = vec![0u8; 16];
-    mask[0] = 1;
-    mask[15] = 1;
-    let poly = dummy_poly_mask();
-    let json_masked = compute_statistics_cpu(
-        &CpuStatsParams {
-            poly_mask: Some(&poly),
-            ..cpu_params(&cog, &opts)
-        },
-        StatsTiles::Planar {
-            band_tiles: vec![
-                vec![Some(Arc::clone(&b1_tile))],
-                vec![Some(Arc::clone(&b2_tile))],
-            ],
-            tile_masks: Some(vec![Some(mask.clone())]),
-            mask_total_pixels: 2,
-        },
-    );
-    assert_eq!(json_masked["b1"]["valid_pixels"].as_u64(), Some(2));
-    assert_eq!(json_masked["b1"]["min"].as_f64(), Some(1.0));
-    assert_eq!(json_masked["b1"]["max"].as_f64(), Some(16.0));
-
-    // 3. Strided masked planar (step = 2 -> only (0,0) of mask[0], mask[15] is at (3,3) off-stride)
-    let json_strided_masked = compute_statistics_cpu(
-        &CpuStatsParams {
-            poly_mask: Some(&poly),
-            step: 2,
-            ..cpu_params(&cog, &opts)
-        },
-        StatsTiles::Planar {
-            band_tiles: vec![
-                vec![Some(Arc::clone(&b1_tile))],
-                vec![Some(Arc::clone(&b2_tile))],
-            ],
-            tile_masks: Some(vec![Some(mask)]),
-            mask_total_pixels: 1,
-        },
-    );
-    assert_eq!(json_strided_masked["b1"]["valid_pixels"].as_u64(), Some(1));
-    assert_eq!(json_strided_masked["b1"]["min"].as_f64(), Some(1.0));
-    assert_eq!(json_strided_masked["b1"]["max"].as_f64(), Some(1.0));
-
-    // 4. sample_dims planar (1x1 -> center pixel (2,2) = 11)
+    // 2. sample_dims planar (1x1 -> center pixel (2,2) = 11)
     let json_sampled = compute_statistics_cpu(
         &CpuStatsParams {
             sample_dims: Some((1, 1)),
@@ -313,8 +215,6 @@ fn planar_layout_covers_unmasked_masked_strided_and_sample_dims() {
         },
         StatsTiles::Planar {
             band_tiles: vec![vec![Some(b1_tile)], vec![Some(b2_tile)]],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     assert_eq!(json_sampled["b1"]["valid_pixels"].as_u64(), Some(1));
@@ -356,8 +256,6 @@ fn alpha_exclusion_bidx_unscale_nodata_override_and_expressions() {
         },
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&tile))],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     let obj = json_default.as_object().unwrap();
@@ -381,8 +279,6 @@ fn alpha_exclusion_bidx_unscale_nodata_override_and_expressions() {
         &cpu_params(&cog, &opts_bidx),
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&tile))],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     let obj_bidx = json_bidx.as_object().unwrap();
@@ -400,8 +296,6 @@ fn alpha_exclusion_bidx_unscale_nodata_override_and_expressions() {
         &cpu_params(&cog, &opts_expr),
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     let expr_obj = &json_expr["b1"];
@@ -468,8 +362,6 @@ fn unscale_high_precision_f64_scale_offset_preserves_exact_f64_with_or_without_g
             },
             StatsTiles::Chunky {
                 tiles: vec![Some(Arc::clone(&tile))],
-                tile_masks: None,
-                mask_total_pixels: 0,
             },
         )
     };

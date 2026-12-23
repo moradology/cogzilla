@@ -16,12 +16,9 @@ fn expr_params<'a>(
 ) -> ExprStatsParams<'a> {
     ExprStatsParams {
         cog,
-        ifd_idx: 0,
         ifd,
-        poly_mask: None,
         unscale: false,
         nodata_override: None,
-        step: 1,
         tile_xs: &None,
         tile_ys: &None,
         denom_pixels: 4,
@@ -58,10 +55,6 @@ fn make_opened_cog(
     OpenedCog::from_index(id, format!("mem://stats_expr_{id}.tif"), index)
 }
 
-fn dummy_poly_mask() -> PolygonMask {
-    PolygonMask::empty()
-}
-
 fn compile_exprs(raw: &[&str]) -> Vec<(String, ExprProgram)> {
     raw.iter()
         .map(|&s| (s.to_string(), ExprProgram::compile(s).expect("valid expr")))
@@ -94,8 +87,6 @@ fn single_and_multi_expression_statistics_full_metrics() {
         &expr_params(&cog, &cog.index.ifds[0], &opts_empty, &[]),
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&tile))],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     assert_eq!(empty_out.as_object().unwrap().len(), 0);
@@ -111,8 +102,6 @@ fn single_and_multi_expression_statistics_full_metrics() {
         &expr_params(&cog, &cog.index.ifds[0], &opts, &exprs),
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     let obj = out.as_object().unwrap();
@@ -215,8 +204,6 @@ fn nodata_nan_inf_and_nonfinite_expr_results() {
         },
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
 
@@ -275,8 +262,6 @@ fn where_expression_receives_nan_on_missing_nodata_and_empty_tiles() {
             },
             StatsTiles::Chunky {
                 tiles: vec![Some(t0.clone()), None],
-                tile_masks: None,
-                mask_total_pixels: 0,
             },
         )
     };
@@ -344,8 +329,6 @@ fn constant_expression_evaluates_on_empty_and_all_nodata_tiles() {
         },
         StatsTiles::Chunky {
             tiles: vec![None, None],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     assert_eq!(out_chunky["b1"]["valid_pixels"].as_u64(), Some(6));
@@ -372,8 +355,6 @@ fn constant_expression_evaluates_on_empty_and_all_nodata_tiles() {
         &expr_params(&cog_planar, &cog_planar.index.ifds[0], &opts, &exprs),
         StatsTiles::Planar {
             band_tiles: vec![vec![Some(all_nd)]],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     assert_eq!(out_planar["b1"]["valid_pixels"].as_u64(), Some(4));
@@ -415,8 +396,6 @@ fn unscale_applies_per_band_scale_offset_after_raw_nodata_check() {
         },
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&tile))],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     assert_eq!(out_raw["b1"]["valid_pixels"].as_u64(), Some(3));
@@ -432,8 +411,6 @@ fn unscale_applies_per_band_scale_offset_after_raw_nodata_check() {
         },
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     assert_eq!(out_unscaled["b1"]["valid_pixels"].as_u64(), Some(3));
@@ -500,11 +477,7 @@ fn planar_layout_clips_edge_tiles_and_handles_missing_band_tiles() {
             denom_pixels: 15,
             ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
-        StatsTiles::Planar {
-            band_tiles,
-            tile_masks: None,
-            mask_total_pixels: 0,
-        },
+        StatsTiles::Planar { band_tiles },
     );
 
     // b1 + b2: 12 valid pixels, all 12.0
@@ -521,7 +494,7 @@ fn planar_layout_clips_edge_tiles_and_handles_missing_band_tiles() {
 }
 
 #[test]
-fn sampling_modes_tile_xs_ys_and_step_gt_1_with_and_without_masks() {
+fn sampling_by_tile_xs_and_ys() {
     // 8x8 image with 4x4 tiles (2x2 tiles), pixel value at (x, y) = (y * 10 + x) as f32.
     let cog = make_opened_cog(
         1010,
@@ -556,7 +529,7 @@ fn sampling_modes_tile_xs_ys_and_step_gt_1_with_and_without_masks() {
     let exprs = compile_exprs(&["b1"]);
     let opts = StatsOptions::default();
 
-    // 1. Explicit tile_xs / tile_ys:
+    // Explicit tile_xs / tile_ys:
     //    xs = tile0:[1], tile1:[2] -> global x in {1, 6}
     //    ys = tile0:[0], tile1:[3] -> global y in {0, 7}
     //    sampled values: (1,0)=1, (6,0)=6, (1,7)=71, (6,7)=76 -> sum = 154
@@ -568,114 +541,16 @@ fn sampling_modes_tile_xs_ys_and_step_gt_1_with_and_without_masks() {
             tile_ys: &tile_ys,
             ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
         },
-        StatsTiles::Chunky {
-            tiles: tiles.clone(),
-            tile_masks: None,
-            mask_total_pixels: 0,
-        },
+        StatsTiles::Chunky { tiles },
     );
     assert_eq!(out_xy["b1"]["valid_pixels"].as_u64(), Some(4));
     assert_eq!(out_xy["b1"]["min"].as_f64(), Some(1.0));
     assert_eq!(out_xy["b1"]["max"].as_f64(), Some(76.0));
     assert!((out_xy["b1"]["sum"].as_f64().unwrap() - 154.0).abs() < 1e-5);
-
-    // 2. step = 3 (not dividing tile_width=4) without tile_masks:
-    //    global coords x in {0, 3, 6}, y in {0, 3, 6} -> 9 pixels:
-    //    (0,0)=0, (3,0)=3, (6,0)=6,
-    //    (0,3)=30, (3,3)=33, (6,3)=36,
-    //    (0,6)=60, (3,6)=63, (6,6)=66 -> sum = 297
-    let out_step = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            step: 3,
-            denom_pixels: 9,
-            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
-        },
-        StatsTiles::Chunky {
-            tiles: tiles.clone(),
-            tile_masks: None,
-            mask_total_pixels: 0,
-        },
-    );
-    assert_eq!(out_step["b1"]["valid_pixels"].as_u64(), Some(9));
-    assert_eq!(out_step["b1"]["min"].as_f64(), Some(0.0));
-    assert_eq!(out_step["b1"]["max"].as_f64(), Some(66.0));
-    assert!((out_step["b1"]["sum"].as_f64().unwrap() - 297.0).abs() < 1e-5);
-
-    // 3. step = 2 WITH tile_masks and poly_mask:
-    //    Tile 0 (x in {0,2}, y in {0,2}): 4 strided samples -> (0,0)=0, (2,0)=2, (0,2)=20, (2,2)=22
-    //      mask bits = [1, 0, 0, 1] -> keeps 0 and 22
-    //    Tile 1, 2, 3: mask = None (skipped)
-    //    mask_total_pixels = 4 -> valid_pixels=2, masked_pixels=2, valid_percent=50.0
-    let poly = dummy_poly_mask();
-    let out_step_masked = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            poly_mask: Some(&poly),
-            step: 2,
-            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
-        },
-        StatsTiles::Chunky {
-            tiles,
-            tile_masks: Some(vec![Some(vec![1, 0, 0, 1]), None, None, None]),
-            mask_total_pixels: 4,
-        },
-    );
-    assert_eq!(out_step_masked["b1"]["valid_pixels"].as_u64(), Some(2));
-    assert_eq!(out_step_masked["b1"]["masked_pixels"].as_u64(), Some(2));
-    assert!((out_step_masked["b1"]["valid_percent"].as_f64().unwrap() - 50.0).abs() < 1e-2);
-    assert_eq!(out_step_masked["b1"]["min"].as_f64(), Some(0.0));
-    assert_eq!(out_step_masked["b1"]["max"].as_f64(), Some(22.0));
 }
 
 #[test]
-fn step_1_with_tile_masks_and_poly_mask_denominator() {
-    // 5x2 image with 4x4 tiles (2x1 tiles):
-    // Tile 0: None mask -> skipped
-    // Tile 1: edge-clipped x_max=1, y_max=2 -> mask has 2 entries (ly*x_max + lx):
-    //   (0,0) = 100.0 (masked in), (0,1) = 200.0 (masked out)
-    let cog = make_opened_cog(
-        1011,
-        5,
-        2,
-        4,
-        4,
-        1,
-        PlanarConfig::Chunky,
-        vec![1.0],
-        vec![0.0],
-    );
-    let t0 = Arc::new(DecodedTile {
-        bands: vec![make_f32_band(4, 4, &[50.0; 16], false)],
-    });
-    let mut t1_vals = vec![999.0f32; 16];
-    t1_vals[0] = 100.0; // (lx=0, ly=0)
-    t1_vals[4] = 200.0; // (lx=0, ly=1)
-    let t1 = Arc::new(DecodedTile {
-        bands: vec![make_f32_band(4, 4, &t1_vals, false)],
-    });
-
-    let poly = dummy_poly_mask();
-    let exprs = compile_exprs(&["b1 * 2"]);
-    let opts = StatsOptions::default();
-    let out = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            poly_mask: Some(&poly),
-            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
-        },
-        StatsTiles::Chunky {
-            tiles: vec![Some(t0), Some(t1)],
-            tile_masks: Some(vec![None, Some(vec![1, 0])]),
-            mask_total_pixels: 4,
-        },
-    );
-    assert_eq!(out["b1"]["valid_pixels"].as_u64(), Some(1));
-    assert_eq!(out["b1"]["masked_pixels"].as_u64(), Some(3));
-    assert!((out["b1"]["valid_percent"].as_f64().unwrap() - 25.0).abs() < 1e-2);
-    assert_eq!(out["b1"]["min"].as_f64(), Some(200.0));
-    assert_eq!(out["b1"]["max"].as_f64(), Some(200.0));
-}
-
-#[test]
-fn empty_and_all_masked_inputs_report_zero_valid_and_null_metrics() {
+fn missing_tiles_report_zero_valid_and_null_metrics() {
     let cog = make_opened_cog(
         1012,
         2,
@@ -693,14 +568,9 @@ fn empty_and_all_masked_inputs_report_zero_valid_and_null_metrics() {
         ..StatsOptions::default()
     };
 
-    // Case 1: All None tiles
     let out_none = compute_expression_statistics_cpu(
         &expr_params(&cog, &cog.index.ifds[0], &opts, &exprs),
-        StatsTiles::Chunky {
-            tiles: vec![None],
-            tile_masks: None,
-            mask_total_pixels: 0,
-        },
+        StatsTiles::Chunky { tiles: vec![None] },
     );
     assert_eq!(out_none["b1"]["valid_pixels"].as_u64(), Some(0));
     assert_eq!(out_none["b1"]["masked_pixels"].as_u64(), Some(4));
@@ -710,28 +580,6 @@ fn empty_and_all_masked_inputs_report_zero_valid_and_null_metrics() {
     assert!(out_none["b1"]["mean"].is_null());
     assert!(out_none["b1"]["std"].is_null());
     assert!(out_none["b1"]["percentile_50"].is_null());
-
-    // Case 2: All pixels masked out by tile_masks
-    let tile = Arc::new(DecodedTile {
-        bands: vec![make_f32_band(2, 2, &[1.0, 2.0, 3.0, 4.0], false)],
-    });
-    let poly = dummy_poly_mask();
-    let out_masked = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            poly_mask: Some(&poly),
-            denom_pixels: 0,
-            ..expr_params(&cog, &cog.index.ifds[0], &opts, &exprs)
-        },
-        StatsTiles::Chunky {
-            tiles: vec![Some(tile)],
-            tile_masks: Some(vec![Some(vec![0, 0, 0, 0])]),
-            mask_total_pixels: 0,
-        },
-    );
-    assert_eq!(out_masked["b1"]["valid_pixels"].as_u64(), Some(0));
-    assert_eq!(out_masked["b1"]["masked_pixels"].as_u64(), Some(0));
-    assert_eq!(out_masked["b1"]["valid_percent"].as_f64(), Some(0.0));
-    assert!(out_masked["b1"]["min"].is_null());
 }
 
 #[test]
@@ -762,8 +610,6 @@ fn histogram_edges_range_and_categorical_options() {
         &expr_params(&cog, &cog.index.ifds[0], &opts_edges, &exprs),
         StatsTiles::Chunky {
             tiles: vec![Some(Arc::clone(&tile))],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     let hist = out_edges["b1"]["histogram"].as_array().unwrap();
@@ -795,8 +641,6 @@ fn histogram_edges_range_and_categorical_options() {
         &expr_params(&cog, &cog.index.ifds[0], &opts_cat, &exprs),
         StatsTiles::Chunky {
             tiles: vec![Some(tile)],
-            tile_masks: None,
-            mask_total_pixels: 0,
         },
     );
     let cats = out_cat["b1"]["categories"].as_object().unwrap();
