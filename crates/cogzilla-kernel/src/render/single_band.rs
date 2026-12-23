@@ -14,11 +14,12 @@ use crate::png_fast::{
 use crate::source::{BandSource, sample_at, transform_wide};
 
 use super::{
-    OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, SingleBlockRef, build_plte_nodata,
-    build_plte_opaque, coord_plan_scale, empty_tile_bytes, encode_rgba_or_rgb_tail_wh,
-    for_each_pixel_in_row, nearest_block_index, plan_separable_conv_scale, render_plane_single,
-    sample_bilinear_outlined, sample_cubic, sample_general_unwidened, sample_val,
-    widened_plane_into,
+    AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
+    SingleBlockRef, build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
+    encode_rgba_or_rgb_tail_wh, for_each_pixel_in_row, nearest_block_index,
+    plan_separable_conv_scale, render_eval_fn, render_plane_single, sample_bilinear_outlined,
+    sample_cubic, sample_general_unwidened, sample_val, widened_plane,
+    widened_plane_separable_into_with_tables,
 };
 
 thread_local! {
@@ -1030,7 +1031,6 @@ fn finish_single_rows<const N: usize>(
     }
 }
 
-#[cfg(test)]
 pub(super) fn render_single_specialized<const N: usize, const BILINEAR: bool, const CLEAN: bool>(
     plan: &CoordPlan<N>,
     src: &BandSource<'_>,
@@ -1184,64 +1184,6 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
     })
 }
 
-/// Resample `src` with the kernel `resample` and `clean` select, into `sink`. `Some` for
-/// [`SingleBandSink::Bytes`] only.
-fn render_single_sink<const N: usize>(
-    plan: &CoordPlan<N>,
-    src: &BandSource<'_>,
-    resample: ResampleMode,
-    clean: bool,
-    sink: SingleBandSink<'_>,
-) -> Option<Bytes> {
-    match (resample, clean) {
-        (ResampleMode::Nearest, true) => {
-            render_single_specialized_sink::<N, false, true>(plan, src, sink)
-        }
-        (ResampleMode::Nearest, false) => {
-            render_single_specialized_sink::<N, false, false>(plan, src, sink)
-        }
-        (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
-            let (sx, sy) = coord_plan_scale(plan);
-            match sink {
-                SingleBandSink::Slice(dst) => {
-                    widened_plane_into(plan, src, mode, sx, sy, dst);
-                    None
-                }
-                SingleBandSink::Bytes(style) => Some(SINGLE_PLANE_SCRATCH.with(|cell| {
-                    let mut plane = cell.borrow_mut();
-                    let len = N * N;
-                    if plane.len() < len {
-                        plane.resize(len, 0.0);
-                    }
-                    widened_plane_into(plan, src, mode, sx, sy, &mut plane[..len]);
-                    let out = render_plane_single::<N>(&plane[..len], style);
-                    super::trim_tls_vec(&mut plane, super::MAX_TLS_F32_ELEMS);
-                    out
-                })),
-            }
-        }
-        (ResampleMode::Bilinear, true) => {
-            render_single_specialized_sink::<N, true, true>(plan, src, sink)
-        }
-        (ResampleMode::Bilinear, false) => {
-            render_single_specialized_sink::<N, true, false>(plan, src, sink)
-        }
-        (ResampleMode::Cubic, _) => finish_single_rows::<N>(sink, false, |py, row_f32| {
-            for_each_pixel_in_row(plan, py, |px, u, v| {
-                row_f32[px] = sample_cubic(src, u, v);
-            });
-        }),
-        (other, _) => {
-            let (sx, sy) = coord_plan_scale(plan);
-            finish_single_rows::<N>(sink, false, |py, row_f32| {
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    row_f32[px] = sample_general_unwidened(src, u, v, sx, sy, other);
-                });
-            })
-        }
-    }
-}
-
 /// Sample a single band directly into an `N * N` contiguous `f32` slice (`dst`), bypassing
 /// `OutputFormat::RawF32` byte serialization and intermediate buffer allocations.
 pub fn sample_single_band_into<const N: usize>(
@@ -1284,7 +1226,74 @@ pub fn sample_single_band_into<const N: usize>(
     }
     let clean = super::clean_sampler(plan, resample)(src);
 
-    render_single_sink::<N>(plan, src, resample, clean, SingleBandSink::Slice(dst));
+    match (resample, clean) {
+        (ResampleMode::Nearest, true) => {
+            let _ = render_single_specialized_sink::<N, false, true>(
+                plan,
+                src,
+                SingleBandSink::Slice(dst),
+            );
+        }
+        (ResampleMode::Nearest, false) => {
+            let _ = render_single_specialized_sink::<N, false, false>(
+                plan,
+                src,
+                SingleBandSink::Slice(dst),
+            );
+        }
+        (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
+            let (sx, sy) = coord_plan_scale(plan);
+            if let CoordPlan::Separable1D { u, v, .. } = plan {
+                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w(), src.origin().col);
+                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h(), src.origin().row);
+                widened_plane_separable_into_with_tables(
+                    &u[..],
+                    &v[..],
+                    src,
+                    SeparableTables {
+                        mode,
+                        scale_x: sx,
+                        scale_y: sy,
+                        cols: &cols,
+                        rows: &rows,
+                    },
+                    dst,
+                );
+            } else {
+                let plane = widened_plane(plan, src, mode, sx, sy);
+                dst.copy_from_slice(&plane[..len]);
+            }
+        }
+        (ResampleMode::Bilinear, true) => {
+            let _ = render_single_specialized_sink::<N, true, true>(
+                plan,
+                src,
+                SingleBandSink::Slice(dst),
+            );
+        }
+        (ResampleMode::Bilinear, false) => {
+            let _ = render_single_specialized_sink::<N, true, false>(
+                plan,
+                src,
+                SingleBandSink::Slice(dst),
+            );
+        }
+        (ResampleMode::Cubic, _) => {
+            let _ = finish_single_rows::<N>(SingleBandSink::Slice(dst), false, |py, row_f32| {
+                for_each_pixel_in_row(plan, py, |px, u, v| {
+                    row_f32[px] = sample_cubic(src, u, v);
+                });
+            });
+        }
+        (other, _) => {
+            let (sx, sy) = coord_plan_scale(plan);
+            let _ = finish_single_rows::<N>(SingleBandSink::Slice(dst), false, |py, row_f32| {
+                for_each_pixel_in_row(plan, py, |px, u, v| {
+                    row_f32[px] = sample_general_unwidened(src, u, v, sx, sy, other);
+                });
+            });
+        }
+    }
 }
 
 /// Sample `srcs.len()` bands directly into a contiguous CHW `f32` slice (`srcs.len() * N * N`),
@@ -1521,15 +1530,58 @@ pub fn render_single_band<const N: usize>(
     }
     let clean = super::clean_sampler(plan, style.resample)(src);
 
-    match render_single_sink::<N>(
-        plan,
-        src,
-        style.resample,
-        clean,
-        SingleBandSink::Bytes(style),
-    ) {
-        Some(bytes) => bytes,
-        None => unreachable!("SingleBandSink::Bytes always yields Bytes"),
+    match (style.resample, clean) {
+        (ResampleMode::Nearest, true) => {
+            render_single_specialized::<N, false, true>(plan, src, style)
+        }
+        (ResampleMode::Nearest, false) => {
+            render_single_specialized::<N, false, false>(plan, src, style)
+        }
+        (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
+            let (sx, sy) = coord_plan_scale(plan);
+            if let CoordPlan::Separable1D { u, v, .. } = plan {
+                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w(), src.origin().col);
+                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h(), src.origin().row);
+                SINGLE_PLANE_SCRATCH.with(|cell| {
+                    let mut plane = cell.borrow_mut();
+                    let len = N * N;
+                    if plane.len() < len {
+                        plane.resize(len, 0.0);
+                    }
+                    widened_plane_separable_into_with_tables(
+                        &u[..],
+                        &v[..],
+                        src,
+                        SeparableTables {
+                            mode,
+                            scale_x: sx,
+                            scale_y: sy,
+                            cols: &cols,
+                            rows: &rows,
+                        },
+                        &mut plane[..len],
+                    );
+                    let out = render_plane_single::<N>(&plane[..len], style);
+                    super::trim_tls_vec(&mut plane, super::MAX_TLS_F32_ELEMS);
+                    out
+                })
+            } else {
+                render_plane_single::<N>(&widened_plane(plan, src, mode, sx, sy), style)
+            }
+        }
+        (ResampleMode::Bilinear, true) => {
+            render_single_specialized::<N, true, true>(plan, src, style)
+        }
+        (ResampleMode::Bilinear, false) => {
+            render_single_specialized::<N, true, false>(plan, src, style)
+        }
+        (ResampleMode::Cubic, _) => render_eval_fn(plan, style, |u, v| sample_cubic(src, u, v)),
+        (other, _) => {
+            let (sx, sy) = coord_plan_scale(plan);
+            render_eval_fn(plan, style, |u, v| {
+                sample_general_unwidened(src, u, v, sx, sy, other)
+            })
+        }
     }
 }
 

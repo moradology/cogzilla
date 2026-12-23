@@ -971,32 +971,18 @@ pub fn widened_plane<const N: usize>(
     scale_x: f32,
     scale_y: f32,
 ) -> Vec<f32> {
-    let mut out = vec![0.0; N * N];
-    widened_plane_into(plan, src, mode, scale_x, scale_y, &mut out);
-    out
-}
-
-/// [`widened_plane`] into caller-provided `out` (`out.len() == N * N`), whatever it held before.
-pub(super) fn widened_plane_into<const N: usize>(
-    plan: &CoordPlan<N>,
-    src: &BandSource<'_>,
-    mode: ResampleMode,
-    scale_x: f32,
-    scale_y: f32,
-    out: &mut [f32],
-) {
     debug_assert_eq!(src.origin(), plan.origin());
     if let CoordPlan::Separable1D { u, v, .. } = plan {
-        widened_plane_separable_into(&u[..], &v[..], src, mode, scale_x, scale_y, out);
-        return;
+        return widened_plane_separable(&u[..], &v[..], src, mode, scale_x, scale_y);
     }
-    out.fill(f32::NAN);
+    let mut out = vec![f32::NAN; N * N];
     let sampler = WidenedSampler::new_uncached(mode, scale_x, scale_y);
     for py in 0..N {
         for_each_pixel_in_row(plan, py, |px, uu, vv| {
             out[py * N + px] = sampler.sample(src, uu, vv);
         });
     }
+    out
 }
 
 /// Vector equivalent of `sanitize_inactive_tap`. A nonzero negative lobe
@@ -1380,33 +1366,41 @@ pub fn widened_plane_separable(
     scale_x: f32,
     scale_y: f32,
 ) -> Vec<f32> {
-    let mut out = vec![0.0; us.len() * vs.len()];
-    widened_plane_separable_into(us, vs, src, mode, scale_x, scale_y, &mut out);
-    out
+    let cols = AxisTapTable::build(mode, us, scale_x, src.ifd_w(), src.origin().col);
+    let rows = AxisTapTable::build(mode, vs, scale_y, src.ifd_h(), src.origin().row);
+    widened_plane_separable_with_tables(us, vs, src, mode, scale_x, scale_y, &cols, &rows)
 }
 
-fn widened_plane_separable_into(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn widened_plane_separable_with_tables(
     us: &[f32],
     vs: &[f32],
     src: &BandSource<'_>,
     mode: ResampleMode,
     scale_x: f32,
     scale_y: f32,
-    out: &mut [f32],
-) {
-    let cols = AxisTapTable::build(mode, us, scale_x, src.ifd_w(), src.origin().col);
-    let rows = AxisTapTable::build(mode, vs, scale_y, src.ifd_h(), src.origin().row);
-    let tbl = SeparableTables {
-        mode,
-        scale_x,
-        scale_y,
-        cols: &cols,
-        rows: &rows,
-    };
-    widened_plane_separable_into_with_tables(us, vs, src, tbl, out);
+    cols: &AxisTapTable,
+    rows: &AxisTapTable,
+) -> Vec<f32> {
+    let mut out = vec![f32::NAN; us.len() * vs.len()];
+    widened_plane_separable_into_with_tables(
+        us,
+        vs,
+        src,
+        SeparableTables {
+            mode,
+            scale_x,
+            scale_y,
+            cols,
+            rows,
+        },
+        &mut out,
+    );
+    out
 }
 
-/// Per-axis tap tables of one separable convolution, shared across the bands of a tile.
+/// Zero-allocation twin of [`widened_plane_separable_with_tables`] writing into caller-provided
+/// `out` (`out.len() == us.len() * vs.len()`).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SeparableTables<'a> {
     pub(super) mode: ResampleMode,
@@ -1416,8 +1410,6 @@ pub(super) struct SeparableTables<'a> {
     pub(super) rows: &'a AxisTapTable,
 }
 
-/// [`widened_plane_separable`] with prebuilt tables, into caller-provided `out`
-/// (`out.len() == us.len() * vs.len()`), whatever it held before.
 pub(super) fn widened_plane_separable_into_with_tables(
     us: &[f32],
     vs: &[f32],
