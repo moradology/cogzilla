@@ -13,6 +13,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # 0.5.17 adds lossless, scaled and recovery decoding that cannot be switched off. It nearly
+      # doubles the decoder and takes the WASM package over its size budget.
+      - dependency-name: "zune-jpeg"
+        versions: [">=0.5.16, <0.6"]
     groups:
       cargo-minor-and-patch:
         update-types:
