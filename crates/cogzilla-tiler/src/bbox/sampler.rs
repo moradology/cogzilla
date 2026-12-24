@@ -302,7 +302,7 @@ pub(super) struct BboxSamplerParams<'a> {
     pub ground_meters_scale: Option<(f64, f64)>,
     pub is_geographic_crs: bool,
     pub coord_map: &'a BboxCoordMap,
-    /// Exactly projected halo ring for 1-wide/1-tall outputs (see `BboxGridGeom::halo_ring`).
+    /// Projected halo ring (see `BboxGridGeom::halo_ring`).
     pub halo_ring: Option<&'a super::geom::HaloRingUv>,
     pub cog_tiles: &'a [Vec<Option<Arc<DecodedTile>>>],
 }
@@ -979,12 +979,12 @@ impl<'a> BboxSampler<'a> {
     }
 }
 
-/// Sample a `(w + 2*halo) x (h + 2*halo)` ring by linearly extrapolating `(u, v)` `halo` px past
-/// each edge so spatial stencils stay seamless across adjacent tiles and non-square bboxes.
+/// Sample a `(w + 2*halo) x (h + 2*halo)` ring so spatial stencils stay seamless across adjacent
+/// tiles and non-square bboxes.
 ///
-/// An axis with a single output pixel has no neighbour to extrapolate from, so those outputs take
-/// their ring from `projected` (each halo pixel projected exactly by the grid builder). Without
-/// it the ring repeats the edge pixel.
+/// Halo coordinates come from `projected`, where the grid builder put each halo pixel through the
+/// output-to-source mapping. Without it they are linearly extrapolated `halo` px past each edge
+/// (a 1-pixel axis repeats the edge), which can miss the source pixel by one.
 pub(super) fn sample_halo_ring_with(
     w: usize,
     h: usize,

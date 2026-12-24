@@ -641,8 +641,7 @@ pub(super) struct BboxGridGeom {
     /// antimeridian-crossing read touches both raster edges so the single `[min_u, max_u]`
     /// rectangle would otherwise span the whole globe; those columns are fetched as `None`.
     pub(super) hole_cols: Option<(u32, u32)>,
-    /// Exactly projected halo ring for 1-wide or 1-tall outputs, whose coordinate map has no
-    /// neighbouring pixel to extrapolate a halo from.
+    /// Projected halo ring, present whenever the request needs a halo and samples the source.
     pub(super) halo_ring: Option<HaloRingUv>,
 }
 
@@ -1596,45 +1595,78 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     };
 
     let same_projected_crs = !crs.is_geographic() && dst_crs == crs;
-    let nonlinear_mapping =
-        !direct_grid && (!same_projected_crs || rpc_ctx.is_some() || ifd.gcp_poly.is_some());
-    let halo_ring = (halo_out_px > 0
-        && (w < 2 || h < 2 || nonlinear_mapping)
-        && !empty_but_overlapping)
-        .then(|| {
-            let full_res = primary.index.full_res();
-            let uv_ctx = crate::geo::DstToIfdUvContext {
-                dst_crs,
-                src_crs: crs,
-                lon_domain: crs.lon_domain(&ifd.pixel_to_crs, ifd.width),
-                crs_to_pixel: &ifd.crs_to_pixel,
-                gcp_poly: ifd.gcp_poly.as_deref(),
-                rpc_ctx: rpc_ctx.as_ref(),
-                dem: dem.as_deref(),
-                rpc_scale_x: (full_res.width as f64) / (ifd.width.max(1) as f64),
-                rpc_scale_y: (full_res.height as f64) / (ifd.height.max(1) as f64),
-            };
-            let same_projected = self::same_projected_crs(&uv_ctx);
-            let origin = (ifd.pixel_to_crs.c, ifd.pixel_to_crs.f);
-            let halo = halo_out_px;
-            HaloRingUv::from_fn(w, h, halo, |rx, ry| {
-                let col = rx as f64 - halo as f64 + 0.5;
-                let row = ry as f64 - halo as f64 + 0.5;
-                if direct_grid {
-                    (
-                        (col * (ifd.width as f64 / w as f64) - 0.5) as f32,
-                        (row * (ifd.height as f64 / h as f64) - 0.5) as f32,
-                    )
+    // Always projected, never extrapolated: stepping `f32` neighbours outwards drifts across
+    // source pixel boundaries, and those samples would fall outside the fetched blocks (#3296).
+    let halo_ring = (halo_out_px > 0 && !empty_but_overlapping).then(|| {
+        let full_res = primary.index.full_res();
+        let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
+        let uv_ctx = crate::geo::DstToIfdUvContext {
+            dst_crs,
+            src_crs: crs,
+            lon_domain,
+            crs_to_pixel: &ifd.crs_to_pixel,
+            gcp_poly: ifd.gcp_poly.as_deref(),
+            rpc_ctx: rpc_ctx.as_ref(),
+            dem: dem.as_deref(),
+            rpc_scale_x: (full_res.width as f64) / (ifd.width.max(1) as f64),
+            rpc_scale_y: (full_res.height as f64) / (ifd.height.max(1) as f64),
+        };
+        let same_projected = self::same_projected_crs(&uv_ctx);
+        let separable_ring = !direct_grid
+            && dst_affine.is_none()
+            && matches!(
+                coord_map,
+                BboxCoordMap::Separable { .. } | BboxCoordMap::SeparableMasked { .. }
+            );
+        let (origin_x, origin_y) = match dst_crs.projection() {
+            Projection::CylindricalEqualArea(cea) => (cea.false_easting(), cea.false_northing()),
+            _ => (0.0, 0.0),
+        };
+        let origin = (ifd.pixel_to_crs.c, ifd.pixel_to_crs.f);
+        let halo = halo_out_px;
+        HaloRingUv::from_fn(w, h, halo, |rx, ry| {
+            let col = rx as f64 - halo as f64 + 0.5;
+            let row = ry as f64 - halo as f64 + 0.5;
+            if direct_grid {
+                (
+                    compact(col * (ifd.width as f64 / w as f64) - 0.5),
+                    compact(row * (ifd.height as f64 / h as f64) - 0.5),
+                )
+            } else if separable_ring {
+                // Match the separable interior's exact f64 arithmetic so nearest ties agree.
+                let x_coord = bbox[0] + col * dlx;
+                let y_coord = bbox[3] - row * dly;
+                let (sx, _) = if same_projected {
+                    (x_coord, origin_y)
                 } else {
-                    let (corner, step) = match dst_affine {
-                        Some(a) => ((a.c, a.f), (a.a * col + a.b * row, a.d * col + a.e * row)),
-                        None => ((bbox[0], bbox[3]), (col * dlx, -row * dly)),
-                    };
-                    let (u, v) = output_uv(&uv_ctx, origin, same_projected, corner, step);
-                    (compact(u), compact(v))
-                }
-            })
-        });
+                    dst_to_src_crs(dst_crs, crs, lon_domain, x_coord, origin_y)
+                };
+                let (_, sy) = if same_projected {
+                    (origin_x, y_coord)
+                } else {
+                    dst_to_src_crs(dst_crs, crs, lon_domain, origin_x, y_coord)
+                };
+                let u = if sx.is_finite() {
+                    compact(ifd.crs_to_pixel.a * sx + ifd.crs_to_pixel.c - 0.5)
+                } else {
+                    f32::NAN
+                };
+                let v = if sy.is_finite() {
+                    compact(ifd.crs_to_pixel.e * sy + ifd.crs_to_pixel.f - 0.5)
+                } else {
+                    f32::NAN
+                };
+                (u, v)
+            } else {
+                let (corner, step) = match dst_affine {
+                    Some(a) => ((a.c, a.f), (a.a * col + a.b * row, a.d * col + a.e * row)),
+                    None => ((bbox[0], bbox[3]), (col * dlx, -row * dly)),
+                };
+                let (u, v) = output_uv(&uv_ctx, origin, same_projected, corner, step);
+                (compact(u), compact(v))
+            }
+        })
+    });
     // Fetch every block the projected halo touches, not only those near the interior.
     let in_raster =
         |&&(u, v): &&(f32, f32)| u >= -margin_x && u <= u_limit && v >= -margin_y && v <= v_limit;
@@ -1678,12 +1710,15 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         if empty_but_overlapping {
             (0, 0)
         } else {
+            // When `halo_ring` is projected, its extrema are already folded into `min_u..max_v`,
+            // so pass 0 spatial halo here to avoid double-padding the block fetch window.
+            let fetch_halo = if halo_ring.is_some() { 0 } else { halo_out_px };
             resample.fetch_bounds(
                 lo.into(),
                 hi.into(),
                 scale.into(),
                 widen_kernel,
-                halo_out_px,
+                fetch_halo,
                 dim,
             )
         }

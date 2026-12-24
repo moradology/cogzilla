@@ -760,6 +760,18 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             // HPM's box low-pass reads PAN `hpm_halo()` px past every edge; fetch those blocks.
             halo_out_px: match bands {
                 RenderStyle::Pansharpen { params, .. } => params.hpm_halo(),
+                // `Tpi { radius_m }` is a pixel radius only once resolved against this grid.
+                RenderStyle::Dem {
+                    algorithm, math, ..
+                } => {
+                    let dem = crate::algorithms::ResolvedDemGrid::from_bbox(
+                        *algorithm, bbox, dst_crs, w, h,
+                    );
+                    dem.algorithm.halo_pixels() as usize
+                        + math
+                            .as_ref()
+                            .map_or(0, crate::shims::ExprProgram::halo_pixels)
+                }
                 other => other.halo_out_px(),
             },
             ortho,
