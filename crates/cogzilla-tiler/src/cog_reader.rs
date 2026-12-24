@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat};
+use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
@@ -91,11 +91,19 @@ impl<S: CogBlockStore> CogReader<S> {
             if let Some(rpc) = rpc {
                 let (rx, ry) =
                     cogzilla_proj::target_resolution_for_tile(&CrsModel::WGS84, tile, geobox.width);
-                return Ok(crate::ortho::select_rpc_ifd(&cog.index, &rpc.model, rx, ry));
+                return Ok(crate::ortho::select_rpc_ifd(
+                    &cog.index,
+                    &rpc.model,
+                    rx,
+                    ry,
+                    plan.resample == ResampleMode::Nearest,
+                ));
             }
             let crs = self.ctx.get_or_build_crs_arc(&cog)?;
             let (rx, ry) = cogzilla_proj::target_resolution_for_tile(&crs, tile, geobox.width);
-            return Ok(cog.index.select_ifd(rx, ry));
+            return Ok(cog
+                .index
+                .select_ifd(rx, ry, plan.resample == ResampleMode::Nearest));
         }
         let bbox = crate::geo::normalize_render_bbox(grid.envelope(), &geobox.crs)?;
         let (_, ifd, ..) = crate::bbox::select_ifd_for_bbox_with_affine(
@@ -104,7 +112,8 @@ impl<S: CogBlockStore> CogReader<S> {
             bbox,
             grid.general_affine(),
             &geobox.crs,
-            None,
+            plan.resample,
+            false,
             geobox.width as usize,
             geobox.height as usize,
             rpc.as_ref(),

@@ -686,8 +686,13 @@ pub fn select_cog_profile_ifd(cog: &OpenedCog, crs: &CrsModel, ds_m: f64) -> usi
         return 0;
     }
     let (rx0, ry0) = ifd0.pixel_resolution();
-    cog.index
-        .select_ifd(rx0 * req_downsample, ry0 * req_downsample)
+    cog.index.select_ifd_for_base_resolution(
+        rx0,
+        ry0,
+        rx0 * req_downsample,
+        ry0 * req_downsample,
+        false,
+    )
 }
 
 /// Overview IFD to sample `cog` at for a requested `ds_m` ground resolution: full resolution

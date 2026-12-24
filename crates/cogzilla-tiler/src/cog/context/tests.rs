@@ -222,16 +222,26 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
 
     // build_tile_plan_with_ortho: in-bounds returns Some, out-of-bounds returns None
     assert!(
-        ctx.build_tile_plan_with_ortho::<256>(&cog, tile, &ortho)
-            .await
-            .unwrap()
-            .is_some()
+        ctx.build_tile_plan_with_ortho::<256>(
+            &cog,
+            tile,
+            &ortho,
+            cogzilla_kernel::ResampleMode::Nearest
+        )
+        .await
+        .unwrap()
+        .is_some()
     );
     assert!(
-        ctx.build_tile_plan_with_ortho::<256>(&cog, oob_tile, &ortho)
-            .await
-            .unwrap()
-            .is_none()
+        ctx.build_tile_plan_with_ortho::<256>(
+            &cog,
+            oob_tile,
+            &ortho,
+            cogzilla_kernel::ResampleMode::Nearest
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
 
     // Unsupported tile_size rejected across RawRgba, Npy, and RawF32
@@ -379,7 +389,12 @@ async fn straight_alpha_tile_keeps_the_plan_origin_3310() {
         ] {
             let ortho = crate::ortho::OrthoOptions::default();
             let plan = ctx
-                .build_tile_plan_with_ortho::<256>(&cog, child, &ortho)
+                .build_tile_plan_with_ortho::<256>(
+                    &cog,
+                    child,
+                    &ortho,
+                    cogzilla_kernel::ResampleMode::Nearest,
+                )
                 .await
                 .unwrap()
                 .unwrap()

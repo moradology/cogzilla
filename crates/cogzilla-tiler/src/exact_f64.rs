@@ -620,7 +620,6 @@ async fn sample_exact_into<S: CogBlockStore>(
     } else {
         None
     };
-    let preview_mode = native_preview.then_some(resample);
     let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
         crate::bbox::select_ifd_for_bbox_with_affine(
             engine,
@@ -628,7 +627,8 @@ async fn sample_exact_into<S: CogBlockStore>(
             bbox,
             None,
             dst_crs,
-            preview_mode,
+            resample,
+            native_preview,
             w,
             h,
             rpc_ctx.as_ref(),

@@ -755,7 +755,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         let rpc_active = crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some();
         let (ifd_idx, plan) = if rpc_active {
             let Some((_crs, ifd_idx, plan)) = self
-                .build_tile_plan_with_ortho::<N>(cog, req.tile, ortho)
+                .build_tile_plan_with_ortho::<N>(cog, req.tile, ortho, req.resample)
                 .await?
             else {
                 self.stats
@@ -771,7 +771,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             let crs = self.get_or_build_crs_arc(cog)?;
             let (target_rx, target_ry) =
                 cogzilla_proj::target_resolution_for_tile(&crs, req.tile, N as u32);
-            let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+            let ifd_idx =
+                cog.index
+                    .select_ifd(target_rx, target_ry, req.resample == ResampleMode::Nearest);
             let ifd = &cog.index.ifds[ifd_idx];
 
             // Zero-decode pass-through for WebMercator-aligned JPEG/WebP COGs:
@@ -1240,7 +1242,9 @@ impl<S: CogBlockStore> TilerContext<S> {
         let crs = self.get_or_build_crs_arc(cog)?;
         let (target_rx, target_ry) =
             cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
-        let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+        let ifd_idx = cog
+            .index
+            .select_ifd(target_rx, target_ry, resample == ResampleMode::Nearest);
         let ifd = &cog.index.ifds[ifd_idx];
         if ifd.sample_type.is_complex() {
             return Ok(None);

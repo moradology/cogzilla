@@ -815,7 +815,8 @@ pub fn select_ifd_for_bbox<S: CogBlockStore>(
         bbox,
         None,
         dst_crs,
-        native_preview.then_some(ResampleMode::Nearest),
+        ResampleMode::Nearest,
+        native_preview,
         w,
         h,
         None,
@@ -829,12 +830,14 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
     bbox: [f64; 4],
     dst_affine: Option<cogzilla_raster::Affine2D>,
     dst_crs: &cogzilla_proj::CrsModel,
-    preview_mode: Option<ResampleMode>,
+    resample: ResampleMode,
+    native_preview: bool,
     w: usize,
     h: usize,
     rpc: Option<&ResolvedCogRpc>,
 ) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), TilerError> {
-    let crs = if preview_mode.is_some() && !primary.index.is_georeferenced() {
+    let is_nearest = resample == ResampleMode::Nearest;
+    let crs = if native_preview && !primary.index.is_georeferenced() {
         cogzilla_proj::CrsModel::WGS84
     } else {
         engine.get_or_build_crs(primary)?
@@ -870,17 +873,25 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
     let (ifd_idx, target_rx, target_ry) = if let Some(rpc) = rpc {
         let (rx, ry) = crate::ortho::target_deg_res_for_bbox(dst_crs, bbox, w, h);
         (
-            crate::ortho::select_rpc_ifd(&primary.index, &rpc.model, rx, ry),
+            crate::ortho::select_rpc_ifd(&primary.index, &rpc.model, rx, ry, is_nearest),
             rx,
             ry,
         )
-    } else if let Some(mode) = preview_mode {
-        primary
-            .index
-            .select_preview_ifd(w, h, mode == ResampleMode::Nearest)
+    } else if native_preview {
+        primary.index.select_preview_ifd(w, h, is_nearest)
     } else if *dst_crs == crs && !crs.is_geographic() {
         // Native projected units already describe the target pixel vectors.
-        (primary.index.select_ifd(dlx, dly), dlx, dly)
+        let (c_step, r_step) = if h <= 1 && w > 1 {
+            ((step_xx, step_xy), (step_xx, step_xy))
+        } else if w <= 1 && h > 1 {
+            ((step_yx, step_yy), (step_yx, step_yy))
+        } else {
+            ((step_xx, step_xy), (step_yx, step_yy))
+        };
+        let ifd_idx = primary
+            .index
+            .select_ifd_for_steps(c_step, r_step, is_nearest);
+        (ifd_idx, dlx, dly)
     } else {
         let to_src_crs = |x: f64, y: f64| -> (f64, f64) {
             match *dst_crs {
@@ -905,7 +916,8 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
         // Estimate target CRS resolution to pick optimal overview IFD.
         // Probe bbox center first; if out of CRS domain (e.g. WorldCRS84Quad z=0/1 on a UTM COG >75°
         // from center), fall back to the raster's own center clamped into bbox, then 4 quadrant probes.
-        let probe_res = |px: f64, py: f64| -> (f64, f64) {
+        // Source CRS vectors spanned by one output column and row at `(px, py)`.
+        let probe_steps = |px: f64, py: f64| -> ((f64, f64), (f64, f64)) {
             let (s0x, s0y) = to_src_crs(px, py);
             let (s1x, s1y) = to_src_crs(px + step_xx, py + step_xy);
             let (s2x, s2y) = to_src_crs(px + step_yx, py + step_yy);
@@ -919,11 +931,13 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
             } else {
                 s2x - s0x
             };
-            let rx = dx1.hypot(s1y - s0y);
-            let ry = dx2.hypot(s2y - s0y);
-            (rx, ry)
+            ((dx1, s1y - s0y), (dx2, s2y - s0y))
         };
-        let (mut target_rx, mut target_ry) = probe_res(cx, cy);
+        let lengths = |(col, row): ((f64, f64), (f64, f64))| -> (f64, f64) {
+            (col.0.hypot(col.1), row.0.hypot(row.1))
+        };
+        let mut steps = probe_steps(cx, cy);
+        let (mut target_rx, mut target_ry) = lengths(steps);
         if !target_rx.is_finite() || !target_ry.is_finite() {
             let full = primary.index.full_res();
             let rb = crate::geo::ifd_wgs84_bounds(&crs, full);
@@ -954,16 +968,27 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
                 ),
             ];
             for (px, py) in probes {
-                let (rx, ry) = probe_res(px, py);
+                let probe = probe_steps(px, py);
+                let (rx, ry) = lengths(probe);
                 if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
+                    steps = probe;
                     target_rx = rx;
                     target_ry = ry;
                     break;
                 }
             }
         }
+        let (c_step, r_step) = if h <= 1 && w > 1 {
+            (steps.0, steps.0)
+        } else if w <= 1 && h > 1 {
+            (steps.1, steps.1)
+        } else {
+            steps
+        };
         (
-            primary.index.select_ifd(target_rx, target_ry),
+            primary
+                .index
+                .select_ifd_for_steps(c_step, r_step, is_nearest),
             target_rx,
             target_ry,
         )

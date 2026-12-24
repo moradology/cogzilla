@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use crate::shims::ExprProgram;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{BandSource, OutputFormat};
+use cogzilla_kernel::{BandSource, OutputFormat, ResampleMode};
 use cogzilla_proj::{CoordPlan, CrsModel, RpcPlanSpec, tile_bounds_3857};
 use cogzilla_tiff::PlanarConfig;
 
@@ -340,13 +340,20 @@ impl<S: CogBlockStore> TilerContext<S> {
         cog: &OpenedCog,
         tile: cogzilla_proj::TileCoord,
         ortho: &crate::ortho::OrthoOptions,
+        resample: ResampleMode,
     ) -> Result<Option<(Arc<CrsModel>, usize, CoordPlan<N>)>, TilerError> {
+        let is_nearest = resample == ResampleMode::Nearest;
         let crs = self.get_or_build_crs_arc(cog)?;
         if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
             let (target_rx, target_ry) =
                 cogzilla_proj::target_resolution_for_tile(&CrsModel::WGS84, tile, N as u32);
-            let ifd_idx =
-                crate::ortho::select_rpc_ifd(&cog.index, &resolved_rpc.model, target_rx, target_ry);
+            let ifd_idx = crate::ortho::select_rpc_ifd(
+                &cog.index,
+                &resolved_rpc.model,
+                target_rx,
+                target_ry,
+                is_nearest,
+            );
             let full = cog.index.full_res();
             let ifd = &cog.index.ifds[ifd_idx];
             let scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
@@ -378,7 +385,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
         let (target_rx, target_ry) =
             cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
-        let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+        let ifd_idx = cog.index.select_ifd(target_rx, target_ry, is_nearest);
         let ifd = &cog.index.ifds[ifd_idx];
         let plan = CoordPlan::<N>::build(
             &crs,
@@ -406,7 +413,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         let TileDispatch { tile, resample, .. } = req;
         let (ifd_idx, plan, alpha_idx) = if crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some() {
             let Some((_crs, ifd_idx, plan)) = self
-                .build_tile_plan_with_ortho::<N>(cog, tile, ortho)
+                .build_tile_plan_with_ortho::<N>(cog, tile, ortho, resample)
                 .await?
             else {
                 return Ok(AlphaTileSample::OutOfBounds);
@@ -420,7 +427,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             let crs = self.get_or_build_crs_arc(cog)?;
             let (target_rx, target_ry) =
                 cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
-            let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+            let ifd_idx =
+                cog.index
+                    .select_ifd(target_rx, target_ry, resample == ResampleMode::Nearest);
             let ifd = &cog.index.ifds[ifd_idx];
             let Some((alpha_idx, _)) = ifd.alpha_channel() else {
                 return Ok(AlphaTileSample::NoIntermediateAlpha);
