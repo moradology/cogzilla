@@ -928,3 +928,258 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         "TerrainFromExpr decoded m diff {max_terr_m_diff} > 0.02"
     );
 }
+
+/// One ray of the #3344 fixtures: the ridge sits `radius` pixels `toward` the azimuth, at a
+/// height giving slope 1 on cardinal rays, with a nodata pixel `beside` it, off the exact ray.
+#[derive(Debug, Clone, Copy)]
+struct OctantRay {
+    azimuth_deg: f32,
+    radius: u8,
+    spacing: (f32, f32),
+    toward: (i32, i32),
+    beside: (i32, i32),
+}
+
+impl OctantRay {
+    const fn new(
+        azimuth_deg: f32,
+        radius: u8,
+        spacing: (f32, f32),
+        toward: (i32, i32),
+        beside: (i32, i32),
+    ) -> Self {
+        Self {
+            azimuth_deg,
+            radius,
+            spacing,
+            toward,
+            beside,
+        }
+    }
+
+    /// A zero DEM, `2 * radius + 2` pixels square, around the output origin `(radius, radius)`.
+    fn dem(&self, height_sign: f32) -> Vec<f32> {
+        let r = i32::from(self.radius);
+        let dim = 2 * r + 2;
+        let index = |x: i32, y: i32| (y * dim + x) as usize;
+        let (x, y) = (r + self.toward.0 * r, r + self.toward.1 * r);
+        let mut z = vec![0.0f32; (dim * dim) as usize];
+        z[index(x, y)] = height_sign * f32::from(self.radius);
+        z[index(x + self.beside.0, y + self.beside.1)] = f32::NAN;
+        z
+    }
+}
+
+/// The 2x2 output of `alg` over `ray.dem(height_sign)`, on the GPU and on the CPU.
+fn octant_ray_planes(
+    gpu: &GpuBackend,
+    ray: OctantRay,
+    height_sign: f32,
+    alg: DemAlgorithm,
+) -> (Vec<f32>, Vec<f32>) {
+    let halo = usize::from(ray.radius);
+    let dim = 2 * halo + 2;
+    let z = ray.dem(height_sign);
+    let band = make_f32_band(dim as u32, dim as u32, &z);
+    let blocks = [Some(&band)];
+    let d = dim as u32;
+    let src = BandSource::new(d, d, d, d, 0, 0, 1, 1, &blocks);
+    let coords = [halo as f32, halo as f32 + 1.0];
+    let (dx_m, dy_m) = ray.spacing;
+    let raw = gpu
+        .render_bbox(
+            separable(&coords, &coords),
+            &dem_bands(
+                None,
+                &src,
+                DemTileParams {
+                    algorithm: alg,
+                    pixel_size_x_m: dx_m,
+                    pixel_size_y_m: dy_m,
+                },
+            ),
+            &f32_out(ResampleMode::Bilinear),
+        )
+        .expect("GPU must execute horizon RawF32");
+    // The output starts at DEM pixel `(halo, halo)`, so the DEM is its own padded plane.
+    let cpu = cogzilla_kernel::eval_horizon_plane(&z, 2, 2, halo, dx_m, dy_m, alg);
+    (decode_f32_le(&raw), cpu)
+}
+
+const CARDINAL_RAYS: [OctantRay; 4] = [
+    // The #3344 reproducer.
+    OctantRay::new(180.0, 20, (0.17, 1.0), (0, 1), (-1, 0)),
+    OctantRay::new(0.0, 20, (0.17, 1.0), (0, -1), (-1, 0)),
+    // East needs the longest ray for `f32` `cos(90 deg)` to drift past the snap threshold.
+    OctantRay::new(90.0, 64, (1.0, 0.17), (1, 0), (0, 1)),
+    OctantRay::new(270.0, 64, (1.0, 0.17), (-1, 0), (0, -1)),
+];
+
+/// #3344: cardinal rays must not drift off their pixel column or row into nodata.
+#[test]
+fn horizon_cardinal_rays_stay_on_axis_next_to_nodata() {
+    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+        return;
+    };
+    for ray in CARDINAL_RAYS {
+        let radius = ray.radius;
+        let openness = |kind| DemAlgorithm::Openness {
+            kind,
+            radius,
+            directions: 4,
+            z_factor: 1.0,
+        };
+        let cases = [
+            (
+                DemAlgorithm::Svf {
+                    radius,
+                    directions: 4,
+                    z_factor: 1.0,
+                },
+                1.0,
+                1.0 - std::f32::consts::FRAC_1_SQRT_2 / 4.0,
+            ),
+            (
+                openness(cogzilla_raster::OpennessKind::Positive),
+                1.0,
+                78.75,
+            ),
+            (
+                openness(cogzilla_raster::OpennessKind::Negative),
+                -1.0,
+                78.75,
+            ),
+        ];
+        for (alg, height_sign, want) in cases {
+            let (got, cpu) = octant_ray_planes(&gpu, ray, height_sign, alg);
+            assert!(
+                (cpu[0] - want).abs() < 1e-4,
+                "CPU {alg:?} at {} deg: {cpu:?}, want {want}",
+                ray.azimuth_deg
+            );
+            assert!(
+                got.len() == 4 && got.iter().zip(&cpu).all(|(g, c)| (g - c).abs() < 1e-4),
+                "{alg:?} at {} deg: GPU {got:?} != CPU {cpu:?}",
+                ray.azimuth_deg
+            );
+        }
+    }
+}
+
+/// #3344: a sun on any octant azimuth, however it is wound, casts the CPU's shadow.
+#[test]
+fn horizon_octant_sun_shadows_match_cpu_next_to_nodata() {
+    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+        return;
+    };
+    let diagonals = [
+        OctantRay::new(45.0, 20, (1.0, 1.0), (1, -1), (-1, 0)),
+        OctantRay::new(135.0, 20, (1.0, 1.0), (1, 1), (-1, 0)),
+        OctantRay::new(225.0, 20, (1.0, 1.0), (-1, 1), (1, 0)),
+        OctantRay::new(315.0, 20, (1.0, 1.0), (-1, -1), (1, 0)),
+    ];
+    let [south, north, east, west] = CARDINAL_RAYS;
+    let wound = |ray: OctantRay, azimuth_deg| OctantRay { azimuth_deg, ..ray };
+    let rewound = [
+        wound(north, 360.0),
+        wound(east, -270.0),
+        wound(south, -180.0),
+        wound(south, 540.0),
+        wound(south, 36_180.0),
+        wound(west, -90.0),
+    ];
+    for ray in CARDINAL_RAYS.into_iter().chain(diagonals).chain(rewound) {
+        let alg = DemAlgorithm::Shadows {
+            azimuth_deg: ray.azimuth_deg,
+            altitude_deg: 30.0,
+            radius: ray.radius,
+            z_factor: 1.0,
+            penumbra_deg: 0.0,
+        };
+        let (got, cpu) = octant_ray_planes(&gpu, ray, 1.0, alg);
+        assert_eq!(cpu[0], 0.0, "CPU must shadow at {} deg", ray.azimuth_deg);
+        assert_eq!(got, cpu, "GPU != CPU shadows at {} deg", ray.azimuth_deg);
+    }
+}
+
+/// #3344: the fused shaded-relief rays take the same exact directions.
+#[test]
+fn shaded_relief_cardinal_rays_stay_on_axis_next_to_nodata() {
+    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+        return;
+    };
+    let lut = [[128u8; 3]; 256];
+    let style = SingleBandStyle {
+        rescale_min: -100.0,
+        rescale_max: 100.0,
+        colormap: ColormapName::Grayscale,
+        resample: ResampleMode::Bilinear,
+        format: OutputFormat::RawRgba,
+    };
+    for ray in CARDINAL_RAYS {
+        let alg = DemAlgorithm::ShadedRelief {
+            azimuth_deg: ray.azimuth_deg,
+            altitude_deg: 30.0,
+            z_factor: 1.0,
+            blend_intensity: 0.0,
+            multidirectional: false,
+            cast_shadows: false,
+            ambient_svf: 1.0,
+            shadow_radius: ray.radius,
+            penumbra_deg: 0.0,
+        };
+        let halo = usize::from(ray.radius);
+        let dim = 2 * halo + 2;
+        let z = ray.dem(1.0);
+        let band = make_f32_band(dim as u32, dim as u32, &z);
+        let blocks = [Some(&band)];
+        let d = dim as u32;
+        let src = BandSource::new(d, d, d, d, 0, 0, 1, 1, &blocks);
+        let coords = [halo as f32, halo as f32 + 1.0];
+        let (dx_m, dy_m) = ray.spacing;
+        let got = gpu
+            .render_bbox(
+                separable(&coords, &coords),
+                &dem_bands(
+                    None,
+                    &src,
+                    DemTileParams {
+                        algorithm: alg,
+                        pixel_size_x_m: dx_m,
+                        pixel_size_y_m: dy_m,
+                    },
+                ),
+                &styled_lut(&style, &lut),
+            )
+            .expect("GPU must execute ShadedRelief");
+        let cpu = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+            &z,
+            cogzilla_kernel::HorizonPlaneGrid {
+                w: 2,
+                h: 2,
+                halo,
+                dx_m,
+                dy_m,
+            },
+            cogzilla_kernel::ShadedReliefStyle {
+                ramp: cogzilla_raster::RescaleSpec::new(-100.0, 100.0),
+                lut_rgb: &lut,
+                custom: None,
+                alg,
+            },
+            false,
+        );
+        assert_eq!(
+            cpu[0],
+            [112, 112, 112, 255],
+            "CPU at {} deg",
+            ray.azimuth_deg
+        );
+        assert_eq!(
+            got[..4],
+            cpu[0],
+            "GPU != CPU shaded relief at {} deg",
+            ray.azimuth_deg
+        );
+    }
+}
