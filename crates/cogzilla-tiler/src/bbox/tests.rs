@@ -429,6 +429,7 @@ async fn rgb_luma_algorithm_renders_exact_geotiff_pixel() {
 
 /// Reads of the left pixel, which has zero alpha, and the opaque right one.
 /// `None` is a missing sample.
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zero_alpha_keeps_ungoverned_samples_in_every_reader_3330() {
     use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample};
@@ -621,6 +622,7 @@ async fn zero_alpha_keeps_ungoverned_samples_in_every_reader_3330() {
 ///   intermediate alpha (128).
 /// - Internal mask IFD supersedes source alpha in NPY and PNG/WebP (while an unusable 0x0 mask
 ///   IFD falls back to source alpha).
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn alpha_precedence_overrides_mixed_npy_and_internal_mask_3330() {
     use cogzilla_tiff::fixture::RawTiffBuilder;
