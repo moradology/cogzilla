@@ -186,8 +186,16 @@ impl ResampleMode {
     /// Returns None for empty input or a different resampling mode.
     pub fn order_statistic_by<T: Copy>(
         self,
-        mut values: impl Iterator<Item = T>,
+        values: impl Iterator<Item = T>,
         cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+    ) -> Option<T> {
+        self.order_statistic_with_sort(values, |samples| samples.sort_unstable_by(cmp))
+    }
+
+    fn order_statistic_with_sort<T: Copy>(
+        self,
+        mut values: impl Iterator<Item = T>,
+        sort: impl FnOnce(&mut [T]),
     ) -> Option<T> {
         let mut stack = [values.next()?; 64];
         let mut len = 1;
@@ -216,7 +224,7 @@ impl ResampleMode {
             Self::Q3 => n - 1 - n / 4,
             _ => return None,
         };
-        samples.sort_unstable_by(cmp);
+        sort(samples);
         Some(samples[rank])
     }
 }
@@ -1582,7 +1590,7 @@ trait ResampleFloat:
     fn from_f64(v: f64) -> Self;
     fn floor_and_frac(self) -> (i32, Self);
     fn normalize_zero_bits(self) -> (Self::Bits, Self);
-    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering;
+    fn sort_unstable_total_cmp(samples: &mut [Self]);
 
     fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self;
     fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self;
@@ -1652,8 +1660,8 @@ impl ResampleFloat for f32 {
         (n.to_bits(), n)
     }
     #[inline(always)]
-    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
-        f32::total_cmp(self, other)
+    fn sort_unstable_total_cmp(samples: &mut [Self]) {
+        samples.sort_unstable_by(f32::total_cmp);
     }
     #[inline(always)]
     fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
@@ -1767,8 +1775,8 @@ impl ResampleFloat for f64 {
         (n.to_bits(), n)
     }
     #[inline(always)]
-    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
-        f64::total_cmp(self, other)
+    fn sort_unstable_total_cmp(samples: &mut [Self]) {
+        samples.sort_unstable_by(f64::total_cmp);
     }
     #[inline(always)]
     fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
@@ -2175,7 +2183,7 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
             best_val
         }
         ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 => mode
-            .order_statistic_by(samples.map(|(value, _)| value), T::total_cmp)
+            .order_statistic_with_sort(samples.map(|(value, _)| value), T::sort_unstable_total_cmp)
             .unwrap_or(T::NAN),
         _ => unreachable!(),
     }

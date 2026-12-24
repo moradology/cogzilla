@@ -1453,3 +1453,394 @@ fn declared_longitude_gap_rejects_samples_in_gap_and_near_duplicate_keeps_sample
     assert!(x_near.is_periodic());
     assert_eq!(x_near.cell_count(), 4);
 }
+
+fn rotated_crs(pole_lat: f64, pole_lon: f64, grid_lon: f64) -> ZarrCrs {
+    ZarrCrs {
+        model: CrsModel::new(cogzilla_proj::Projection::RotatedPole(
+            cogzilla_proj::RotatedPole::new(pole_lat, pole_lon, grid_lon),
+        )),
+        epsg: None,
+        description: "CF:rotated_latitude_longitude".into(),
+    }
+}
+
+/// Regular (`uneven = false`) or rectilinear 4×4 grid whose outer edges are `x` and `y`.
+fn rotated_geo(crs: ZarrCrs, x: [f64; 2], y: [f64; 2], uneven: bool) -> ZarrGeo {
+    let t: [f64; 4] = if uneven {
+        [0.1, 0.25, 0.6, 0.9]
+    } else {
+        [0.125, 0.375, 0.625, 0.875]
+    };
+    let centers = |[a, b]: [f64; 2]| t.map(|t| a + (b - a) * t);
+    let bounds = |[a, b]: [f64; 2]| {
+        let e = if uneven {
+            [0.0, 0.2, 0.4, 0.75, 1.0]
+        } else {
+            [0.0, 0.25, 0.5, 0.75, 1.0]
+        };
+        e.windows(2)
+            .flat_map(|e| [a + (b - a) * e[0], a + (b - a) * e[1]])
+            .collect::<Vec<_>>()
+    };
+    let (xs, ys) = (centers(x), centers(y));
+    let axis = |name: &str, centers, edges: Option<Vec<f64>>| AxisCoordinates {
+        name: name.into(),
+        centers,
+        dtype: SampleType::Float64,
+        bounds: edges.map(|e| (e, SampleType::Float64)),
+    };
+    let geo = derive_1d_geo(
+        crs,
+        axis("rlon", &xs, uneven.then(|| bounds(x))),
+        axis("rlat", &ys, uneven.then(|| bounds(y))),
+    )
+    .unwrap();
+    assert_eq!(geo.is_regular(), !uneven);
+    geo
+}
+
+fn assert_close(got: [f64; 4], want: [f64; 4]) {
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() < 1e-9, "{got:?} != {want:?}");
+    }
+}
+
+#[test]
+fn rotated_native_bounds_stay_rotated_across_180_3278() {
+    let geo = derive_regular_geo(
+        rotated_crs(45.0, 0.0, 0.0),
+        "rlon".into(),
+        &[179.0, 181.0],
+        "rlat".into(),
+        &[-1.0, 1.0],
+    )
+    .unwrap();
+    assert!(geo.lon_0_360);
+    assert_close(geo.bounds, [178.0, -2.0, 182.0, 2.0]);
+    let rect = rotated_geo(
+        rotated_crs(45.0, 0.0, 0.0),
+        [178.0, 182.0],
+        [-2.0, 2.0],
+        true,
+    );
+    assert_close(rect.bounds, [178.0, -2.0, 182.0, 2.0]);
+}
+
+#[tokio::test]
+async fn spatial_transform_rotated_bounds_stay_rotated_across_180_3278() {
+    let store = crate::fixture::ZarrFixtureBuilder::v3()
+        .array_meta(
+            "data",
+            &[2, 2],
+            &[2, 2],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({
+                "spatial:transform": [2.0, 0.0, 178.0, 0.0, 2.0, -2.0],
+                "grid_mapping": "crs",
+            }),
+        )
+        .array_meta(
+            "crs",
+            &[1],
+            &[1],
+            "int32",
+            &["c"],
+            serde_json::json!(0),
+            serde_json::json!({
+                "grid_mapping_name": "rotated_latitude_longitude",
+                "grid_north_pole_latitude": 45.0,
+                "grid_north_pole_longitude": 0.0,
+                "north_pole_grid_longitude": 0.0,
+            }),
+        )
+        .build_memory();
+    let hierarchy = crate::ZarrHierarchy::open(&store).await.unwrap();
+    let group = hierarchy.group(None).unwrap();
+    let meta = group.array("data").unwrap();
+    let geo = resolve_geo(&store, &group, meta).await.unwrap();
+    assert!(geo.lon_0_360 && geo.lon_wrap_shift > 0);
+    assert_close(geo.bounds, [178.0, -2.0, 182.0, 2.0]);
+}
+
+#[test]
+fn rotated_grids_enclose_poles_across_longitude_turns_3278() {
+    for (pole_lat, pole_lon, grid_lon) in [
+        (45.0, 0.0, 0.0),
+        (39.25, -162.0, 0.0),
+        (30.0, 70.0, 115.0),
+        (-35.0, 10.0, -180.0),
+    ] {
+        for (geo_pole, sign) in [(90.0, 1.0), (-90.0, -1.0)] {
+            let crs = rotated_crs(pole_lat, pole_lon, grid_lon);
+            let (rx, ry) = crs.model.from_lonlat_deg_raw(0.0, geo_pole);
+            for turn in [-360.0, 0.0, 360.0] {
+                for uneven in [false, true] {
+                    let x = [rx + turn - 1.5, rx + turn + 0.5];
+                    let geo = rotated_geo(crs.clone(), x, [ry - 0.5, ry + 1.0], uneven);
+                    let [w, s, e, n] = geo.wgs84_bounds();
+                    let case = format!("{pole_lat} {pole_lon} {grid_lon} {x:?} {uneven}");
+                    assert_eq!([w, e], [-180.0, 180.0], "{case}");
+                    assert_eq!(if sign > 0.0 { n } else { s }, geo_pole, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_grid_across_antimeridian_without_pole_stays_regional_3278() {
+    for uneven in [false, true] {
+        let geo = rotated_geo(
+            rotated_crs(45.0, 0.0, 0.0),
+            [178.0, 182.0],
+            [-2.0, 2.0],
+            uneven,
+        );
+        let [_, s, _, n] = geo.wgs84_bounds();
+        assert!((s - -47.0).abs() < 1e-6, "{s}");
+        assert!(n < -42.0, "{n}");
+    }
+}
+
+#[test]
+fn issue_3278_south_pole_repro() {
+    let geo = derive_regular_geo(
+        rotated_crs(45.0, 0.0, 0.0),
+        "rlon".into(),
+        &[179.0, 180.0],
+        "rlat".into(),
+        &[-44.99, -44.0],
+    )
+    .unwrap();
+    let [w, s, e, _] = geo.wgs84_bounds();
+    assert_eq!([w, s, e], [-180.0, -90.0, 180.0]);
+}
+
+#[tokio::test]
+async fn curvilinear_rotated_grid_encloses_pole_across_turns_3278() {
+    let (w, h) = (4usize, 4usize);
+    for turn in [-360.0, 0.0, 360.0] {
+        // The south pole of this grid is at rotated (±180°, -45°).
+        let (mut lon, mut lat) = (Vec::new(), Vec::new());
+        for row in 0..h {
+            for col in 0..w {
+                lon.push(turn + 178.5 + col as f64);
+                lat.push(-46.5 + row as f64);
+            }
+        }
+        let mut builder = crate::fixture::ZarrFixtureBuilder::v3().array_meta(
+            "crs",
+            &[1],
+            &[1],
+            "int32",
+            &["c"],
+            serde_json::json!(0),
+            serde_json::json!({
+                "grid_mapping_name": "rotated_latitude_longitude",
+                "grid_north_pole_latitude": 45.0,
+                "grid_north_pole_longitude": 0.0,
+                "north_pole_grid_longitude": 0.0,
+            }),
+        );
+        for (name, attrs) in [
+            ("lon", serde_json::json!({})),
+            ("lat", serde_json::json!({})),
+            (
+                "data",
+                serde_json::json!({"coordinates": "lat lon", "grid_mapping": "crs"}),
+            ),
+        ] {
+            builder = builder.array_meta(
+                name,
+                &[h as u64, w as u64],
+                &[h as u64, w as u64],
+                "float64",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                attrs,
+            );
+        }
+        let store = builder
+            .chunk(
+                "lon",
+                &[0, 0],
+                lon.iter()
+                    .flat_map(|v| f64::to_le_bytes(*v))
+                    .collect::<Vec<_>>(),
+            )
+            .chunk(
+                "lat",
+                &[0, 0],
+                lat.iter()
+                    .flat_map(|v| f64::to_le_bytes(*v))
+                    .collect::<Vec<_>>(),
+            )
+            .build_memory();
+        let hierarchy = crate::ZarrHierarchy::open(&store).await.unwrap();
+        let group = hierarchy.group(None).unwrap();
+        let geo = resolve_geo(&store, &group, group.array("data").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(geo.grid_type_label(), "curvilinear");
+        let [w, s, e, _] = geo.wgs84_bounds();
+        assert_eq!([w, s, e], [-180.0, -90.0, 180.0], "{turn}");
+    }
+}
+
+#[test]
+fn rotated_pole_on_geographic_pole_is_not_enclosed_by_a_wedge_3278() {
+    let geo = rotated_geo(
+        rotated_crs(90.0, 0.0, 0.0),
+        [10.0, 20.0],
+        [80.0, 90.0],
+        false,
+    );
+    let [w, _, e, n] = geo.wgs84_bounds();
+    assert!(e - w < 180.0, "{w} {e}");
+    assert_eq!(n, 90.0);
+}
+
+/// Resolve a `w`×`h` curvilinear grid with rotated-pole coordinates `lon`/`lat`.
+async fn curvilinear_rotated_geo(
+    pole: (f64, f64),
+    (w, h): (usize, usize),
+    lon: impl Fn(usize) -> f64,
+    lat: impl Fn(usize) -> f64,
+) -> ZarrGeo {
+    let mut builder = crate::fixture::ZarrFixtureBuilder::v3().array_meta(
+        "crs",
+        &[1],
+        &[1],
+        "int32",
+        &["c"],
+        serde_json::json!(0),
+        serde_json::json!({
+            "grid_mapping_name": "rotated_latitude_longitude",
+            "grid_north_pole_latitude": pole.0,
+            "grid_north_pole_longitude": pole.1,
+            "north_pole_grid_longitude": 0.0,
+        }),
+    );
+    for (name, attrs) in [
+        ("lon", serde_json::json!({})),
+        ("lat", serde_json::json!({})),
+        (
+            "data",
+            serde_json::json!({"coordinates": "lat lon", "grid_mapping": "crs"}),
+        ),
+    ] {
+        builder = builder.array_meta(
+            name,
+            &[h as u64, w as u64],
+            &[h as u64, w as u64],
+            "float64",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            attrs,
+        );
+    }
+    let bytes = |f: &dyn Fn(usize) -> f64| {
+        (0..w * h)
+            .flat_map(|i| f(i).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let store = builder
+        .chunk("lon", &[0, 0], bytes(&|i| lon(i % w)))
+        .chunk("lat", &[0, 0], bytes(&|i| lat(i / w)))
+        .build_memory();
+    let hierarchy = crate::ZarrHierarchy::open(&store).await.unwrap();
+    let group = hierarchy.group(None).unwrap();
+    let geo = resolve_geo(&store, &group, group.array("data").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(geo.grid_type_label(), "curvilinear");
+    geo
+}
+
+#[tokio::test]
+async fn curvilinear_rotated_pole_search_is_bounded_for_huge_longitudes_3278() {
+    // Adding 360 to 1e20 does not change it; the second grid spans millions of degrees.
+    for (origin, step) in [(1e20, 0.0), (1e20, 65536.0), (0.0, 1e7)] {
+        let geo = curvilinear_rotated_geo(
+            (45.0, 0.0),
+            (4, 4),
+            |col| origin + step * col as f64,
+            |row| -46.5 + row as f64,
+        )
+        .await;
+        let _ = geo.wgs84_bounds();
+    }
+}
+
+#[tokio::test]
+async fn curvilinear_rotated_pole_on_the_edge_keeps_longitudes_3278() {
+    // Cell edges [180, 184] × [-45, -41], with the south pole on the corner.
+    let geo = curvilinear_rotated_geo(
+        (45.0, 90.0),
+        (4, 4),
+        |col| 180.5 + col as f64,
+        |row| -44.5 + row as f64,
+    )
+    .await;
+    let [w, s, e, _] = geo.wgs84_bounds();
+    assert_eq!(s, -90.0);
+    assert!(e - w < 180.0, "{w} {e}");
+}
+
+#[tokio::test]
+async fn coincident_pole_wedges_keep_their_longitude_span_3278() {
+    for (pole, y, want) in [
+        ((90.0, -180.0), [80.0, 90.0], [-5.0, 80.0, 5.0, 90.0]),
+        ((90.0, -180.0), [-90.0, -80.0], [-5.0, -90.0, 5.0, -80.0]),
+    ] {
+        for uneven in [false, true] {
+            let geo = rotated_geo(rotated_crs(pole.0, pole.1, 0.0), [-5.0, 5.0], y, uneven);
+            let got = geo.wgs84_bounds();
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-6, "{got:?} != {want:?}");
+            }
+        }
+        let curv = curvilinear_rotated_geo(
+            pole,
+            (5, 5),
+            |col| -4.0 + 2.0 * col as f64,
+            |row| y[0] + 1.0 + 2.0 * row as f64,
+        )
+        .await;
+        let got = curv.wgs84_bounds();
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-6, "curvilinear {got:?} != {want:?}");
+        }
+    }
+}
+
+#[test]
+fn rotated_pole_on_a_corner_extends_latitude_only_3278() {
+    for uneven in [false, true] {
+        let geo = rotated_geo(
+            rotated_crs(45.0, 0.0, 0.0),
+            [180.0, 181.0],
+            [-45.0, -44.0],
+            uneven,
+        );
+        let [w, s, e, _] = geo.wgs84_bounds();
+        assert_eq!(s, -90.0);
+        assert!(e - w < 180.0, "{w} {e}");
+    }
+}
+
+#[tokio::test]
+async fn curvilinear_huge_longitude_stride_subdivision_is_bounded_3278() {
+    let geo = curvilinear_rotated_geo(
+        (90.0, -180.0),
+        (4, 4),
+        |col| 515_396_101_769.805_1 * col as f64,
+        |row| 86.5 + row as f64,
+    )
+    .await;
+    let [w, s, e, n] = geo.wgs84_bounds();
+    assert_eq!([w, e], [-180.0, 180.0]);
+    assert!(s.is_finite() && n == 90.0, "{s}..{n}");
+}
