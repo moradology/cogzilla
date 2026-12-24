@@ -398,16 +398,26 @@ async fn coverage(
             if infer_size
                 && let (Some(w), Some(h)) = (info["width"].as_u64(), info["height"].as_u64())
             {
-                let size = |range: [f64; 2], span: f64, pixels: u64| {
-                    let spacing = span.abs() / pixels as f64;
-                    ((range[1] - range[0]).abs() / spacing)
-                        .round()
-                        .min(pixels as f64)
-                        .max(1.) as u32
+                // A geographic window or envelope with min > max crosses the antimeridian,
+                // as /zarr/bbox reads it.
+                let geographic =
+                    super::parse_coord_crs_with_epsg(crs.as_deref().unwrap_or("EPSG:4326").trim())
+                        .is_ok_and(|(model, _)| model.is_geographic());
+                let x_span = |[lo, hi]: [f64; 2]| {
+                    if geographic && lo > hi {
+                        hi + 360. - lo
+                    } else {
+                        (hi - lo).abs()
+                    }
                 };
-                let width = size(xr, east - west, w);
-                let height = size(yr, north - south, h);
-                query.push_str(&format!("&width={width}&height={height}"));
+                let y_span = |[lo, hi]: [f64; 2]| (hi - lo).abs();
+                if let Some((width, height)) = native_size(
+                    (x_span(xr), y_span(yr)),
+                    (x_span([west, east]), y_span([south, north])),
+                    (w, h),
+                ) {
+                    query.push_str(&format!("&width={width}&height={height}"));
+                }
             }
             (xr, yr)
         } else {
@@ -435,6 +445,27 @@ async fn coverage(
         super::finalize::append_vary_accept(resp.headers_mut());
     }
     Ok(resp)
+}
+
+/// Output size of a `window` read at the native spacing of a `pixels` grid covering `extent`
+/// (all `(x, y)`), with the long side capped at 4096 as on `/cog/coverage`. The window may
+/// reach past the grid, so `pixels` sets the spacing and never limits the size. `None` when
+/// the grid or window has no usable size.
+fn native_size(window: (f64, f64), extent: (f64, f64), pixels: (u64, u64)) -> Option<(u32, u32)> {
+    let side = |window: f64, extent: f64, pixels: u64| {
+        let side = window / (extent / pixels as f64);
+        (side.is_finite() && side > 0.).then_some(side)
+    };
+    let width = side(window.0, extent.0, pixels.0)?;
+    let height = side(window.1, extent.1, pixels.1)?;
+    // Shrink both together before the integer casts saturate and lose the aspect ratio.
+    let shrink = (f64::from(u32::MAX) / width.max(height)).min(1.);
+    let round = |side: f64| (side * shrink).round_ties_even().max(1.) as u32;
+    Some(cogzilla_tiler::plan::dims::max_size_dims(
+        round(width),
+        round(height),
+        4096,
+    ))
 }
 
 async fn bounds_of(
@@ -533,7 +564,35 @@ async fn description(
 
 #[cfg(test)]
 mod tests {
-    use super::{negotiate_coverage_accept, parse_subset};
+    use super::{native_size, negotiate_coverage_accept, parse_subset};
+
+    #[test]
+    fn native_size_is_bounded_by_the_render_limit_not_the_store_3312() {
+        let store = |window| native_size(window, (80., 64.), (80, 64));
+        // Inside, past one edge, and around the store.
+        assert_eq!(store((40., 32.)), Some((40, 32)));
+        assert_eq!(store((119., 64.)), Some((119, 64)));
+        assert_eq!(store((791., 631.)), Some((791, 631)));
+        // The long side stops at 4096 on either axis.
+        assert_eq!(store((8192., 4096.)), Some((4096, 2048)));
+        assert_eq!(store((1000., 10_000.)), Some((410, 4096)));
+        // A full read of a store larger than the limit.
+        assert_eq!(
+            native_size((10., 5.), (10., 5.), (10_000, 5000)),
+            Some((4096, 2048))
+        );
+        // Sides past u32::MAX keep their ratio instead of both saturating.
+        assert_eq!(store((8e12, 2e12)), Some((4096, 1024)));
+        assert_eq!(store((1e-9, 64.)), Some((1, 64)));
+        for none in [
+            store((0., 64.)),
+            store((f64::INFINITY, 64.)),
+            native_size((1., 1.), (0., 64.), (80, 64)),
+            native_size((1., 1.), (80., 64.), (0, 64)),
+        ] {
+            assert_eq!(none, None);
+        }
+    }
 
     #[test]
     fn subset_keeps_colons_and_commas_inside_quotes() {

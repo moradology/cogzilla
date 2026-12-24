@@ -601,6 +601,147 @@ mod ogc_regressions {
         }
     }
 
+    /// `(height, width, pixels holding 42)` of a one-band `.npy` coverage (data + mask).
+    async fn coverage_shape(engine: &Arc<TileEngine>, uri: &str) -> (usize, usize, usize) {
+        let (status, _, body) = get(engine, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body:?}");
+        let data = 10 + usize::from(u16::from_le_bytes([body[8], body[9]]));
+        let header = std::str::from_utf8(&body[10..data]).unwrap();
+        let shape = header.split_once("(2, ").unwrap().1;
+        let (h, shape) = shape.split_once(", ").unwrap();
+        let (h, w): (usize, usize) = (
+            h.parse().unwrap(),
+            shape.split_once(')').unwrap().0.parse().unwrap(),
+        );
+        // Zarr answers in the source uint8; the COG route answers float32.
+        let item = if header.contains("'<f4'") { 4 } else { 1 };
+        assert_eq!(body.len() - data, 2 * item * h * w, "{header}");
+        let valid = body[data..data + item * h * w]
+            .chunks_exact(item)
+            .filter(|v| match **v {
+                [byte] => byte == 42,
+                _ => f32::from_le_bytes([v[0], v[1], v[2], v[3]]) == 42.,
+            })
+            .count();
+        (h, w, valid)
+    }
+
+    #[tokio::test]
+    async fn zarr_coverage_beyond_store_extent_3312() {
+        use serde_json::json;
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(json!({"crs":"EPSG:4326"}))
+            .coord_f64(
+                "x",
+                &std::array::from_fn::<_, 80, _>(|i| 15. + 0.00253 * (i as f64 + 0.5)),
+                json!({}),
+            )
+            .coord_f64(
+                "y",
+                &std::array::from_fn::<_, 64, _>(|i| 45.20288 - 0.00317 * (i as f64 + 0.5)),
+                json!({}),
+            )
+            .array_meta(
+                "band",
+                &[64, 80],
+                &[64, 80],
+                "uint8",
+                &["y", "x"],
+                json!(0),
+                json!({}),
+            )
+            .chunk("band", &[0, 0], vec![42; 80 * 64])
+            .write_to_dir(dir.path());
+        let tif = TempTestFile::write_geotiff(
+            "grid3312",
+            4326,
+            [15., 45., 15.2024, 45.20288],
+            1,
+            SampleType::Uint8,
+            &[42.; 80 * 64],
+            80,
+            64,
+        );
+        let zarr = format!(
+            "/zarr/coverage?url={}&variable=band&f=npy",
+            dir.path().display()
+        );
+        let cog = format!("/cog/coverage?url={}&f=npy", tif.url());
+        let mut failures = Vec::new();
+        for params in [
+            // Inside, past the east edge, and strictly containing the store.
+            "subset=Lon(15.05:15.15)&subset=Lat(45.05:45.15)",
+            "subset=Lon(15.1:15.4)",
+            "subset=Lon(14:16)&subset=Lat(44:46)",
+        ] {
+            let (h, w, valid) = coverage_shape(&engine, &format!("{zarr}&{params}")).await;
+            let (cog_h, cog_w, cog_valid) =
+                coverage_shape(&engine, &format!("{cog}&{params}")).await;
+            // The two routes may round a fractional window one pixel apart.
+            if w.abs_diff(cog_w) > 1
+                || h.abs_diff(cog_h) > 1
+                || valid.abs_diff(cog_valid) * 20 > cog_valid
+            {
+                failures.push(params);
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        // Past one edge only the width outgrows the store; around it, both sides do.
+        let (h, w, _) = coverage_shape(&engine, &format!("{zarr}&subset=Lon(15.1:15.4)")).await;
+        assert!(w > 80 && h == 64, "{w}x{h}");
+        let around = "subset=Lon(14:16)&subset=Lat(44:46)";
+        let (h, w, valid) = coverage_shape(&engine, &format!("{zarr}&{around}")).await;
+        assert!(w > 80 && h > 64, "{w}x{h}");
+        // The store's footprint, give or take one boundary row and column.
+        assert!((80 * 64..=81 * 65).contains(&valid), "{valid}");
+        // 11858 native columns: the long side stops at 4096 and the short side follows.
+        let (h, w, _) = coverage_shape(&engine, &format!("{zarr}&subset=Lon(0:30)")).await;
+        assert_eq!((w, h), (4096, 23));
+        // An antimeridian bbox is 2° wide, not 358°: 200 columns of this 0.01° store.
+        let east = tempfile::tempdir().unwrap();
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(json!({"crs":"EPSG:4326"}))
+            .coord_f64(
+                "x",
+                &std::array::from_fn::<_, 80, _>(|i| 179. + 0.01 * (i as f64 + 0.5)),
+                json!({}),
+            )
+            .coord_f64(
+                "y",
+                &std::array::from_fn::<_, 8, _>(|i| 45.08 - 0.01 * (i as f64 + 0.5)),
+                json!({}),
+            )
+            .array_meta(
+                "band",
+                &[8, 80],
+                &[8, 80],
+                "uint8",
+                &["y", "x"],
+                json!(0),
+                json!({}),
+            )
+            .chunk("band", &[0, 0], vec![42; 640])
+            .write_to_dir(east.path());
+        let uri = format!(
+            "/zarr/coverage?url={}&variable=band&f=npy&bbox=179,45,-179,45.08",
+            east.path().display()
+        );
+        let (h, w, _) = coverage_shape(&engine, &uri).await;
+        assert_eq!((w, h), (200, 8));
+        // Requested sizes are still passed through to /zarr/bbox.
+        for (size, expected) in [
+            ("width=50&height=20", (50, 20)),
+            ("max_size=100", (100, 100)),
+        ] {
+            let (h, w, _) = coverage_shape(&engine, &format!("{zarr}&{around}&{size}")).await;
+            assert_eq!((w, h), expected, "{size}");
+        }
+    }
+
     #[tokio::test]
     async fn native_zarr_grid_and_point_3179() {
         use serde_json::json;
