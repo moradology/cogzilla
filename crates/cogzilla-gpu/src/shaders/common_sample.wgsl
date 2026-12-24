@@ -102,6 +102,12 @@ fn sample_lanczos3(band: u32, u: f32, v: f32) -> f32 {
 
     var sum = 0.0;
     var wsum = 0.0;
+    var wxs = 0.0;
+    var wys = 0.0;
+    for (var k: i32 = 0; k < 6; k = k + 1) {
+        wxs += wx[k];
+        wys += wy[k];
+    }
     for (var j: i32 = 0; j < 6; j = j + 1) {
         let ry = y0 + j - 2;
         let wyj = wy[j];
@@ -117,7 +123,8 @@ fn sample_lanczos3(band: u32, u: f32, v: f32) -> f32 {
         }
     }
 
-    if (wsum >= 0.5) {
+    // The six weights of an axis sum to slightly less or more than 1.
+    if (signed_kernel_valid(wsum, wxs * wys)) {
         return sum / wsum;
     }
     return sample_bilinear_raw(band, u, v);
@@ -206,7 +213,8 @@ fn sample_widened_band_pass(band: u32, mode: u32, u: f32, v: f32, sx: f32, sy: f
     let wtot = wxs * wys;
     let in_wtot = in_wx * in_wy;
     if (mode == 0u) {
-        if (wsum >= 0.5 * in_wtot && wsum > 1e-6) {
+        let centre = sample_checked(band, nearest_coord(u), nearest_coord(v));
+        if (positive_kernel_valid(wsum, in_wtot, centre)) {
             return vec2<f32>(sum / wsum, 1.0);
         }
         return vec2<f32>(nan_f32(), 1.0);

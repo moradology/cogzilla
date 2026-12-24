@@ -271,6 +271,67 @@ fn sampling(gpu: Option<&GpuBackend>) {
     }
 }
 
+/// Fixed kernels at raster edges and exact half weights, and widened kernels over every 3x3 nodata
+/// mask (#3279).
+fn nodata_ties(gpu: Option<&GpuBackend>) {
+    let check = |n: u32, values: &[f32], mode, u: &[f32], v: &[f32]| {
+        let band = make_f32_band(n, n, values);
+        let blocks = [Some(&band)];
+        let src = BandSource::new(n, n, n, n, 0, 0, 1, 1, &blocks);
+        let coords = separable(u, v);
+        let (sx, sy) = coords.scale();
+        let cpu = cogzilla_kernel::WidenedSampler::with_grid(mode, sx, sy, u.to_vec(), v.to_vec())
+            .and_then(|sampler| sampler.grid_plane(&src))
+            .unwrap()
+            .to_vec();
+        ConformanceCase {
+            name: &format!("{mode:?} {values:?}"),
+            policy: ComparisonPolicy::Float {
+                abs: 0.001,
+                rel: 1e-5,
+                max_ulp: 8,
+            },
+            cpu: cpu.clone(),
+        }
+        .check(gpu, |gpu| {
+            decode_f32_le(
+                &gpu.render_bbox(coords, &single_band(None, &src), &f32_out(mode))
+                    .expect("sampling must dispatch"),
+            )
+        });
+        cpu
+    };
+    let edge = check(
+        2,
+        &[10., 210.].repeat(2),
+        ResampleMode::Cubic,
+        &[0.25, 0.75],
+        &[0., 1.],
+    );
+    assert_eq!(edge[0], 60.);
+    let nan = f32::NAN;
+    let half = check(
+        6,
+        &[nan, nan, nan, 50., 150., 50.].repeat(6),
+        ResampleMode::Lanczos,
+        &[2.5, 3.5],
+        &[2., 3.],
+    );
+    assert!((half[0] - 22.826_087).abs() < 1e-3);
+    for bits in 1..512u32 {
+        let values: Vec<_> = (0..9)
+            .map(|i| if bits >> i & 1 == 1 { 100. } else { nan })
+            .collect();
+        for mode in [
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::Lanczos,
+        ] {
+            check(3, &values, mode, &[0.5, 1.7], &[0.5, 1.7]);
+        }
+    }
+}
+
 fn filters(gpu: Option<&GpuBackend>) {
     let coords = separable(&[0.], &[0.]);
     let bands = [1e-7, 0., 0., 1.].map(|v| make_f32_band(1, 1, &[v]));
@@ -562,6 +623,7 @@ fn run_matrix(gpu: Option<&GpuBackend>) {
     expressions(gpu);
     terrain(gpu);
     sampling(gpu);
+    nodata_ties(gpu);
     filters(gpu);
     reductions(gpu);
 }

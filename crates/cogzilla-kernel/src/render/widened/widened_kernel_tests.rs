@@ -339,8 +339,9 @@ fn rgb_separable_stream_clean_matches_per_pixel_lanczos() {
             u[i] = 8.3 + i as f32 * scale;
             v[i] = 7.7 + i as f32 * scale;
         }
-        let cols = AxisTapTable::build(mode, &u[..], scale, 96, 0);
-        let rows = AxisTapTable::build(mode, &v[..], scale, 96, 0);
+        let fixed_cubic = mode == ResampleMode::Cubic && !kernel_widens(mode, scale, scale);
+        let cols = AxisTapTable::build(mode, &u[..], scale, 96, 0, fixed_cubic);
+        let rows = AxisTapTable::build(mode, &v[..], scale, 96, 0, fixed_cubic);
         widened_rgb_separable_stream_clean(
             &u,
             &v,
@@ -422,19 +423,31 @@ fn wide_scratch_trims_all_oversized_fields_1686() {
 #[test]
 fn widened_f64_tiers_and_finish_precision_2096() {
     // 1) widened_finish::<f64> must evaluate the 0.5 threshold in f64 (not narrowed to f32).
-    let below_half = 0.5_f64.next_down();
+    let below_half = 0.5_f64 - 1e-10;
     assert!(
-        widened_finish(ResampleMode::Bilinear, 5.0_f64, below_half, 1.0, 1.0)
-            .unwrap()
-            .is_nan()
+        widened_finish(
+            ResampleMode::Bilinear,
+            5.0_f64,
+            below_half,
+            1.0,
+            1.0,
+            || false
+        )
+        .unwrap()
+        .is_nan()
     );
-    assert!(widened_finish(ResampleMode::Lanczos, 5.0_f64, below_half, 1.0, 1.0).is_none());
+    assert!(
+        widened_finish(ResampleMode::Lanczos, 5.0_f64, below_half, 1.0, 1.0, || {
+            false
+        })
+        .is_none()
+    );
     assert_eq!(
-        widened_finish(ResampleMode::Bilinear, 5.0_f64, 0.5_f64, 1.0, 1.0),
+        widened_finish(ResampleMode::Bilinear, 5.0_f64, 0.5_f64, 1.0, 1.0, || true),
         Some(10.0)
     );
     assert_eq!(
-        widened_finish(ResampleMode::Lanczos, 5.0_f64, 0.5_f64, 1.0, 1.0),
+        widened_finish(ResampleMode::Lanczos, 5.0_f64, 0.5_f64, 1.0, 1.0, || false),
         Some(10.0)
     );
 
@@ -570,5 +583,218 @@ fn zero_weight_rows_are_inactive() {
         let mut out = [0.; 65];
         v_pass_clean(&rows, 65, taps, 0, &weights, &mut out);
         assert_eq!(out, [42.; 65]);
+    }
+}
+
+/// Every CPU sampler of `src` at the grid `us` x `vs`, checked to agree, as one row-major plane.
+fn all_samplers(
+    src: &BandSource<'_>,
+    us: &[f32],
+    vs: &[f32],
+    scale: (f32, f32),
+    mode: ResampleMode,
+) -> Vec<f32> {
+    let (sx, sy) = scale;
+    let plane = widened_plane_separable(us, vs, src, mode, sx, sy);
+    let sampler = WidenedSampler::new(mode, sx, sy);
+    for (i, &tile) in plane.iter().enumerate() {
+        let (u, v) = (us[i % us.len()], vs[i / us.len()]);
+        let f64_point =
+            super::super::sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode);
+        for (name, got) in [
+            ("point", sample_general_scaled(src, u, v, sx, sy, mode)),
+            ("kernel", sample_kernel_widened(src, u, v, sx, sy, mode)),
+            ("cached", sampler.sample(src, u, v)),
+            ("f64", f64_point as f32),
+        ] {
+            assert!(
+                (tile.is_nan() && got.is_nan()) || (tile - got).abs() < 1e-3,
+                "{mode:?} {scale:?} pixel {i}: tile {tile}, {name} {got}"
+            );
+        }
+    }
+    plane
+}
+
+fn nodata_band(w: u32, h: u32, f: impl Fn(u32, u32) -> f32) -> DecodedBand {
+    f32_band(w, h, |x, y| {
+        let v = f(x, y);
+        if v == 0.0 { f32::NAN } else { v }
+    })
+}
+
+#[test]
+fn separable_cubic_falls_back_to_bilinear_at_raster_edges_3279() {
+    let plane = |left: f32, right: f32| {
+        let b = f32_band(2, 2, |x, _| if x == 0 { left } else { right });
+        let blks = [Some(&b)];
+        let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blks);
+        all_samplers(
+            &src,
+            &[0.25, 0.75],
+            &[0.0, 1.0],
+            (0.5, 1.0),
+            ResampleMode::Cubic,
+        )
+    };
+    // GDAL 3.12.2 gives 60 and 160.
+    assert_eq!(plane(10.0, 210.0), [60.0, 160.0, 60.0, 160.0]);
+    // Premultiplied RGBA: [(240, 0, 0, 51), (0, 0, 240, 255)].
+    let alpha = plane(51.0, 255.0)[0];
+    let red = plane(240.0 * 51.0, 0.0)[0] / alpha;
+    let blue = plane(0.0, 240.0 * 255.0)[0] / alpha;
+    assert!((alpha - 102.0).abs() < 1e-3);
+    assert!((red - 90.0).abs() < 1e-3 && (blue - 150.0).abs() < 1e-3);
+}
+
+#[test]
+fn separable_cubic_matches_point_for_any_missing_tap_3279() {
+    // One missing pixel at a time, including taps of tiny weight (u = 2.001).
+    let us = [0.0, 0.25, 2.001, 2.5, 3.0, 4.75, 5.0];
+    for hole in 0..36 {
+        let b = f32_band(6, 6, |x, y| {
+            if y * 6 + x == hole {
+                f32::NAN
+            } else {
+                pattern(x, y)
+            }
+        });
+        let blks = [Some(&b)];
+        let src = BandSource::new(6, 6, 6, 6, 0, 0, 1, 1, &blks);
+        all_samplers(&src, &us, &us, (0.5, 0.5), ResampleMode::Cubic);
+    }
+}
+
+#[test]
+fn interior_lanczos_accepts_exactly_half_its_weight_3279() {
+    let b = nodata_band(6, 6, |x, _| [0.0, 0.0, 0.0, 50.0, 150.0, 50.0][x as usize]);
+    let blks = [Some(&b)];
+    let src = BandSource::new(6, 6, 6, 6, 0, 0, 1, 1, &blks);
+    let out = all_samplers(&src, &[2.5], &[2.0], (1.0, 1.0), ResampleMode::Lanczos);
+    // GDAL 3.12.2 and NumPy.
+    assert!((out[0] - 22.826_087).abs() < 1e-3, "{}", out[0]);
+}
+
+#[test]
+fn widened_exact_half_follows_the_centre_pixel_like_gdal_3279() {
+    let mask = |bits: u32| {
+        nodata_band(3, 3, move |x, y| {
+            if bits >> (8 - (y * 3 + x)) & 1 == 1 {
+                100.0
+            } else {
+                0.0
+            }
+        })
+    };
+    let (axis, scale) = ([0.5f32, 1.7], (1.2f32, 1.2f32));
+    let render = |bits, mode| {
+        let b = mask(bits);
+        let blks = [Some(&b)];
+        let src = BandSource::new(3, 3, 3, 3, 0, 0, 1, 1, &blks);
+        all_samplers(&src, &axis, &axis, scale, mode)
+    };
+    // Row-major output index of pixels (0, 1), (0, 1) and (1, 0).
+    let bilinear = render(0b011_011_011, ResampleMode::Bilinear)[2];
+    assert!((bilinear - 100.0).abs() < 1e-3, "{bilinear}");
+    let cubic = render(0b110_101_101, ResampleMode::Cubic)[2];
+    assert!(cubic.is_nan(), "{cubic}");
+    let lanczos = render(0b110_101_001, ResampleMode::Lanczos)[1];
+    assert!((lanczos - 100.0).abs() < 1e-3, "{lanczos}");
+    // The samplers agree on every mask, whichever way the ties fall.
+    for bits in 0..512 {
+        for mode in [
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::CubicSpline,
+            ResampleMode::Lanczos,
+        ] {
+            render(bits, mode);
+        }
+    }
+}
+
+#[test]
+fn fixed_cubic_tiny_outer_tap_nodata_matches_point_3279() {
+    // Nonlinear source so cubic and bilinear differ substantially at (2 + 1/4096, 2.25).
+    // At fractional offset 1/4096, cubic_weights has a nonzero rightmost tap (~-2.98e-8),
+    // so a missing outer tap at col 4 must trigger bilinear fallback on both tile and point paths.
+    let val = |c: u32, r: u32| {
+        let cf = c as f32 + 1.0;
+        let rf = r as f32 + 1.0;
+        cf * cf * 10.0 + rf * rf * 50.0
+    };
+    let clean_blk = f32_band(6, 6, val);
+    let clean_blks = [Some(&clean_blk)];
+    let clean_src = BandSource::new(6, 6, 6, 6, 0, 0, 1, 1, &clean_blks);
+    let blk = nodata_band(6, 6, |c, r| if c == 4 { 0.0 } else { val(c, r) });
+    let blks = [Some(&blk)];
+    let src = BandSource::new(6, 6, 6, 6, 0, 0, 1, 1, &blks);
+
+    let (u, v) = (2.0 + 1.0 / 4096.0, 2.25);
+    let clean_cubic = crate::sample_general(&clean_src, u, v, ResampleMode::Cubic);
+    let bilinear = crate::sample_general(&src, u, v, ResampleMode::Bilinear);
+    assert!(
+        (clean_cubic - bilinear).abs() > 1.0,
+        "fixture must distinguish cubic ({clean_cubic}) from bilinear ({bilinear})"
+    );
+    let out = all_samplers(&src, &[u, 2.5], &[v, 2.75], (1.0, 1.0), ResampleMode::Cubic);
+    assert!(
+        (out[0] - bilinear).abs() < 1e-4,
+        "cubic with missing 1/4096 outer tap must fall back to bilinear: got {}, bilinear={bilinear}",
+        out[0]
+    );
+
+    // Anisotropic widened cubic (sx = 1.0, sy = 2.0): must keep conv_kernel_weight on both axes
+    // so separable and point agree even when tap (4, 4) holds +Inf.
+    let inf_blk = f32_band(9, 9, |c, r| {
+        if c == 4 && r == 4 {
+            f32::INFINITY
+        } else {
+            val(c, r)
+        }
+    });
+    let inf_blks = [Some(&inf_blk)];
+    let inf_src = BandSource::new(9, 9, 9, 9, 0, 0, 1, 1, &inf_blks);
+    let aniso_tile =
+        widened_plane_separable(&[u], &[4.0], &inf_src, ResampleMode::Cubic, 1.0, 2.0)[0];
+    let aniso_pt = sample_kernel_widened(&inf_src, u, 4.0, 1.0, 2.0, ResampleMode::Cubic);
+    assert!(
+        aniso_pt.is_finite() && (aniso_tile - aniso_pt).abs() < 1e-3,
+        "aniso tile={aniso_tile} pt={aniso_pt}"
+    );
+}
+
+#[test]
+fn widened_bilinear_near_tol_boundary_matches_independent_tap_distance_3279() {
+    // At u = 4.4999876, sx = 2.5, valid cols {2, 3, 5}, invalid {4, 6}:
+    // independent `(j as f32 - c) * inv` places valid_share inside the 1e-6 tie band around 0.5,
+    // so the invalid centre col 4 rejects the pixel across every CPU sampler (matching WGSL).
+    let blk = nodata_band(
+        8,
+        4,
+        |c, _r| if matches!(c, 2 | 3 | 5) { 100.0 } else { 0.0 },
+    );
+    let blks = [Some(&blk)];
+    let src = BandSource::new(8, 4, 8, 4, 0, 0, 1, 1, &blks);
+
+    let (u, v, sx, sy, mode) = (
+        4.499_987_6_f32,
+        1.0_f32,
+        2.5_f32,
+        1.0_f32,
+        ResampleMode::Bilinear,
+    );
+    let tile = widened_plane_separable(&[u], &[v], &src, mode, sx, sy)[0];
+    let sampler = WidenedSampler::new(mode, sx, sy);
+    for (name, got) in [
+        ("tile", tile),
+        ("point", sample_general_scaled(&src, u, v, sx, sy, mode)),
+        ("kernel", sample_kernel_widened(&src, u, v, sx, sy, mode)),
+        ("cached", sampler.sample(&src, u, v)),
+    ] {
+        assert!(
+            got.is_nan(),
+            "{name}: expected nodata at tie boundary (invalid centre col 4), got {got}"
+        );
     }
 }

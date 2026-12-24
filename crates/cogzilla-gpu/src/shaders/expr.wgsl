@@ -125,9 +125,11 @@ fn sample_widened_rgb(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec3<f32> 
     let in_wtot = in_wx * in_wy;
     var out = vec3<f32>(nan_f32(), nan_f32(), nan_f32());
     if (mode == 0u) {
-        if (wsum.x >= 0.5 * in_wtot && wsum.x > 1e-6) { out.x = sum.x / wsum.x; }
-        if (wsum.y >= 0.5 * in_wtot && wsum.y > 1e-6) { out.y = sum.y / wsum.y; }
-        if (wsum.z >= 0.5 * in_wtot && wsum.z > 1e-6) { out.z = sum.z / wsum.z; }
+        let ix = nearest_coord(u);
+        let iy = nearest_coord(v);
+        if (positive_kernel_valid(wsum.x, in_wtot, sample_checked(0u, ix, iy))) { out.x = sum.x / wsum.x; }
+        if (positive_kernel_valid(wsum.y, in_wtot, sample_checked(1u, ix, iy))) { out.y = sum.y / wsum.y; }
+        if (positive_kernel_valid(wsum.z, in_wtot, sample_checked(2u, ix, iy))) { out.z = sum.z / wsum.z; }
         return out;
     }
     if (signed_kernel_valid(wsum.x, wtot)) { out.x = sum.x / wsum.x; } else { out.x = sample_widened_band_pass(0u, 0u, u, v, sx, sy).x; }
