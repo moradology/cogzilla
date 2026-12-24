@@ -341,6 +341,7 @@ pub use cogzilla_proj::{
 };
 pub use cogzilla_proj::{CrsError, CrsModel, LonSpan, TileCoord, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::Crs;
+pub use cogzilla_raster::geojson::{info_feature, wgs84_bbox_geometry};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,

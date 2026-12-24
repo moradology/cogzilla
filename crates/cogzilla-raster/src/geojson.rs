@@ -411,5 +411,50 @@ pub fn geojson_geometry_bbox(geom: &Value) -> Option<[f64; 4]> {
     (acc.count > 0).then_some([acc.min_x, acc.min_y, acc.max_x, acc.max_y])
 }
 
+/// An RFC 7946 `bbox` and geometry for `[west, south, east, north]` degrees. Longitudes outside
+/// `[-180, 180]` are wrapped, and a box crossing the antimeridian is split into a `MultiPolygon`
+/// with `bbox[0] > bbox[2]`, as TiTiler does. `east < west` already denotes a crossing box.
+pub fn wgs84_bbox_geometry(bounds: [f64; 4]) -> ([f64; 4], Value) {
+    // Absorbs the rounding of a raster that ends on the antimeridian.
+    const EPS: f64 = 1e-8;
+    let [mut w, s, mut e, n] = bounds;
+    if e < w || w < -180.0 - EPS || e > 180.0 + EPS {
+        let span = if e < w { e + 360.0 - w } else { e - w };
+        if span >= 360.0 - EPS {
+            (w, e) = (-180.0, 180.0);
+        } else if w.is_finite() && span.is_finite() {
+            let mut turn = 360.0 * ((w + 180.0) / 360.0).floor();
+            if w - turn > 180.0 - EPS {
+                turn += 360.0;
+            }
+            e = if e < w { e + 360.0 - turn } else { e - turn };
+            w = (w - turn).max(-180.0);
+            if e > 180.0 + EPS {
+                e -= 360.0;
+            } else {
+                e = e.min(180.0);
+            }
+        }
+    }
+    let ring = |w: f64, e: f64| serde_json::json!([[[w, s], [e, s], [e, n], [w, n], [w, s]]]);
+    let geometry = if w > e {
+        serde_json::json!({ "type": "MultiPolygon", "coordinates": [ring(-180.0, e), ring(w, 180.0)] })
+    } else {
+        serde_json::json!({ "type": "Polygon", "coordinates": ring(w, e) })
+    };
+    ([w, s, e, n], geometry)
+}
+
+/// An `info.geojson` Feature over WGS84 `bounds`; see [`wgs84_bbox_geometry`].
+pub fn info_feature(bounds: [f64; 4], properties: Value) -> Value {
+    let (bbox, geometry) = wgs84_bbox_geometry(bounds);
+    serde_json::json!({
+        "type": "Feature",
+        "bbox": bbox,
+        "geometry": geometry,
+        "properties": properties,
+    })
+}
+
 #[cfg(test)]
 mod tests;

@@ -2,6 +2,7 @@
 
 use cogzilla_io::OpenedCog;
 use cogzilla_proj::{CrsZoomExt, RpcZoomExt};
+use cogzilla_raster::geojson::info_feature;
 use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
@@ -175,15 +176,8 @@ fn describe_cog_dataset<S: CogBlockStore>(
             Ok(crs) => {
                 let wgs84_bounds =
                     cog.cached_wgs84_bounds(|| crate::geo::ifd_wgs84_bounds(&crs, full));
-                let coarsest = cog.index.ifds.last().unwrap_or(full);
-                let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
-                    .max(full.height as f64 / coarsest.height.max(1) as f64);
-                let (minzoom, maxzoom) = crs.web_mercator_zoom_range(
-                    &full.pixel_to_crs,
-                    full.width,
-                    full.height,
-                    ov_factor,
-                );
+                let (minzoom, maxzoom) =
+                    crs.web_mercator_zoom_range(&full.pixel_to_crs, full.width, full.height, 1.0);
 
                 let (std_epsg, native_bounds) = crate::geo::cog_native_epsg_and_bounds(cog);
                 let (epsg, reported_bounds) = match std_epsg {
@@ -360,15 +354,7 @@ pub fn build_cog_info_geojson_with_ortho<S: CogBlockStore>(
             "dataset has non-finite wgs84 bounds".into(),
         ));
     };
-    Ok(serde_json::json!({
-        "type": "Feature",
-        "bbox": [w, s, e, n],
-        "geometry": {
-            "type": "Polygon",
-            "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
-        },
-        "properties": info,
-    }))
+    Ok(info_feature([w, s, e, n], info))
 }
 
 /// TiTiler / `rio-cogeo`-compatible `/cog/validate` JSON payload.

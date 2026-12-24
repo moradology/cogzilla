@@ -20,13 +20,6 @@ use crate::stac::item::{
 pub use crate::geo::{reproject_wgs84_bounds, wgs84_bboxes_intersect as wgs84_boxes_intersect};
 pub use crate::plan::dims::{aspect_preserving_dims, resolve_query_dims};
 
-pub fn bounds_polygon(b: [f64; 4]) -> Value {
-    json!({
-        "type": "Polygon",
-        "coordinates": [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [b[0], b[1]]]]
-    })
-}
-
 pub fn combined_item_id(items: &[Arc<StacItem>]) -> String {
     if items.len() == 1 {
         items[0].id.clone()
