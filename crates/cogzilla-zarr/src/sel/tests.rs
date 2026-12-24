@@ -1402,3 +1402,53 @@ fn cf_subsecond_fractional_epoch_and_integer_bounds() {
         vec![(1, -1.)]
     );
 }
+
+#[test]
+fn cf_time_accepts_cftime_subsecond_aliases_3302() {
+    let axis = CoordValues::Int64(vec![0, 1, 2]);
+    for (unit, target, expected_label) in [
+        (
+            "millisec",
+            "2000-01-01T00:00:00.001",
+            "2000-01-01T00:00:00.001",
+        ),
+        (
+            "millisecs",
+            "2000-01-01T00:00:00.001",
+            "2000-01-01T00:00:00.001",
+        ),
+        (
+            "Millisec",
+            "2000-01-01T00:00:00.001",
+            "2000-01-01T00:00:00.001",
+        ),
+        (
+            "microsec",
+            "2000-01-01T00:00:00.000001",
+            "2000-01-01T00:00:00.000001",
+        ),
+        (
+            "microsecs",
+            "2000-01-01T00:00:00.000001",
+            "2000-01-01T00:00:00.000001",
+        ),
+        (
+            "MICROSECS",
+            "2000-01-01T00:00:00.000001",
+            "2000-01-01T00:00:00.000001",
+        ),
+    ] {
+        let units = format!("{unit} since 2000-01-01");
+        let cf = CfTimeUnits::from_meta(&time_meta(&units, Some("standard")))
+            .unwrap_or_else(|e| panic!("failed to parse {units:?}: {e}"))
+            .expect("expected CF time units");
+        let spec = parse_sel_params(&[format!("time={target}")]).unwrap();
+        let idxs = resolve_sel_indices_values(&spec[0], &axis, Some(&cf)).unwrap();
+        assert_eq!(idxs, vec![1], "unit={unit}");
+        assert_eq!(
+            axis.format_label(1, Some(&cf)).as_deref(),
+            Some(expected_label),
+            "unit={unit}"
+        );
+    }
+}

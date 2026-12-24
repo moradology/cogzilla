@@ -274,21 +274,24 @@ impl CfTimeUnits {
         };
         let cal_str = meta.attributes.get("calendar").and_then(Value::as_str);
         let calendar = CfCalendar::parse(cal_str)?;
-        let step_seconds = match step_raw.trim().to_ascii_lowercase().as_str() {
-            "milliseconds" | "millisecond" | "msecs" | "msec" | "ms" => 1e-3,
-            "microseconds" | "microsecond" | "usecs" | "usec" | "us" => 1e-6,
-            "months" | "month" if calendar == CfCalendar::Days360 => 30.0 * 86400.0,
-            "seconds" | "second" | "secs" | "sec" | "s" => 1.0,
-            "minutes" | "minute" | "mins" | "min" => 60.0,
-            "hours" | "hour" | "hrs" | "hr" | "h" => 3600.0,
-            "days" | "day" | "d" => 86400.0,
-            other => {
-                return Err(ZarrError::BadField {
-                    field: "units",
-                    detail: format!("unsupported CF time unit step {other:?} in {units:?}"),
-                });
-            }
-        };
+        let step_seconds =
+            match step_raw.trim().to_ascii_lowercase().as_str() {
+                "milliseconds" | "millisecond" | "millisecs" | "millisec" | "msecs" | "msec"
+                | "ms" => 1e-3,
+                "microseconds" | "microsecond" | "microsecs" | "microsec" | "usecs" | "usec"
+                | "us" => 1e-6,
+                "months" | "month" if calendar == CfCalendar::Days360 => 30.0 * 86400.0,
+                "seconds" | "second" | "secs" | "sec" | "s" => 1.0,
+                "minutes" | "minute" | "mins" | "min" => 60.0,
+                "hours" | "hour" | "hrs" | "hr" | "h" => 3600.0,
+                "days" | "day" | "d" => 86400.0,
+                other => {
+                    return Err(ZarrError::BadField {
+                        field: "units",
+                        detail: format!("unsupported CF time unit step {other:?} in {units:?}"),
+                    });
+                }
+            };
         let units_error = |err| match err {
             ZarrError::InvalidSel { detail } => ZarrError::BadField {
                 field: "units",
