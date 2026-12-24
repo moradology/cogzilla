@@ -876,7 +876,7 @@ dependencies = [
  "futures-util",
  "hashbrown 0.17.2",
  "hex",
- "hmac 0.12.1",
+ "hmac",
  "http-body-util",
  "hyper",
  "js-sys",
@@ -887,7 +887,7 @@ dependencies = [
  "ring",
  "rustc-hash 2.1.5",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "thiserror",
  "time",
  "tokio",
@@ -914,7 +914,7 @@ dependencies = [
  "pnjet",
  "rastermath",
  "ravif",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "thiserror",
  "wasm-bindgen-test",
 ]
@@ -1159,7 +1159,7 @@ dependencies = [
  "pco",
  "rustc-hash 2.1.5",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "tracing",
@@ -1422,7 +1422,6 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
  "crypto-common 0.1.7",
- "subtle",
 ]
 
 [[package]]
@@ -1867,15 +1866,6 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
-name = "hmac"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
-dependencies = [
- "digest 0.10.7",
-]
 
 [[package]]
 name = "hmac"
@@ -3383,7 +3373,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "fallible-iterator",
- "hmac 0.13.0",
+ "hmac",
  "md-5",
  "memchr",
  "rand 0.10.4",
