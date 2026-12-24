@@ -1168,3 +1168,93 @@ fn unscale_cancellation_preserves_valid_pixels_and_masks_raw_nodata() {
     assert_eq!([out[0], out[2], out[3]], [1.; 3]);
     assert!(out[1].is_nan());
 }
+
+/// A 16x16 `f32` block filled by `value(col, row)`.
+fn ramp_block(value: impl Fn(usize, usize) -> f32) -> DecodedBand {
+    let mut data = AlignedF32Slab::new_uninit(256);
+    for (i, out) in data.as_mut_slice().iter_mut().enumerate() {
+        *out = value(i % 16, i / 16);
+    }
+    DecodedBand {
+        width: 16,
+        height: 16,
+        data: BandData::F32(data),
+        stats: BlockStats {
+            min: 0.0,
+            max: 255.0,
+            all_nodata: false,
+            no_nodata: true,
+        },
+    }
+}
+
+#[test]
+fn alpha_weighted_product_keeps_the_plan_origin_3310() {
+    use crate::{ResampleMode, sample_general_scaled};
+    let colors = ramp_block(|col, row| (col * 13 + row * 3) as f32);
+    let opacity = ramp_block(|col, _| (col * 17) as f32);
+    let (c, o) = ([Some(&colors)], [Some(&opacity)]);
+    let color = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &c);
+    let alpha = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &o);
+    let origin = cogzilla_proj::PlanOrigin { col: 7, row: 5 };
+    let (u, v) = (1.3_f32, 2.6_f32);
+    for mode in [
+        ResampleMode::Average,
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::Lanczos,
+    ] {
+        let weighted = |color: &BandSource<'_>, alpha: &BandSource<'_>, u: f32, v: f32| {
+            let sample =
+                |src: &BandSource<'_>| vec![sample_general_scaled(src, u, v, 2., 2., mode)];
+            sample_alpha_weighted(color, alpha, &sample(alpha), sample)[0]
+        };
+        let expected = weighted(&color, &alpha, u + origin.col as f32, v + origin.row as f32);
+        let actual = weighted(&color.with_origin(origin), &alpha.with_origin(origin), u, v);
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "{mode}: {actual} != {expected}"
+        );
+    }
+}
+
+#[test]
+fn alpha_weighted_product_keeps_the_x_topology() {
+    use crate::{ResampleMode, sample_general_scaled};
+    let colors = ramp_block(|col, _| (col * 16) as f32);
+    let opacity = ramp_block(|_, _| 128.0);
+    let (c, o) = ([Some(&colors)], [Some(&opacity)]);
+    let wrap = cogzilla_raster::AxisTopology::Periodic {
+        period: 360.0,
+        unique_samples: 16,
+    };
+    let color = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &c).with_x_topology(wrap);
+    let alpha = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &o).with_x_topology(wrap);
+    // Halfway across the seam, between column 15 (240) and column 0 (0).
+    let sample = |src: &BandSource<'_>| {
+        vec![sample_general_scaled(
+            src,
+            15.5,
+            4.,
+            1.,
+            1.,
+            ResampleMode::Bilinear,
+        )]
+    };
+    let result = sample_alpha_weighted(&color, &alpha, &sample(&alpha), sample);
+    assert!((result[0] - 120.0).abs() < 1e-3, "{result:?}");
+}
+
+#[test]
+fn same_grid_as_requires_the_same_origin_3310() {
+    let blocks = [None];
+    let src = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &blocks);
+    let origin = cogzilla_proj::PlanOrigin { col: 7, row: 0 };
+    assert!(!src.same_grid_as(&src.with_origin(origin)));
+    let origin = cogzilla_proj::PlanOrigin { col: 0, row: 5 };
+    assert!(!src.same_grid_as(&src.with_origin(origin)));
+    assert!(
+        src.with_origin(origin)
+            .same_grid_as(&src.with_origin(origin))
+    );
+}

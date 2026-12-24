@@ -1284,7 +1284,10 @@ pub fn sample_alpha_weighted(
             color.grid_w(),
             color.grid_h(),
             &refs,
-        );
+        )
+        // Topology first: the origin limits depend on the logical width it sets.
+        .with_x_topology(color.x_topology())
+        .with_origin(color.origin());
         sample(&src)
     };
     let mut plane = sample_blocks(&products);
@@ -1440,8 +1443,8 @@ impl<'a> BandSource<'a> {
         }
     }
 
-    /// True if `other` shares the exact same tile grid geometry as `self`, allowing multi-band
-    /// RGB kernels to compute tile/pixel indices once per pixel instead of 3×.
+    /// True if `other` shares the exact same tile grid geometry and plan origin as `self`,
+    /// allowing multi-band RGB kernels to compute tile/pixel indices once per pixel instead of 3×.
     #[inline(always)]
     pub fn same_grid_as(&self, other: &Self) -> bool {
         self.tile_w == other.tile_w
@@ -1450,6 +1453,7 @@ impl<'a> BandSource<'a> {
             && self.ty0 == other.ty0
             && self.grid_w == other.grid_w
             && self.grid_h == other.grid_h
+            && self.origin() == other.origin()
     }
 
     /// Compute `(bidx, p00, p01)` for a 2×2 quad whose top-left `(ux0, uy0)` stays strictly
