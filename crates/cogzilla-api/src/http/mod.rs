@@ -45,6 +45,8 @@ mod pmtiles;
 #[cfg(test)]
 mod point_band_description_tests;
 pub(crate) mod query;
+#[cfg(test)]
+mod regional_zoom_antimeridian_tests;
 mod request_helpers;
 mod responses;
 mod router;

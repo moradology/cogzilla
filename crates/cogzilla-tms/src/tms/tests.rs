@@ -408,7 +408,7 @@ fn tile_bounds_buffer_tile_at_lonlat_and_zoom_range_for_cog() {
     let laea_crs = CrsModel::from_epsg(3035).unwrap();
     // 1024x1024 @ 100 m/px in EPSG:3035 (~102.4 km square):
     // Verify a non-degenerate zoom range (`0 < min_z < max_z`) plus monotonicity across grids.
-    let wm_range = wm.zoom_range_for_cog(&laea_crs, &affine, 1024, 1024, 4.0);
+    let wm_range = wm.zoom_range_for_cog(&laea_crs, &affine, 1024, 1024);
     assert!(
         wm_range.0 > 0 && wm_range.0 < wm_range.1,
         "wm_range={wm_range:?}"
@@ -419,7 +419,7 @@ fn tile_bounds_buffer_tile_at_lonlat_and_zoom_range_for_cog() {
         "EuropeanETRS89_LAEAQuad",
     ] {
         let tms = TmsDef::by_id(tms_id).unwrap();
-        let (min_z, max_z) = tms.zoom_range_for_cog(&laea_crs, &affine, 1024, 1024, 4.0);
+        let (min_z, max_z) = tms.zoom_range_for_cog(&laea_crs, &affine, 1024, 1024);
         assert!(min_z <= max_z, "{tms_id}: min_z={min_z} > max_z={max_z}");
     }
     // Halving pixel size (doubling resolution) must raise max_z by 1 on WebMercatorQuad.
@@ -428,7 +428,7 @@ fn tile_bounds_buffer_tile_at_lonlat_and_zoom_range_for_cog() {
         e: -50.0,
         ..affine
     };
-    let wm_range_2x = wm.zoom_range_for_cog(&laea_crs, &affine_2x, 2048, 2048, 4.0);
+    let wm_range_2x = wm.zoom_range_for_cog(&laea_crs, &affine_2x, 2048, 2048);
     assert_eq!(wm_range_2x.1, wm_range.1 + 1);
 }
 
@@ -590,8 +590,8 @@ fn gnosis_zoom_preserves_unwrapped_affine_resolution() {
         f: 1.0,
     };
     assert_eq!(
-        tms.zoom_range_for_cog(&CrsModel::WGS84, &affine, 1440, 1440, 1.0),
-        (8, 8)
+        tms.zoom_range_for_cog(&CrsModel::WGS84, &affine, 1440, 1440),
+        (5, 8)
     );
 }
 
@@ -627,4 +627,78 @@ fn geographic_coverage_uses_native_longitude_interval() {
     assert_eq!(tiles(-9.0, 9.0), [(0, 8), (35, 8)]);
     assert_eq!(tiles(171.0, -171.0), [(17, 8), (18, 8)]);
     assert_eq!(tiles(-180.0, 180.0).len(), 36);
+}
+
+#[test]
+fn regional_zoom_range_matches_rio_tiler() {
+    // `(tms, epsg, pixel size, ulx, uly, width, height, (minzoom, maxzoom))`, the zooms from
+    // `rio_tiler.io.Reader` 9.6.1 with morecantile 7.1.0 on rasters of these grids.
+    #[rustfmt::skip]
+    let cases = [
+        ("NZTM2000Quad", 2193, 10.0, 1700000.0, 5500000.0, 256, 256, (12, 12)),
+        ("NZTM2000Quad", 2193, 10.0, 1700000.0, 5500000.0, 1024, 1024, (10, 12)),
+        ("NZTM2000Quad", 2193, 10.0, 1700000.0, 5500000.0, 5000, 700, (10, 12)),
+        ("NZTM2000Quad", 2193, 10.0, 1700000.0, 5500000.0, 4097, 3000, (8, 12)),
+        ("NZTM2000Quad", 32759, 30.0, 400000.0, 5300000.0, 256, 256, (9, 10)),
+        ("NZTM2000Quad", 32759, 30.0, 400000.0, 5300000.0, 1024, 1024, (7, 10)),
+        ("NZTM2000Quad", 32759, 30.0, 400000.0, 5300000.0, 5000, 700, (8, 10)),
+        ("NZTM2000Quad", 32759, 30.0, 400000.0, 5300000.0, 4097, 3000, (6, 10)),
+        ("NZTM2000Quad", 4326, 0.001, 172.0, -40.0, 256, 256, (9, 9)),
+        ("NZTM2000Quad", 4326, 0.001, 172.0, -40.0, 1024, 1024, (7, 9)),
+        ("NZTM2000Quad", 4326, 0.001, 172.0, -40.0, 5000, 700, (7, 9)),
+        ("NZTM2000Quad", 4326, 0.001, 172.0, -40.0, 4097, 3000, (5, 9)),
+        ("EuropeanETRS89_LAEAQuad", 3035, 100.0, 4000000.0, 3000000.0, 256, 256, (7, 7)),
+        ("EuropeanETRS89_LAEAQuad", 3035, 100.0, 4000000.0, 3000000.0, 1024, 1024, (5, 7)),
+        ("EuropeanETRS89_LAEAQuad", 3035, 100.0, 4000000.0, 3000000.0, 5000, 700, (5, 7)),
+        ("EuropeanETRS89_LAEAQuad", 3035, 100.0, 4000000.0, 3000000.0, 4097, 3000, (3, 7)),
+        ("EuropeanETRS89_LAEAQuad", 32633, 20.0, 400000.0, 5800000.0, 256, 256, (9, 10)),
+        ("WorldMercatorWGS84Quad", 32633, 20.0, 400000.0, 5800000.0, 256, 256, (11, 12)),
+        ("EuropeanETRS89_LAEAQuad", 32633, 20.0, 400000.0, 5800000.0, 1024, 1024, (7, 10)),
+        ("WorldMercatorWGS84Quad", 32633, 20.0, 400000.0, 5800000.0, 1024, 1024, (9, 12)),
+        ("EuropeanETRS89_LAEAQuad", 32633, 20.0, 400000.0, 5800000.0, 5000, 700, (7, 10)),
+        ("WorldMercatorWGS84Quad", 32633, 20.0, 400000.0, 5800000.0, 5000, 700, (10, 12)),
+        ("EuropeanETRS89_LAEAQuad", 32633, 20.0, 400000.0, 5800000.0, 4097, 3000, (6, 10)),
+        ("WorldMercatorWGS84Quad", 32633, 20.0, 400000.0, 5800000.0, 4097, 3000, (8, 12)),
+        ("CanadianNAD83_LCC", 3978, 50.0, 0.0, 500000.0, 256, 256, (13, 13)),
+        ("CanadianNAD83_LCC", 3978, 50.0, 0.0, 500000.0, 1024, 1024, (10, 13)),
+        ("CanadianNAD83_LCC", 3978, 50.0, 0.0, 500000.0, 5000, 700, (10, 13)),
+        ("CanadianNAD83_LCC", 3978, 50.0, 0.0, 500000.0, 4097, 3000, (7, 13)),
+        ("CanadianNAD83_LCC", 32618, 10.0, 440000.0, 5030000.0, 256, 256, (14, 16)),
+        ("CanadianNAD83_LCC", 32618, 10.0, 440000.0, 5030000.0, 1024, 1024, (12, 16)),
+        ("CanadianNAD83_LCC", 32618, 10.0, 440000.0, 5030000.0, 5000, 700, (10, 16)),
+        ("CanadianNAD83_LCC", 32618, 10.0, 440000.0, 5030000.0, 4097, 3000, (9, 16)),
+        ("UPSArcticWGS84Quad", 5041, 250.0, 1500000.0, 2500000.0, 256, 256, (9, 9)),
+        ("UPSArcticWGS84Quad", 5041, 250.0, 1500000.0, 2500000.0, 1024, 1024, (7, 9)),
+        ("UPSArcticWGS84Quad", 5041, 250.0, 1500000.0, 2500000.0, 5000, 700, (7, 9)),
+        ("UPSArcticWGS84Quad", 5041, 250.0, 1500000.0, 2500000.0, 4097, 3000, (5, 9)),
+        ("UPSArcticWGS84Quad", 4326, 0.01, 10.0, 85.0, 256, 256, (7, 7)),
+        ("UPSArcticWGS84Quad", 4326, 0.01, 10.0, 85.0, 1024, 1024, (5, 7)),
+        ("UPSArcticWGS84Quad", 4326, 0.01, 10.0, 85.0, 5000, 700, (4, 9)),
+        ("UPSArcticWGS84Quad", 4326, 0.01, 10.0, 85.0, 4097, 3000, (2, 7)),
+        ("UPSAntarcticWGS84Quad", 5042, 500.0, 1000000.0, 2500000.0, 256, 256, (8, 8)),
+        ("UPSAntarcticWGS84Quad", 5042, 500.0, 1000000.0, 2500000.0, 1024, 1024, (6, 8)),
+        ("UPSAntarcticWGS84Quad", 5042, 500.0, 1000000.0, 2500000.0, 5000, 700, (6, 8)),
+        ("UPSAntarcticWGS84Quad", 5042, 500.0, 1000000.0, 2500000.0, 4097, 3000, (4, 8)),
+        ("UPSAntarcticWGS84Quad", 3031, 500.0, 500000.0, 1500000.0, 256, 256, (8, 8)),
+        ("UPSAntarcticWGS84Quad", 3031, 500.0, 500000.0, 1500000.0, 1024, 1024, (6, 8)),
+        ("UPSAntarcticWGS84Quad", 3031, 500.0, 500000.0, 1500000.0, 5000, 700, (6, 8)),
+        ("UPSAntarcticWGS84Quad", 3031, 500.0, 500000.0, 1500000.0, 4097, 3000, (4, 8)),
+    ];
+    for (id, epsg, res, x, y, width, height, want) in cases {
+        let affine = Affine2D {
+            a: res,
+            b: 0.0,
+            c: x,
+            d: 0.0,
+            e: -res,
+            f: y,
+        };
+        let crs = CrsModel::from_epsg(epsg).unwrap();
+        let tms = TmsDef::by_id(id).unwrap();
+        assert_eq!(
+            tms.zoom_range_for_cog(&crs, &affine, width, height),
+            want,
+            "{id} EPSG:{epsg} {width}x{height}"
+        );
+    }
 }

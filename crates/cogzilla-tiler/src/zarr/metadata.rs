@@ -351,22 +351,7 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
 
 /// Wrap an `/info` properties object and WGS84 bounds as a GeoJSON Feature.
 pub fn build_zarr_info_geojson(info: Value, wgs84: [f64; 4]) -> Value {
-    let [minx, miny, maxx, maxy] = wgs84;
-    json!({
-        "type": "Feature",
-        "bbox": wgs84,
-        "geometry": {
-            "type": "Polygon",
-            "coordinates": [[
-                [minx, miny],
-                [maxx, miny],
-                [maxx, maxy],
-                [minx, maxy],
-                [minx, miny],
-            ]],
-        },
-        "properties": info,
-    })
+    cogzilla_raster::geojson::info_feature(wgs84, info)
 }
 
 /// Build `/zarr/validate` diagnostic JSON payload for a Zarr variable.

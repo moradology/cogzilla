@@ -482,16 +482,7 @@ pub fn validate_catalog_name(spec: &Value) -> Result<String, TilerError> {
 
 /// Build GeoJSON Feature for `/{prefix}/info.geojson`.
 pub fn build_mosaic_info_geojson(bounds: [f64; 4], props: Value) -> Value {
-    let [w, s, e, n] = bounds;
-    json!({
-        "type": "Feature",
-        "bbox": bounds,
-        "geometry": {
-            "type": "Polygon",
-            "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
-        },
-        "properties": props
-    })
+    cogzilla_raster::geojson::info_feature(bounds, props)
 }
 
 /// Encode an empty mosaic tile payload for non-auto formats (PNG/JPEG/WebP/RawF32/Npy).

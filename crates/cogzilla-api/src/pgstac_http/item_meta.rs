@@ -955,11 +955,9 @@ pub fn fixup_item_json_doc<E>(
         ["info.geojson"] => {
             strip(doc.get_mut("properties").and_then(Value::as_object_mut));
             if let Some(([w, s, e, n], _, _)) = extent {
-                doc["bbox"] = json!([w, s, e, n]);
-                doc["geometry"] = json!({
-                    "type": "Polygon",
-                    "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
-                });
+                let (bbox, geometry) = cogzilla_tiler::wgs84_bbox_geometry([w, s, e, n]);
+                doc["bbox"] = json!(bbox);
+                doc["geometry"] = geometry;
             }
         }
         ["point", _] => {

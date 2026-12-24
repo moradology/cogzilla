@@ -165,23 +165,13 @@ pub fn cog_tms_zoom_range_with_ortho<S: CogBlockStore>(
     }
     let crs = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
-    let coarsest = cog.index.ifds.last().unwrap_or(full);
-    let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
-        .max(full.height as f64 / coarsest.height.max(1) as f64);
+    let (p2c, w, h) = (&full.pixel_to_crs, full.width, full.height);
     if let Some(tms_def) = cogzilla_tms::lookup_tms(tms) {
-        Ok(
-            tms_def.zoom_range_for_cog(
-                &crs,
-                &full.pixel_to_crs,
-                full.width,
-                full.height,
-                ov_factor,
-            ),
-        )
+        Ok(tms_def.zoom_range_for_cog(&crs, p2c, w, h))
     } else if tms == "WorldCRS84Quad" {
-        Ok(crs.world_crs84_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor))
+        Ok(crs.world_crs84_zoom_range(p2c, w, h, 1.0))
     } else {
-        Ok(crs.web_mercator_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor))
+        Ok(crs.web_mercator_zoom_range(p2c, w, h, 1.0))
     }
 }
 

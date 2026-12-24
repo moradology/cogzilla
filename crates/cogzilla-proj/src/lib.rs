@@ -115,6 +115,7 @@ pub use plan::{
 pub use rotated::{rotated_wgs84_bounds, wgs84_edge_bounds};
 pub use zoom::{
     CrsZoomExt, LatDegreesPerPixel, LonDegreesPerPixel, MercatorResolution, RpcZoomExt,
+    max_overview_level, suggested_warp_grid,
 };
 
 /// Classify `pure-proj` errors with the workspace-wide [`cogzilla_rt::ErrorKind`].

@@ -296,13 +296,7 @@ async fn handle_info(
         info[key] = value;
     }
     if as_geojson {
-        let [w, s, e, n] = wgs84;
-        let gj = json!({
-            "type": "Feature",
-            "bbox": wgs84,
-            "geometry": { "type": "Polygon", "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]] },
-            "properties": info,
-        });
+        let gj = cogzilla_tiler::info_feature(wgs84, info);
         Ok(json_ok(&gj, "application/geo+json"))
     } else {
         Ok(json_ok(&info, "application/json"))

@@ -8,7 +8,7 @@
 //! Use [`TmsDef::matrix`] to keep the owning set with the matrix during geometry operations.
 
 use cogzilla_proj::edge_bounds::EdgeBoundsAcc;
-use cogzilla_proj::{CrsModel, CrsZoomExt, Projection};
+use cogzilla_proj::{CrsModel, CrsZoomExt, Projection, max_overview_level, suggested_warp_grid};
 use cogzilla_raster::{Affine2D, TileCoord, Wgs84Extent};
 
 use crate::{GeoBox, TmsError};
@@ -4328,70 +4328,88 @@ impl TmsDef {
             .unwrap_or((0, max_c, 0, max_r))
     }
 
-    /// Compute `(minzoom, maxzoom)` for a COG in this TileMatrixSet.
+    /// Compute `(minzoom, maxzoom)` for a raster in this TileMatrixSet, as `rio-tiler` does:
+    /// both follow from the warped resolution and size, never from the file's own overviews.
     pub fn zoom_range_for_cog(
         &self,
         src_crs: &CrsModel,
         pixel_to_crs: &Affine2D,
         width: u32,
         height: u32,
-        ov_factor: f64,
     ) -> (u8, u8) {
+        // The last argument of these two is unused.
         if self.id == "WebMercatorQuad" {
-            return src_crs.web_mercator_zoom_range(pixel_to_crs, width, height, ov_factor);
+            return src_crs.web_mercator_zoom_range(pixel_to_crs, width, height, 1.0);
         }
         if self.id == "WorldCRS84Quad" || self.id == "WGS1984Quad" {
-            return src_crs.world_crs84_zoom_range(pixel_to_crs, width, height, ov_factor);
+            return src_crs.world_crs84_zoom_range(pixel_to_crs, width, height, 1.0);
         }
         let Ok(dst_crs) = self.crs_model() else {
             return (0, 22);
         };
-        let res = if src_crs == &dst_crs {
+        let wf = f64::from(width.max(1));
+        let hf = f64::from(height.max(1));
+        let (res, warp_w, warp_h) = if src_crs == &dst_crs {
             // Keep the affine axes continuous across the antimeridian.
             let dx = pixel_to_crs.a.hypot(pixel_to_crs.d);
             let dy = pixel_to_crs.b.hypot(pixel_to_crs.e);
-            dx.max(dy)
+            (dx.max(dy), wf, hf)
         } else {
-            let (x0, y0) = pixel_to_crs.forward(0.0, 0.0);
-            let (x1, y1) = pixel_to_crs.forward(width as f64, height as f64);
-            let (lo0, la0) = src_crs.to_lonlat_deg_raw(x0, y0);
-            let (lo1, la1) = src_crs.to_lonlat_deg_raw(x1, y1);
-            let (dx0, dy0) = dst_crs.from_lonlat_deg_raw(lo0, la0);
-            let (dx1, dy1) = dst_crs.from_lonlat_deg_raw(lo1, la1);
-            let diag_src = ((width as f64).hypot(height as f64)).max(1.0);
-            let diag_dst = (dx1 - dx0).hypot(dy1 - dy0);
-            diag_dst / diag_src
+            let project = |col: f64, row: f64| {
+                let (x, y) = pixel_to_crs.forward(col, row);
+                let (lon, lat) = src_crs.to_lonlat_deg_raw(x, y);
+                let (dx, dy) = dst_crs.from_lonlat_deg_raw(lon, lat);
+                (dx.is_finite() && dy.is_finite()).then_some((dx, dy))
+            };
+            let half_world = if dst_crs.is_wgs84_degrees() {
+                180.0
+            } else {
+                cogzilla_proj::ORIGIN_SHIFT
+            };
+            suggested_warp_grid(wf, hf, half_world, &project).unwrap_or_else(|| {
+                // Seam or out-of-domain edges: measure the corner diagonal alone.
+                let res = match (project(0.0, 0.0), project(wf, hf)) {
+                    (Some((x0, y0)), Some((x1, y1))) => (x1 - x0).hypot(y1 - y0) / wf.hypot(hf),
+                    _ => f64::NAN,
+                };
+                (res, wf, hf)
+            })
         };
-        let (first_z, last_z) = self
-            .matrices
-            .iter()
-            .filter_map(|m| m.id.parse::<u8>().ok())
-            .fold((u8::MAX, 0u8), |(lo, hi), z| (lo.min(z), hi.max(z)));
-        let (first_z, last_z) = if first_z <= last_z {
-            (first_z, last_z)
-        } else {
-            (0, 0)
+        let zooms = || {
+            self.matrices
+                .iter()
+                .filter_map(|m| Some((m.id.parse::<u8>().ok()?, m.cell_size)))
         };
+        let first_z = zooms().next().map_or(0, |(z, _)| z);
+        let last_z = zooms().next_back().map_or(first_z, |(z, _)| z);
         if !res.is_finite() || res <= 0.0 {
             return (first_z, last_z.min(12).max(first_z));
         }
-        let nearest = |target: f64| {
-            let mut previous = None;
-            for m in self.matrices {
-                let Ok(z) = m.id.parse::<u8>() else { continue };
-                if m.cell_size <= target {
-                    if let Some((coarser, size)) = previous
-                        && size / target < target / m.cell_size
-                    {
-                        return coarser;
-                    }
+        // `morecantile.TileMatrixSet.zoom_for_res` with the "auto" strategy.
+        let zoom_for_res = |target: f64| {
+            let mut coarser: Option<(u8, f64)> = None;
+            for (z, size) in zooms() {
+                if (target - size).abs() / size <= 1e-8 {
                     return z;
                 }
-                previous = Some((z, m.cell_size));
+                if target > size {
+                    return match coarser {
+                        Some((cz, cs)) if cs / target < target / size => cz,
+                        _ => z,
+                    };
+                }
+                coarser = Some((z, size));
             }
             last_z
         };
-        (nearest(res * ov_factor.max(1.0)), nearest(res))
+        let tile_size = self
+            .matrices
+            .first()
+            .map_or(256.0, |m| f64::from(m.tile_width));
+        let level = max_overview_level(warp_w, warp_h, tile_size);
+        let maxzoom = zoom_for_res(res);
+        let minzoom = zoom_for_res(res * f64::from(1u32 << level)).min(maxzoom);
+        (minzoom, maxzoom)
     }
 
     /// Serialize this TileMatrixSet definition to an OGC TileMatrixSet 2.0 JSON object.

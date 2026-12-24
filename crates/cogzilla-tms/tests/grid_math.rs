@@ -105,11 +105,10 @@ fn world_mercator_rejects_points_beyond_its_grid() {
 fn both_zoom_endpoints_use_multiplicative_distance() {
     let grid = TmsDef::by_id("WorldMercatorWGS84Quad").unwrap();
     let affine = Affine2D::from_gdal([0., 125., 0., 32000., 0., -125.]);
-    let zoom = |overviews| {
-        grid.zoom_range_for_cog(&CrsModel::WORLD_MERCATOR, &affine, 256, 256, overviews)
-    };
-    assert_eq!(zoom(1.), (10, 10));
-    assert_eq!(zoom(3.), (9, 10));
+    let zoom = |size| grid.zoom_range_for_cog(&CrsModel::WORLD_MERCATOR, &affine, size, size);
+    assert_eq!(zoom(256), (10, 10));
+    // Two virtual overview levels: 500 m/px is closest to z8 (611 m).
+    assert_eq!(zoom(1024), (8, 10));
 }
 
 #[test]

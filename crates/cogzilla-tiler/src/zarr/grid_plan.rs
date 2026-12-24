@@ -207,7 +207,7 @@ fn build_general_tile_plan_from_fn<const N: usize>(
 pub fn zoom_range_for_zarr_geo(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
     match &geo.grid {
         ZarrGrid::Regular(aff) => {
-            tms.zoom_range_for_cog(&geo.crs.model, aff, geo.width, geo.height, 1.0)
+            tms.zoom_range_for_cog(&geo.crs.model, aff, geo.width, geo.height)
         }
         ZarrGrid::Rectilinear1D(_) | ZarrGrid::Curvilinear2D(_) => {
             zoom_range_for_non_regular_zarr(tms, geo)

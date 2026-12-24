@@ -36,6 +36,20 @@ pub(crate) fn warped_diagonal_res(
     Some((res, ww, wh))
 }
 
+/// `(res, width, height)` of the grid GDAL would warp a `width` x `height` raster to, where
+/// `project` maps source pixel corners into the destination CRS. `None` if edge sampling failed,
+/// jumped by more than `half_world`, or produced a degenerate diagonal.
+pub fn suggested_warp_grid(
+    width: f64,
+    height: f64,
+    half_world: f64,
+    project: &dyn Fn(f64, f64) -> Option<(f64, f64)>,
+) -> Option<(f64, f64, f64)> {
+    let acc = walk_edge_bounds(width, height, 20, half_world, project);
+    let (ul, lr) = (project(0.0, 0.0), project(width, height));
+    warped_diagonal_res(&acc, ul, lr, width, height, 1e-8)
+}
+
 /// Compute `(minzoom, maxzoom)` from a target resolution and warped dimensions.
 #[inline]
 pub(crate) fn zoom_range_from_res(
@@ -54,7 +68,7 @@ pub(crate) fn zoom_range_from_res(
 /// Maximum virtual overview level whose smallest dimension stays above `minsize` pixels,
 /// matching `rio_tiler.io.base.get_maximum_overview_level`.
 #[inline]
-pub(crate) fn max_overview_level(width: f64, height: f64, minsize: f64) -> u32 {
+pub fn max_overview_level(width: f64, height: f64, minsize: f64) -> u32 {
     let mut level = 0u32;
     while level < 30 && (width.min(height) / f64::from(1u32 << level)).floor() > minsize {
         level += 1;

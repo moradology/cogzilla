@@ -684,7 +684,10 @@ pub fn build_stac_info_geojson(
         }
         _ => (None, multi_epoch_bounds.unwrap_or(world)),
     };
-    let geometry = geometry.unwrap_or_else(|| crate::stac::server_helpers::bounds_polygon(bbox));
+    let (bbox, geometry) = match geometry {
+        Some(geom) => (bbox, geom),
+        None => cogzilla_raster::geojson::wgs84_bbox_geometry(bbox),
+    };
     serde_json::json!({ "type": "Feature", "bbox": bbox, "geometry": geometry, "properties": props })
 }
 

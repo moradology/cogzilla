@@ -133,3 +133,70 @@ fn depth_collection_level_and_leaf_limits() {
     .unwrap_err();
     assert!(err.to_string().contains("max 2 geometries"));
 }
+
+#[test]
+fn bbox_geometry_leaves_in_range_bounds_alone() {
+    for bounds in [
+        [-10.0, -5.0, 20.0, 5.0],
+        [-180.0, -90.0, 180.0, 90.0],
+        [170.0, -10.0, 180.0, 10.0],
+        [-180.0, -10.0, -170.0, 10.0],
+    ] {
+        let (bbox, geometry) = wgs84_bbox_geometry(bounds);
+        let [w, s, e, n] = bounds;
+        assert_eq!(bbox, bounds);
+        assert_eq!(
+            geometry,
+            json!({"type": "Polygon", "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]})
+        );
+    }
+}
+
+#[test]
+fn bbox_geometry_splits_at_the_antimeridian_like_titiler() {
+    // Unwrapped past either end, or already `west > east`.
+    for bounds in [
+        [178.0, -10.0, 182.5, 10.0],
+        [-182.0, -10.0, -177.5, 10.0],
+        [178.0, -10.0, -177.5, 10.0],
+        [538.0, -10.0, 542.5, 10.0],
+    ] {
+        let (bbox, geometry) = wgs84_bbox_geometry(bounds);
+        assert_eq!(bbox, [178.0, -10.0, -177.5, 10.0], "{bounds:?}");
+        assert_eq!(
+            geometry,
+            json!({"type": "MultiPolygon", "coordinates": [
+                [[[-180.0, -10.0], [-177.5, -10.0], [-177.5, 10.0], [-180.0, 10.0], [-180.0, -10.0]]],
+                [[[178.0, -10.0], [180.0, -10.0], [180.0, 10.0], [178.0, 10.0], [178.0, -10.0]]],
+            ]})
+        );
+    }
+}
+
+#[test]
+fn bbox_geometry_shifts_and_clamps_without_splitting() {
+    for (bounds, want) in [
+        ([181.0, 0.0, 185.0, 1.0], [-179.0, 0.0, -175.0, 1.0]),
+        ([180.0, 0.0, 184.0, 1.0], [-180.0, 0.0, -176.0, 1.0]),
+        ([-190.0, 0.0, -180.0, 1.0], [170.0, 0.0, 180.0, 1.0]),
+        // A full turn or more is the whole world, wherever it starts.
+        ([0.0, -90.0, 360.0, 90.0], [-180.0, -90.0, 180.0, 90.0]),
+        (
+            [-180.125, -90.0, 180.125, 90.0],
+            [-180.0, -90.0, 180.0, 90.0],
+        ),
+        // Rounding at the antimeridian passes through rather than leaving a sliver.
+        (
+            [-180.000000000001, 0.0, -170.0, 1.0],
+            [-180.000000000001, 0.0, -170.0, 1.0],
+        ),
+        (
+            [170.0, 0.0, 180.000000000001, 1.0],
+            [170.0, 0.0, 180.000000000001, 1.0],
+        ),
+    ] {
+        let (bbox, geometry) = wgs84_bbox_geometry(bounds);
+        assert_eq!(bbox, want, "{bounds:?}");
+        assert_eq!(geometry["type"], "Polygon", "{bounds:?}");
+    }
+}
