@@ -5,7 +5,7 @@ use super::StacRouteMode;
 use crate::engine::TileEngine;
 use crate::http::Resp;
 use crate::http::array_resolve::{ArrayAsked, stac_array_in_its_type_opened};
-use crate::http::band_request::resolve_resample;
+use crate::http::band_request::resolve_resample_for_tms;
 use crate::http::format::{
     FormatRequest, FormatSource, default_bands, target_grid_cog, widest_sample_type,
 };
@@ -25,7 +25,7 @@ use crate::http::responses::{
 };
 use crate::http::stac::helpers::{
     SelectedStacTilePlan, open_stac_tile_plan_for_render, plan_stac_tile_assets,
-    render_stac_with_plan,
+    primary_resample_for_tms, render_stac_with_plan, target_grid_asset,
 };
 use crate::http::{contours, zarr};
 use crate::stac::StacRasterAsset;
@@ -217,18 +217,12 @@ pub(super) async fn handle_tile(
                     .await?;
                     let grid_cog = target_grid_cog(&cogs, &tr.style);
                     if !Arc::ptr_eq(grid_cog, &cogs[0]) {
-                        tr.resample = resolve_resample(
-                            Some(engine),
-                            &pq_stac,
-                            Some(grid_cog),
-                            cogzilla_tiler::lookup_tms(tms)
-                                .and_then(|d| u16::try_from(d.epsg).ok())
-                                .unwrap_or(3857),
-                        );
+                        tr.resample =
+                            resolve_resample_for_tms(Some(engine), &pq_stac, Some(grid_cog), tms);
                     }
                     (tr, ct, etag)
                 } else {
-                    let (tr, ct) = build_tile_request_for_tms(
+                    let (mut tr, ct) = build_tile_request_for_tms(
                         Some(engine),
                         &pq_stac,
                         &TileRequestParams {
@@ -242,6 +236,8 @@ pub(super) async fn handle_tile(
                         first_cog,
                         true,
                     )?;
+                    let grid_asset = target_grid_asset(&r.assets, &tr.style);
+                    tr.resample = primary_resample_for_tms(engine, &pq_stac, grid_asset, tms);
                     (tr, ct, None)
                 };
                 let ct = if item_route && ext == Some("jpg") {

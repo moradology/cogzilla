@@ -2,6 +2,7 @@
 
 use crate::engine::TileEngine;
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
+use crate::http::band_request::resolve_resample_for_tms;
 use crate::http::band_request::{
     BboxDimsQuery, resolve_bbox_query_dims_with_ortho, to_style_inputs,
 };
@@ -29,6 +30,8 @@ pub(super) struct MosaicCompositeTarget<'a> {
     pub(super) fmt: OutputFormat,
     pub(super) ct: &'static str,
     pub(super) epsg: u16,
+    /// The tile matrix set of a tile request, whose CRS `epsg` alone cannot name.
+    pub(super) tms: Option<&'a str>,
 }
 
 pub(super) async fn render_mosaic_scenes_bbox_composite(
@@ -47,6 +50,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
         fmt,
         ct,
         epsg,
+        tms,
     } = *target;
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
@@ -135,7 +139,10 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
             }
         },
         |cog, bands| look.custom_lut(cog, bands),
-        |cog| look.resample_for(engine.tiler.as_ref(), cog, epsg),
+        |cog| match tms {
+            Some(tms) => resolve_resample_for_tms(Some(engine), pq, Some(cog), tms),
+            None => look.resample_for(engine.tiler.as_ref(), cog, epsg),
+        },
         |sel, px, bands, lut| match count_style {
             Some(style) => look.paint_styled(sel, px, style, lut),
             None => look.paint(pq.pixel_selection, sel, px, bands, lut),

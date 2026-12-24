@@ -317,6 +317,57 @@ pub fn resolve_resample_for_crs<S: CogBlockStore>(
     if same_crs { resample } else { reproject }
 }
 
+/// Whether `tms_id` is gridded in `OGC:CRS84`. rio-tiler holds that apart from `EPSG:4326`, so a
+/// tile on such a set is a warp of an `EPSG:4326` source even though both are WGS84 degrees.
+pub fn tms_is_crs84(tms_id: &str) -> bool {
+    cogzilla_tms::lookup_tms(tms_id).is_some_and(|tms| tms.crs_uri.ends_with("/CRS84"))
+}
+
+/// [`resolve_resample`] for a tile of `tms_id`. An unregistered id is gridded as Web Mercator.
+pub fn resolve_resample_for_tms<S: CogBlockStore>(
+    tiler: Option<&TilerContext<S>>,
+    resample: ResampleMode,
+    reproject: ResampleMode,
+    source_cog: Option<&cogzilla_io::OpenedCog>,
+    tms_id: &str,
+) -> ResampleMode {
+    // No GeoTIFF source is in CRS84: GeoKeys can only name EPSG:4326.
+    if source_cog.is_some() && tms_is_crs84(tms_id) {
+        return reproject;
+    }
+    let target_epsg =
+        cogzilla_tms::lookup_tms(tms_id).map_or(3857, |tms| u16::try_from(tms.epsg).unwrap_or(0));
+    resolve_resample(tiler, resample, reproject, source_cog, target_epsg)
+}
+
+/// Whether a source in `source` is read without warping onto a `target` grid, `target_is_crs84`
+/// saying that grid is `OGC:CRS84`.
+pub fn is_same_resample_crs(
+    source: &cogzilla_proj::CrsModel,
+    target: &cogzilla_proj::CrsModel,
+    target_is_crs84: bool,
+) -> bool {
+    !target_is_crs84
+        && (source == target || (source.is_wgs84_degrees() && target.is_wgs84_degrees()))
+}
+
+/// Choose `resample` or `reproject` for a source in `source_crs` targeting `tms_id`.
+pub fn resolve_resample_for_crs_and_tms(
+    resample: ResampleMode,
+    reproject: ResampleMode,
+    source_crs: &cogzilla_proj::CrsModel,
+    tms_id: &str,
+) -> ResampleMode {
+    let target_crs = cogzilla_tms::lookup_tms(tms_id)
+        .and_then(|tms| tms.crs_model().ok())
+        .unwrap_or(cogzilla_proj::CrsModel::WEB_MERCATOR);
+    if is_same_resample_crs(source_crs, &target_crs, tms_is_crs84(tms_id)) {
+        resample
+    } else {
+        reproject
+    }
+}
+
 /// Validate and normalize a parsed bbox `[minx, miny, maxx, maxy]` against its coordinate CRS.
 pub fn resolve_input_bbox(
     mut bbox: [f64; 4],

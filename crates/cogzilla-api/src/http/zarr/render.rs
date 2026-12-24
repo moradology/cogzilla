@@ -11,6 +11,7 @@ use cogzilla_tiler::ColormapName;
 use cogzilla_tiler::ComplexMode;
 use cogzilla_tiler::GeoBox;
 use cogzilla_tiler::ZarrError;
+use cogzilla_tiler::plan::dims::tms_is_crs84;
 #[cfg(test)]
 pub(super) use cogzilla_tiler::zarr::reproject_bbox_between_crs;
 use cogzilla_tiler::zarr::{
@@ -359,6 +360,7 @@ pub(super) async fn handle_tile(
             alg,
             &vars,
             &dst_crs,
+            tms_is_crs84(tms_id),
             tile_bounds,
             (out_dim, out_dim),
             ext_opt,
@@ -397,6 +399,8 @@ pub(super) async fn handle_tile(
     })?;
 
     let reader = open_zarr_reader_for_tile(engine, q, &dst_crs, tile_bounds, out_dim).await?;
+    let (resample, resample_named) =
+        q.resample_for(&reader.asset.geo.crs.model, &dst_crs, tms_is_crs84(tms_id));
     let revision = reader.asset.revision.clone();
     // Bypass Tier-0 encoded-tile retention for local filesystem Zarr stores so in-place
     // chunk-only writes (`to_zarr(region=...)`) take effect immediately without stale ETags.
@@ -423,8 +427,8 @@ pub(super) async fn handle_tile(
                 crs: format!("EPSG:{out_epsg}"),
                 detail: e.to_string(),
             })?;
-        let mode_rs = if q.resample_explicit() {
-            q.zp.resample
+        let mode_rs = if resample_named {
+            resample
         } else if mode == cogzilla_tiler::vector::VectorExtractMode::Polygonize {
             ResampleMode::Nearest
         } else {
@@ -484,8 +488,9 @@ pub(super) async fn handle_tile(
     let rendered = engine
         .tile_cache
         .get_or_render_keyed(cache_key, cache_policy, || async {
-            let (opts, auto_etag) =
+            let (mut opts, auto_etag) =
                 resolve_zarr_auto_rescale(engine, &reader, q, &render_spec).await?;
+            opts.resample = resample;
             let bytes = if let Some(inv) = q.common.custom_algorithm_invocation() {
                 let plan = build_zarr_custom_alg_plan(&opts, &render_spec, fmt, content_type, inv);
                 let geobox = GeoBox::from_bbox(tile_bounds, dst_crs.clone(), out_dim, out_dim)
@@ -604,8 +609,9 @@ pub(super) async fn handle_get_contours(
         q.common.height,
         q.max_size(),
     )?;
-    let resample = if q.resample_explicit() {
-        q.zp.resample
+    let (resample, resample_named) = q.resample_for(&reader.asset.geo.crs.model, &dst_crs, false);
+    let resample = if resample_named {
+        resample
     } else if mode_extract == cogzilla_tiler::vector::VectorExtractMode::Polygonize {
         ResampleMode::Nearest
     } else {
@@ -726,6 +732,7 @@ async fn handle_rect_common(
             alg,
             &vars,
             &crs,
+            false,
             bounds,
             (w, h),
             ext,
@@ -745,7 +752,7 @@ async fn handle_rect_common(
     let render_spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(engine, q, true, false).await?;
-    let (opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q, &render_spec).await?;
+    let (mut opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q, &render_spec).await?;
     let (dst_crs, dst_epsg, dst_bounds, (out_w, out_h)) = match target {
         Some((crs, epsg, bounds)) => {
             let wh = dims.unwrap_or_else(|| bbox_dims(q, bounds));
@@ -780,6 +787,9 @@ async fn handle_rect_common(
             )
         }
     };
+    opts.resample = q
+        .resample_for(&reader.asset.geo.crs.model, &dst_crs, false)
+        .0;
     let stable_val = reader.asset.revision.stable_etag_token();
     let etag_key = match auto_etag {
         Some(tag) => {

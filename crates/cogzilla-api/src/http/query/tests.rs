@@ -170,14 +170,17 @@ fn zarr_request_preserves_error_inputs_precedence_and_u64_bidx() {
         Some(9999)
     );
     assert_eq!(zarr_params("dst_crs=32610").dst_crs_raw_epsg, Some(32610));
-    assert_eq!(
-        zarr_params("resampling=bilinear&reproject=cubic").resample,
-        ResampleMode::Cubic
-    );
-    assert_eq!(
-        zarr_params("reproject=bilinear&resampling=nearest").resample,
-        ResampleMode::Nearest
-    );
+    for qs in [
+        "resampling=bilinear&reproject=cubic",
+        "reproject=cubic&resample=bilinear",
+    ] {
+        let zp = zarr_params(qs);
+        assert_eq!(
+            (zp.resample, zp.reproject),
+            (ResampleMode::Bilinear, ResampleMode::Cubic),
+            "{qs}"
+        );
+    }
 
     // bidx supports > u16::MAX (e.g. hourly ERA5), float-formatted integers, and preserves wire order; rescale is last-wins.
     let req = parse_zarr_request("bidx=1&bidx=70001&rescale=0,100&rescale=250,310");

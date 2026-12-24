@@ -68,6 +68,7 @@ pub(super) async fn render_vector_rect(
     alg: VectorAlgorithm,
     vars: &[String; 2],
     dst_crs: &CrsModel,
+    dst_is_crs84: bool,
     bounds: [f64; 4],
     (out_w, out_h): (u32, u32),
     ext: Option<&str>,
@@ -94,7 +95,7 @@ pub(super) async fn render_vector_rect(
     plain.common.algorithm = None;
     plain.zp.variables.clear();
     let spec = zarr_render_spec_from_query(&plain)?;
-    let render_opts = plain.to_render_opts();
+    let mut render_opts = plain.to_render_opts();
     let [qu, qv] = vars.clone().map(|name| {
         let mut q = plain.clone();
         q.zp.variable = Some(name);
@@ -132,6 +133,7 @@ pub(super) async fn render_vector_rect(
         ))
         .into());
     }
+    render_opts.resample = q.resample_for(&gu.crs.model, dst_crs, dst_is_crs84).0;
     let ((mut u, _, _), (mut v, _, _)) = try_join(
         ru.render_scalar_plane(dst_crs, padded, w, h, &render_opts, spec.clone(), None),
         rv.render_scalar_plane(dst_crs, padded, w, h, &render_opts, spec, None),

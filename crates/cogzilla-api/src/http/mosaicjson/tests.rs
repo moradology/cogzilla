@@ -1135,3 +1135,73 @@ async fn mosaic_zoom_range_applies_to_web_mercator_quad_only_3339() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Both ways `/mosaicjson/tiles` resolves resampling per scene, the composite and the dual-window
+/// difference, warp an `EPSG:4326` source on `WorldCRS84Quad` (#3289).
+// x=31: the dual-window route bounds-checks tile coordinates against `WebMercatorQuad`.
+#[tokio::test]
+async fn mosaicjson_tiles_apply_reproject_on_world_crs84_quad_3289() {
+    let scene = |scale: f64| {
+        let values: Vec<f64> = (0..16).map(|v| scale * f64::from(v * v)).collect();
+        TempTestFile::write_geotiff(
+            "crs84",
+            4326,
+            [-4.0, 0.0, 0.0, 4.0],
+            1,
+            cogzilla_tiler::SampleType::Float32,
+            &values,
+            4,
+            4,
+        )
+    };
+    let (a, b) = (scene(1.0), scene(3.0));
+    let mosaic = temp_json(
+        &serde_json::json!({
+            "mosaicjson":"0.0.3", "version":"1.0.0", "minzoom":0, "maxzoom":8,
+            "quadkey_zoom":0, "bounds":[-4.0, 0.0, 0.0, 4.0],
+            "tiles":{"":[a.url(), b.url()]}
+        })
+        .to_string(),
+    );
+    let feature = |id: &str, datetime: &str, href: String| {
+        serde_json::json!({
+            "type":"Feature", "id":id, "bbox":[-4.0, 0.0, 0.0, 4.0],
+            "properties":{"datetime":datetime}, "assets":{"visual":{"href":href}}
+        })
+    };
+    let items = temp_json(
+        &serde_json::json!({"type":"FeatureCollection", "features":[
+            feature("t1", "2024-01-15T00:00:00Z", a.url()),
+            feature("t2", "2024-06-15T00:00:00Z", b.url()),
+        ]})
+        .to_string(),
+    );
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    for source in [
+        format!("url={}&pixel_selection=mean", mosaic.url()),
+        format!(
+            "url={}&datetime_a=2024-01-01/2024-01-31&datetime_b=2024-06-01/2024-06-30&expression=t2_b1-t1_b1",
+            items.url()
+        ),
+    ] {
+        for (tms, warps) in [("WorldCRS84Quad", true), ("WGS1984Quad", false)] {
+            let get = async |query: &str| {
+                let uri = format!("/mosaicjson/tiles/{tms}/5/31/15.npy?{source}&{query}");
+                let (status, _, body) = send_req(&engine, Method::GET, &uri, Bytes::new()).await;
+                let msg = String::from_utf8_lossy(&body);
+                assert_eq!(status, StatusCode::OK, "{uri}: {msg}");
+                body
+            };
+            let nearest = get("resampling=nearest&reproject=nearest").await;
+            let bilinear = get("resampling=bilinear&reproject=bilinear").await;
+            assert_ne!(nearest, bilinear, "{tms} {source}: modes look alike");
+            let want = if warps { &bilinear } else { &nearest };
+            for query in [
+                "reproject=bilinear&resampling=nearest",
+                "resampling=nearest&reproject=bilinear",
+            ] {
+                assert!(get(query).await == *want, "{tms} {source}&{query}");
+            }
+        }
+    }
+}

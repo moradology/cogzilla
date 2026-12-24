@@ -515,3 +515,48 @@ fn resolve_bbox_dst_crs_and_parse_dims_and_ext_work() {
         Err(TilerError::BadRequest(_))
     ));
 }
+
+#[tokio::test]
+async fn primary_resample_and_tms_handle_zarr_stac_assets_3289() {
+    use crate::http::query::parse_query;
+
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let dir = tempfile::tempdir().unwrap();
+    let vals: [f32; 16] = std::array::from_fn(|i| (i * i) as f32);
+    let url = crate::http::zarr::test_fixtures::write_geo_zarr_v3(dir.path(), &vals);
+    let reader = cogzilla_tiler::ZarrReader::open_zarr(
+        &engine.store,
+        &engine.tiler.zarr_caches,
+        engine.gpu.clone(),
+        None,
+        &url,
+        Some("band"),
+        None,
+        &cogzilla_tiler::ZarrOpenOpts::default(),
+    )
+    .await
+    .expect("open zarr");
+    let asset = StacRasterAsset::Zarr(Arc::clone(&reader.asset));
+    let pq = parse_query(Some("resampling=nearest&reproject=bilinear"));
+
+    assert_eq!(
+        primary_resample(&engine, &pq, &asset, 4326),
+        ResampleMode::Nearest
+    );
+    assert_eq!(
+        primary_resample(&engine, &pq, &asset, 3857),
+        ResampleMode::Bilinear
+    );
+    assert_eq!(
+        primary_resample_for_tms(&engine, &pq, &asset, "WGS1984Quad"),
+        ResampleMode::Nearest
+    );
+    assert_eq!(
+        primary_resample_for_tms(&engine, &pq, &asset, "WorldCRS84Quad"),
+        ResampleMode::Bilinear
+    );
+    assert_eq!(
+        primary_resample_for_tms(&engine, &pq, &asset, "WebMercatorQuad"),
+        ResampleMode::Bilinear
+    );
+}

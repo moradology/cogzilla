@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::OutputFormat;
+use cogzilla_tiler::ResampleMode;
+use cogzilla_tiler::plan::dims::is_same_resample_crs;
 use cogzilla_tiler::zarr::{
     ResolvedTemporalAxis, ZarrBandSelection, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec,
     ZarrRenderSpecParams, build_zarr_render_spec, zarr_expression_max_band,
@@ -68,8 +70,24 @@ impl ZarrQuery {
         self.common.keys.iter().any(|k| names.contains(&k.as_str()))
     }
 
+    /// Whether `resample=` / `resampling=` was passed.
     pub(super) fn resample_explicit(&self) -> bool {
-        self.has_key(&["resample", "resampling", "reproject"])
+        self.has_key(&["resample", "resampling"])
+    }
+
+    /// The mode for rendering a `source` CRS onto a `target` grid, and whether the request named
+    /// it: `resampling` in the source's own CRS, `reproject` for a warp.
+    pub(super) fn resample_for(
+        &self,
+        source: &CrsModel,
+        target: &CrsModel,
+        target_is_crs84: bool,
+    ) -> (ResampleMode, bool) {
+        if is_same_resample_crs(source, target, target_is_crs84) {
+            (self.zp.resample, self.resample_explicit())
+        } else {
+            (self.zp.reproject, self.has_key(&["reproject"]))
+        }
     }
 
     pub(super) fn buffer_explicit(&self) -> bool {

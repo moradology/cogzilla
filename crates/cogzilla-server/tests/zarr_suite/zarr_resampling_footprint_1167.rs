@@ -363,8 +363,8 @@ async fn issue_1167_zarr_bbox_float32_4x4_footprint_modes_and_checkerboard() {
     );
 }
 
-/// 2. `@2x` (512 px) `/zarr/tiles/WorldCRS84Quad/0/0/0@2x.npy?resampling=average`
-///    and `/zarr/tiles/WebMercatorQuad/0/0/0@2x.npy?resampling=average` must aggregate over
+/// 2. `@2x` (512 px) `/zarr/tiles/WorldCRS84Quad/0/0/0@2x.npy?reproject=average`
+///    and `/zarr/tiles/WebMercatorQuad/0/0/0@2x.npy?reproject=average` must aggregate over
 ///    the true source pixel footprint.
 #[tokio::test]
 async fn issue_1167_zarr_2x_tile_average_uses_true_footprint() {
@@ -408,7 +408,7 @@ async fn issue_1167_zarr_2x_tile_average_uses_true_footprint() {
     let crs84_body = get_ok_bytes(
         &engine,
         &format!(
-            "/zarr/tiles/WorldCRS84Quad/0/0/0@2x.npy?url={zurl}&variable=v&resampling=average&return_mask=false"
+            "/zarr/tiles/WorldCRS84Quad/0/0/0@2x.npy?url={zurl}&variable=v&reproject=average&return_mask=false"
         ),
     )
     .await;
@@ -431,7 +431,7 @@ async fn issue_1167_zarr_2x_tile_average_uses_true_footprint() {
     let wm_body = get_ok_bytes(
         &engine,
         &format!(
-            "/zarr/tiles/WebMercatorQuad/0/0/0@2x.npy?url={zurl}&variable=v&resampling=average&return_mask=false"
+            "/zarr/tiles/WebMercatorQuad/0/0/0@2x.npy?url={zurl}&variable=v&reproject=average&return_mask=false"
         ),
     )
     .await;
@@ -574,7 +574,7 @@ async fn issue_1167_zarr_int32_and_float64_wide_dtype_mode_min_max_average() {
             let body = get_ok_bytes(
                 &engine,
                 &format!(
-                    "/zarr/tiles/{tile_path}?url={iurl}&variable=cls&resampling={mode_name}&return_mask=true"
+                    "/zarr/tiles/{tile_path}?url={iurl}&variable=cls&reproject={mode_name}&return_mask=true"
                 ),
             )
             .await;

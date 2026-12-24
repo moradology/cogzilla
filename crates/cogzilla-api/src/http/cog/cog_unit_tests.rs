@@ -1773,3 +1773,35 @@ async fn cog_map_keeps_aspect_ratio_over_4096() {
         }
     }
 }
+
+/// An `EPSG:4326` COG is read with `resampling=` on `WGS1984Quad` and warped with `reproject=`
+/// on `WorldCRS84Quad`, whose CRS is `OGC:CRS84` (#3289).
+#[tokio::test]
+async fn cog_tiles_apply_reproject_on_world_crs84_quad_3289() {
+    let mut wrong = Vec::new();
+    let values: Vec<f64> = (0..16).map(|v| f64::from(v * v)).collect();
+    let tif = TempTif::create_wgs84([0.0, 0.0, 4.0, 4.0], &values, 4, 4);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let url = tif.url();
+    for (tms, warps) in [("WorldCRS84Quad", true), ("WGS1984Quad", false)] {
+        let get = async |query: &str| {
+            let uri = format!("/cog/tiles/{tms}/5/32/15.npy?url={url}&{query}");
+            let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+            assert_eq!(status, StatusCode::OK, "GET {uri}");
+            body
+        };
+        let nearest = get("resampling=nearest&reproject=nearest").await;
+        let bilinear = get("resampling=bilinear&reproject=bilinear").await;
+        assert_ne!(nearest, bilinear, "{tms}: fixture cannot tell modes apart");
+        let want = if warps { &bilinear } else { &nearest };
+        for query in [
+            "reproject=bilinear&resampling=nearest",
+            "resampling=nearest&reproject=bilinear",
+        ] {
+            if get(query).await != *want {
+                wrong.push(format!("{tms}?{query}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong pixels for {wrong:#?}");
+}

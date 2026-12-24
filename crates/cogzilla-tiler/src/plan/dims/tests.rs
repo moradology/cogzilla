@@ -772,3 +772,73 @@ fn aspect_sizing_uses_the_original_ratio_before_ceil_and_limits() {
     }
     assert_eq!(preview_dims(5, 3, 1024, None, None), (5, 3));
 }
+
+#[test]
+fn resolve_resample_for_tms_treats_crs84_apart_from_epsg_4326_3289() {
+    use ResampleMode::{Bilinear, Nearest};
+    let aff = Affine2D {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 0.0,
+        e: -1.0,
+        f: 4.0,
+    };
+    let cog = make_synthetic_cog(4, 4, aff, {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(2);
+        gk.geographic_type = Some(4326);
+        gk
+    });
+    let store = MemoryByteStore::new();
+    let ctx = TilerContext::new(store, 1024 * 1024);
+    let tiler = Some(&ctx);
+    for (tms, want) in [
+        ("WorldCRS84Quad", Bilinear),
+        ("WGS1984Quad", Nearest),
+        ("CDB1GlobalGrid", Nearest),
+        ("GNOSISGlobalGrid", Nearest),
+        ("WebMercatorQuad", Bilinear),
+    ] {
+        assert_eq!(tms_is_crs84(tms), tms == "WorldCRS84Quad", "{tms}");
+        assert_eq!(
+            resolve_resample_for_tms(tiler, Nearest, Bilinear, Some(&cog), tms),
+            want,
+            "{tms}"
+        );
+        assert_eq!(
+            resolve_resample_for_crs_and_tms(
+                Nearest,
+                Bilinear,
+                &cogzilla_proj::CrsModel::WGS84,
+                tms
+            ),
+            want,
+            "crs {tms}"
+        );
+        // Without a source COG there is no CRS to compare.
+        assert_eq!(
+            resolve_resample_for_tms(tiler, Nearest, Bilinear, None, tms),
+            Nearest,
+            "{tms}"
+        );
+    }
+    assert_eq!(
+        resolve_resample_for_crs_and_tms(
+            Nearest,
+            Bilinear,
+            &cogzilla_proj::CrsModel::WEB_MERCATOR,
+            "WebMercatorQuad"
+        ),
+        Nearest
+    );
+    assert_eq!(
+        resolve_resample_for_crs_and_tms(
+            Nearest,
+            Bilinear,
+            &cogzilla_proj::CrsModel::WEB_MERCATOR,
+            "WorldCRS84Quad"
+        ),
+        Bilinear
+    );
+}
