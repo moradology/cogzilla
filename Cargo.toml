@@ -196,7 +196,7 @@ lerc-reader = { version = "0.5.2", default-features = false }
 jxl-oxide = { version = "0.12.6", default-features = false }
 jxl-render = { version = "0.12.4", default-features = false }
 dashmap = "6"
-parking_lot = "0.13"
+parking_lot = "0.12"
 ahash = "0.8"
 rustc-hash = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
