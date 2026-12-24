@@ -293,6 +293,51 @@ fn log_request(req_id: &HeaderValue, method: &Method, path: &str, status: Status
     }
 }
 
+/// RFC 3986 §6.2.2.2: a `%XX` escape of an unreserved character (ALPHA, DIGIT, `-._~`) is
+/// equivalent to the character itself. Only those are decoded, so `%2F` never splits a segment,
+/// `+` stays literal, and handlers that decode a segment (`%20`, `%2C`, UTF-8) still do it once.
+/// Borrows when there is nothing to decode.
+fn decode_unreserved(path: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = path.as_bytes();
+    let hex = |i: usize| bytes.get(i).and_then(|&b| (b as char).to_digit(16));
+    let mut out = String::new();
+    let mut copied = 0;
+    for (i, _) in path.match_indices('%') {
+        let (Some(hi), Some(lo)) = (hex(i + 1), hex(i + 2)) else {
+            continue;
+        };
+        let c = char::from((hi * 16 + lo) as u8);
+        // After a malformed `%` or `%X`, decoding would assemble a new escape.
+        let joins_malformed =
+            bytes[..i].ends_with(b"%") || (i >= 2 && bytes[i - 2] == b'%' && hex(i - 1).is_some());
+        if joins_malformed || !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~')) {
+            continue;
+        }
+        out.push_str(&path[copied..i]);
+        out.push(c);
+        copied = i + 3;
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    out.push_str(&path[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// `uri` with its path normalized by [`decode_unreserved`], or `None` when already normal.
+fn normalized_uri(uri: &hyper::Uri) -> Option<hyper::Uri> {
+    let std::borrow::Cow::Owned(mut path_and_query) = decode_unreserved(uri.path()) else {
+        return None;
+    };
+    if let Some(query) = uri.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(query);
+    }
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(path_and_query.parse().ok()?);
+    hyper::Uri::from_parts(parts).ok()
+}
+
 pub async fn handle_request<B>(engine: Arc<TileEngine>, req: Request<B>) -> Result<Resp, Infallible>
 where
     B: hyper::body::Body,
@@ -321,6 +366,10 @@ where
     let t0 = std::time::Instant::now();
     let req_id = resolve_request_id(req.headers());
     let req_method = req.method().clone();
+    // Once, before anything reads the path: admission, routing, cache keys and links agree.
+    if let Some(uri) = normalized_uri(req.uri()) {
+        *req.uri_mut() = uri;
+    }
     let req_uri = req.uri().clone();
     let (is_head, is_post) = (req_method == Method::HEAD, req_method == Method::POST);
     let is_get_or_head = matches!(req_method, Method::GET | Method::HEAD);

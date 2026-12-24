@@ -1241,3 +1241,122 @@ fn request_cancelled_during_blocking_compression_keeps_its_slot_and_gives_no_sam
         assert_eq!(engine.aimd.rtt_sample_count(WorkloadClass::Metadata), 0);
     });
 }
+
+#[test]
+fn decode_unreserved_leaves_reserved_and_malformed_escapes_alone() {
+    for (path, want) in [
+        ("/cog/%69nfo%2Ejson/%2d%5F%7E%30", "/cog/info.json/-_~0"),
+        (
+            "/a%2Fb%2f+%20%2B%2C%40%3F%23",
+            "/a%2Fb%2f+%20%2B%2C%40%3F%23",
+        ),
+        ("/%C3%A9%FF%00", "/%C3%A9%FF%00"),
+        // One pass only: an encoded `%` stays encoded.
+        ("/%2541", "/%2541"),
+        // Malformed escapes are kept, and decoding never assembles a new one.
+        ("/%/%4/%zz/%+1", "/%/%4/%zz/%+1"),
+        ("/%%34%31/%4%31", "/%%341/%4%31"),
+        ("/é%41%", "/éA%"),
+    ] {
+        assert_eq!(decode_unreserved(path), want, "{path}");
+    }
+    assert!(matches!(
+        decode_unreserved("/cog/tiles/WebMercatorQuad/0/0/0.png"),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}
+
+fn world_cog() -> crate::http::test_support::TempTestFile {
+    let file = crate::http::test_support::TempTestFile::reserve("path_3270", "tif");
+    let raw: Vec<u8> = (0..64 * 64).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+    crate::http::test_support::write_f32_3857(&file, 64, 64, &raw);
+    file
+}
+
+#[tokio::test]
+async fn percent_encoded_unreserved_path_characters_route_3270() {
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    let cog = world_cog();
+    let url = cog.url();
+    for (encoded, literal) in [
+        (
+            "/cog/tiles/WebMercator%51uad/0/0/0.png",
+            "/cog/tiles/WebMercatorQuad/0/0/0.png",
+        ),
+        (
+            "/cog/tiles/WebMercatorQuad/0/0/0%2Epng",
+            "/cog/tiles/WebMercatorQuad/0/0/0.png",
+        ),
+        ("/cog/%69nfo", "/cog/info"),
+        ("/%63og/%69nfo", "/cog/info"),
+    ] {
+        let want = send(
+            &engine,
+            Method::GET,
+            &format!("{literal}?url={url}"),
+            &[],
+            "",
+        )
+        .await;
+        let got = send(
+            &engine,
+            Method::GET,
+            &format!("{encoded}?url={url}"),
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(want.status(), StatusCode::OK, "{literal}");
+        assert_eq!(got.status(), StatusCode::OK, "{encoded}");
+        assert_eq!(got.body(), want.body(), "{encoded}");
+        assert_eq!(
+            got.headers().get(ETAG),
+            want.headers().get(ETAG),
+            "{encoded}"
+        );
+    }
+    let health = send(&engine, Method::GET, "/%68ealthz", &[], "").await;
+    assert_eq!(health.status(), StatusCode::OK);
+    // An encoded slash is data within one segment, not a separator.
+    let slash = send(
+        &engine,
+        Method::GET,
+        &format!("/cog%2Finfo?url={url}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(slash.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn valueless_query_keys_read_as_empty_values_3270() {
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    let cog = world_cog();
+    let base = format!("/cog/info?url={}", cog.url());
+    for key in [
+        "bidx",
+        "unscale",
+        "resampling",
+        "return_mask",
+        "algorithm_params",
+    ] {
+        let bare = send(&engine, Method::GET, &format!("{base}&{key}"), &[], "").await;
+        let empty = send(&engine, Method::GET, &format!("{base}&{key}="), &[], "").await;
+        assert_eq!(bare.status(), empty.status(), "{key}");
+        assert_eq!(bare.body(), empty.body(), "{key}");
+    }
+    for key in ["bidx", "unscale"] {
+        let resp = send(&engine, Method::GET, &format!("{base}&{key}"), &[], "").await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{key}");
+    }
+    let unknown = send(
+        &engine,
+        Method::GET,
+        &format!("{base}&not_a_parameter"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::OK);
+}

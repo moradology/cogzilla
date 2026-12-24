@@ -674,6 +674,10 @@ pub struct TileJsonOverrideParams<'a> {
     pub route_prefix: &'a str,
     pub tms: &'a str,
     pub raw_query: &'a str,
+    /// Keep an explicitly authored `center[2]` (e.g., PMTiles `center_zoom`) even when it equals
+    /// the original `minzoom` and a lower `minzoom` override is requested; clamp to the resolved
+    /// `[minzoom, maxzoom]` range.
+    pub preserve_center_zoom: bool,
 }
 
 /// Apply TiTiler `minzoom`, `maxzoom`, `tile_format`, and `tile_scale` query overrides to a
@@ -688,6 +692,7 @@ pub fn apply_tilejson_overrides(tj: &mut serde_json::Value, params: &TileJsonOve
         route_prefix,
         tms,
         raw_query,
+        preserve_center_zoom,
     } = *params;
     let origin = super::normalize_http_origin(host);
     use super::representation::{Template, TileTemplate};
@@ -717,7 +722,25 @@ pub fn apply_tilejson_overrides(tj: &mut serde_json::Value, params: &TileJsonOve
     if let Some(center) = tj.get_mut("center").and_then(|v| v.as_array_mut())
         && center.len() >= 3
     {
-        center[2] = serde_json::json!(new_min);
+        // A computed default center (on the old minzoom, as in TiTiler) follows the new one.
+        // An authored zoom (PMTiles `center_zoom`) is kept even if it equalled `cur_min`,
+        // clamped into the ordered `[new_min, max(new_max, new_min)]` range.
+        let lo = f64::from(new_min);
+        let hi = f64::from(new_max.max(new_min));
+        let zoom = center[2]
+            .as_f64()
+            .filter(|z| z.is_finite())
+            .unwrap_or(f64::from(cur_min));
+        let next = if !preserve_center_zoom && zoom == f64::from(cur_min) {
+            lo
+        } else {
+            zoom.clamp(lo, hi)
+        };
+        center[2] = if next.fract() == 0.0 {
+            serde_json::json!(next as u8)
+        } else {
+            serde_json::json!(next)
+        };
     }
 }
 

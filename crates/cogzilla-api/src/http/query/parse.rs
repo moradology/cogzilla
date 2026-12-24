@@ -419,19 +419,15 @@ fn parse_parts<'a>(
     let mut pending = Vec::new();
     let mut last_algorithm_params = None;
     for pair in parts.filter(|p| !p.is_empty()) {
-        let (raw_key, value) = pair
-            .split_once('=')
-            .map_or((pair, None), |(k, v)| (k, Some(v)));
+        // A key without `=` has an empty value, as Starlette's `keep_blank_values` reads it.
+        let (raw_key, value) = pair.split_once('=').unwrap_or((pair, ""));
         #[cfg(feature = "pgstac")]
         if let Some(pairs) = opts.pairs_out.as_deref_mut() {
-            pairs.push((
-                percent_decode(raw_key),
-                percent_decode(value.unwrap_or_default()),
-            ));
+            pairs.push((percent_decode(raw_key), percent_decode(value)));
         }
         let key = query_key(raw_key);
         // Only the final algorithm_params object applies, at its position among scalar overrides.
-        if key == "algorithm_params" && value.is_some() {
+        if key == "algorithm_params" {
             last_algorithm_params = Some(pending.len());
         }
         if last_algorithm_params.is_some() {
@@ -441,12 +437,10 @@ fn parse_parts<'a>(
         }
     }
     // Alias precedence follows the final algorithm even when its name follows its params.
-    let final_algorithm =
-        pending.iter().rev().find_map(
-            |(key, value)| {
-                if key == "algorithm" { *value } else { None }
-            },
-        );
+    let final_algorithm = pending
+        .iter()
+        .rev()
+        .find_map(|(key, value)| (key == "algorithm").then_some(*value));
     for (i, (key, value)) in pending.into_iter().enumerate() {
         let final_params = (Some(i) == last_algorithm_params).then_some(&mut outcome);
         if final_params.is_some()
@@ -462,21 +456,17 @@ fn parse_parts<'a>(
 
 fn parse_single_part(
     k: &str,
-    value: Option<&str>,
+    v: &str,
     pq: &mut ParsedQuery,
     pq_errors: &mut Vec<QueryParseError>,
     opts: &mut ParseOpts<'_>,
     alg_params_outcome: Option<&mut Option<AlgorithmParamsOutcome>>,
 ) {
-    let v = value.unwrap_or_default();
     if let Some(zp) = opts.zarr.as_deref_mut() {
         apply_zarr_param(zp, k, v);
     }
     if let Some(pp) = opts.pmtiles.as_deref_mut() {
         apply_pmtiles_param(pp, k, v);
-    }
-    if value.is_none() && !matches!(k, "buffer" | "decode_times" | "show_times") {
-        return;
     }
     pq.keys.push(k.to_string());
     let mut bad = |what: &str| {

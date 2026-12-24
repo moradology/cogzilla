@@ -95,6 +95,29 @@ pub(super) fn apply_tilejson_overrides(
     tms: &str,
     raw_query: &str,
 ) {
+    apply_tilejson_overrides_inner(tj, pq, host, route_prefix, tms, raw_query, false);
+}
+
+pub(super) fn apply_tilejson_overrides_preserving_center(
+    tj: &mut serde_json::Value,
+    pq: &ParsedQuery,
+    host: &str,
+    route_prefix: &str,
+    tms: &str,
+    raw_query: &str,
+) {
+    apply_tilejson_overrides_inner(tj, pq, host, route_prefix, tms, raw_query, true);
+}
+
+fn apply_tilejson_overrides_inner(
+    tj: &mut serde_json::Value,
+    pq: &ParsedQuery,
+    host: &str,
+    route_prefix: &str,
+    tms: &str,
+    raw_query: &str,
+    preserve_center_zoom: bool,
+) {
     core_parsing::apply_tilejson_overrides(
         tj,
         &core_parsing::TileJsonOverrideParams {
@@ -106,6 +129,7 @@ pub(super) fn apply_tilejson_overrides(
             route_prefix,
             tms,
             raw_query,
+            preserve_center_zoom,
         },
     );
     if pq.has_explicit_tile_size() && pq.tile_scale.unwrap_or(1) == 1 {

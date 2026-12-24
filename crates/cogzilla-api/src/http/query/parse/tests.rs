@@ -114,7 +114,7 @@ fn empty_none_and_malformed_query_fragments_preserve_defaults() {
         pq.urls,
         vec!["https://example.com/a b.tif", "s3://bucket/c.tif"]
     );
-    assert_eq!(pq.keys, vec!["url", "url", "URL"]);
+    assert_eq!(pq.keys, vec!["bare_flag", "url", "url", "URL", "trailing"]);
 }
 
 #[test]

@@ -467,7 +467,7 @@ fn scale_param_respects_max_tilesize() {
 
 #[test]
 fn zarr_single_pass_preserves_bare_keys_plus_sel_scale_and_crs() {
-    // Bare keys: common parsing skips them (not in keys), Zarr treats them as empty value.
+    // Bare keys have an empty value for both the common and Zarr parsers.
     // Literal '+' in assets is preserved via per-key decoding.
     let req =
         parse_zarr_request("variable&group&assets=a+b&sel=time=2024-01-01,level=500&sel=band=1,2");
@@ -476,7 +476,10 @@ fn zarr_single_pass_preserves_bare_keys_plus_sel_scale_and_crs() {
     };
     assert_eq!(zp.variable.as_deref(), Some(""));
     assert_eq!(zp.group.as_deref(), Some(""));
-    assert_eq!(req.common.keys, vec!["assets", "sel", "sel"]);
+    assert_eq!(
+        req.common.keys,
+        vec!["variable", "group", "assets", "sel", "sel"]
+    );
     assert_eq!(req.common.assets, vec!["a+b"]);
     assert_eq!(
         req.common.zarr_sel,

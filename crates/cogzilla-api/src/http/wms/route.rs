@@ -295,7 +295,12 @@ fn apply_dimensions(
     raw_query: &str,
     query: &mut String,
 ) -> Result<(), WmsFault> {
-    let pairs = || raw_query.split('&').filter_map(|pair| pair.split_once('='));
+    let pairs = || {
+        raw_query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+    };
     let named = |key: &str, default: &str| {
         pairs()
             .find(|(k, _)| query_key(k).eq_ignore_ascii_case(key))
@@ -457,4 +462,26 @@ async fn collect_body(body: RespBody) -> Bytes {
         .await
         .map(|c| c.to_bytes())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod bare_dim_tests {
+    use super::*;
+
+    #[test]
+    fn apply_dimensions_treats_bare_time_dim_same_as_empty_3270() {
+        let params = WmsParams {
+            time: Some("2024-01-01".into()),
+            ..WmsParams::default()
+        };
+        let mut q_bare = String::new();
+        let err_bare = apply_dimensions(&params, "zarr", "TIME=2024-01-01&time_dim", &mut q_bare)
+            .expect_err("bare time_dim must fail like empty time_dim=");
+        let mut q_empty = String::new();
+        let err_empty =
+            apply_dimensions(&params, "zarr", "TIME=2024-01-01&time_dim=", &mut q_empty)
+                .expect_err("empty time_dim= must fail");
+        assert_eq!(err_bare.code, Some("InvalidDimensionValue"));
+        assert_eq!(err_bare.code, err_empty.code);
+    }
 }
