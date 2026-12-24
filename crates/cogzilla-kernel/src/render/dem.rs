@@ -2320,9 +2320,12 @@ where
     F: Fn(usize, usize) -> f32,
 {
     let is_opaque_dem = clean && !matches!(alg, DemAlgorithm::Aspect);
-    let is_gray = matches!(style.colormap, crate::colormap::ColormapName::Grayscale);
+    // A DEM with nodata slots needs a palette that can spare one (see
+    // `lut_supports_lossless_indexed_nodata`); grayscale never can.
+    let needs_single_band_path = !is_opaque_dem
+        && !crate::colormap::lut_supports_lossless_indexed_nodata(style.colormap.lut().rgb_table());
 
-    if !matches!(style.format, OutputFormat::Png) || (is_gray && !is_opaque_dem) {
+    if !matches!(style.format, OutputFormat::Png) || needs_single_band_path {
         return encode_single_band_rows_with_scratch::<N, false>(
             style,
             img_buf,

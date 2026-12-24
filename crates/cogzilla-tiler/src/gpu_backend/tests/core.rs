@@ -971,7 +971,9 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
         } else if (x, y) == (101, 100) {
             f32::NEG_INFINITY
         } else {
-            (x as f32 * 0.5 + y as f32 * 0.5) / (N as f32 - 1.0) * 1000.0
+            // The quarter step keeps samples off LUT index boundaries, where CPU and GPU
+            // float rounding may pick neighbouring entries.
+            (x as f32 * 0.5 + y as f32 * 0.5 + 0.25) / (N as f32 - 1.0) * 1000.0
         }
     });
     let blocks = [Some(&band)];
@@ -995,11 +997,15 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
         src_max_row: (h - 1) as i32,
     };
 
-    for cmap in [
-        ColormapName::Viridis,
-        ColormapName::Plasma,
-        ColormapName::Terrain,
-        ColormapName::Ndvi,
+    for (cmap, indexed) in [
+        (ColormapName::Viridis, true),
+        (ColormapName::Ndvi, true),
+        (ColormapName::Plasma, false),
+        (ColormapName::Terrain, false),
+        (
+            cogzilla_kernel::parse_catalog_name("cfastie").unwrap(),
+            false,
+        ),
     ] {
         let style = SingleBandStyle {
             rescale_min: 0.0,
@@ -1021,18 +1027,26 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
             )
             .expect("GPU must render indexed PNG when policy is Always");
 
-        // 1. Both PNGs must carry bit-identical PLTE and tRNS chunks.
-        let cpu_plte = extract_png_chunk(&cpu_png, b"PLTE").expect("CPU indexed PNG PLTE");
-        let gpu_plte = extract_png_chunk(&gpu_png, b"PLTE").expect("GPU indexed PNG PLTE");
-        assert_eq!(
-            gpu_plte, cpu_plte,
-            "GPU and CPU indexed-PNG PLTE chunks must be bit-identical for {cmap}"
-        );
-        assert_eq!(
-            extract_png_chunk(&gpu_png, b"tRNS"),
-            extract_png_chunk(&cpu_png, b"tRNS"),
-            "GPU and CPU indexed-PNG tRNS chunks must match for {cmap}"
-        );
+        // 1. Indexed palettes carry bit-identical PLTE and tRNS chunks; the others are RGBA.
+        if indexed {
+            let cpu_plte = extract_png_chunk(&cpu_png, b"PLTE").expect("CPU indexed PNG PLTE");
+            let gpu_plte = extract_png_chunk(&gpu_png, b"PLTE").expect("GPU indexed PNG PLTE");
+            assert_eq!(
+                gpu_plte, cpu_plte,
+                "GPU and CPU indexed-PNG PLTE chunks must be bit-identical for {cmap}"
+            );
+            assert_eq!(
+                extract_png_chunk(&gpu_png, b"tRNS"),
+                extract_png_chunk(&cpu_png, b"tRNS"),
+                "GPU and CPU indexed-PNG tRNS chunks must match for {cmap}"
+            );
+        } else {
+            for (side, png) in [("CPU", &cpu_png), ("GPU", &gpu_png)] {
+                // Byte 25 is the IHDR colour type.
+                assert_eq!(png[25], 6, "{side} must emit RGBA for {cmap}");
+                assert!(extract_png_chunk(png, b"PLTE").is_none(), "{side} {cmap}");
+            }
+        }
 
         // 2. Decoded RGBA pixels must agree on nodata transparency and match RGB closely.
         let (cw, ch, cpu_rgba) = cogzilla_codec::png::decode_png_rgba(&cpu_png).unwrap();
@@ -1057,10 +1071,64 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
             }
         }
         assert!(nodata_count > 0 && valid_count > 0);
+        let limit = if indexed { 6 } else { 0 };
         assert!(
-            max_rgb_diff <= 6,
-            "GPU vs CPU indexed-PNG max RGB diff {max_rgb_diff} > 6 for {cmap}"
+            max_rgb_diff <= limit,
+            "GPU vs CPU masked-PNG max RGB diff {max_rgb_diff} > {limit} for {cmap}"
         );
+    }
+}
+
+#[test]
+fn masked_png_keeps_exact_colors_on_cpu_and_gpu_3328() {
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_always(64 * 1024 * 1024),
+        "masked PNG exact-colour test"
+    );
+
+    // [[24, 25], [240, NaN]]: hits Plasma's merged pair (24, 25) (#3328) and Cfastie's (239, 240) (#3269).
+    let band = make_f32_band(2, 2, &[24.0, 25.0, 240.0, f32::NAN]);
+    let grid = [Some(&band)];
+    let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &grid);
+    let coords = [0.0f32, 1.0];
+    let plan = cogzilla_proj::CoordPlan::Separable1D {
+        origin: cogzilla_proj::PlanOrigin { col: 0, row: 0 },
+        u: Box::new(coords),
+        v: Box::new(coords),
+        all_in_bounds: true,
+        src_min_col: 0,
+        src_max_col: 1,
+        src_min_row: 0,
+        src_max_row: 1,
+    };
+
+    for name in ["plasma", "magma", "inferno", "turbo", "topo", "cfastie"] {
+        let cmap = cogzilla_kernel::parse_catalog_name(name).unwrap();
+        let style = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 255.0,
+            colormap: cmap,
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::Png,
+        };
+        let lut = cmap.lut();
+        let entry = |i: usize| lut.rgba_u32()[i].to_le_bytes();
+        let want = [entry(24), entry(25), entry(240), [0; 4]].concat();
+
+        let cpu_png = cogzilla_kernel::render_single_band::<2>(&plan, &src, &style);
+        let gpu_png = gpu
+            .render_bbox(
+                separable(&coords, &coords),
+                &single_band(None, &src),
+                &styled_lut(&style, lut.rgb_table()),
+            )
+            .expect("GPU must render masked PNG when policy is Always");
+
+        for (side, png) in [("CPU", cpu_png), ("GPU", gpu_png)] {
+            let (w, h, rgba) = cogzilla_codec::png::decode_png_rgba(&png).unwrap();
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(rgba, want, "{side} {name}");
+        }
     }
 }
 

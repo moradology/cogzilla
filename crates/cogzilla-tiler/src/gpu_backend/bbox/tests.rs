@@ -257,13 +257,34 @@ fn gpu_eligibility_guards_modes_scales_bands_scenes_formula_and_expr() {
 
 #[test]
 fn styled_pixel_output_for_lut_routes_indexed_rgba_and_unsupported_formats() {
-    // Non-grayscale palettes route through IndexedU8 to match CPU build_plte_nodata bit-for-bit.
+    // Only palettes that can spare a nodata slot without losing a colour route through
+    // IndexedU8; grayscale (CPU emits L/LA) and the rest use exact Rgba8.
     let viridis = ColormapName::Viridis.lut().rgb_table();
-    assert_eq!(
-        styled_pixel_output_for_lut(OutputFormat::Png, true, false, viridis),
-        Some(GpuPixelOutput::IndexedU8)
-    );
-    // Grayscale routes through exact Rgba8 (CPU emits unmerged L/LA PNG).
+    for (names, want) in [
+        (
+            &["viridis", "ndvi", "accent"][..],
+            GpuPixelOutput::IndexedU8,
+        ),
+        (
+            &[
+                "plasma", "magma", "inferno", "turbo", "topo", "terrain", "cfastie", "flag",
+                "phase",
+            ][..],
+            GpuPixelOutput::Rgba8,
+        ),
+    ] {
+        for name in names {
+            let lut = cogzilla_kernel::parse_catalog_name(name)
+                .unwrap()
+                .lut()
+                .rgb_table();
+            assert_eq!(
+                styled_pixel_output_for_lut(OutputFormat::Png, true, false, lut),
+                Some(want),
+                "{name}"
+            );
+        }
+    }
     let gray = ColormapName::Grayscale.lut().rgb_table();
     assert_eq!(
         styled_pixel_output_for_lut(OutputFormat::Png, true, false, gray),

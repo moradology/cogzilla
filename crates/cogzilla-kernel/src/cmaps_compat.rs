@@ -9,6 +9,20 @@ pub mod colormap {
         CustomColormap, JsonKind, NodataPalette, Rescale,
     };
 
+    /// Whether every entry of `rgb` is a grey (`r == g == b`).
+    pub fn is_grayscale_lut(rgb: &[[u8; 3]; 256]) -> bool {
+        rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2])
+    }
+
+    /// Whether a masked indexed PNG can carry all 256 entries of `rgb` unchanged (#3269, #3328).
+    ///
+    /// [`NodataPalette::from_rgb`] frees the transparent slot by merging the closest adjacent
+    /// pair, which changes nothing only if two neighbours are identical. Grayscale tables are
+    /// excluded because they are written as L/LA rather than indexed.
+    pub fn lut_supports_lossless_indexed_nodata(rgb: &[[u8; 3]; 256]) -> bool {
+        !is_grayscale_lut(rgb) && rgb.windows(2).any(|w| w[0] == w[1])
+    }
+
     /// Return the palette entry index (`1..=255`) merged with `index - 1` by
     /// [`NodataPalette::from_rgb`] so GPU indexed-PNG quantization matches CPU bit-for-bit.
     pub fn nodata_merged_index(rgb: &[[u8; 3]; 256]) -> u32 {
@@ -16,6 +30,29 @@ pub mod colormap {
         (1..=255u8)
             .find(|&v| pal.index(v - 1) == pal.index(v))
             .unwrap_or(1) as u32
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn lossless_indexed_nodata_predicate_matches_the_palette_for_every_colormap() {
+            assert_eq!(ColormapName::ALL.len(), 212);
+            for &name in ColormapName::ALL {
+                let rgb = name.lut().rgb_table();
+                let pal = NodataPalette::from_rgb(rgb);
+                let exact = (0..=255u8).all(|v| {
+                    let at = usize::from(pal.index(v)) * 3;
+                    pal.plte()[at..at + 3] == rgb[usize::from(v)]
+                });
+                assert_eq!(
+                    lut_supports_lossless_indexed_nodata(rgb),
+                    !is_grayscale_lut(rgb) && exact,
+                    "{name}"
+                );
+            }
+        }
     }
 }
 
