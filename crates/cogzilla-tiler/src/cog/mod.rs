@@ -30,6 +30,65 @@ pub(crate) fn visual_rgb_format(format: OutputFormat) -> bool {
     )
 }
 
+/// How the alpha band of a file reaches the outputs of a style, given what block decoding hid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlphaUse {
+    /// Source alpha applies to visual outputs (PNG/WebP/Avif/Jxl/RawRgba/MosaicRgb/straight RGB).
+    pub in_images: bool,
+    /// Every selected band is governed by alpha (no independent extra band or alpha-only read),
+    /// so NPY array masks can carry continuous alpha without overriding valid extra bands.
+    pub in_arrays: bool,
+    /// Block decoding left samples intact under zero alpha (either because nodata replaces alpha
+    /// for numeric validity, or because the style reads an independent extra band); visual images
+    /// therefore draw binary alpha too so pixel opacity is independent of neighboring pixels and
+    /// block boundaries.
+    pub draw_binary: bool,
+}
+
+impl AlphaUse {
+    pub(crate) fn new(
+        cog: &cogzilla_io::OpenedCog,
+        ifd: &cogzilla_tiff::IfdMeta,
+        style: &crate::plan::RenderStyle,
+    ) -> Self {
+        if ifd.alpha_channel().is_none() || ifd.has_usable_mask_ifd() {
+            return Self {
+                in_images: false,
+                in_arrays: false,
+                draw_binary: false,
+            };
+        }
+        if cog.index.tile_nodata().replaces_alpha(ifd.sample_type) {
+            // Effective nodata supersedes alpha for numeric validity (/point, /statistics, .npy),
+            // matching GDAL (#3330). Visual image outputs consistently render the ExtraSamples
+            // opacity channel (both binary and intermediate translucency, #3213/#3216), so output
+            // opacity never depends on whether a neighboring pixel in the block is translucent.
+            return Self {
+                in_images: true,
+                in_arrays: false,
+                draw_binary: true,
+            };
+        }
+        let masked = ifd.alpha_masked_bands();
+        let alpha = ifd.alpha_channel().map(|(index, _)| index);
+        let (mut hidden, mut kept) = (false, false);
+        let Ok(()) = style.try_visit_source_bands(|b| {
+            let band = usize::from(b.saturating_sub(1));
+            if masked.contains(&band) {
+                hidden = true;
+            } else if alpha != Some(band) {
+                kept = true;
+            }
+            Ok::<(), std::convert::Infallible>(())
+        });
+        Self {
+            in_images: true,
+            in_arrays: hidden && !kept,
+            draw_binary: kept,
+        }
+    }
+}
+
 /// Candidate only. The fetched alpha blocks must also contain intermediate opacity.
 pub(crate) fn straight_rgb_alpha(
     ifd: &cogzilla_tiff::IfdMeta,

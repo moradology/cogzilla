@@ -237,12 +237,14 @@ fn chunky_rgba_and_gray_alpha_ignore_gdal_nodata_on_alpha_channel() {
     };
     // Pixel 0: opaque (R=10, G=20, B=30, A=255), Pixel 1: transparent (R=40, G=50, B=60, A=0)
     // With GDAL_NODATA = 255, opaque alpha=255 MUST NOT become NaN and blank pixel 0!
+    // Nodata also replaces alpha as the validity of the colors, so pixel 1 stays (#3330).
     let raw_u8 = [10u8, 20, 30, 255, 40, 50, 60, 0];
     let tile_u8 = decode_tile(&raw_u8, &layout, Some(255.0)).unwrap();
     assert_eq!(tile_u8.bands[0].data.get_f32(0), 10.0);
     assert_eq!(tile_u8.bands[1].data.get_f32(0), 20.0);
     assert_eq!(tile_u8.bands[2].data.get_f32(0), 30.0);
-    assert!(tile_u8.bands[0].data.get_f32(1).is_nan());
+    assert_eq!(tile_u8.bands[0].data.get_f32(1), 40.0);
+    assert_eq!(tile_u8.bands[3].data.get_f32(1), 0.0);
 
     // Float32 Gray+Alpha with GDAL_NODATA = 1.0: opaque alpha=1.0 must stay opaque,
     // while color value 1.0 is masked to NaN.
@@ -2043,5 +2045,180 @@ fn ycbcr_420_right_edge_matches_libjpeg_in_tiles_and_standalone_images() {
             i / 48,
             i % 3
         );
+    }
+}
+
+/// Which bands zero alpha hides, one pixel at a time. Checked against GDAL 3.12.2 mask bands,
+/// except the color bands beside alpha in layouts other than two or four bands: GDAL shows those,
+/// and cogzilla keeps them hidden as rio-tiler does.
+#[test]
+fn zero_alpha_hides_only_the_bands_it_governs_3330() {
+    const F: bool = false;
+    const T: bool = true;
+    type Case = (
+        u16,
+        &'static [u16],
+        Option<f64>,
+        &'static [u8],
+        &'static [bool],
+    );
+    let cases: &[Case] = &[
+        (2, &[1], None, &[0, 0, 0, 0], &[F, F, F, T]),
+        (2, &[2], None, &[0, 0, 0, 0], &[F, F, F, T]),
+        (1, &[2], None, &[0, 0], &[F, T]),
+        // Four bands: alpha governs the extra bands too.
+        (1, &[0, 0, 2], None, &[0, 79, 80, 0], &[F, F, F, T]),
+        // Five bands: the extra band is data.
+        (2, &[0, 1], None, &[0, 0, 0, 79, 0], &[F, F, F, T, T]),
+        (2, &[0, 2], None, &[0, 0, 0, 79, 0], &[F, F, F, T, T]),
+        (2, &[1, 0], None, &[0, 0, 0, 0, 79], &[F, F, F, T, T]),
+        (2, &[2, 0], None, &[0, 0, 0, 0, 79], &[F, F, F, T, T]),
+        (2, &[1, 0], None, &[0, 0, 0, 79, 0], &[T; 5]),
+        (2, &[2, 0], None, &[0, 0, 0, 79, 0], &[T; 5]),
+        (1, &[0, 2], None, &[0, 79, 0], &[F, T, T]),
+        (1, &[2, 0], None, &[0, 0, 79], &[F, T, T]),
+        (1, &[2, 0, 0], None, &[0, 0, 79, 80], &[F, T, T, T]),
+        // Nodata replaces alpha as the validity of every band but alpha itself.
+        (2, &[1], Some(193.), &[0, 0, 0, 0], &[T; 4]),
+        (2, &[2], Some(193.), &[0, 0, 0, 0], &[T; 4]),
+        (2, &[2], Some(193.), &[193, 10, 20, 255], &[F, T, T, T]),
+        (2, &[2], Some(193.), &[193, 10, 20, 0], &[F, T, T, T]),
+        (2, &[2], Some(193.), &[0, 0, 0, 193], &[T; 4]),
+        (1, &[2], Some(193.), &[0, 0], &[T; 2]),
+        (2, &[0, 2], Some(193.), &[0, 0, 0, 79, 0], &[T; 5]),
+        // A nodata value that the type cannot hold (out of range, fractional, or NaN on int)
+        // is no nodata value and leaves alpha in charge.
+        (2, &[2], Some(0.5), &[0, 7, 9, 0], &[F, F, F, T]),
+        (2, &[2], Some(256.), &[1, 2, 3, 0], &[F, F, F, T]),
+        (2, &[2], Some(-1.), &[1, 2, 3, 0], &[F, F, F, T]),
+        (2, &[2], Some(f64::NAN), &[1, 2, 3, 0], &[F, F, F, T]),
+    ];
+    for &(photometric, extra_samples, nodata, pixel, valid) in cases {
+        let layout = BlockLayout {
+            tile_width: 1,
+            tile_height: 1,
+            samples_per_pixel: pixel.len() as u16,
+            sample_type: SampleType::Uint8,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            byte_order: ByteOrder::Little,
+            photometric,
+            extra_samples: extra_samples.to_vec(),
+            jpeg_tables: None,
+            is_stripped: false,
+            ycbcr: None,
+        };
+        let context = format!("{extra_samples:?} nodata={nodata:?} {pixel:?}");
+        let tile = decode_tile_rows_exact(pixel, &layout, nodata, 1).unwrap();
+        let shown: Vec<_> = tile.bands.iter().map(|b| b.data.get_f32(0)).collect();
+        for ((&shown, &raw), &valid) in shown.iter().zip(pixel).zip(valid) {
+            if valid {
+                assert_eq!(shown, f32::from(raw), "{context}");
+            } else {
+                assert!(shown.is_nan(), "{context}");
+            }
+        }
+
+        let mut opts = BlockDecodeOptions::new(1);
+        if let Some(nd) = nodata.and_then(cogzilla_raster::exact_u64_from_f64)
+            && let Ok(nd) = u8::try_from(nd)
+        {
+            opts = opts.with_nodata(cogzilla_raster::SampleValue::U8(nd));
+        }
+        let block = decode_block(pixel, &layout, &opts).unwrap();
+        for (band, (&raw, &valid)) in pixel.iter().zip(valid).enumerate() {
+            let index = cogzilla_raster::BandIndex::new(band as u16 + 1).unwrap();
+            let sample = block.band(index).unwrap().sample(0).unwrap();
+            assert_eq!(sample.value, cogzilla_raster::SampleValue::U8(raw));
+            assert_eq!(sample.valid, valid, "block {context} band {band}");
+        }
+    }
+}
+
+#[test]
+fn partial_tile_nodata_64bit_and_near_integer_fractional_nodata_3330() {
+    // Partially populated TileNodata (only f64 set) on Uint64 Gray+Alpha: disables alpha AND
+    // masks the replacement sentinel 193 while keeping 7 valid.
+    let u64_layout = BlockLayout {
+        tile_width: 2,
+        tile_height: 1,
+        samples_per_pixel: 2,
+        sample_type: SampleType::Uint64,
+        planar_config: PlanarConfig::Chunky,
+        compression: Compression::None,
+        predictor: Predictor::None,
+        byte_order: ByteOrder::Little,
+        photometric: 1,
+        extra_samples: vec![2],
+        jpeg_tables: None,
+        is_stripped: false,
+        ycbcr: None,
+    };
+    let raw_u64: Vec<u8> = [193u64, 0, 7, 0]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let partial_nd = TileNodata {
+        f64: Some(193.0),
+        i64: None,
+        u64: None,
+    };
+    let tile =
+        decode_tile_rows_with_mode(&raw_u64, &u64_layout, partial_nd, 1, TileDecodeMode::Masked)
+            .unwrap();
+    assert!(tile.bands[0].data.get_f32(0).is_nan());
+    assert_eq!(tile.bands[0].data.get_f32(1), 7.0);
+
+    // Near-integer fractional nodata 193.000001 must not round to 193 and mask valid opaque
+    // integer samples in either chunky or planar decoding.
+    let frac_nd = TileNodata::from_f64(Some(193.000001));
+    for (sample_type, chunky_bytes, planar_bytes) in [
+        (SampleType::Uint8, vec![193u8, 10, 20, 255], vec![193u8]),
+        (
+            SampleType::Int16,
+            [193i16, 10, 20, 255]
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect(),
+            193i16.to_le_bytes().to_vec(),
+        ),
+        (
+            SampleType::Int32,
+            [193i32, 10, 20, 255]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+            193i32.to_le_bytes().to_vec(),
+        ),
+    ] {
+        for (planar_config, raw) in [
+            (PlanarConfig::Chunky, chunky_bytes),
+            (PlanarConfig::Planar, planar_bytes),
+        ] {
+            let layout = BlockLayout {
+                tile_width: 1,
+                tile_height: 1,
+                samples_per_pixel: 4,
+                sample_type,
+                planar_config,
+                compression: Compression::None,
+                predictor: Predictor::None,
+                byte_order: ByteOrder::Little,
+                photometric: 2,
+                extra_samples: vec![2],
+                jpeg_tables: None,
+                is_stripped: false,
+                ycbcr: None,
+            };
+            let decoded =
+                decode_tile_rows_with_mode(&raw, &layout, frac_nd, 1, TileDecodeMode::Masked)
+                    .unwrap();
+            assert_eq!(
+                decoded.bands[0].data.get_f32(0),
+                193.0,
+                "{sample_type:?} {planar_config:?}: 193.000001 must not mask 193"
+            );
+        }
     }
 }

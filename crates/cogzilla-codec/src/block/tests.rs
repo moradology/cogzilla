@@ -303,7 +303,7 @@ fn decode_block_planar_vs_chunky_and_alpha_channel_nodata() {
 
     // Chunky RGBA with ExtraSamples=[2] (unassociated alpha) and nodata=255:
     // pixel 0 has opaque alpha=255 and color (10, 255, 30) -> R/B valid, G invalid (nodata), A valid (alpha ignores nodata).
-    // pixel 1 has transparent alpha=0 and color (40, 50, 60) -> R/G/B masked invalid by zero alpha.
+    // pixel 1 has transparent alpha=0 and color (40, 50, 60) -> all valid, as nodata replaces alpha (#3330).
     let mut rgba = make_layout(2, 1, SampleType::Uint8, 4);
     rgba.photometric = 2;
     rgba.extra_samples = vec![2];
@@ -326,9 +326,93 @@ fn decode_block_planar_vs_chunky_and_alpha_channel_nodata() {
             valid: true
         })
     );
-    assert_eq!(r.is_valid(1), Some(false));
-    assert_eq!(g.is_valid(1), Some(false));
-    assert_eq!(b.is_valid(1), Some(false));
+    for band in [r, g, b, a] {
+        assert_eq!(band.is_valid(1), Some(true));
+    }
+
+    // Without nodata, zero alpha masks pixel 1.
+    let rblock = decode_block(&rgba_bytes, &rgba, &BlockDecodeOptions::new(1)).unwrap();
+    for (band, valid) in [(1, false), (2, false), (3, false), (4, true)] {
+        let band = rblock.band(BandIndex::new(band).unwrap()).unwrap();
+        assert_eq!(band.is_valid(0), Some(true));
+        assert_eq!(band.is_valid(1), Some(valid));
+    }
+
+    // An incompatible typed nodata (e.g. U16 on a Uint8 layout) cannot govern validity, so
+    // zero alpha still masks pixel 1 (#3330).
+    let incompatible = BlockDecodeOptions::new(1).with_nodata(SampleValue::U16(999));
+    let iblock = decode_block(&rgba_bytes, &rgba, &incompatible).unwrap();
+    for (band, valid) in [(1, false), (2, false), (3, false), (4, true)] {
+        let band = iblock.band(BandIndex::new(band).unwrap()).unwrap();
+        assert_eq!(band.is_valid(0), Some(true));
+        assert_eq!(band.is_valid(1), Some(valid));
+    }
+
+    // CInt32 decodes to ComplexF64: ComplexF64 nodata replaces alpha while ComplexF32 is
+    // incompatible and leaves alpha active (#3330).
+    let mut cint32 = make_layout(1, 1, SampleType::CInt32, 2);
+    cint32.photometric = 1;
+    cint32.extra_samples = vec![2];
+    let mut cbytes = Vec::new();
+    for v in [10i32, 20, 0, 0] {
+        cbytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let compat = BlockDecodeOptions::new(1).with_nodata(SampleValue::ComplexF64(193.0, 0.0));
+    let cblock = decode_block(&cbytes, &cint32, &compat).unwrap();
+    assert_eq!(
+        cblock.band(BandIndex::new(1).unwrap()).unwrap().is_valid(0),
+        Some(true)
+    );
+    let incompat_c = BlockDecodeOptions::new(1).with_nodata(SampleValue::ComplexF32(193.0, 0.0));
+    let cblock_incompat = decode_block(&cbytes, &cint32, &incompat_c).unwrap();
+    assert_eq!(
+        cblock_incompat
+            .band(BandIndex::new(1).unwrap())
+            .unwrap()
+            .is_valid(0),
+        Some(false)
+    );
+    // Fractional or out-of-range complex integer sentinels leave alpha active, matching TileNodata::replaces_alpha.
+    for bad in [
+        SampleValue::ComplexF64(0.5, 0.0),
+        SampleValue::ComplexF64(f64::from(i32::MAX) + 1.0, 0.0),
+    ] {
+        let b = decode_block(
+            &cbytes,
+            &cint32,
+            &BlockDecodeOptions::new(1).with_nodata(bad),
+        )
+        .unwrap();
+        assert_eq!(
+            b.band(BandIndex::new(1).unwrap()).unwrap().is_valid(0),
+            Some(false),
+            "CInt32 bad nodata {bad:?} must leave alpha active"
+        );
+    }
+    let mut cint16 = make_layout(1, 1, SampleType::CInt16, 2);
+    cint16.photometric = 1;
+    cint16.extra_samples = vec![2];
+    let mut c16_bytes = Vec::new();
+    for v in [10i16, 20, 0, 0] {
+        c16_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for (nd, expected_valid) in [
+        (SampleValue::ComplexF32(193.0, 0.0), true),
+        (SampleValue::ComplexF32(0.5, 0.0), false),
+        (SampleValue::ComplexF32(40_000.0, 0.0), false),
+    ] {
+        let b = decode_block(
+            &c16_bytes,
+            &cint16,
+            &BlockDecodeOptions::new(1).with_nodata(nd),
+        )
+        .unwrap();
+        assert_eq!(
+            b.band(BandIndex::new(1).unwrap()).unwrap().is_valid(0),
+            Some(expected_valid),
+            "CInt16 nodata {nd:?}"
+        );
+    }
 }
 
 #[test]

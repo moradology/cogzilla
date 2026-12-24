@@ -166,10 +166,22 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     } else {
         format
     };
-    let straight_alpha = crate::cog::straight_rgb_alpha(ifd, bands, resample, visual_format);
+    let alpha_use = crate::cog::AlphaUse::new(primary, ifd, bands);
+    let straight_alpha = alpha_use
+        .in_images
+        .then(|| crate::cog::straight_rgb_alpha(ifd, bands, resample, visual_format))
+        .flatten();
+    let is_array = !mosaic_rgb && matches!(format, OutputFormat::Npy | OutputFormat::NpyF64);
+    let alpha_allowed = if is_array {
+        alpha_use.in_arrays
+    } else {
+        alpha_use.in_images
+    };
+    let draw_binary_alpha = alpha_use.draw_binary && !is_array;
     let alpha_band_info: Option<(u16, f32)> = if (return_mask || straight_alpha.is_some())
         && cogs.len() == 1
         && fused_stats.is_none()
+        && alpha_allowed
         && (mosaic_rgb
             || straight_alpha.is_some()
             || matches!(
@@ -344,6 +356,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 cog_tiles: $tiles,
             });
             sampler.straight_alpha = straight_alpha.and(alpha_band_info);
+            sampler.draw_binary_alpha = draw_binary_alpha;
             sampler
         }};
     }

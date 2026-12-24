@@ -1,5 +1,5 @@
 use super::blocks::{
-    BatchRangeTarget, SidecarBatch, cog_tile_nodata, decode_tile_rows_for_mode, finish_block_guard,
+    BatchRangeTarget, SidecarBatch, decode_tile_rows_for_mode, finish_block_guard,
     synthetic_tile_for_ifd, validate_block_request_caps, wait_for_block,
 };
 use super::blocks::{
@@ -14,8 +14,8 @@ use crate::backend::{CogSource, coalesce_ranges};
 use crate::backend::{IoError, TileByteReq};
 use crate::cache::{BlockKey, InFlightGuard, LookupResult};
 use crate::disk_cache::DiskBlockCache;
-use cogzilla_codec::DecodedTile;
-use cogzilla_tiff::{IfdMeta, PlanarConfig, TiffError};
+use cogzilla_codec::{DecodedTile, TileNodata};
+use cogzilla_tiff::{IfdMeta, PlanarConfig, TiffError, ValiditySidecar};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -103,7 +103,7 @@ impl CogStore {
                                     bytes,
                                     ifd,
                                     cog.index.byte_order,
-                                    cog_tile_nodata(&cog.index),
+                                    cog.index.tile_nodata(),
                                     Some(tile_idx),
                                     rows,
                                 )?)
@@ -116,7 +116,7 @@ impl CogStore {
                             cog.index.byte_order,
                             tile_idx,
                             rows,
-                            ifd.planar_alpha_plane(),
+                            cog.index.tile_nodata(),
                             &mut decoded_mask_cache,
                         )?;
                         Ok(decoded)
@@ -211,7 +211,11 @@ impl CogStore {
             .ifds
             .get(ifd_idx)
             .ok_or_else(|| IoError::Tiff(TiffError::Corrupt("IFD index out of range")))?;
-        validate_block_request_caps(ifd, tile_indices.iter().flatten().copied())?;
+        validate_block_request_caps(
+            ifd,
+            cog.index.tile_nodata(),
+            tile_indices.iter().flatten().copied(),
+        )?;
 
         // Fast path: if local or already warm in cache, zero async overhead!
         if APPLY_MASK && let Some(fast) = self.try_get_blocks_sync(cog, ifd_idx, tile_indices)? {
@@ -375,7 +379,7 @@ impl CogStore {
     ) -> Result<(), IoError> {
         let decode_meta = Arc::new(clone_for_decode(ctx.ifd));
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = cog_tile_nodata(&ctx.cog.index);
+        let nodata = ctx.nodata;
         let mut decode_set = tokio::task::JoinSet::new();
         let mut decode_err: Option<IoError> = None;
         let err_label = if heavy {
@@ -433,7 +437,7 @@ impl CogStore {
         // Zero-copy inline mmap decode (covers single-block, 1-vCPU, trivial
         // uncompressed blocks, and local COGs with an internal mask_ifd).
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = cog_tile_nodata(&ctx.cog.index);
+        let nodata = ctx.nodata;
         let mut decoded_mask_cache: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
         for item in owned.drain(..) {
             let decode_res: Result<DecodedTile, IoError> = (|| {
@@ -453,7 +457,7 @@ impl CogStore {
                         byte_order,
                         *tidx,
                         rows,
-                        ctx.alpha_plane,
+                        nodata,
                         &mut decoded_mask_cache,
                     )?;
                 }
@@ -544,7 +548,7 @@ impl CogStore {
                         &compressed,
                         ctx.ifd,
                         ctx.cog.index.byte_order,
-                        cog_tile_nodata(&ctx.cog.index),
+                        ctx.nodata,
                         Some(*tidx),
                         rows,
                     ) {
@@ -594,7 +598,7 @@ impl CogStore {
 
         let meta = Arc::new(clone_for_decode(ctx.ifd));
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = cog_tile_nodata(&ctx.cog.index);
+        let nodata = ctx.nodata;
         let max_disk_conc = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -757,7 +761,7 @@ impl CogStore {
         );
 
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = cog_tile_nodata(&ctx.cog.index);
+        let nodata = ctx.nodata;
         let mut fetch_err: Option<IoError> = None;
 
         // Stream receivers as each coalesced span lands; multi-block non-trivial tiles decode
@@ -949,7 +953,7 @@ impl CogStore {
                             }))?;
                     let index = ctx.cog.index.clone();
                     let ifd_idx = ctx.ifd_idx;
-                    let nodata = cog_tile_nodata(&index);
+                    let nodata = index.tile_nodata();
                     run_heavy_cpu_with_sem(
                         self.heavy_cpu_sem.clone(),
                         "masked block decode failed",
@@ -1007,7 +1011,7 @@ impl CogStore {
         let mut reqs: Vec<TileByteReq> = Vec::with_capacity(n * 2);
         let mut targets: Vec<BatchRangeTarget> = Vec::with_capacity(n * 2);
         let mut sidecars = SidecarBatch::new(n);
-        let sidecar = ctx.ifd.validity_sidecar(APPLY_MASK);
+        let sidecar = ctx.ifd.validity_sidecar(APPLY_MASK, ctx.nodata);
 
         for (i, item) in owned.iter().enumerate() {
             if let Some(Some(tidx)) = ctx.tile_indices.get(item.slot)
@@ -1095,7 +1099,7 @@ impl CogStore {
 
         if fetch_err.is_none() {
             let byte_order = ctx.cog.index.byte_order;
-            let nodata = cog_tile_nodata(&ctx.cog.index);
+            let nodata = ctx.nodata;
             for (i, owned_slot) in owned.iter_mut().enumerate() {
                 let orig_slot = owned_slot.slot;
                 let rows = ctx.block_rows(orig_slot);
@@ -1361,7 +1365,7 @@ impl CogStore {
         guard: Option<InFlightGuard>,
     ) {
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = cog_tile_nodata(&ctx.cog.index);
+        let nodata = ctx.nodata;
         let rows = ctx.block_rows(orig_slot);
         let tidx = ctx.tile_indices.get(orig_slot).and_then(|o| *o);
         let raw_put = tidx.map(|tidx| {
@@ -1460,7 +1464,7 @@ impl CogStore {
             fetch_err,
         } = state;
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = cog_tile_nodata(&ctx.cog.index);
+        let nodata = ctx.nodata;
 
         for item in span.items {
             let owned_slot = &mut owned[item.slot];
@@ -1726,7 +1730,7 @@ struct BlockFetchContext<'a> {
     num_workers: usize,
     heavy_block: bool,
     trivial_block: bool,
-    alpha_plane: Option<usize>,
+    nodata: TileNodata,
     no_sidecar_mask: bool,
     raw_fetch: crate::budget::SourceFetchHandle<u64>,
 }
@@ -1744,7 +1748,7 @@ impl<'a> BlockFetchContext<'a> {
             sidecars.plan_slot(
                 0,
                 self.ifd,
-                self.ifd.validity_sidecar(APPLY_MASK),
+                self.ifd.validity_sidecar(APPLY_MASK, self.nodata),
                 tidx,
                 &mut reqs,
                 &mut targets,
@@ -1786,12 +1790,11 @@ impl<'a> BlockFetchContext<'a> {
         let trivial_block = ifd.compression == cogzilla_tiff::Compression::None
             && ifd.predictor == cogzilla_tiff::Predictor::None
             && expected_bytes <= 256 * 1024;
-        let alpha_plane = if APPLY_MASK {
-            ifd.planar_alpha_plane()
-        } else {
-            None
-        };
-        let no_sidecar_mask = !APPLY_MASK || (ifd.mask_ifd.is_none() && alpha_plane.is_none());
+        let nodata = cog.index.tile_nodata();
+        let no_sidecar_mask = matches!(
+            ifd.validity_sidecar(APPLY_MASK, nodata),
+            ValiditySidecar::None
+        );
         Self {
             cog,
             cog_source,
@@ -1801,7 +1804,7 @@ impl<'a> BlockFetchContext<'a> {
             num_workers,
             heavy_block,
             trivial_block,
-            alpha_plane,
+            nodata,
             no_sidecar_mask,
             raw_fetch,
         }

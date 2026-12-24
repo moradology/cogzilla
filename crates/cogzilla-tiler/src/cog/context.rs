@@ -24,9 +24,9 @@ use super::{
 enum AlphaTileSample {
     /// Tile does not intersect the COG; caller can short-circuit to an empty tile.
     OutOfBounds,
-    /// Tile intersects the COG but has only opaque or binary `0/255` alpha.
+    /// Tile intersects the COG but has only opaque alpha, or binary alpha that decoding applied.
     NoIntermediateAlpha,
-    /// Tile contains intermediate translucency (`0 < alpha < 255`), resampled to tile space.
+    /// Tile contains translucency that decoding left to the renderer, resampled to tile space.
     Continuous(Vec<f32>),
     /// Straight RGB was sampled together with the alpha band on CPU.
     Weighted(Bytes),
@@ -243,13 +243,14 @@ impl<S: CogBlockStore> TilerContext<S> {
             ));
         }
         let has_alpha_channel = cog.index.full_res().alpha_channel().is_some();
+        let full_alpha_use = super::AlphaUse::new(cog, cog.index.full_res(), req.style);
         if req.format == OutputFormat::Npy {
             let mut raw_req = req;
             raw_req.format = OutputFormat::RawF32;
             let (raw, receipt) =
                 Box::pin(self.render_tile_sized_with_ortho_receipt::<N>(cog, raw_req, ortho))
                     .await?;
-            let continuous_alpha = if has_alpha_channel {
+            let continuous_alpha = if has_alpha_channel && full_alpha_use.in_arrays {
                 let sample =
                     Box::pin(self.sample_continuous_alpha_tile_with_ortho::<N>(cog, req, ortho))
                         .await?;
@@ -275,6 +276,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             ));
         }
         if has_alpha_channel
+            && full_alpha_use.in_images
             && (matches!(
                 req.format,
                 OutputFormat::Png
@@ -391,7 +393,8 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     /// Resample an RGBA / Gray+Alpha COG's `ExtraSamples` alpha band onto the tile's
     /// `CoordPlan` when any intersecting block contains intermediate translucency values
-    /// (`0 < alpha < full_opaque`). Returns `NoIntermediateAlpha` in O(blocks) for opaque or
+    /// (`0 < alpha < full_opaque`), or zero alpha that decoding did not apply to every band of
+    /// the style. Returns `NoIntermediateAlpha` in O(blocks) for opaque or
     /// binary `0/255` alpha tiles so they stay on the fast path, and `OutOfBounds` when the
     /// tile does not intersect the COG so callers can skip rebuilding `CoordPlan`.
     async fn sample_continuous_alpha_tile_with_ortho<const N: usize>(
@@ -476,7 +479,19 @@ impl<S: CogBlockStore> TilerContext<S> {
         )
         .with_origin(plan.origin())
         .with_scale_offset(255.0 / full_opaque, 0.0);
-        if !cogzilla_kernel::has_intermediate_alpha(&alpha_src, full_opaque) {
+        let ifd_alpha_use = super::AlphaUse::new(cog, ifd, req.style);
+        let alpha_enabled = if req.format == OutputFormat::Npy {
+            ifd_alpha_use.in_arrays
+        } else {
+            ifd_alpha_use.in_images
+        };
+        if !alpha_enabled {
+            return Ok(AlphaTileSample::NoIntermediateAlpha);
+        }
+        let draw_binary = req.format != OutputFormat::Npy
+            && ifd_alpha_use.draw_binary
+            && cogzilla_kernel::has_transparency(&alpha_src, full_opaque);
+        if !draw_binary && !cogzilla_kernel::has_intermediate_alpha(&alpha_src, full_opaque) {
             return Ok(AlphaTileSample::NoIntermediateAlpha);
         }
         let mut alpha = vec![0.0; N * N];

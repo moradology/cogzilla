@@ -210,7 +210,7 @@ impl<'a> ValiditySidecar<'a> {
             }
             Self::PlanarAlpha(alpha_plane) => {
                 let plane = (tile_idx as usize) / per_plane;
-                if plane == alpha_plane {
+                if !ifd.alpha_masked_bands().contains(&plane) {
                     return SidecarTileRange::NotApplicable;
                 }
                 let alpha_idx = alpha_plane * per_plane + (tile_idx as usize) % per_plane;
@@ -348,6 +348,11 @@ impl IfdMeta {
         cogzilla_codec::alpha_channel(self.samples_per_pixel as usize, &self.extra_samples)
     }
 
+    /// Zero-based bands that zero alpha hides, see [`cogzilla_codec::alpha_masked_bands`].
+    pub fn alpha_masked_bands(&self) -> std::ops::Range<usize> {
+        cogzilla_codec::alpha_masked_bands(self.samples_per_pixel as usize, &self.extra_samples)
+    }
+
     /// Return the 0-based alpha plane index if this IFD is `PlanarConfig::Planar` with an
     /// `ExtraSamples` alpha channel (e.g. planar Gray+Alpha or planar RGBA).
     #[inline]
@@ -372,8 +377,7 @@ impl IfdMeta {
             let per_plane = u64::from(self.tiles_across) * u64::from(self.tiles_down);
             (idx as u64 / per_plane.max(1)) as usize
         });
-        let has_internal_mask =
-            apply_mask && matches!(self.validity_sidecar(true), ValiditySidecar::Mask(_));
+        let has_internal_mask = apply_mask && self.usable_mask_ifd().is_some();
         let nodata = if plane.is_some() && plane == self.planar_alpha_plane() {
             T::default()
         } else {
@@ -393,24 +397,34 @@ impl IfdMeta {
     ///
     /// When `apply_mask` is `true`, an internal `mask_ifd` takes exclusive precedence over any
     /// planar or chunky alpha band (whether its tile/strip grid matches `self` or requires
-    /// mismatched-grid stitching).
+    /// mismatched-grid stitching). Without one, a `nodata` value of the dataset replaces alpha
+    /// ([`TileNodata::replaces_alpha`]).
     #[inline]
-    pub fn validity_sidecar(&self, apply_mask: bool) -> ValiditySidecar<'_> {
+    pub fn validity_sidecar(&self, apply_mask: bool, nodata: TileNodata) -> ValiditySidecar<'_> {
         if !apply_mask {
             return ValiditySidecar::None;
         }
-        if let Some(mask_ifd) = self.mask_ifd.as_deref()
-            && mask_ifd.tile_width > 0
-            && mask_ifd.tile_height > 0
-            && mask_ifd.tiles_across > 0
-            && mask_ifd.tiles_down > 0
-        {
+        if let Some(mask_ifd) = self.usable_mask_ifd() {
             return ValiditySidecar::Mask(mask_ifd);
         }
-        if let Some(ap) = self.planar_alpha_plane() {
-            return ValiditySidecar::PlanarAlpha(ap);
+        match self.planar_alpha_plane() {
+            Some(ap) if !nodata.replaces_alpha(self.sample_type) => {
+                ValiditySidecar::PlanarAlpha(ap)
+            }
+            _ => ValiditySidecar::None,
         }
-        ValiditySidecar::None
+    }
+
+    /// Returns `true` when this IFD has a usable internal transparency mask IFD (non-zero grid).
+    #[inline]
+    pub fn has_usable_mask_ifd(&self) -> bool {
+        self.usable_mask_ifd().is_some()
+    }
+
+    fn usable_mask_ifd(&self) -> Option<&MaskIfdMeta> {
+        self.mask_ifd.as_deref().filter(|m| {
+            m.tile_width > 0 && m.tile_height > 0 && m.tiles_across > 0 && m.tiles_down > 0
+        })
     }
 }
 
@@ -557,8 +571,8 @@ impl<'a> TiffBlock<'a> {
 
     /// Build the [`BlockDecodeOptions`] passed to [`cogzilla_codec::decode_block`].
     ///
-    /// When an internal transparency mask IFD governs validity, chunky alpha masking is disabled
-    /// so the mask IFD has exclusive precedence over conflicting alpha values.
+    /// When an internal transparency mask IFD or a dataset nodata value governs validity, chunky
+    /// alpha masking is disabled so conflicting alpha values have no say.
     #[inline]
     pub const fn decode_options(&self) -> BlockDecodeOptions {
         let mut opts = BlockDecodeOptions::new(self.stored_rows);
@@ -877,6 +891,21 @@ impl CogIndex {
             .map(|v| cogzilla_raster::ScalarValue::F64(f64::from(v)))
     }
 
+    /// The `GDAL_NODATA` value in the form tile decoding takes.
+    pub fn tile_nodata(&self) -> TileNodata {
+        TileNodata {
+            f64: self.nodata_f64,
+            i64: self.nodata_i64.or_else(|| {
+                self.nodata_f64
+                    .and_then(cogzilla_raster::exact_i64_from_f64)
+            }),
+            u64: self.nodata_u64.or_else(|| {
+                self.nodata_f64
+                    .and_then(cogzilla_raster::exact_u64_from_f64)
+            }),
+        }
+    }
+
     /// Resolve the `GDAL_NODATA` sentinel as an exact typed [`SampleValue`] for `sample_type`,
     /// preserving full integer precision without lossy `f32` rounding.
     pub fn typed_nodata(&self, sample_type: SampleType) -> Option<SampleValue> {
@@ -913,12 +942,14 @@ impl CogIndex {
             }
             SampleType::Float32 => as_f32().map(SampleValue::F32),
             SampleType::Float64 => as_f64().map(SampleValue::F64),
-            SampleType::CInt16 | SampleType::CFloat32 => {
-                as_f32().map(|v| SampleValue::ComplexF32(v, 0.0))
-            }
-            SampleType::CInt32 | SampleType::CFloat64 => {
-                as_f64().map(|v| SampleValue::ComplexF64(v, 0.0))
-            }
+            SampleType::CInt16 => i16::try_from(exact_i64()?)
+                .ok()
+                .map(|v| SampleValue::ComplexF32(f32::from(v), 0.0)),
+            SampleType::CFloat32 => as_f32().map(|v| SampleValue::ComplexF32(v, 0.0)),
+            SampleType::CInt32 => i32::try_from(exact_i64()?)
+                .ok()
+                .map(|v| SampleValue::ComplexF64(f64::from(v), 0.0)),
+            SampleType::CFloat64 => as_f64().map(|v| SampleValue::ComplexF64(v, 0.0)),
         }
     }
 
@@ -958,6 +989,13 @@ impl CogIndex {
         let tile_idx = ifd.tile_index(tx, ty, band_zero);
         let (nodata, mode) =
             ifd.tile_decode_policy(Some(tile_idx), self.typed_nodata(ifd.sample_type), true);
+        // The typed value is absent for some nodata that still replaces alpha, such as fractions.
+        let tile_nodata = self.tile_nodata();
+        let mode = if tile_nodata.replaces_alpha(ifd.sample_type) {
+            TileDecodeMode::IgnoreAlpha
+        } else {
+            mode
+        };
         let tile_idx = tile_idx as u32;
         let stored_rows = ifd.block_height(tile_idx);
 
@@ -965,7 +1003,7 @@ impl CogIndex {
             ByteRange::from_offset_len(offset, u64::from(len))
                 .ok_or(TiffError::Corrupt("sidecar tile byte range overflows u64"))
         };
-        let sidecar = match ifd.validity_sidecar(true) {
+        let sidecar = match ifd.validity_sidecar(true, tile_nodata) {
             sidecar @ ValiditySidecar::Mask(mask_ifd) if !mask_grid_matches_ifd(ifd, mask_ifd) => {
                 match sidecar.mask_block_plan(ifd, tile_idx) {
                     Some(MaskBlockPlan::SparseTransparent) => BlockSidecarPlan::Transparent {

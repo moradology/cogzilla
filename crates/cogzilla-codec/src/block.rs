@@ -1,10 +1,12 @@
 //! Checked raster block decoding with typed nodata and 1-based band access.
 
+use std::ops::Range;
+
 use cogzilla_raster::{BandIndex, Sample, SampleType, SampleValue, Size};
 
 use crate::{
     BlockLayout, CodecError, DecodedBand, DecodedTile, PlanarConfig, TileDecodeMode, TileNodata,
-    alpha_channel_index, decode_tile_rows_exact_impl,
+    alpha_channel_index, alpha_masked_bands, decode_tile_rows_exact_impl,
 };
 
 /// Options for [`decode_block`], carrying the actual stored row count, optional typed nodata,
@@ -37,9 +39,10 @@ impl BlockDecodeOptions {
         self
     }
 
-    /// Control whether a chunky `ExtraSamples` alpha band masks color bands (`alpha <= 0` or
-    /// `NaN` -> `valid: false`). Defaults to `true`; set to `false` when an internal transparency
-    /// mask IFD has precedence over alpha.
+    /// Control whether a chunky `ExtraSamples` alpha band masks the bands it governs
+    /// ([`alpha_masked_bands`]; `alpha <= 0` or `NaN` -> `valid: false`). Defaults to `true`; set
+    /// to `false` when an internal transparency mask IFD has precedence over alpha. A nodata
+    /// sentinel replaces alpha in any case, as in GDAL.
     #[inline]
     pub const fn with_apply_alpha_mask(mut self, apply_alpha_mask: bool) -> Self {
         self.apply_alpha_mask = apply_alpha_mask;
@@ -73,7 +76,7 @@ pub struct DecodedBlock {
     sample_type: SampleType,
     nodata: Option<SampleValue>,
     alpha_band: Option<usize>,
-    apply_alpha_mask: bool,
+    alpha_masked: Range<usize>,
 }
 
 impl DecodedBlock {
@@ -96,7 +99,7 @@ impl DecodedBlock {
         let band = self.tile.bands.get(zero_idx)?;
         let is_alpha_band = self.alpha_band == Some(zero_idx);
         let nodata = if is_alpha_band { None } else { self.nodata };
-        let alpha = if self.apply_alpha_mask && !is_alpha_band {
+        let alpha = if self.alpha_masked.contains(&zero_idx) {
             self.alpha_band.and_then(|ai| self.tile.bands.get(ai))
         } else {
             None
@@ -214,12 +217,21 @@ pub fn decode_block(
         None
     };
 
+    let nodata_replaces_alpha = opts
+        .nodata
+        .is_some_and(|nd| nodata_matches_sample_type(nd, layout.sample_type));
+    let alpha_masked = if opts.apply_alpha_mask && !nodata_replaces_alpha && alpha_band.is_some() {
+        alpha_masked_bands(tile.bands.len(), &layout.extra_samples)
+    } else {
+        0..0
+    };
+
     Ok(DecodedBlock {
         tile,
         sample_type: layout.sample_type,
         nodata: opts.nodata,
         alpha_band,
-        apply_alpha_mask: opts.apply_alpha_mask,
+        alpha_masked,
     })
 }
 
@@ -277,6 +289,46 @@ fn to_native_sample(sample_type: SampleType, raw: Sample) -> (SampleValue, bool)
         | SampleType::CInt32
         | SampleType::CFloat32
         | SampleType::CFloat64 => (raw.value, raw.valid),
+    }
+}
+
+#[inline]
+fn nodata_matches_sample_type(nodata: SampleValue, sample_type: SampleType) -> bool {
+    match sample_type {
+        SampleType::Bool | SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint8 => {
+            matches!(nodata, SampleValue::U8(_))
+        }
+        SampleType::Int8 => matches!(nodata, SampleValue::I8(_)),
+        SampleType::Uint12 | SampleType::Uint16 => matches!(nodata, SampleValue::U16(_)),
+        SampleType::Int16 => matches!(nodata, SampleValue::I16(_)),
+        SampleType::Uint32 => matches!(nodata, SampleValue::U32(_)),
+        SampleType::Int32 => matches!(nodata, SampleValue::I32(_)),
+        SampleType::Uint64 => matches!(nodata, SampleValue::U64(_)),
+        SampleType::Int64 => matches!(nodata, SampleValue::I64(_)),
+        SampleType::Float16 | SampleType::Float32 => matches!(nodata, SampleValue::F32(_)),
+        SampleType::Float64 => matches!(nodata, SampleValue::F64(_)),
+        SampleType::CInt16 => matches!(
+            nodata,
+            SampleValue::ComplexF32(re, im)
+                if re.is_finite()
+                    && im.is_finite()
+                    && re.fract() == 0.0
+                    && im.fract() == 0.0
+                    && (f32::from(i16::MIN)..=f32::from(i16::MAX)).contains(&re)
+                    && (f32::from(i16::MIN)..=f32::from(i16::MAX)).contains(&im)
+        ),
+        SampleType::CInt32 => matches!(
+            nodata,
+            SampleValue::ComplexF64(re, im)
+                if re.is_finite()
+                    && im.is_finite()
+                    && re.fract() == 0.0
+                    && im.fract() == 0.0
+                    && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&re)
+                    && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&im)
+        ),
+        SampleType::CFloat32 => matches!(nodata, SampleValue::ComplexF32(_, _)),
+        SampleType::CFloat64 => matches!(nodata, SampleValue::ComplexF64(_, _)),
     }
 }
 

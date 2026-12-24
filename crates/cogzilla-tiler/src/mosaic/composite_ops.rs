@@ -325,8 +325,10 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         }
         let use_f64 = matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64);
         let visual_rgb = visual_rgb_fold(method, scene_fmt, &bands, opts.has_expr);
-        let may_sample_alpha =
-            visual_rgb && cogs.len() == 1 && cogs[0].index.full_res().alpha_channel().is_some();
+        let may_sample_alpha = visual_rgb
+            && cogs.len() == 1
+            && !cogs[0].index.full_res().has_usable_mask_ifd()
+            && cogs[0].index.full_res().alpha_channel().is_some();
         let carry_opacity =
             visual_rgb && opts.return_mask && (may_sample_alpha || opacity.active());
         let nb = bands.output_bands().max(1);
@@ -343,11 +345,9 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         let scene_has_alpha = carry_alpha
             && cogs.iter().any(|c| {
                 let full = c.index.full_res();
-                cogzilla_codec::alpha_channel_index(
-                    full.samples_per_pixel as usize,
-                    &full.extra_samples,
-                )
-                .is_some()
+                full.alpha_channel().is_some()
+                    && !full.has_usable_mask_ifd()
+                    && !c.index.tile_nodata().replaces_alpha(full.sample_type)
             });
         let scene_needs_f64 = cogs
             .iter()

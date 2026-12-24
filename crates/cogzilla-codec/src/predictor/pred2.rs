@@ -592,8 +592,12 @@ pub fn reconstruct_complex_int(
     horizontal_diff: bool,
     nodata_f64: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let nd = nodata_f64.filter(|v| !v.is_nan());
     if is_i32 {
+        let nd = nodata_f64.filter(|v| {
+            v.is_finite()
+                && v.fract() == 0.0
+                && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(v)
+        });
         per_byte_order!(tile.byte_order, |BO| reconstruct_complex_words(
             raw,
             tile,
@@ -605,11 +609,18 @@ pub fn reconstruct_complex_int(
             |word| (f64::from(word as i32), f64::from((word >> 32) as i32)),
         ))
     } else {
+        let nd = nodata_f64
+            .filter(|v| {
+                v.is_finite()
+                    && v.fract() == 0.0
+                    && (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(v)
+            })
+            .map(|v| v as f32);
         per_byte_order!(tile.byte_order, |BO| reconstruct_complex_words(
             raw,
             tile,
             horizontal_diff,
-            nd.map(|v| v as f32),
+            nd,
             false,
             |bytes| read_complex_word!(u32, bytes, BO, horizontal_diff),
             u32::wrapping_add,

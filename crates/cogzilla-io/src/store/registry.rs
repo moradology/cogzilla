@@ -71,6 +71,7 @@ pub(super) fn normalize_custom_scheme(raw: &str) -> Result<String, IoError> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct RpcViewKey {
     parent_id: u64,
+    nodata_overridden: bool,
     scalars: [u64; 12],
     line_num_coeff: [u64; 20],
     line_den_coeff: [u64; 20],
@@ -80,9 +81,14 @@ pub(super) struct RpcViewKey {
 }
 
 impl RpcViewKey {
-    pub(super) fn new(parent_id: u64, rpc: &cogzilla_tiff::RpcCoeffs) -> Self {
+    pub(super) fn new(
+        parent_id: u64,
+        nodata_overridden: bool,
+        rpc: &cogzilla_tiff::RpcCoeffs,
+    ) -> Self {
         Self {
             parent_id,
+            nodata_overridden,
             scalars: [
                 canon_f64_bits(rpc.err_bias),
                 canon_f64_bits(rpc.err_rand),
@@ -421,6 +427,7 @@ impl CogStore {
             sparse_fill,
             sparse_fill_scalar,
             physical_fill,
+            nodata_overridden: false,
             uri,
             index: Arc::new(index),
             validator: None,
@@ -498,7 +505,7 @@ impl CogStore {
         if let Some(v) = self.inner.nodata_views.get(&key) {
             return v;
         }
-        let Some(view) = cog.nodata_view(nd, nd_i64, nd_u64) else {
+        let Some(view) = cog.nodata_view(nd, exact_i64, exact_u64) else {
             return cog.clone();
         };
         self.inner.nodata_views.get_or_insert(key, Arc::new(view))
@@ -515,7 +522,7 @@ impl CogStore {
         if cog.index.rpc.as_deref() == Some(&rpc) {
             return cog.clone();
         }
-        let key = RpcViewKey::new(cog.id, &rpc);
+        let key = RpcViewKey::new(cog.id, cog.has_nodata_override(), &rpc);
         if let Some(v) = self.inner.rpc_views.get(&key) {
             return v;
         }
@@ -1333,6 +1340,7 @@ impl CogStore {
                     sparse_fill,
                     sparse_fill_scalar,
                     physical_fill,
+                    nodata_overridden: false,
                     uri: uri.to_string(),
                     index: Arc::new(index),
                     validator,

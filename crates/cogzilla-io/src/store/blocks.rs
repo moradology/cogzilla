@@ -10,20 +10,11 @@ use cogzilla_codec::{
     decode_tile_rows_with_mode,
 };
 use cogzilla_tiff::{
-    CogIndex, IfdMeta, MaskBlockPlan, MaskOverlapPiece, PlanarConfig, SidecarTileRange, TiffError,
+    IfdMeta, MaskBlockPlan, MaskOverlapPiece, PlanarConfig, SidecarTileRange, TiffError,
     ValiditySidecar,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
-
-#[inline]
-pub(super) fn cog_tile_nodata(index: &CogIndex) -> TileNodata {
-    TileNodata {
-        f64: index.nodata_f64,
-        i64: index.nodata_i64,
-        u64: index.nodata_u64,
-    }
-}
 
 /// Returns `true` if `ifd` carries an internal 1-bit transparency mask (`mask_ifd`) or an
 /// `ExtraSamples` alpha channel (e.g. RGBA / Gray+Alpha) whose zeroed pixels should be preserved
@@ -184,6 +175,7 @@ const MAX_COMPRESSED_BYTES_PER_REQUEST: u64 = 256 * 1024 * 1024;
 #[inline]
 pub(super) fn validate_block_request_caps(
     ifd: &IfdMeta,
+    nodata: TileNodata,
     active_tile_indices: impl Iterator<Item = u32> + Clone,
 ) -> Result<(), IoError> {
     let active_blocks = active_tile_indices.clone().count();
@@ -211,7 +203,7 @@ pub(super) fn validate_block_request_caps(
             actual: total_decoded as u64,
         });
     }
-    let sidecar = ifd.validity_sidecar(true);
+    let sidecar = ifd.validity_sidecar(true, nodata);
     let mut seen_mask_indices: Option<FxHashSet<usize>> = None;
     let mut total_compressed: u64 = 0;
     for tidx in active_tile_indices {
@@ -523,10 +515,10 @@ pub(super) fn apply_local_sidecar_to_tile(
     byte_order: cogzilla_tiff::ByteOrder,
     tile_idx: u32,
     rows: u32,
-    _alpha_plane: Option<usize>,
+    nodata: TileNodata,
     decoded_mask_cache: &mut FxHashMap<usize, Vec<u8>>,
 ) -> Result<(), IoError> {
-    let sidecar = ifd.validity_sidecar(true);
+    let sidecar = ifd.validity_sidecar(true, nodata);
     match sidecar {
         ValiditySidecar::Mask(mask_ifd) => match sidecar.mask_block_plan(ifd, tile_idx) {
             Some(MaskBlockPlan::SameGrid(SidecarTileRange::Present {
@@ -736,7 +728,7 @@ pub(super) fn synthetic_tile_for_ifd_scalar(
 
 /// Target-agnostic COG block fetch & decode over any [`ByteStore`], using L1
 /// [`SingleflightBlockCache`], optional L2 [`crate::cache::RawBlockCache`], sparse fill tiles,
-/// internal `mask_ifd`, and `planar_alpha_plane` sidecar ranges via [`ByteStore::get_ranges`].
+/// internal `mask_ifd`, and planar alpha sidecar ranges via [`ByteStore::get_ranges`].
 pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
     store: &S,
     cache: &Arc<SingleflightBlockCache>,
@@ -749,7 +741,8 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
     let Some(ifd) = cog.index.ifds.get(ifd_idx) else {
         return Err(IoError::Tiff(TiffError::Corrupt("IFD index out of range")));
     };
-    validate_block_request_caps(ifd, tile_indices.iter().copied())?;
+    let nodata = cog.index.tile_nodata();
+    validate_block_request_caps(ifd, nodata, tile_indices.iter().copied())?;
     let mut results: Vec<Option<Arc<DecodedTile>>> = vec![None; tile_indices.len()];
     let mut owned: Vec<(usize, Option<InFlightGuard>, u64, u32)> = Vec::new();
     let mut waiting: Vec<(usize, BlockKey, Arc<crate::cache::InFlightBlock>)> = Vec::new();
@@ -793,7 +786,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
     }
 
     if !owned.is_empty() {
-        let sidecar = ifd.validity_sidecar(APPLY_MASK);
+        let sidecar = ifd.validity_sidecar(APPLY_MASK, nodata);
         let decoded_block_bytes = decoded_block_bytes(ifd);
 
         let mut primary_bytes: Vec<Option<bytes::Bytes>> = vec![None; owned.len()];
@@ -871,7 +864,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 &raw,
                 ifd,
                 cog.index.byte_order,
-                cog_tile_nodata(&cog.index),
+                nodata,
                 Some(tile_idx),
                 actual_rows,
             )

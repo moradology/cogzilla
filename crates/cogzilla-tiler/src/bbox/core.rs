@@ -507,6 +507,14 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             cogs.len()
         )));
     }
+    let nodata_cogs: Vec<Arc<OpenedCog>>;
+    let (cogs, nodata_override) = if nodata_override.is_some() {
+        let (resolved, eff_nd) = engine.resolve_nodata_views(cogs, nodata_override);
+        nodata_cogs = resolved;
+        (&nodata_cogs[..], eff_nd)
+    } else {
+        (cogs, nodata_override)
+    };
     if native_preview {
         // CRS and polygon mask do not apply in native preview; ignore setter order.
         dst_crs = &WGS84;

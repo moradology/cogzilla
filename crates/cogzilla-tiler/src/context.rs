@@ -466,6 +466,7 @@ const MAX_VIEW_CACHE_ENTRIES: usize = 1024;
 struct ViewKey {
     parent: u64,
     rpc: bool,
+    nodata_overridden: bool,
     bits: Box<[u64]>,
 }
 
@@ -483,6 +484,7 @@ impl ViewKey {
         Self {
             parent,
             rpc: false,
+            nodata_overridden: false,
             bits: Box::new([
                 canon(nd),
                 u64::from(i.is_some()),
@@ -494,15 +496,16 @@ impl ViewKey {
     }
 
     #[cfg(feature = "writer")]
-    fn mask(parent: u64) -> Self {
+    fn mask(parent: u64, nodata_overridden: bool) -> Self {
         Self {
             parent,
             rpc: false,
+            nodata_overridden,
             bits: Box::default(),
         }
     }
 
-    fn rpc(parent: u64, r: &cogzilla_tiff::RpcCoeffs) -> Self {
+    fn rpc(parent: u64, nodata_overridden: bool, r: &cogzilla_tiff::RpcCoeffs) -> Self {
         let c = |v: f64| if v == 0.0 { 0 } else { v.to_bits() };
         let mut bits = vec![
             r.err_bias,
@@ -533,6 +536,7 @@ impl ViewKey {
         Self {
             parent,
             rpc: true,
+            nodata_overridden,
             bits: bits.into_boxed_slice(),
         }
     }
@@ -1250,6 +1254,38 @@ impl<S: CogBlockStore> TilerContext<S> {
         self.memoized_view(key, cog, |s| s.with_nodata(cog, nodata))
     }
 
+    /// Resolve a floating-point `nodata` override into a distinct [`OpenedCog`] view while
+    /// preserving any exact 64-bit integer nodata sentinel (`nodata_i64` / `nodata_u64`) already
+    /// installed on `cog` via `with_nodata_exact` when `nd` is its narrowed `f64` counterpart.
+    pub(crate) fn resolve_nodata_views(
+        &self,
+        cogs: &[Arc<OpenedCog>],
+        nodata: Option<f64>,
+    ) -> (Vec<Arc<OpenedCog>>, Option<f64>) {
+        let Some(nd) = nodata else {
+            return (cogs.to_vec(), None);
+        };
+        let mut all_exact = !cogs.is_empty();
+        let resolved = cogs
+            .iter()
+            .map(|cog| {
+                let exact = cog.has_nodata_override()
+                    && cog.index.nodata_f64.is_some_and(|own| own == nd)
+                    && (cog.index.nodata_i64.is_some() || cog.index.nodata_u64.is_some());
+                if exact {
+                    Arc::clone(cog)
+                } else {
+                    all_exact = false;
+                    self.with_nodata(cog, Some(nd))
+                }
+            })
+            .collect();
+        // When every COG already carries an exact 64-bit integer nodata view matching `nd`,
+        // clear the narrowed `f64` override so downstream samplers do not mask adjacent integers
+        // above 2^53.
+        (resolved, if all_exact { None } else { Some(nd) })
+    }
+
     /// Borrowed counterpart for the point API, which accepts an OpenedCog without its Arc.
     pub(crate) fn point_nodata_view(&self, cog: &OpenedCog, nd: f64) -> Option<Arc<OpenedCog>> {
         let key = ViewKey::nodata(cog.id, nd);
@@ -1264,7 +1300,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// [`OpenedCog::mask_view`], memoized per `cog.id`.
     #[cfg(feature = "writer")]
     pub(crate) fn mask_view(&self, cog: &OpenedCog) -> Option<Arc<OpenedCog>> {
-        let key = ViewKey::mask(cog.id);
+        let key = ViewKey::mask(cog.id, cog.has_nodata_override());
         if let Some(hit) = self.view_cache.get(&key) {
             return Some(hit);
         }
@@ -1278,7 +1314,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         if self.store.caches_opened_cogs() {
             return self.store.with_rpc(cog, rpc);
         }
-        let key = ViewKey::rpc(cog.id, &rpc);
+        let key = ViewKey::rpc(cog.id, cog.has_nodata_override(), &rpc);
         self.memoized_view(key, cog, |s| s.with_rpc(cog, rpc))
     }
 

@@ -94,6 +94,7 @@ pub mod unshuffle;
 pub(crate) mod varint;
 
 use std::cell::RefCell;
+use std::ops::Range;
 
 use cogzilla_raster::SampleType;
 use thiserror::Error;
@@ -1132,8 +1133,8 @@ pub fn validate_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError
     }
     #[cfg(feature = "zstd")]
     {
-        let header = blosc_decode::zstd::validate_frame_header(src, usize::MAX)
-            .map_err(pure_zstd_error)?;
+        let header =
+            blosc_decode::zstd::validate_frame_header(src, usize::MAX).map_err(pure_zstd_error)?;
         if let Some(size) = header.content_size()
             && size > max_out as u64
         {
@@ -2303,6 +2304,53 @@ impl TileNodata {
             u64: nd.and_then(cogzilla_raster::exact_u64_from_f64),
         }
     }
+
+    /// Whether this nodata value takes the place of alpha as the validity of `sample_type` bands.
+    ///
+    /// Any nodata sentinel representable by `sample_type` takes precedence over `ExtraSamples`
+    /// alpha, matching GDAL. For integer types, only exact integers in range are representable
+    /// (matching the integer decoders; `NaN`, `256`, or `0.5` on `Uint8` do not mask integer
+    /// samples and therefore leave alpha in charge). For float types, any parsed nodata (including
+    /// `NaN` or `±Inf`) governs validity instead of alpha.
+    pub fn replaces_alpha(&self, sample_type: SampleType) -> bool {
+        let exact_int = |min: f64, max: f64| {
+            self.f64
+                .is_some_and(|nd| nd.is_finite() && nd.fract() == 0.0 && (min..=max).contains(&nd))
+        };
+        match sample_type {
+            SampleType::Bool | SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint8 => {
+                exact_int(0.0, f64::from(u8::MAX))
+            }
+            SampleType::Uint12 | SampleType::Uint16 => exact_int(0.0, f64::from(u16::MAX)),
+            SampleType::Int8 => exact_int(f64::from(i8::MIN), f64::from(i8::MAX)),
+            SampleType::Int16 | SampleType::CInt16 => {
+                exact_int(f64::from(i16::MIN), f64::from(i16::MAX))
+            }
+            SampleType::Uint32 => exact_int(0.0, f64::from(u32::MAX)),
+            SampleType::Int32 | SampleType::CInt32 => {
+                exact_int(f64::from(i32::MIN), f64::from(i32::MAX))
+            }
+            SampleType::Uint64 => {
+                self.u64.is_some()
+                    || self
+                        .f64
+                        .and_then(cogzilla_raster::exact_u64_from_f64)
+                        .is_some()
+            }
+            SampleType::Int64 => {
+                self.i64.is_some()
+                    || self
+                        .f64
+                        .and_then(cogzilla_raster::exact_i64_from_f64)
+                        .is_some()
+            }
+            SampleType::Float16
+            | SampleType::Float32
+            | SampleType::Float64
+            | SampleType::CFloat32
+            | SampleType::CFloat64 => self.f64.is_some(),
+        }
+    }
 }
 
 /// Like [`decode_tile_rows`], accepting full-precision `Option<f64>` nodata for wide sample types
@@ -2353,7 +2401,9 @@ pub fn decode_tile_rows_exact_unmasked(
 /// Controls alpha masking, LERC validity, and native component preservation during tile decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TileDecodeMode {
-    /// Apply alpha masking and intrinsic LERC validity.
+    /// Apply alpha masking and intrinsic LERC validity. Alpha masks the bands of
+    /// [`alpha_masked_bands`], unless the nodata value replaces it
+    /// ([`TileNodata::replaces_alpha`]).
     Masked,
     /// Skip alpha masking while honoring intrinsic LERC validity.
     IgnoreAlpha,
@@ -2383,7 +2433,25 @@ fn decode_tile_rows_exact_impl(
     actual_rows: u32,
     mode: TileDecodeMode,
 ) -> Result<DecodedTile, CodecError> {
-    let apply_alpha_mask = mode == TileDecodeMode::Masked;
+    let nodata_governs = tile_nodata.replaces_alpha(ifd.sample_type);
+    let tile_nodata = if nodata_governs {
+        TileNodata {
+            f64: tile_nodata.f64,
+            i64: tile_nodata.i64.or_else(|| {
+                tile_nodata
+                    .f64
+                    .and_then(cogzilla_raster::exact_i64_from_f64)
+            }),
+            u64: tile_nodata.u64.or_else(|| {
+                tile_nodata
+                    .f64
+                    .and_then(cogzilla_raster::exact_u64_from_f64)
+            }),
+        }
+    } else {
+        TileNodata::default()
+    };
+    let apply_alpha_mask = mode == TileDecodeMode::Masked && !nodata_governs;
     let apply_lerc_mask = mode != TileDecodeMode::Unmasked;
     let byte_order = ifd.byte_order;
     let nodata_f64 = tile_nodata.f64;
@@ -3032,6 +3100,23 @@ pub fn alpha_channel(
     Some((base_samples + pos, kind))
 }
 
+/// Zero-based bands that zero alpha hides, empty without an alpha channel.
+///
+/// GDAL uses alpha as the validity of all other bands in files of two or four bands that end with
+/// it. In every other layout (such as RGB, near infrared and alpha) an extra band is data of its
+/// own. GDAL shows the color bands there too, but like rio-tiler we keep them hidden, so that the
+/// images and mosaics of such files stay transparent.
+pub fn alpha_masked_bands(samples_per_pixel: usize, extra_samples: &[u16]) -> Range<usize> {
+    let Some(alpha) = alpha_channel_index(samples_per_pixel, extra_samples) else {
+        return 0..0;
+    };
+    if matches!(samples_per_pixel, 2 | 4) && alpha + 1 == samples_per_pixel {
+        0..alpha
+    } else {
+        0..samples_per_pixel - extra_samples.len()
+    }
+}
+
 /// If a chunky multi-band tile carries an alpha channel via `ExtraSamples` (tag 338 = 1 or 2,
 /// e.g. 2-band Gray+Alpha or 4-band RGBA), mask transparent pixels (`alpha == 0`) to `f32::NAN`
 /// in the color bands and recompute their `BlockStats` so every downstream kernel renders alpha
@@ -3125,7 +3210,7 @@ fn apply_rgba_alpha_if_present(
     if ifd.planar_config != PlanarConfig::Chunky {
         return;
     }
-    let Some((alpha_idx, alpha_kind)) = alpha_channel(bands.len(), &ifd.extra_samples) else {
+    let Some(alpha_idx) = alpha_channel_index(bands.len(), &ifd.extra_samples) else {
         return;
     };
     // Clear any GDAL_NODATA metadata accidentally attached to a U8/U16 alpha band so e.g.
@@ -3186,12 +3271,31 @@ fn apply_rgba_alpha_if_present(
             }
             match &mut b.data {
                 BandData::ComplexF32 { re, im } => {
-                    let nd = finite_nd.map(|v| v as f32);
+                    let nd = if ifd.sample_type == SampleType::CInt16 {
+                        finite_nd
+                            .filter(|v| {
+                                v.is_finite()
+                                    && v.fract() == 0.0
+                                    && (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(v)
+                            })
+                            .map(|v| v as f32)
+                    } else {
+                        finite_nd.map(|v| v as f32)
+                    };
                     b.stats =
                         predictor::mask_complex_nodata(re.as_mut_slice(), im.as_mut_slice(), nd);
                 }
                 BandData::ComplexF64 { re, im } => {
-                    b.stats = predictor::mask_complex_nodata(re, im, finite_nd);
+                    let nd = if ifd.sample_type == SampleType::CInt32 {
+                        finite_nd.filter(|v| {
+                            v.is_finite()
+                                && v.fract() == 0.0
+                                && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(v)
+                        })
+                    } else {
+                        finite_nd
+                    };
+                    b.stats = predictor::mask_complex_nodata(re, im, nd);
                 }
                 _ => {
                     let is_f64 = matches!(b.data, BandData::F64(_));
@@ -3206,13 +3310,11 @@ fn apply_rgba_alpha_if_present(
     if !apply_alpha_mask || alpha_is_all_opaque(&bands[alpha_idx]) {
         return;
     }
-    let _ = alpha_kind;
+    let masked = alpha_masked_bands(bands.len(), &ifd.extra_samples);
+    // The masked bands always precede alpha.
     let (before, rest) = bands.split_at_mut(alpha_idx);
-    let Some((alpha_band, after)) = rest.split_first_mut() else {
-        return;
-    };
-    for b in before.iter_mut().chain(after.iter_mut()) {
-        apply_alpha_data_to_band(b, &alpha_band.data);
+    for b in &mut before[masked] {
+        apply_alpha_data_to_band(b, &rest[0].data);
     }
 }
 
