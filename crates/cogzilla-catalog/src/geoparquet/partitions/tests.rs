@@ -155,9 +155,10 @@ fn parse_hive_partition_metadata_dates_leap_years_and_custom_props() {
     let y24_end = days_from_civil(2024, 12, 31) as i128 * NS_PER_DAY + NS_PER_DAY - 1;
     assert_eq!(dt, Some((y24_start, y24_end)));
     assert_eq!(cols, None);
+    // Types are decided dataset-wide, so decoding keeps the spelling.
     assert!(matches!(
         props.get("year").and_then(|s| s.bound.as_ref()),
-        Some(PropertyBound::Int(2024, 2024))
+        Some(PropertyBound::StrValues(v)) if v == &["2024"]
     ));
 
     // Leap-year Feb vs non-leap Feb
@@ -172,7 +173,26 @@ fn parse_hive_partition_metadata_dates_leap_years_and_custom_props() {
     let (dt_bad, _, _) = parse_hive_partition_metadata("year=2023/month=2/day=29/p.parquet");
     assert_eq!(dt_bad, None);
 
-    // Out-of-range month/day ignored; explicit date= takes precedence over year/month/day
+    // Out-of-range or non-integer calendar values supply no temporal bound but stay properties
+    let y24 = Some((y24_start, y24_end));
+    for path in [
+        "year=2024/month=13/p.parquet",
+        "year=2024/month=bad/p.parquet",
+        "year=2024/month=+2/p.parquet",
+        "year=2024/day=0/p.parquet",
+        "year=2024/day=bad/p.parquet",
+    ] {
+        let (dt, _, props) = parse_hive_partition_metadata(path);
+        assert_eq!(dt, y24, "{path}");
+        assert_eq!(props.len(), 2, "{path}");
+    }
+    for path in ["year=future/p.parquet", "year=+2024/p.parquet"] {
+        let (dt, _, props) = parse_hive_partition_metadata(path);
+        assert_eq!(dt, None, "{path}");
+        assert!(props.contains_key("year"), "{path}");
+    }
+
+    // Explicit date= takes precedence over year/month/day
     let (dt_override, cols2, mut props2) = parse_hive_partition_metadata(
         "year=2024/month=13/day=0/date=2024-05-01/collection=sentinel-2-l2a/\
              eo_cloud_cover=15/gsd=10.5/bad_float=NaN/mgrs=18TXL/\
@@ -181,10 +201,16 @@ fn parse_hive_partition_metadata_dates_leap_years_and_custom_props() {
     let may1 = days_from_civil(2024, 5, 1) as i128 * NS_PER_DAY;
     assert_eq!(dt_override, Some((may1, may1 + NS_PER_DAY - 1)));
     assert_eq!(cols2, Some(vec!["sentinel-2-l2a".to_string()]));
-    assert!(!props2.contains_key("month"));
-    assert!(!props2.contains_key("day"));
     assert!(!props2.contains_key("skip"));
     infer_hive_types(std::iter::once(&mut props2));
+    assert!(matches!(
+        props2["month"].bound,
+        Some(PropertyBound::Int(13, 13))
+    ));
+    assert!(matches!(
+        props2["day"].bound,
+        Some(PropertyBound::Int(0, 0))
+    ));
     assert!(matches!(&props2["empty"].bound, Some(PropertyBound::StrValues(v)) if v == &[""]));
     assert!(matches!(
         props2.get("eo_cloud_cover").and_then(|s| s.bound.as_ref()),
@@ -192,9 +218,8 @@ fn parse_hive_partition_metadata_dates_leap_years_and_custom_props() {
     ));
     assert!(matches!(
         props2.get("gsd").and_then(|s| s.bound.as_ref()),
-        Some(PropertyBound::Float(lo, hi)) if (*lo - 10.5).abs() < 1e-12 && (*hi - 10.5).abs() < 1e-12
+        Some(PropertyBound::StrValues(vals)) if vals == &["10.5"]
     ));
-    // Non-finite float string falls back to StrValues
     assert!(matches!(
         props2.get("bad_float").and_then(|s| s.bound.as_ref()),
         Some(PropertyBound::StrValues(vals)) if vals == &["NaN"]
@@ -680,10 +705,24 @@ async fn open_parquet_partition_handles_not_found_and_no_suffix_fallback() {
 
 #[test]
 fn hive_numeric_types_span_files() {
-    let mut a = parse_hive_partition_metadata("x=1/y=123/a.parquet").2;
-    let mut b = parse_hive_partition_metadata("x=1.5/y=A/b.parquet").2;
+    let mut a = parse_hive_partition_metadata("x=1/y=123/z=001/w=-5/a.parquet").2;
+    let mut b = parse_hive_partition_metadata("x=1.5/y=A/z=002/w=7/b.parquet").2;
     infer_hive_types([&mut a, &mut b].into_iter());
-    assert!(matches!(a["x"].bound, Some(PropertyBound::Float(1.0, 1.0))));
-    assert!(matches!(b["x"].bound, Some(PropertyBound::Float(1.5, 1.5))));
+    assert!(matches!(&a["x"].bound, Some(PropertyBound::StrValues(v)) if v == &["1"]));
+    assert!(matches!(&b["x"].bound, Some(PropertyBound::StrValues(v)) if v == &["1.5"]));
     assert!(matches!(&a["y"].bound, Some(PropertyBound::StrValues(v)) if v == &["123"]));
+    assert!(matches!(a["z"].bound, Some(PropertyBound::Int(1, 1))));
+    assert!(matches!(b["z"].bound, Some(PropertyBound::Int(2, 2))));
+    assert!(matches!(a["w"].bound, Some(PropertyBound::Int(-5, -5))));
+
+    // None of these spellings is an i64, so each column stays a string.
+    for value in ["1e5", "+5", "NaN", "9223372036854775808"] {
+        let path = format!("x={value}/p.parquet");
+        let mut props = parse_hive_partition_metadata(&path).2;
+        infer_hive_types(std::iter::once(&mut props));
+        assert!(
+            matches!(&props["x"].bound, Some(PropertyBound::StrValues(v)) if v == &[value]),
+            "{value}"
+        );
+    }
 }
