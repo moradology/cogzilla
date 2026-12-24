@@ -25,7 +25,7 @@ use crate::ortho::OrthoOptions;
 use crate::output::select::DefaultBands;
 #[cfg(feature = "stac")]
 use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
-use crate::point_batch::{CogPointSampleOptions, SampledPointMatrix};
+use crate::point_batch::{CogPointSampleOptions, SampledPointMatrix, stacked_band_descriptions};
 #[cfg(feature = "zarr")]
 use crate::point_batch::{normalize_batch_coords, sample_zarr_points_bands};
 #[cfg(feature = "zarr")]
@@ -96,7 +96,9 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
         .await?;
         Ok(match (expr, &expr_bands) {
             (Some(expr), Some(sampled)) => {
-                expr.apply(place_sampled_bands(mat, sampled, &all_bands(data_bands)))
+                let mut placed = place_sampled_bands(mat, sampled, &all_bands(data_bands));
+                placed.band_descriptions.clone_from(&placed.band_names);
+                expr.apply(placed)
             }
             _ => mat,
         })
@@ -105,6 +107,7 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
         let expr = expr_raw
             .map(|raw| PointExpr::compile(raw, bidx, (n as u16).into()))
             .transpose()?;
+        let descriptions = stacked_band_descriptions(&cogs);
         let futs = cogs.into_iter().map(|cog| async move {
             let ifd_idx = profile_ifd(tiler, &cog, ds_m)?;
             crate::point_batch::sample_cog_inner(
@@ -148,8 +151,12 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
         let names: Vec<String> = (1..=n).map(|i| format!("b{i}")).collect();
         let mut mat = SampledPointMatrix {
             exact_values,
-            band_names: names.clone(),
-            band_descriptions: names,
+            band_descriptions: if expr.is_some() {
+                names.clone()
+            } else {
+                descriptions
+            },
+            band_names: names,
             rows,
             blocks_fetched: total_blocks,
             in_bounds_points: max_in_bounds,
@@ -355,7 +362,13 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
                 stack_descs.extend(expression_parts(own).map(|part| format!("{name}_{part}")));
             }
             None if opts.asset_as_band => stack_descs.extend(columns.iter().map(|_| name.clone())),
-            None => stack_descs.extend(columns.iter().map(|b| format!("{name}_b{b}"))),
+            // An expression is described by band number, a plain stack by GDAL description.
+            None if expr.is_some() => {
+                stack_descs.extend(columns.iter().map(|b| format!("{name}_b{b}")));
+            }
+            None => {
+                stack_descs.extend(mat.band_descriptions.iter().map(|d| format!("{name}_{d}")));
+            }
         }
         for (stack_row, row) in stack_rows.iter_mut().zip(&mat.rows) {
             stack_row.extend_from_slice(row);
@@ -576,10 +589,11 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 },
             )
             .await?;
-            let mat = match &expr_bands {
+            let mut mat = match &expr_bands {
                 Some(sampled) => place_sampled_bands(mat, sampled, &all_bands(data_bands)),
                 None => mat,
             };
+            mat.band_descriptions.clone_from(&mat.band_names);
             Ok((asset_url, Ok((mat, expr))))
         }
     });

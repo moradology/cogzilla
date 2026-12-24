@@ -63,7 +63,9 @@ use cogzilla_tiler::metadata::{
 };
 use cogzilla_tiler::ortho::cog_tms_zoom_range_with_ortho;
 use cogzilla_tiler::output::select::DefaultBands;
-use cogzilla_tiler::point_batch::PointBands;
+use cogzilla_tiler::point_batch::{
+    PointBands, cog_band_descriptions_for_names, stacked_band_descriptions,
+};
 use cogzilla_tiler::statistics::compute_cog_stack_statistics;
 use cogzilla_tiler::{
     CogReader, DatasetReader, MultiCogReader, PointOpts, RenderPath, RenderPlan, TilerOutputFormat,
@@ -1488,6 +1490,8 @@ pub(super) async fn cog_point_json(
         None => None,
     };
     let data_bands = default_bands(&cogs);
+    let single = (cogs.len() == 1).then(|| Arc::clone(&cogs[0]));
+    let stacked = stacked_band_descriptions(&cogs);
     let mut pt = if cogs.len() == 1 {
         // `bidx` and `expression` name source bands, alpha included.
         let bands = PointBands::for_request(pq.expr_raw.is_some() || !pq.bidx.is_empty());
@@ -1504,6 +1508,10 @@ pub(super) async fn cog_point_json(
         crate::http::vertical::shift_point(engine, elevation, datum, (lon, lat), &mut pt.values)
             .await?;
     }
+    let descriptions = match &single {
+        Some(cog) => cog_band_descriptions_for_names(cog, &pt.band_names),
+        None => stacked,
+    };
     let mut json = crate::http::request_helpers::point_result_json(
         if coord_crs.is_some() {
             [x, y]
@@ -1512,7 +1520,7 @@ pub(super) async fn cog_point_json(
         },
         pt.json_values(),
         &pt.band_names,
-        &pt.band_names,
+        &descriptions,
     );
     apply_source_point_filters(&mut json, pq.expr_raw.as_deref(), &pq.bidx, data_bands)?;
     Ok(json)

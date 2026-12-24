@@ -669,18 +669,23 @@ pub fn build_stac_info_geojson(
     props: serde_json::Map<String, Value>,
     multi_epoch_bounds: Option<[f64; 4]>,
 ) -> Value {
-    let fallback = |b: Option<[f64; 4]>| {
-        crate::stac::server_helpers::bounds_polygon(b.unwrap_or([-180.0, -90.0, 180.0, 90.0]))
+    let world = [-180.0, -90.0, 180.0, 90.0];
+    let (geometry, bbox) = match items {
+        [item] => {
+            let bbox = item
+                .bbox
+                .or_else(|| {
+                    item.geometry
+                        .as_ref()
+                        .and_then(cogzilla_raster::geojson::geojson_geometry_bbox)
+                })
+                .unwrap_or(world);
+            (item.geometry.clone(), bbox)
+        }
+        _ => (None, multi_epoch_bounds.unwrap_or(world)),
     };
-    let geom = if items.len() == 1 {
-        items[0]
-            .geometry
-            .clone()
-            .unwrap_or_else(|| fallback(items[0].bbox))
-    } else {
-        fallback(multi_epoch_bounds)
-    };
-    serde_json::json!({ "type": "Feature", "geometry": geom, "properties": props })
+    let geometry = geometry.unwrap_or_else(|| crate::stac::server_helpers::bounds_polygon(bbox));
+    serde_json::json!({ "type": "Feature", "bbox": bbox, "geometry": geometry, "properties": props })
 }
 
 /// Finalize a [`ResolvedMultiEpoch`] into a [`ResolvedStacExpanded`].

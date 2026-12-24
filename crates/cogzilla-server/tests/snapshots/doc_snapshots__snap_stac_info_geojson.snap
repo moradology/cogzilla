@@ -3,6 +3,12 @@ source: crates/cogzilla-server/tests/doc_snapshots.rs
 expression: "json_document(Some(&temp),\n&format!(\"/stac/info.geojson?url={url}&assets=temp_zarr\")).await"
 ---
 {
+  "bbox": [
+    10.0,
+    20.0,
+    12.0,
+    22.0
+  ],
   "geometry": {
     "coordinates": [
       [

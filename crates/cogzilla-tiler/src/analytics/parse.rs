@@ -159,10 +159,15 @@ pub(super) fn place_sampled_bands(
         .map(|c| sampled.iter().position(|s| s == c))
         .collect();
     let names: Vec<String> = columns.iter().map(|b| format!("b{b}")).collect();
+    let descriptions = from
+        .iter()
+        .zip(&names)
+        .map(|(i, name)| i.map_or_else(|| name.clone(), |i| matrix.band_descriptions[i].clone()))
+        .collect();
     SampledPointMatrix {
         exact_values: Vec::new(),
-        band_names: names.clone(),
-        band_descriptions: names,
+        band_names: names,
+        band_descriptions: descriptions,
         rows: matrix
             .rows
             .iter()

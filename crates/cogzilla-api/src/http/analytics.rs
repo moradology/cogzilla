@@ -231,13 +231,21 @@ async fn sample_multi_epoch_stac_matrix(
         .into_iter()
         .map(crate::stac::StacRasterAsset::Cog)
         .collect();
-    let (_, _, rewritten_expr, slot_descriptions) = crate::stac::finalize_multi_epoch_expr(
-        items,
-        &plan,
-        poly_assets,
-        pq.expr_raw.as_deref(),
-        pq.asset_as_band,
-    )?;
+    let (assets, slot_bands, rewritten_expr, mut slot_descriptions) =
+        crate::stac::finalize_multi_epoch_expr(
+            items,
+            &plan,
+            poly_assets,
+            pq.expr_raw.as_deref(),
+            pq.asset_as_band,
+        )?;
+    if rewritten_expr.is_none() && !pq.asset_as_band {
+        slot_descriptions = cogzilla_tiler::stac::server_helpers::describe_multi_epoch_slots(
+            &assets,
+            slot_bands.as_deref(),
+            slot_descriptions,
+        );
+    }
     let n_pts = lonlat_pts.len();
     let (mut stack_rows, mut per_point_valid_epochs, mut total_blocks) =
         (vec![Vec::new(); n_pts], vec![Vec::new(); n_pts], 0usize);
@@ -279,6 +287,8 @@ async fn sample_multi_epoch_stac_matrix(
     };
     if let Some(ref expr_str) = rewritten_expr {
         matrix = apply_batch_expression(matrix, Some(expr_str))?;
+    } else if !pq.bidx.is_empty() && pq.asset_entries.len() > 1 {
+        matrix = cogzilla_tiler::analytics::select_matrix_bands(matrix, &pq.bidx)?;
     }
     Ok(matrix)
 }

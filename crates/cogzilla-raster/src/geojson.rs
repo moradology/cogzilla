@@ -372,5 +372,44 @@ fn walk_leaf<V: GeoJsonVisitor>(
     }
 }
 
+/// The `[min_x, min_y, max_x, max_y]` of a well-formed GeoJSON geometry with at least one position.
+pub fn geojson_geometry_bbox(geom: &Value) -> Option<[f64; 4]> {
+    struct BboxAcc {
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        count: usize,
+    }
+
+    impl GeoJsonVisitor for BboxAcc {
+        type Error = GeoJsonError;
+
+        fn on_xy(&mut self, [x, y]: [f64; 2]) -> Result<(), GeoJsonError> {
+            self.min_x = self.min_x.min(x);
+            self.min_y = self.min_y.min(y);
+            self.max_x = self.max_x.max(x);
+            self.max_y = self.max_y.max(y);
+            self.count += 1;
+            Ok(())
+        }
+    }
+
+    let mut acc = BboxAcc {
+        min_x: f64::INFINITY,
+        min_y: f64::INFINITY,
+        max_x: f64::NEG_INFINITY,
+        max_y: f64::NEG_INFINITY,
+        count: 0,
+    };
+    let limits = GeoJsonLimits {
+        max_node_depth: 32,
+        max_collection_levels: None,
+        max_leaves: None,
+    };
+    walk_geojson_geometry(geom, GeoJsonMode::Strict, limits, &mut acc).ok()?;
+    (acc.count > 0).then_some([acc.min_x, acc.min_y, acc.max_x, acc.max_y])
+}
+
 #[cfg(test)]
 mod tests;

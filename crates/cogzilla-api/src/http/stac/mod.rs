@@ -106,6 +106,13 @@ where
     };
     #[cfg(not(feature = "pgstac"))]
     let point_inputs = Vec::new();
+    // A pgSTAC item's band math and expression match bands by their `{asset}_b{n}` names.
+    #[cfg(feature = "pgstac")]
+    let gdal_point_names = !(route_mode.is_pgstac_item()
+        && (pgstac::asset_math_asked(query_pairs)
+            || crate::pgstac_http::query_params::request_expression(query_pairs).is_some()));
+    #[cfg(not(feature = "pgstac"))]
+    let gdal_point_names = true;
     let stac_array = array_asked(&pq, sub.last());
 
     if method == Method::GET && matches!(sub, ["tiles", _, _, _, _] | ["tiles", _, _, _]) {
@@ -310,6 +317,7 @@ where
                 &pq,
                 coord,
                 &point_inputs,
+                gdal_point_names,
             )
             .await
         }
