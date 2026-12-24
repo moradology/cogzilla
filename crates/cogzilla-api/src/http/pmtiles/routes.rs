@@ -3,8 +3,8 @@ use crate::http::format::{GEOTIFF_CONTENT_TYPE, output_inputs};
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::apply_point_filters;
 use crate::http::parsing::{
-    apply_tilejson_overrides, parse_point_coord, parse_pq_ext_format, parse_tile_path,
-    percent_decode, resolve_zoom_range,
+    apply_tilejson_overrides_preserving_center, parse_point_coord, parse_pq_ext_format,
+    parse_tile_path, percent_decode, resolve_zoom_range,
 };
 use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
@@ -406,7 +406,7 @@ async fn handle_tilejson(
     });
     let mut pq_tj = pq.clone();
     pq_tj.tile_format = Some(metadata_format(archive.header.tile_type, pq)?.to_owned());
-    apply_tilejson_overrides(&mut tj, &pq_tj, host, "pmtiles", tms_id, raw_query);
+    apply_tilejson_overrides_preserving_center(&mut tj, &pq_tj, host, "pmtiles", tms_id, raw_query);
     Ok(json_ok(&tj, "application/json"))
 }
 

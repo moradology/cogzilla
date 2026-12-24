@@ -431,6 +431,21 @@ async fn handle_bounds_tilejson_wmts_and_map_html_end_to_end() {
         );
     }
 
+    // The archive's center zoom survives (#3270); zoom overrides only clamp it.
+    for (query, center_zoom) in [
+        ("", 2),
+        ("&minzoom=0", 2),
+        ("&maxzoom=3", 2),
+        ("&minzoom=3", 3),
+        ("&minzoom=0&maxzoom=1", 1),
+    ] {
+        let uri = format!("/pmtiles/WebMercatorQuad/tilejson.json?url={png_url}{query}");
+        let (status, _, body) = get(&engine, &uri).await;
+        assert_eq!(status, StatusCode::OK, "GET {uri}");
+        let tj: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(tj["center"], json!([0.0, 47.5, center_zoom]), "GET {uri}");
+    }
+
     // MVT tilejson defaults tile template to .mvt and includes vector_layers
     let (status, _, body) = get(&engine, &format!("/pmtiles/tilejson.json?url={mvt_url}")).await;
     assert_eq!(status, StatusCode::OK);

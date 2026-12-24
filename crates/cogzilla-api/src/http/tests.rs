@@ -4820,3 +4820,36 @@ async fn dataset_routes_accept_what_their_handlers_read_3476() {
     let west = doc["bounds"][0].as_f64().unwrap();
     assert!(west.abs() > 1000.0, "bounds are not in metres: {doc}");
 }
+
+#[test]
+fn apply_tilejson_overrides_preserves_authored_center_and_handles_inverted_defaults_3270() {
+    // Authored PMTiles center_zoom == cur_min survives when ?minzoom lowers minzoom.
+    let pq_lower = parse_query(Some("url=a.pmtiles&minzoom=0"));
+    let mut tj_authored =
+        serde_json::json!({"minzoom": 2, "maxzoom": 8, "center": [10.0, 45.0, 2], "tiles": []});
+    crate::http::parsing::apply_tilejson_overrides_preserving_center(
+        &mut tj_authored,
+        &pq_lower,
+        "http://host",
+        "pmtiles",
+        "WebMercatorQuad",
+        "url=a.pmtiles&minzoom=0",
+    );
+    assert_eq!(tj_authored["minzoom"], serde_json::json!(0));
+    assert_eq!(tj_authored["maxzoom"], serde_json::json!(8));
+    assert_eq!(tj_authored["center"][2], serde_json::json!(2));
+
+    // Inverted default zoom range without overrides must not panic in clamp.
+    let pq_none = parse_query(Some("url=a.tif"));
+    let mut tj_inv =
+        serde_json::json!({"minzoom": 10, "maxzoom": 5, "center": [0.0, 0.0, 7], "tiles": []});
+    apply_tilejson_overrides(
+        &mut tj_inv,
+        &pq_none,
+        "http://host",
+        "cog",
+        "WebMercatorQuad",
+        "url=a.tif",
+    );
+    assert_eq!(tj_inv["center"][2], serde_json::json!(10));
+}

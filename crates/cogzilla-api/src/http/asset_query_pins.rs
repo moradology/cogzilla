@@ -202,7 +202,7 @@ const PINS: &[Pin] = &[
     Pin { q: "asset_bidx=visual|1&asset_bidx=red|1", a: r#""visual", "red""#, b: r#"("visual", [1]), ("red", [1])"#, ..D },
     Pin { q: "asset_bidx=visual", err: r#""invalid asset_bidx=visual: $F""#, ..D },
     Pin { q: "asset_bidx=", err: r#""invalid asset_bidx=: $F""#, ..D },
-    Pin { q: "asset_bidx", ..D },
+    Pin { q: "asset_bidx", err: r#""invalid asset_bidx=: $F""#, ..D },
     Pin { q: "asset_bidx=visual|", a: r#""visual""#, err: r#""invalid asset_bidx=visual|: $A""#, ..D },
     Pin { q: "asset_bidx=|1", ..D },
     Pin { q: "asset_bidx=|x", err: r#""invalid asset_bidx=|x: $A""#, ..D },
