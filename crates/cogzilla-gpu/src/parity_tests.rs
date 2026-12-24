@@ -568,3 +568,155 @@ fn tpi_flat_planes_and_offset_relief() {
         }
     }
 }
+
+#[test]
+fn rescale_exact_integer_boundaries_match_cpu() {
+    let Some(ctx) = context::test_gpu_context("rescale_exact_integer_boundaries") else {
+        return;
+    };
+    let gpu = GpuCoalescer::new(&ctx, 1, 0);
+    let rgb = |values: [f32; 3], rescale_min: [f32; 3], rescale_max: [f32; 3]| {
+        let bands: [&[f32]; 3] = [&values[..1], &values[1..2], &values[2..]];
+        let slab = Arc::new(GpuMultiBandSlab::upload_bands(&ctx.device, &bands, 1, 1, 1).unwrap());
+        gpu.submit(CoalescedJob::Rgb {
+            slab,
+            plan: plan(&[0.], &[0.]),
+            mode: GpuColormapMode::Nearest,
+            rescale_min,
+            rescale_max,
+            nodata_fill: [0.; 3],
+            formula: GpuColorFormula::from_gamma_sigmoidal_sat(None, None, None),
+            lupton: None,
+            output: CoalescedOutput::Rgba8,
+        })
+        .unwrap()
+    };
+    let max = [237., 255., 100.];
+    assert_eq!(rgb([79., 10., 20.], [0.; 3], max), [85, 10, 51, 255]);
+    assert_eq!(rgb([158., 10., 20.], [0.; 3], max), [170, 10, 51, 255]);
+    assert_eq!(
+        rgb([158., 79., 0.], [237.; 3], [0.; 3]),
+        [85, 170, 255, 255]
+    );
+    let below = f32::from_bits(0x42cd_ffff);
+    assert_eq!(rgb([below; 3], [0.; 3], [103.; 3]), [254, 254, 254, 255]);
+}
+
+#[test]
+fn rescale_boundary_sweep_matches_cpu() {
+    let Some(ctx) = context::test_gpu_context("rescale_boundary_sweep") else {
+        return;
+    };
+    let gpu = GpuCoalescer::new(&ctx, 1, 0);
+    let identity: [u32; 256] = std::array::from_fn(|i| i as u32 | 0xff00_0000);
+    let mut ramps: Vec<(f32, f32)> = [3., 7., 15., 17., 51., 85., 100., 103., 237., 254., 255.]
+        .into_iter()
+        .flat_map(|d| [(0., d), (d, 0.), (-d, d), (1000., 1000. + d)])
+        .collect();
+    ramps.extend([
+        // Endpoint differences that are inexact in `f32`.
+        (-498., 229.),
+        (229., -498.),
+        (-255.18, 127.08),
+        (0.1, 237.3),
+        // Extreme and tiny spans.
+        (-f32::MAX, f32::MAX),
+        (f32::MAX, -f32::MAX),
+        (0., f32::MAX),
+        (0., 1e-25),
+        (1e-25, 0.),
+        (-1e-32, 3e-32),
+        (-1., 16_777_216.),
+        // Tails below the last `f64` place of the difference.
+        (10., f32::MAX),
+        (1e-20, 255.),
+        (-1e-20, 255.),
+        // Degenerate and non-finite ramps.
+        (5., 5.),
+        (f32::NAN, 1.),
+        (0., f32::NAN),
+        (f32::NEG_INFINITY, 10.),
+        (0., f32::INFINITY),
+        (f32::INFINITY, 0.),
+    ]);
+    for (min, max) in ramps {
+        let spec = cogzilla_raster::RescaleSpec::new(min, max);
+        let span = f64::from(max) - f64::from(min);
+        let mut values = vec![min, max, 0., 1., 10., 79., 158., 16_777_215.];
+        for k in 0..=255 {
+            let edge = (f64::from(min) + span * (f64::from(k) / 255.0)) as f32;
+            values.extend([edge.next_down(), edge, edge.next_up()]);
+        }
+        for i in 0..=255i16 {
+            values.extend([f32::from(i), -f32::from(i), 1000. + f32::from(i)]);
+        }
+        // The colormap shader makes non-finite samples transparent before rescaling.
+        values.retain(|v| v.is_finite());
+        let n = values.len() as u32;
+        let slab = Arc::new(GpuSlab::upload(&ctx.device, &values, n, 1, n).unwrap());
+        let axis: Vec<_> = (0..n).map(|x| x as f32).collect();
+        let out = gpu
+            .submit(CoalescedJob::Colormap {
+                slab,
+                plan: plan(&axis, &[0.]),
+                mode: GpuColormapMode::Nearest,
+                rescale_min: min,
+                rescale_max: max,
+                lut_u32: identity,
+                output: CoalescedOutput::Rgba8,
+            })
+            .unwrap();
+        for (i, &value) in values.iter().enumerate() {
+            assert_eq!(
+                out[i * 4],
+                spec.apply_u8(value),
+                "value {value:e} on [{min:e}, {max:e}]"
+            );
+        }
+    }
+}
+
+#[test]
+fn contour_rescale_keeps_exact_integer_boundaries() {
+    let Some(ctx) = context::test_gpu_context("contour_rescale_boundaries") else {
+        return;
+    };
+    let gpu = GpuCoalescer::new(&ctx, 1, 0);
+    let identity: [u32; 256] = std::array::from_fn(|i| i as u32 | 0xff00_0000);
+    for span in [3u16, 30, 58, 102, 237, 254, 508] {
+        let values: Vec<_> = (0..=span).map(f32::from).collect();
+        let n = u32::from(span) + 1;
+        let slab = Arc::new(GpuSlab::upload(&ctx.device, &values, n, 1, n).unwrap());
+        for (minz, maxz) in [(0., f32::from(span)), (f32::from(span), 0.)] {
+            let out = gpu
+                .submit(CoalescedJob::Terrain {
+                    source: TerrainSource::Direct(Arc::clone(&slab)),
+                    plan: plan(&values, &[0.]),
+                    mode: GpuColormapMode::Nearest,
+                    alg: DemAlgorithm::Contours {
+                        increment: 0.,
+                        thickness: 0,
+                        minz,
+                        maxz,
+                    },
+                    pixel_size_x_m: 1.,
+                    pixel_size_y_m: 1.,
+                    rescale_min: 0.,
+                    rescale_max: 1.,
+                    lut_u32: identity,
+                    formula: None,
+                    output: CoalescedOutput::Rgba8,
+                })
+                .unwrap();
+            for v in 0..=span {
+                let steps = if minz < maxz { v } else { span - v };
+                let expected = 1 + u32::from(steps) * 254 / u32::from(span);
+                assert_eq!(
+                    u32::from(out[usize::from(v) * 4]),
+                    expected,
+                    "{v} on [{minz}, {maxz}]"
+                );
+            }
+        }
+    }
+}
