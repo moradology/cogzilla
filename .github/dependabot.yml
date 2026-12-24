@@ -18,6 +18,9 @@ updates:
       # doubles the decoder and takes the WASM package over its size budget.
       - dependency-name: "zune-jpeg"
         versions: [">=0.5.16, <0.6"]
+      # 0.13.0 raises MSRV to Rust 1.95 (exceeds workspace MSRV 1.88).
+      - dependency-name: "parking_lot"
+        versions: [">=0.13.0"]
     groups:
       cargo-minor-and-patch:
         update-types:
