@@ -349,3 +349,26 @@ fn world_mercator_seam_adjacent_strip_intersects_buffered_tile() {
         "seam chord must not falsely hit Greenwich EPSG:3395 strip"
     );
 }
+
+#[test]
+fn rotated_bbox_to_wgs84_reaches_a_pole_a_turn_away_3278() {
+    let rotated = CrsModel::new(cogzilla_proj::Projection::RotatedPole(
+        cogzilla_proj::RotatedPole::new(45.0, 0.0, 0.0),
+    ));
+    for turn in [-360.0, 0.0, 360.0] {
+        let bbox = [turn + 178.5, -45.485, turn + 180.5, -43.505];
+        let [w, s, e, _] = bbox_to_wgs84(bbox, Some(&rotated)).unwrap();
+        assert_eq!([w, s, e], [-180.0, -90.0, 180.0], "{turn}");
+    }
+}
+
+#[test]
+fn wide_rotated_bbox_to_wgs84_is_not_truncated_3278() {
+    let rotated = CrsModel::new(cogzilla_proj::Projection::RotatedPole(
+        cogzilla_proj::RotatedPole::new(45.0, 0.0, 45.0),
+    ));
+    let got = bbox_to_wgs84([0.0, -2.0, 360.0, 2.0], Some(&rotated)).unwrap();
+    for (g, w) in got.iter().zip([-180.0, -47.0, 180.0, 47.0]) {
+        assert!((g - w).abs() < 1e-6, "{got:?}");
+    }
+}

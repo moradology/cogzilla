@@ -299,10 +299,15 @@ pub fn bbox_to_wgs84(bbox: [f64; 4], coord_crs: Option<&CrsModel>) -> Result<[f6
 }
 
 /// Shared core of [`bbox_to_wgs84`]: 8-point edge sampling with longitude unwrapping plus pole
-/// containment; `None` when no finite, non-degenerate envelope results.
+/// containment (rotated-pole grids use [`cogzilla_proj::rotated_wgs84_bounds`]); `None` when no finite, non-degenerate envelope results.
 pub(crate) fn unproject_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Option<[f64; 4]> {
     if crs.is_wgs84_degrees() {
         return Some(bbox);
+    }
+    if matches!(crs.projection(), Projection::RotatedPole(_)) {
+        // Eight samples miss the extrema of a wide rotated grid (#3278).
+        return cogzilla_proj::rotated_wgs84_bounds(crs, bbox)
+            .filter(|[w, s, e, n]| w < e && s < n);
     }
     let [x0, y0, x1, y1] = bbox;
     let mx = 0.5 * (x0 + x1);

@@ -892,6 +892,11 @@ impl ZarrGeo {
         {
             return [-180.0, self.bounds[1], 180.0, self.bounds[3]];
         }
+        if !matches!(self.grid, ZarrGrid::Curvilinear2D(_))
+            && let Some(bounds) = cogzilla_proj::rotated_wgs84_bounds(&self.crs.model, self.bounds)
+        {
+            return bounds;
+        }
         match &self.grid {
             ZarrGrid::Regular(aff) => self
                 .crs
@@ -901,8 +906,72 @@ impl ZarrGeo {
                 .to_array(),
             ZarrGrid::Rectilinear1D(_) if self.crs.model.is_wgs84_degrees() => self.bounds,
             ZarrGrid::Rectilinear1D(_) => self.sample_edge_wgs84_bounds(),
-            ZarrGrid::Curvilinear2D(curv) => curv.wgs84_bounds(&self.crs.model),
+            ZarrGrid::Curvilinear2D(curv) => self.curvilinear_wgs84_bounds(curv),
         }
+    }
+
+    /// A curvilinear footprint need not fill its native box, so look each pole up in the grid
+    /// itself, on every turn of a rotated longitude.
+    fn curvilinear_wgs84_bounds(&self, curv: &crate::CurvilinearGrid2D) -> [f64; 4] {
+        let model = &self.crs.model;
+        let mut bounds = curv.wgs84_bounds(model);
+        if !matches!(model.projection(), Projection::RotatedPole(_)) {
+            return bounds;
+        }
+        let [x0, y0, x1, y1] = self.bounds;
+        if !(x0.is_finite() && x1.is_finite()) {
+            return bounds;
+        }
+        let (w, h) = (f64::from(self.width), f64::from(self.height));
+        // In pixels: how close to the grid edge a pole counts as on it.
+        const EDGE: f64 = 1e-7;
+        let mut around = false;
+        let mut on_edge = false;
+        let mut reached = [false; 2];
+        for (lat, reached) in [90.0, -90.0].into_iter().zip(&mut reached) {
+            let (px, py) = model.from_lonlat_deg_raw(0.0, lat);
+            if !(px.is_finite() && py >= y0 - 1e-9 && py <= y1 + 1e-9) {
+                continue;
+            }
+            // A grid pole on the geographic pole is a whole native row with no longitude of
+            // its own: the edge walk alone tells how far round the grid goes.
+            if py.abs() >= 90.0 - 1e-6 {
+                (*reached, on_edge) = (true, true);
+                continue;
+            }
+            // Only look on the turns the grid spans. The cap bounds the work for absurd
+            // longitudes, where adding 360 may not even change the value.
+            let first = ((x0 - px - 1e-9) / 360.0).ceil();
+            let hit = (0..16)
+                .map(|i| px + 360.0 * (first + f64::from(i)))
+                .take_while(|&x| x <= x1 + 1e-9)
+                .find_map(|x| curv.crs_to_pixel(x, py));
+            if let Some((col, row)) = hit {
+                *reached = true;
+                if col > EDGE && col < w - EDGE && row > EDGE && row < h - EDGE {
+                    around = true;
+                } else {
+                    on_edge = true;
+                }
+            }
+        }
+        if around {
+            (bounds[0], bounds[2]) = (-180.0, 180.0);
+        } else if on_edge {
+            // The grid's own walk samples the pole itself and can jump to every longitude.
+            let rect = [EDGE, EDGE, w - EDGE, h - EDGE];
+            let native = |col, row| curv.pixel_to_crs(col, row);
+            if let Some(walked) = cogzilla_proj::wgs84_edge_bounds(model, rect, &native) {
+                bounds = walked;
+            }
+        }
+        if reached[0] {
+            bounds[3] = 90.0;
+        }
+        if reached[1] {
+            bounds[1] = -90.0;
+        }
+        bounds
     }
 
     fn sample_edge_wgs84_bounds(&self) -> [f64; 4] {
@@ -1313,7 +1382,7 @@ fn try_resolve_spatial_convention_geo(
         e,
         f: y_origin,
     };
-    let bounds = if lon_0_360 && lon_wrap_shift > 0 {
+    let bounds = if lon_0_360 && lon_wrap_shift > 0 && crs.model.is_wgs84_degrees() {
         crs.model
             .wgs84_bounds(&affine, None, width, height)
             .to_unwrapped_bounds()
@@ -1493,7 +1562,7 @@ fn derive_1d_geo(
             f: y_origin,
         };
 
-        let bounds = if lon_0_360 && lon_wrap_shift > 0 {
+        let bounds = if lon_0_360 && lon_wrap_shift > 0 && crs.model.is_wgs84_degrees() {
             crs.model
                 .wgs84_bounds(&affine, None, x_vals.len() as u32, y_vals.len() as u32)
                 .to_unwrapped_bounds()
