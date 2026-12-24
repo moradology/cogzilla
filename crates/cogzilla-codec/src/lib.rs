@@ -2623,7 +2623,7 @@ fn decode_tile_rows_exact_impl(
                 #[cfg(feature = "jpeg")]
                 {
                     if ifd.sample_type != SampleType::Uint8 {
-                        return Err(CodecError::Jpeg(format!(
+                        return Err(CodecError::Unsupported(format!(
                             "JPEG compression requires uint8 samples, got {:?}",
                             ifd.sample_type
                         )));

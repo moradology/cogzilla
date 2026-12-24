@@ -16,6 +16,8 @@ pub(crate) mod array_type;
 #[cfg(test)]
 mod asset_query_pins;
 mod band_request;
+#[cfg(test)]
+mod codec_3274_tests;
 mod cog;
 #[cfg(test)]
 mod conformance;

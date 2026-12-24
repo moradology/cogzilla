@@ -365,6 +365,7 @@ pub(super) async fn prepare_mosaic_tile_format(
         treq.format,
         content_type,
         &output_inputs(pq, first_cog, &treq.style),
+        first_cog,
         &treq.style,
         sample_type,
     ) {

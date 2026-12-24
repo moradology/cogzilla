@@ -127,3 +127,26 @@ fn jpegtran_scan_layouts_match_djpeg() {
         );
     }
 }
+
+#[test]
+fn non_uint8_jpeg_tile_is_unsupported_3274() {
+    let layout = BlockLayout {
+        tile_width: 8,
+        tile_height: 8,
+        samples_per_pixel: 1,
+        sample_type: SampleType::Uint12,
+        compression: Compression::Jpeg,
+        predictor: Predictor::None,
+        planar_config: PlanarConfig::Chunky,
+        byte_order: ByteOrder::Little,
+        photometric: 1,
+        extra_samples: Vec::new(),
+        is_stripped: false,
+        ycbcr: None,
+        jpeg_tables: None,
+    };
+    assert!(matches!(
+        decode_tile(&[0xFF, 0xD8, 0xFF, 0xD9], &layout, None),
+        Err(cogzilla_codec::CodecError::Unsupported(_))
+    ));
+}

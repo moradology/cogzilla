@@ -55,7 +55,7 @@ pub(super) fn wants_u16_png(
     sample_type: cogzilla_tiler::SampleType,
 ) -> bool {
     let view = output_inputs(pq, source_cog, bands);
-    core_format::wants_u16_png(fmt, ct, &view, bands, sample_type)
+    core_format::wants_u16_png(fmt, ct, &view, source_cog, bands, sample_type)
 }
 
 /// What the request asked for, decided once from the path extension, `?format=`, and `Accept`
@@ -171,7 +171,7 @@ impl FormatRequest {
                 ),
                 ct,
             }
-        } else if core_format::wants_u16_png(staged, ct, &view, style, sample_type) {
+        } else if core_format::wants_u16_png(staged, ct, &view, source_cog, style, sample_type) {
             RenderFormat::Image {
                 render_fmt: core_format::masked_f32_render_format(source_cog, pq.return_mask),
                 ct,

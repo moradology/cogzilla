@@ -662,6 +662,18 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
         );
     }
 
+    // #3274: the 16-bit PNG shortcut itself must refuse MinIsWhite.
+    for st in [SampleType::Uint12, SampleType::Uint16] {
+        assert!(!crate::output::select::wants_u16_png(
+            OutputFormat::Png,
+            "image/png",
+            &q_default,
+            Some(&cog),
+            &style,
+            st,
+        ));
+    }
+
     // 1. Visual PNG preview (matches /cog/preview/2x2.png?resampling=nearest&return_mask=false).
     let png = crate::bbox::render_bbox_with_request(
         &cpu_ctx,
