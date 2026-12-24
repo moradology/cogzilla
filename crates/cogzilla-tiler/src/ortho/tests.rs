@@ -350,16 +350,16 @@ async fn resolve_cog_rpc_and_select_rpc_ifd_cover_all_modes() {
     assert!(dual.index.ifds.len() >= 2);
     let (rx0, ry0) = forced.model.nominal_deg_per_px();
     assert_eq!(
-        select_rpc_ifd(&dual.index, &forced.model, rx0 * 0.5, ry0 * 0.5),
+        select_rpc_ifd(&dual.index, &forced.model, rx0 * 0.5, ry0 * 0.5, true),
         0
     );
-    assert!(select_rpc_ifd(&dual.index, &forced.model, rx0 * 2.5, ry0 * 2.5) >= 1);
+    assert!(select_rpc_ifd(&dual.index, &forced.model, rx0 * 2.5, ry0 * 2.5, true) >= 1);
     assert_eq!(
-        select_rpc_ifd(&dual.index, &forced.model, f64::NAN, 1.0),
+        select_rpc_ifd(&dual.index, &forced.model, f64::NAN, 1.0, true),
         dual.index.ifds.len() - 1
     );
     assert_eq!(
-        select_rpc_ifd(&dual.index, &forced.model, -1.0, 1.0),
+        select_rpc_ifd(&dual.index, &forced.model, -1.0, 1.0, true),
         dual.index.ifds.len() - 1
     );
 
@@ -381,7 +381,7 @@ async fn resolve_cog_rpc_and_select_rpc_ifd_cover_all_modes() {
         ),
         Err(TilerError::BadRequest(_))
     ));
-    let _ = select_rpc_ifd(&rpc_only.index, &auto_rpc.model, rx0, ry0);
+    let _ = select_rpc_ifd(&rpc_only.index, &auto_rpc.model, rx0, ry0, true);
 
     // 4. Degenerate/singular RPC coefficients return BadRequest.
     let mut bad_rpc = sample_rpc();

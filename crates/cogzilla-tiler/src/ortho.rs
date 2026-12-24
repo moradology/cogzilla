@@ -108,12 +108,13 @@ pub fn select_rpc_ifd(
     model: &RpcModel,
     target_rx_deg: f64,
     target_ry_deg: f64,
+    is_nearest: bool,
 ) -> usize {
     if !index.has_geo_transform() {
-        return index.select_ifd(target_rx_deg, target_ry_deg);
+        return index.select_ifd(target_rx_deg, target_ry_deg, is_nearest);
     }
     let (rx0, ry0) = model.nominal_deg_per_px();
-    index.select_ifd_for_base_resolution(rx0, ry0, target_rx_deg, target_ry_deg)
+    index.select_ifd_for_base_resolution(rx0, ry0, target_rx_deg, target_ry_deg, is_nearest)
 }
 
 /// Compute WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds for `cog`, using `RpcModel` when
@@ -343,7 +344,7 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
         }
     };
 
-    let mut dem_ifd_idx = dem_cog.index.select_ifd(dem_rx, dem_ry);
+    let mut dem_ifd_idx = dem_cog.index.select_ifd(dem_rx, dem_ry, false);
     let full = dem_cog.index.full_res();
     let full_lon_domain = dem_crs.lon_domain(&full.pixel_to_crs, full.width);
 

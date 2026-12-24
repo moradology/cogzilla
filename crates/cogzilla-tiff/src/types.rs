@@ -537,57 +537,114 @@ impl CogIndex {
         }
     }
 
-    /// Select the best overview IFD given nominal full-resolution pixel spacing `(base_rx, base_ry)`
-    /// and target pixel spacing `(target_rx, target_ry)` in the same coordinate units.
-    ///
-    /// Checks each non-degenerate axis independently (`rx <= target_rx * 1.05 && ry <= target_ry * 1.05`)
-    /// so anisotropic rasters (e.g. Copernicus DEM >=50°N where `dx = 2*dy`) and 1-pixel axes
-    /// select the matching overview instead of skipping to full resolution (#3285).
+    /// Select the overview IFD for target pixel spacing `(target_rx, target_ry)` given nominal
+    /// full-resolution spacing `(base_rx, base_ry)` in the same coordinate units.
+    /// `is_nearest` is as for [`Self::select_ifd`].
     pub fn select_ifd_for_base_resolution(
         &self,
         base_rx: f64,
         base_ry: f64,
         target_rx: f64,
         target_ry: f64,
+        is_nearest: bool,
     ) -> usize {
-        let full = self.full_res();
-        let bw = f64::from(full.width.max(1));
-        let bh = f64::from(full.height.max(1));
-        self.coarsest_ifd_within(target_rx, target_ry, |ifd| {
-            let rx = base_rx * (bw / f64::from(ifd.width.max(1)));
-            let ry = base_ry * (bh / f64::from(ifd.height.max(1)));
-            (rx, ry)
-        })
+        if !(valid_spacing(target_rx) && valid_spacing(target_ry)) {
+            return self.ifds.len().saturating_sub(1);
+        }
+        self.overview_for_factors(target_rx / base_rx, target_ry / base_ry, is_nearest)
     }
 
-    /// Select the best overview IFD for a target pixel resolution `(target_rx, target_ry)` in source CRS.
-    /// General map requests allow up to 5% oversampling per non-degenerate axis (#3285).
-    pub fn select_ifd(&self, target_rx: f64, target_ry: f64) -> usize {
-        self.coarsest_ifd_within(target_rx, target_ry, IfdMeta::pixel_resolution)
+    /// Select the overview IFD for a north-up output grid with pixel spacing
+    /// `(target_rx, target_ry)` in source CRS units.
+    ///
+    /// Follows GDAL's `GDALBandGetBestOverviewLevel2`: the most downsampled overview whose factor
+    /// is below `desired * threshold + 0.1`, where `desired` is the number of source pixels per
+    /// output pixel on the least reduced axis. The threshold is `1.2` for nearest resampling
+    /// (`is_nearest`) and `1.0` for every other method, mode included. Unlike GDAL 3.12, a
+    /// 1-pixel source axis is ignored (#3285).
+    pub fn select_ifd(&self, target_rx: f64, target_ry: f64, is_nearest: bool) -> usize {
+        if !(valid_spacing(target_rx) && valid_spacing(target_ry)) {
+            return self.ifds.len().saturating_sub(1);
+        }
+        self.select_ifd_for_steps((target_rx, 0.0), (0.0, target_ry), is_nearest)
     }
 
-    /// Last IFD of the leading run whose `resolution` stays within 5% of the target on every
-    /// non-degenerate axis; the smallest overview when the target is not a positive size.
-    fn coarsest_ifd_within(
+    /// [`Self::select_ifd`] for a rotated or sheared output grid, described by the source CRS
+    /// vectors `(dx, dy)` spanned by one output column and one output row. The vectors are
+    /// measured in source pixels, so sheared and rotated sources are handled too.
+    pub fn select_ifd_for_steps(
         &self,
-        target_rx: f64,
-        target_ry: f64,
-        resolution: impl Fn(&IfdMeta) -> (f64, f64),
+        col_step: (f64, f64),
+        row_step: (f64, f64),
+        is_nearest: bool,
     ) -> usize {
-        if !target_rx.is_finite() || !target_ry.is_finite() || target_rx <= 0.0 || target_ry <= 0.0
-        {
+        let col_len = col_step.0.hypot(col_step.1);
+        let row_len = row_step.0.hypot(row_step.1);
+        if !(valid_spacing(col_len) && valid_spacing(row_len)) {
             return self.ifds.len().saturating_sub(1);
         }
         let full = self.full_res();
-        let mut best = 0usize;
+        let Some(inv) = full.pixel_to_crs.invert() else {
+            let (rx, ry) = full.pixel_resolution();
+            return self.overview_for_factors(col_len / rx, row_len / ry, is_nearest);
+        };
+        // Output steps in source pixel coordinates.
+        let to_px = |(x, y): (f64, f64)| (inv.a * x + inv.b * y, inv.d * x + inv.e * y);
+        let (col, row) = (to_px(col_step), to_px(row_step));
+        // With a 1-pixel source axis, only the extent along the other one counts.
+        let (dx, dy) = if full.height <= 1 {
+            let along_x = col.0.abs().max(row.0.abs());
+            (along_x, along_x)
+        } else if full.width <= 1 {
+            let along_y = col.1.abs().max(row.1.abs());
+            (along_y, along_y)
+        } else {
+            (col.0.hypot(col.1), row.0.hypot(row.1))
+        };
+        self.overview_for_factors(dx, dy, is_nearest)
+    }
+
+    /// Overview for `dx` and `dy` source pixels per output pixel.
+    fn overview_for_factors(&self, dx: f64, dy: f64, is_nearest: bool) -> usize {
+        let full = self.full_res();
+        let use_x = full.height <= 1;
+        let use_y = !use_x && full.width <= 1;
+        let desired = if use_x {
+            dx
+        } else if use_y {
+            dy
+        } else {
+            dx.min(dy)
+        };
+        self.best_overview(desired, use_x, use_y, is_nearest)
+    }
+
+    /// The overview search of `GDALBandGetBestOverviewLevel2` for `desired` source pixels per
+    /// output pixel, reading overview factors from the x axis (`use_x`), the y axis (`use_y`),
+    /// or else the less reduced of the two.
+    fn best_overview(&self, desired: f64, use_x: bool, use_y: bool, is_nearest: bool) -> usize {
+        const EPSILON: f64 = 0.1;
+        let threshold = if is_nearest { 1.2 } else { 1.0 };
+        let full = self.full_res();
+        let (w, h) = (f64::from(full.width), f64::from(full.height));
+        let mut best = 0;
+        let mut best_ratio = 0.0;
         for (i, ifd) in self.ifds.iter().enumerate().skip(1) {
-            let (rx, ry) = resolution(ifd);
-            let x_ok = full.width <= 1 || rx <= target_rx * 1.05;
-            let y_ok = full.height <= 1 || ry <= target_ry * 1.05;
-            if x_ok && y_ok {
-                best = i;
+            let rx_ratio = w / f64::from(ifd.width.max(1));
+            let ry_ratio = h / f64::from(ifd.height.max(1));
+            let ratio = if use_x {
+                rx_ratio
+            } else if use_y {
+                ry_ratio
             } else {
-                break;
+                rx_ratio.min(ry_ratio)
+            };
+            if ratio < desired * threshold + EPSILON && ratio > best_ratio {
+                best = i;
+                best_ratio = ratio;
+                if (desired - ratio).abs() < EPSILON {
+                    break;
+                }
             }
         }
         best
@@ -616,28 +673,7 @@ impl CogIndex {
         } else {
             dx.min(dy)
         };
-        let threshold = if is_nearest { 1.2 } else { 1.0 };
-        const EPSILON: f64 = 0.1;
-        let mut best = 0;
-        let mut best_ratio = 0.0;
-        for (i, ifd) in self.ifds.iter().enumerate().skip(1) {
-            let rx_ratio = w / f64::from(ifd.width.max(1));
-            let ry_ratio = h / f64::from(ifd.height.max(1));
-            let ratio = if use_x {
-                rx_ratio
-            } else if use_y {
-                ry_ratio
-            } else {
-                rx_ratio.min(ry_ratio)
-            };
-            if ratio < desired * threshold + EPSILON && ratio > best_ratio {
-                best = i;
-                best_ratio = ratio;
-                if (desired - ratio).abs() < EPSILON {
-                    break;
-                }
-            }
-        }
+        let best = self.best_overview(desired, use_x, use_y, is_nearest);
         let (rx, ry) = full.pixel_resolution();
         (best, rx * dx, ry * dy)
     }
@@ -684,6 +720,11 @@ impl CogIndex {
             self.ifds = updated.into();
         }
     }
+}
+
+/// Whether `v` is a usable output pixel size.
+fn valid_spacing(v: f64) -> bool {
+    v.is_finite() && v > 0.0
 }
 
 #[cfg(test)]

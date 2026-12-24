@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{OutputFormat, empty_tile_bytes};
+use cogzilla_kernel::{OutputFormat, ResampleMode, empty_tile_bytes};
 use cogzilla_proj::{CrsModel, tile_bounds_3857};
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig};
@@ -117,7 +117,9 @@ impl<S: CogBlockStore> TilerContext<S> {
         let crs = self.get_or_build_crs_arc(cog)?;
         let (target_rx, target_ry) =
             cogzilla_proj::target_resolution_for_tile(&crs, req.tile, N as u32);
-        let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+        let ifd_idx =
+            cog.index
+                .select_ifd(target_rx, target_ry, req.resample == ResampleMode::Nearest);
         let ifd = &cog.index.ifds[ifd_idx];
         if ifd.compression != Compression::Jpeg || ifd.gcp_poly.is_some() {
             return Ok(None);

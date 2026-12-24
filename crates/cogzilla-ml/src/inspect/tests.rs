@@ -218,3 +218,50 @@ async fn inspect_valid_and_non_stac_json_and_human_formatting() {
         .unwrap_err();
     assert!(matches!(err, MlError::InvalidArgument(_)), "got: {err:?}");
 }
+
+#[tokio::test]
+async fn inspect_resolution_includes_rotation_and_shear_3183() {
+    use cogzilla_tiff::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+        try_write_geotiff_affine_with_options,
+    };
+
+    let spec = GeoTiffSpec {
+        width: 2,
+        height: 2,
+        bands: 1,
+        sample: GeoTiffSample::U8,
+        sample_format_tag: false,
+        layout: GeoTiffLayout::Chunky,
+        photometric: GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &[],
+        nodata: None,
+        bbox: [0.0, 0.0, 2.0, 2.0],
+        epsg: 3857,
+    };
+    let store = MemoryByteStore::new();
+    // ((a, b, d, e), Rasterio 1.5.2 `src.res`)
+    for (i, ([a, b, d, e], expected)) in [
+        ([0.0, 10.0, 10.0, 0.0], [10.0, 10.0]),
+        ([3.0, 4.0, 4.0, -3.0], [5.0, 5.0]),
+        ([3.0, 0.0, 4.0, 5.0], [5.0, 5.0]),
+        ([3.0, 5.0, 4.0, 12.0], [5.0, 13.0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes = try_write_geotiff_affine_with_options(
+            &spec,
+            [a, b, 0.0, d, e, 0.0],
+            GeoTiffWriteOptions::default(),
+            |dst| dst.extend_from_slice(&[1; 4]),
+        )
+        .unwrap();
+        let uri = format!("mem://rotated_{i}.tif");
+        store.insert(uri.as_str(), bytes.to_vec());
+        let val = inspect_uri_with_store(store.clone(), &uri, &InspectOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(val["resolution"], json!(expected), "{a} {b} {d} {e}");
+    }
+}

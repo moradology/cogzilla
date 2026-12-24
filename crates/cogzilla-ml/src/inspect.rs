@@ -128,7 +128,7 @@ where
         "bands": full.samples_per_pixel,
         "dtype": full.sample_type.numpy_name(),
         "nodata": idx.nodata,
-        "resolution": [gt.a.abs(), gt.e.abs()],
+        "resolution": [gt.a.hypot(gt.d), gt.b.hypot(gt.e)],
         "affine": [gt.a, gt.b, gt.c, gt.d, gt.e, gt.f],
         "bounds_native": native_bounds,
         "bounds_wgs84": info.bounds_wgs84,

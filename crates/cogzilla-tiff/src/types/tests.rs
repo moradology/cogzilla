@@ -339,10 +339,10 @@ fn select_ifd_handles_anisotropic_and_single_pixel_axes_3285() {
     ])
     .build();
     // Exact 2x target must select overview 1 (previously skipped because max(0.0004,0.0002) > min(0.0004,0.0002)*1.05).
-    assert_eq!(aniso.select_ifd(0.0004, 0.0002), 1);
-    assert_eq!(aniso.select_ifd(0.0008, 0.0004), 2);
+    assert_eq!(aniso.select_ifd(0.0004, 0.0002, true), 1);
+    assert_eq!(aniso.select_ifd(0.0008, 0.0004, true), 2);
     assert_eq!(
-        aniso.select_ifd_for_base_resolution(0.0002, 0.0001, 0.0004, 0.0002),
+        aniso.select_ifd_for_base_resolution(0.0002, 0.0001, 0.0004, 0.0002, true),
         1
     );
 
@@ -359,7 +359,146 @@ fn select_ifd_handles_anisotropic_and_single_pixel_axes_3285() {
             .build(),
     ])
     .build();
-    assert_eq!(strip.select_ifd(10.0, 40.0), 2);
+    assert_eq!(strip.select_ifd(10.0, 40.0, true), 2);
     assert_eq!(strip.select_preview_ifd(1, 256, false).0, 2);
     assert_eq!(strip.select_preview_ifd(1, 1, false).0, 2);
+}
+
+#[test]
+fn select_ifd_matches_gdal_oversampling_thresholds_3183() {
+    use cogzilla_raster::Affine2D;
+    let unit = |index: CogIndex| {
+        let mut ifds: Vec<IfdMeta> = index.ifds.iter().cloned().collect();
+        ifds[0].pixel_to_crs = Affine2D::from_gdal([0.0, 1.0, 0.0, 600.0, 0.0, -1.0]);
+        CogIndex {
+            ifds: ifds.into(),
+            ..index
+        }
+    };
+    // Levels picked by GDAL 3.12.2 for a 600x600 raster with overviews 2, 3 and 4.
+    let index = unit(preview_pyramid(600, 600, &[1, 2, 3, 4]));
+    for (target, nearest, other) in [
+        (1.01, 0, 0),
+        (1.5, 0, 0),
+        (1.9048, 1, 1),
+        (2.4096, 1, 1),
+        (2.5, 2, 1), // 3 < 2.5 * 1.2 + 0.1
+        (2.8708, 2, 1),
+        (2.9268, 2, 2), // 3 < 2.9268 + 0.1
+    ] {
+        assert_eq!(index.select_ifd(target, target, true), nearest, "{target}");
+        assert_eq!(index.select_ifd(target, target, false), other, "{target}");
+    }
+    // Both sides of the nearest cutoff `desired * 1.2 + 0.1 == 2`.
+    let halves = unit(preview_pyramid(1200, 1200, &[1, 2]));
+    assert_eq!(halves.select_ifd(1200.0 / 757.0, 1200.0 / 757.0, true), 1);
+    assert_eq!(halves.select_ifd(1200.0 / 758.0, 1200.0 / 758.0, true), 0);
+
+    // The least reduced axis decides.
+    assert_eq!(index.select_ifd(4.0, 2.0, true), 1);
+    assert_eq!(index.select_ifd(2.0, 4.0, true), 1);
+    assert_eq!(index.select_ifd(4.0, 1.0, true), 0);
+
+    // Overviews need not be ordered; the most downsampled eligible one wins.
+    let shuffled = unit(preview_pyramid(600, 600, &[1, 4, 2, 8]));
+    for (target, expected) in [(2.0, 2), (4.0, 1), (8.0, 3)] {
+        assert_eq!(shuffled.select_ifd(target, target, true), expected);
+    }
+}
+
+#[test]
+fn select_ifd_measures_rotated_and_sheared_grids_in_source_pixels_3183() {
+    use cogzilla_raster::Affine2D;
+    let with_affine = |a: f64, b: f64, d: f64, e: f64| {
+        let index = preview_pyramid(600, 600, &[1, 2, 3, 4]);
+        let mut ifds: Vec<IfdMeta> = index.ifds.iter().cloned().collect();
+        ifds[0].pixel_to_crs = Affine2D {
+            a,
+            b,
+            c: 0.0,
+            d,
+            e,
+            f: 0.0,
+        };
+        CogIndex {
+            ifds: ifds.into(),
+            ..index
+        }
+    };
+    // GDAL reads 3x at 2.6 and 4x at 3.4 source pixels per output pixel, sheared or not.
+    for (a, b, d, e) in [
+        (1.0, 0.5, 0.0, -1.0),
+        (1.0, 0.0, 0.5, -1.0),
+        (1.0, 1.0, 0.0, -1.0),
+        (0.0, 1.0, 1.0, 0.0),
+    ] {
+        let index = with_affine(a, b, d, e);
+        assert_eq!(index.select_ifd(2.6, 2.6, true), 2, "{a} {b} {d} {e}");
+        assert_eq!(index.select_ifd(3.4, 3.4, true), 3, "{a} {b} {d} {e}");
+    }
+    // Quarter-turned anisotropic pixels: CRS x runs along source rows (size 2).
+    let turned = with_affine(0.0, 2.0, 1.0, 0.0);
+    assert_eq!(turned.select_ifd(6.0, 3.0, true), 2);
+    // A rotated output grid over a north-up source.
+    let north = with_affine(1.0, 0.0, 0.0, -1.0);
+    let step = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    assert_eq!(
+        north.select_ifd_for_steps((step, step), (step, -step), true),
+        2
+    );
+}
+
+#[test]
+fn select_ifd_ignores_single_pixel_source_axes_3183() {
+    use cogzilla_raster::Affine2D;
+    for (w, h) in [(1, 1024), (1024, 1)] {
+        let index = preview_pyramid_1px(w, h);
+        let mut ifds: Vec<IfdMeta> = index.ifds.iter().cloned().collect();
+        ifds[0].pixel_to_crs = Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]);
+        let index = CogIndex {
+            ifds: ifds.into(),
+            ..index
+        };
+        let pick = |long: f64| {
+            let (x, y) = if w == 1 { (1.0, long) } else { (long, 1.0) };
+            index.select_ifd(x, y, true)
+        };
+        assert_eq!((pick(1.0), pick(2.0), pick(4.0)), (0, 1, 2), "{w}x{h}");
+    }
+}
+
+fn preview_pyramid_1px(width: u32, height: u32) -> CogIndex {
+    use crate::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    CogIndexBuilder::from_ifds(
+        [1, 2, 4]
+            .map(|d| IfdMetaBuilder::new((width / d).max(1), (height / d).max(1)).build())
+            .into(),
+    )
+    .build()
+}
+
+#[test]
+fn select_ifd_negative_target_uses_coarsest_fallback_3183() {
+    use crate::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    let index = CogIndexBuilder::from_ifds(
+        [1u32, 2, 4, 8]
+            .map(|d| {
+                IfdMetaBuilder::new(1024 / d, 1024 / d)
+                    .pixel_to_crs(Affine2D::from_gdal([
+                        0.0,
+                        f64::from(d),
+                        0.0,
+                        0.0,
+                        0.0,
+                        -f64::from(d),
+                    ]))
+                    .build()
+            })
+            .into(),
+    )
+    .build();
+    assert_eq!(index.select_ifd(-1.0, 1.0, true), 3);
+    assert_eq!(index.select_ifd(1.0, -2.0, false), 3);
+    assert_eq!(index.select_ifd(0.0, 1.0, true), 3);
+    assert_eq!(index.select_ifd(f64::NAN, 1.0, true), 3);
 }

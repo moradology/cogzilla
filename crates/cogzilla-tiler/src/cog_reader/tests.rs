@@ -2283,3 +2283,38 @@ async fn render_and_render_with_receipt_match_on_custom_algorithm_and_skip_passt
         "custom_algorithm must disqualify try_auto_jpeg_passthrough"
     );
 }
+
+#[tokio::test]
+async fn read_picks_the_overview_gdal_picks_3183() {
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+    // Rows of 0..15 with nearest-built 3x and 5x overviews.
+    let level = |size: u32, values: &[u8]| {
+        RawTiffBuilder::new(size, size)
+            .geo_projected(3857, 0.0, 15.0, 15.0 / f64::from(size))
+            .pixels_u8(&values.repeat(size as usize))
+    };
+    let full: Vec<u8> = (0..15).collect();
+    let bytes = level(15, &full)
+        .overview(level(5, &[0, 3, 6, 9, 12]))
+        .overview(level(3, &[0, 5, 10]))
+        .build();
+    let (ctx, cog) = crate::test_support::open_mem_cog("mem://select_3183.tif", bytes).await;
+    let reader = CogReader::from_opened(Arc::new(ctx), cog);
+    let grid = GeoBox::from_bbox([0.0, 0.0, 15.0, 15.0], CrsModel::WEB_MERCATOR, 6, 6).unwrap();
+    // 2.5 source pixels per output pixel: the 3x overview is within nearest's 1.2 only.
+    for (resample, ifd) in [(ResampleMode::Nearest, 1), (ResampleMode::Bilinear, 0)] {
+        let plan = RenderPlan {
+            format: crate::TilerOutputFormat::Raster(OutputFormat::RawRgba),
+            resample,
+            ..Default::default()
+        };
+        assert_eq!(reader.rgba_overview(&grid, &plan).unwrap(), ifd);
+    }
+    let opts = ReadOpts {
+        resample: ResampleMode::Nearest,
+        ..Default::default()
+    };
+    let buf = reader.read(&grid, &opts).await.unwrap();
+    let pixels = buf.band_to_f32(0).unwrap();
+    assert_eq!(pixels[..6], [0.0, 3.0, 6.0, 6.0, 9.0, 12.0]);
+}

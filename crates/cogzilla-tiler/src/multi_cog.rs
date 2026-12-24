@@ -219,7 +219,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
         let primary = &cogs[0];
         let Some((_crs, ifd_idx, plan)) = self
-            .build_tile_plan_with_ortho::<N>(primary, req.tile, ortho)
+            .build_tile_plan_with_ortho::<N>(primary, req.tile, ortho, req.resample)
             .await?
         else {
             self.stats
