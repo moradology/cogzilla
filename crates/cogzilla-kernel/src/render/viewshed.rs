@@ -1,9 +1,10 @@
 //! R2 perimeter-ray viewshed over a square-cell elevation grid (#793).
 //!
-//! Rays run from the observer to every half-cell step along the grid perimeter. Each ray keeps a
-//! running maximum elevation slope (the local horizon); the ray passing closest to a cell centre
-//! decides that cell: visible when its target slope reaches the horizon built so far. Earth
-//! curvature and refraction lower every sample by `s^2 * (1 - k) / (2 R)`.
+//! Rays run from the observer to every half-cell step along the grid perimeter, plus one along each
+//! of the four axis directions. Each ray keeps a running maximum elevation slope (the local
+//! horizon); the ray passing closest to a cell centre decides that cell: visible when its target
+//! slope reaches the horizon built so far. Earth curvature and refraction lower every sample by
+//! `s^2 * (1 - k) / (2 R)`.
 
 /// Output value for a cell the observer cannot see.
 pub const VIEWSHED_OCCLUDED: u8 = 0;
@@ -194,28 +195,13 @@ fn run_viewshed(
         *o = vec![(f64::NAN, f64::NAN); width * height];
     }
 
-    // Rays end every half cell along the perimeter, so the closest ray passes within a quarter
-    // cell of every centre. Rays are ranked per cell by the exact perpendicular distance from the
-    // cell centre to the ray line, not by the distance to the discrete step sample.
-    let (wl, hl) = ((width - 1) as f64, (height - 1) as f64);
-    let perimeter = (0..=2 * (width - 1))
-        .flat_map(|c| [(c as f64 / 2.0, 0.0), (c as f64 / 2.0, hl)])
-        .chain((1..2 * (height - 1)).flat_map(|r| [(0.0, r as f64 / 2.0), (wl, r as f64 / 2.0)]));
-    for (tx, ty) in perimeter {
+    // March one ray towards `(tx, ty)` over its `(x, y, ground distance)` samples, which must be
+    // ordered by increasing distance from the observer.
+    let mut march = |(tx, ty): (f64, f64), samples: &mut dyn Iterator<Item = (f64, f64, f64)>| {
         let (rx, ry) = (tx - ox, ty - oy);
-        // Along a grid edge, half-cell endpoints add no new direction. Their shorter
-        // steps can miss a ridge yet tie the centre ray at zero perpendicular distance
-        // when the endpoint rounds into the next cell. Keep the whole-cell rays.
-        if (ry == 0.0 && tx.fract() != 0.0) || (rx == 0.0 && ty.fract() != 0.0) {
-            continue;
-        }
-        let n = rx.abs().max(ry.abs()).ceil() as usize;
         let ray_len = rx.hypot(ry);
         let mut horizon = f64::NEG_INFINITY;
-        for i in 1..=n {
-            let t = i as f64 / n as f64;
-            let (x, y) = (ox + rx * t, oy + ry * t);
-            let s = ray_len * t * cell;
+        for (x, y, s) in samples {
             if s > max_d + cell {
                 break;
             }
@@ -244,6 +230,45 @@ fn run_viewshed(
                 horizon = horizon.max(slope(f64::from(z), s));
             }
         }
+    };
+
+    let (wl, hl) = ((width - 1) as f64, (height - 1) as f64);
+
+    // The four axis-aligned rays are sampled at every whole cell coordinate they cross, where the
+    // profile along the ray has its breakpoints. Equal steps from a fractional observer would land
+    // between those coordinates and step over ridge peaks. The fixed coordinate is clamped to the
+    // grid for an observer in the outer half of an edge cell.
+    let (x, y) = (ox.max(0.0), oy.max(0.0));
+    let along_x = |xi: usize| (xi as f64, y, (xi as f64 - ox).abs() * cell);
+    let along_y = |yi: usize| (x, yi as f64, (yi as f64 - oy).abs() * cell);
+    // The first whole coordinate after the observer, and the end of those before it.
+    let after = |v: f64| (v.floor() + 1.0).max(0.0) as usize;
+    let before = |v: f64, len: usize| (v.ceil().max(0.0) as usize).min(len);
+    march((wl, oy), &mut (after(ox)..width).map(along_x));
+    march((0.0, oy), &mut (0..before(ox, width)).rev().map(along_x));
+    march((ox, hl), &mut (after(oy)..height).map(along_y));
+    march((ox, 0.0), &mut (0..before(oy, height)).rev().map(along_y));
+
+    // All other rays end every half cell along the perimeter, so the closest ray passes within a
+    // quarter cell of every centre. Rays are ranked per cell by the exact perpendicular distance
+    // from the cell centre to the ray line, not by the distance to the discrete step sample.
+    let perimeter = (0..=2 * (width - 1))
+        .flat_map(|c| [(c as f64 / 2.0, 0.0), (c as f64 / 2.0, hl)])
+        .chain((1..2 * (height - 1)).flat_map(|r| [(0.0, r as f64 / 2.0), (wl, r as f64 / 2.0)]));
+    for (tx, ty) in perimeter {
+        let (rx, ry) = (tx - ox, ty - oy);
+        if rx == 0.0 || ry == 0.0 {
+            continue;
+        }
+        let n = rx.abs().max(ry.abs()).ceil() as usize;
+        let ray_len = rx.hypot(ry);
+        march(
+            (tx, ty),
+            &mut (1..=n).map(|i| {
+                let t = i as f64 / n as f64;
+                (ox + rx * t, oy + ry * t, ray_len * t * cell)
+            }),
+        );
     }
     Ok(out)
 }

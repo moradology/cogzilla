@@ -295,3 +295,105 @@ fn ridge_blocks_in_both_directions_along_axes_and_diagonals() {
         }
     }
 }
+
+#[test]
+fn fractional_observer_axis_ray_does_not_step_over_ridge() {
+    // From (0.25, 1.5 m) the sight line to column 3 passes column 1 at 21/11 m, below the 2 m ridge.
+    let p = ViewshedParams {
+        max_distance_m: 10_000.0,
+        earth_radius_m: 6_378_137.0,
+        ..params(0.25, 0.0, 1.0, 1.0, 1.0)
+    };
+    let row = [0.0, 2.0, 0.0, 3.0];
+    assert_eq!(compute_viewshed(&row, 4, 1, &p).unwrap(), [1, 1, 0, 0]);
+    let p = ViewshedParams {
+        observer_row: 1.0,
+        ..p
+    };
+    let out = compute_viewshed(&row.repeat(3), 4, 3, &p).unwrap();
+    assert_eq!(out[4..8], [1, 1, 0, 0]);
+}
+
+/// Exact visibility along a piecewise-linear profile without curvature: only the whole-cell
+/// vertices between the observer and a target can hide it.
+fn exact_profile(profile: &[f32], at: f64, eye_height: f64) -> Vec<u8> {
+    let i = at.floor() as usize;
+    let next = (i + 1).min(profile.len() - 1);
+    let (z0, z1) = (f64::from(profile[i]), f64::from(profile[next]));
+    let eye = z0 + (z1 - z0) * (at - i as f64) + eye_height;
+    let slope = |j: usize| (f64::from(profile[j]) - eye) / (j as f64 - at).abs();
+    (0..profile.len())
+        .map(|target| {
+            let x = target as f64;
+            let visible = x == at
+                || (0..profile.len())
+                    .filter(|&j| {
+                        let between = j as f64;
+                        between > at.min(x) && between < at.max(x)
+                    })
+                    .all(|j| slope(target) >= slope(j) - 1e-12);
+            u8::from(visible)
+        })
+        .collect()
+}
+
+#[test]
+fn fractional_observer_axis_profiles_match_exact_visibility() {
+    let mut seed = 0x3300_u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 61) as f32
+    };
+    for case in 0..100 {
+        for len in [4, 5] {
+            let profile: Vec<f32> = (0..len).map(|_| next()).collect();
+            for at in [0.25f32, 0.5, 0.75, 1.25, 2.75] {
+                let expected = exact_profile(&profile, f64::from(at), 1.0);
+                // 1D strips, then every interior row and column of a 5x5 grid.
+                let mut grids = vec![(len, 1, 0, false), (1, len, 0, true)];
+                if len == 5 {
+                    for line in 1..4 {
+                        grids.extend([(5, 5, line, false), (5, 5, line, true)]);
+                    }
+                }
+                for (w, h, line, vertical) in grids {
+                    let index = |j: usize| {
+                        if vertical { j * w + line } else { line * w + j }
+                    };
+                    let mut dem: Vec<f32> = (0..w * h).map(|_| next()).collect();
+                    for (j, &z) in profile.iter().enumerate() {
+                        dem[index(j)] = z;
+                    }
+                    let (col, row) = if vertical {
+                        (line as f32, at)
+                    } else {
+                        (at, line as f32)
+                    };
+                    let p = params(col, row, 1.0, 1.0, 1.0);
+                    let out = compute_viewshed(&dem, w, h, &p).unwrap();
+                    let got: Vec<u8> = (0..len).map(|j| out[index(j)]).collect();
+                    assert_eq!(
+                        got, expected,
+                        "case {case}: {profile:?} at ({col}, {row}) on {w}x{h}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn observer_in_outer_half_cell_traces_axis_rays() {
+    // Outside the cell-centre hull on either side, including one-cell-wide grids.
+    let flat = [0.0; 4];
+    for at in [-0.25, 0.0, 3.0, 3.25] {
+        for off in [-0.25, 0.0, 0.25] {
+            let p = params(at, off, 1.0, 1.0, 1.0);
+            assert_eq!(compute_viewshed(&flat, 4, 1, &p).unwrap(), [1; 4]);
+            let p = params(off, at, 1.0, 1.0, 1.0);
+            assert_eq!(compute_viewshed(&flat, 1, 4, &p).unwrap(), [1; 4]);
+        }
+    }
+    let p = params(0.0, 0.0, 1.0, 1.0, 1.0);
+    assert_eq!(compute_viewshed(&[0.0], 1, 1, &p).unwrap(), [1]);
+}
