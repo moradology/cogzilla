@@ -25,6 +25,10 @@ pub(crate) fn lon_near(lon: f64, near: f64) -> f64 {
     lon + 360.0 * ((near - lon) / 360.0).round()
 }
 
+fn sort_by_f64_key(items: &mut [(f64, usize)]) {
+    items.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+}
+
 fn is_pole(p: Pt) -> bool {
     p[1].abs() >= POLE_LAT
 }
@@ -181,10 +185,12 @@ fn join_holes(polygon: &mut Vec<Vec<Pt>>, at: f64) {
             });
         cut.push((south, north, hole));
     }
-    cut.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut order: Vec<(f64, usize)> = cut.iter().enumerate().map(|(i, c)| (c.0, i)).collect();
+    sort_by_f64_key(&mut order);
     // Each with the latitude it reaches, its path, and where on the meridian its holes start.
     let mut joined: Vec<(f64, Vec<Pt>, Vec<Pt>)> = Vec::new();
-    for (south, north, hole) in cut {
+    for (_, idx) in order {
+        let (south, north, hole) = (cut[idx].0, cut[idx].1, std::mem::take(&mut cut[idx].2));
         let start = hole[0];
         match joined.iter_mut().find(|ring| ring.0 < south) {
             Some((reach, path, starts)) => {
@@ -220,12 +226,14 @@ fn thin(polygons: &mut [Vec<Vec<Pt>>], lines: &mut [Vec<Pt>], points: usize, [px
         let total = points + paths.iter().map(|p| p.len()).sum::<usize>();
         let excess = total.saturating_sub(PolygonMask::MAX_VERTICES);
         let mut spare = Vec::new();
+        let mut locs = Vec::new();
         if excess > 0 {
             for (k, path) in paths.iter().enumerate().filter(|(_, p)| p.len() >= 6) {
                 for i in (1..path.len() - 1).step_by(2) {
                     let ([ax, ay], [mx, my], [bx, by]) = (path[i - 1], path[i], path[i + 1]);
                     let chord = [(bx - ax) / px, (by - ay) / py];
-                    spare.push((stray([(mx - ax) / px, (my - ay) / py], chord), k, i));
+                    spare.push((stray([(mx - ax) / px, (my - ay) / py], chord), locs.len()));
+                    locs.push((k, i));
                 }
             }
         }
@@ -233,10 +241,11 @@ fn thin(polygons: &mut [Vec<Vec<Pt>>], lines: &mut [Vec<Pt>], points: usize, [px
             // Within the limit, or nothing to leave out: the engine reports the latter.
             return;
         }
-        spare.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        sort_by_f64_key(&mut spare);
         // Only the least of them: the others may be corners.
         spare.truncate(excess.min(spare.len().div_ceil(2)));
-        for &(_, k, i) in &spare {
+        for &(_, loc) in &spare {
+            let (k, i) = locs[loc];
             paths[k][i][0] = f64::NAN;
         }
         for path in paths {
@@ -810,29 +819,30 @@ impl Lift<'_> {
 /// given longitude ranges.
 fn clearest_meridian(ranges: impl Iterator<Item = (f64, f64)>, start: f64) -> f64 {
     let mut crossed = 0i64;
-    let mut events = vec![(360.0, 0)];
+    // Tag encodes delta + 1: 0 => -1, 1 => 0, 2 => +1.
+    let mut events: Vec<(f64, usize)> = vec![(360.0, 1)];
     // A range of a turn or more crosses every meridian.
     for (lo, hi) in ranges.filter(|(lo, hi)| hi - lo < 360.0) {
         let from = (lo - start).rem_euclid(360.0);
         let to = from + (hi - lo);
-        events.push((from, 1));
+        events.push((from, 2));
         if to > 360.0 {
             crossed += 1;
-            events.push((to - 360.0, -1));
+            events.push((to - 360.0, 0));
         } else {
-            events.push((to, -1));
+            events.push((to, 0));
         }
     }
-    events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    sort_by_f64_key(&mut events);
     let mut best = (i64::MAX, 0.0, 180.0);
     let mut from = 0.0;
-    for (to, change) in events {
+    for (to, tag) in events {
         let width = to - from;
         // Round-off can leave a sliver between ranges that touch.
         if width > 1e-9 && (crossed < best.0 || crossed == best.0 && width > best.1) {
             best = (crossed, width, 0.5 * (from + to));
         }
-        crossed += change;
+        crossed += tag as i64 - 1;
         from = to;
     }
     start + best.2

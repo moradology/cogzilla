@@ -658,12 +658,20 @@ impl PolygonMask {
             if same_crs(src, dst_crs) {
                 mask.rasterize_all_touched(grid)
             } else if let Some(lifted) = self.lift_to_grid(dst_crs, grid)? {
-                lifted.rasterize_all_touched_with(grid, |x, y| Some((x, y)))
+                let id = |x, y| Some((x, y));
+                lifted.rasterize_all_touched_with(
+                    grid,
+                    &id as &dyn Fn(f64, f64) -> Option<(f64, f64)>,
+                )
             } else {
                 // Keep source edges intact so exactcover subdivides them adaptively
                 // in pixel space; projecting vertices first loses cells touched only
                 // by the curve between those vertices.
-                mask.rasterize_all_touched_with(grid, transform_between(src, dst_crs))
+                let to_grid = transform_between(src, dst_crs);
+                mask.rasterize_all_touched_with(
+                    grid,
+                    &to_grid as &dyn Fn(f64, f64) -> Option<(f64, f64)>,
+                )
             }
         })
     }
@@ -811,9 +819,11 @@ pub fn project_mask_to_grid(
                 Ok(mask.project(&ec))
             } else if let Some(lifted) = pm.lift_to_grid(crs, &ec)? {
                 // The identity mapping makes the engine snap round-off at cell edges.
-                Ok(lifted.project_with(&ec, |x, y| Some((x, y))))
+                let id = |x, y| Some((x, y));
+                Ok(lifted.project_with(&ec, &id as &dyn Fn(f64, f64) -> Option<(f64, f64)>))
             } else {
-                Ok(mask.project_with(&ec, transform_between(src, crs)))
+                let to_grid = transform_between(src, crs);
+                Ok(mask.project_with(&ec, &to_grid as &dyn Fn(f64, f64) -> Option<(f64, f64)>))
             }
         }
         Some(poly) => {
@@ -826,18 +836,17 @@ pub fn project_mask_to_grid(
                 f: 0.0,
             };
             let ec = ec_grid(&identity, grid.width, grid.height, false)?;
-            if let Some((image, in_crs)) = unroll_for_gcps(pm, crs, grid, poly)? {
-                let to_grid = transform_between(if in_crs { crs } else { src }, crs);
-                return Ok(image.project_with(&ec, |x, y| {
-                    let (sx, sy) = to_grid(x, y)?;
-                    Some(poly.crs_to_pixel(sx, sy))
-                }));
-            }
-            let to_grid = transform_between(src, crs);
-            Ok(mask.project_with(&ec, |x, y| {
+            let unrolled = unroll_for_gcps(pm, crs, grid, poly)?;
+            let (target_mask, map_src) = match &unrolled {
+                Some((image, in_crs)) => (image, if *in_crs { crs } else { src }),
+                None => (mask, src),
+            };
+            let to_grid = transform_between(map_src, crs);
+            let to_px = |x, y| {
                 let (sx, sy) = to_grid(x, y)?;
                 Some(poly.crs_to_pixel(sx, sy))
-            }))
+            };
+            Ok(target_mask.project_with(&ec, &to_px as &dyn Fn(f64, f64) -> Option<(f64, f64)>))
         }
     }
 }
