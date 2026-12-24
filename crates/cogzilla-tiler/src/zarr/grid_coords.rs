@@ -1012,9 +1012,16 @@ fn rectilinear_footprints(
         }
         Some((centers, widths, lo, hi))
     };
+    // On a closed global axis, move the whole output by full turns rather than edge by edge, so
+    // an output ending on the seam does not have its last edge wrapped to the other end.
+    let turn = if same && rect.x.is_periodic() {
+        360.0 * ((x0.midpoint(x1) - rect.x.min_val) / 360.0).floor()
+    } else {
+        0.0
+    };
     let x_edges = (0..=layout.sampled_w())
         .map(|i| {
-            let x = edge(x0, dx, i);
+            let x = edge(x0, dx, i) - turn;
             if same {
                 let x = if (rect.x.min_val..=rect.x.max_val).contains(&x) {
                     x

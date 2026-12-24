@@ -547,6 +547,28 @@ pub fn covered_areas_for_with(
     }
 }
 
+/// Wrap externally computed covered ground areas (m²), one finite non-negative value per cell of
+/// `window`, for a caller that knows its cells' exact areas in closed form.
+///
+/// The engine has no constructor for them, but on equal-area cells it returns coverage times cell
+/// area. With cells of exactly 1 m², "coverage" given in m² comes back unchanged.
+pub fn covered_areas_from_values(
+    projected: &ProjectedMask,
+    window: Window,
+    values: Vec<f64>,
+) -> Result<CoveredAreas, ZonalError> {
+    let unit = Affine2D {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 0.0,
+        e: 1.0,
+        f: 0.0,
+    };
+    let cells = CellAreas::equal_area(&ec_grid(&unit, 1, 1, false)?, 1.0)?;
+    projected.integrate_area_for(&cells, &Coverage::new(window, values)?)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Mask projection and prepared zonal geometry
 // ---------------------------------------------------------------------------------------------
