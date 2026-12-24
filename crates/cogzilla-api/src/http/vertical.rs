@@ -9,6 +9,7 @@
 use crate::engine::TileEngine;
 use crate::http::query::ParsedQuery;
 use bytes::Bytes;
+use cogzilla_tiler::output::select::DefaultBands;
 use cogzilla_tiler::vertical::{
     ElevationOutput, ShiftOptions, SourceHeights, dataset_heights, shift_elevation_output,
 };
@@ -84,10 +85,10 @@ pub(super) fn elevation_band(
             "cannot be combined with expression (the correction applies to a source band before band math)",
         ));
     }
-    let data_bands = crate::http::format::data_band_count(cog.index.full_res()) as usize;
+    let data_bands = DefaultBands::of(cog.index.full_res());
     let band = match pq.bidx[..] {
-        [] if data_bands == 1 => 0,
-        [b] if b >= 1 && usize::from(b) <= data_bands => usize::from(b) - 1,
+        [] if data_bands.count() == 1 => 0,
+        [b] if data_bands.iter().any(|d| d == b) => usize::from(b) - 1,
         _ => {
             return Err(refuse(
                 "needs a single elevation band: a one-band dataset, or bidx=<band>",

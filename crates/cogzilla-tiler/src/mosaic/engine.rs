@@ -22,6 +22,7 @@ use crate::mosaic::fold::{
     ramp_mosaic_ahead,
 };
 use crate::mosaic::loader::OrderedLoads;
+use crate::output::select::{DefaultBands, default_bands};
 use crate::plan::RenderStyle;
 
 /// Maximum scenes read ahead in parallel during front-to-back mosaic compositing.
@@ -227,6 +228,8 @@ struct MosaicSceneFoldParams<'a, H> {
     ahead: usize,
     max_ahead: usize,
     skip_unopened: bool,
+    /// Layout the style's bands were chosen for, when each scene is to use its own.
+    style_bands: Option<DefaultBands>,
 }
 
 impl SceneFailure {
@@ -300,9 +303,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         scenes: &[Vec<String>],
         req: TileDispatch<'_>,
+        style_bands: Option<DefaultBands>,
     ) -> Result<(Bytes, Vec<String>), TilerError> {
         let (bytes, failed, _, _) = self
-            .render_mosaic_scenes_style_with_coverage(scenes, req, true, false)
+            .render_mosaic_scenes_style_with_coverage(scenes, req, true, false, style_bands)
             .await?;
         Ok((bytes, failed))
     }
@@ -313,6 +317,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: TileDispatch<'_>,
         skip_unopened: bool,
         probe_unfilled: bool,
+        style_bands: Option<DefaultBands>,
     ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath, bool), TilerError>
     where
         H: AsRef<[U]>,
@@ -332,6 +337,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             MOSAIC_SCENES_AHEAD,
             skip_unopened,
             probe_unfilled,
+            style_bands,
         )
         .await
     }
@@ -378,6 +384,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         base: TileDispatch<'_>,
         reproject: Option<ResampleMode>,
         unscale: bool,
+        style_bands: Option<DefaultBands>,
     ) -> Result<(SceneRaster, crate::array_type::DtypeRule, ResampleMode), SceneFailure> {
         let cogs = self
             .open_scene(scene)
@@ -390,6 +397,12 @@ impl<S: CogBlockStore> TilerContext<S> {
             .iter()
             .map(|c| c.index.full_res().sample_type)
             .collect();
+        let own_style =
+            style_bands.and_then(|from| base.style.for_default_bands(from, default_bands(&cogs)));
+        let base = TileDispatch {
+            style: own_style.as_ref().unwrap_or(base.style),
+            ..base
+        };
         let folded = if unscale && !base.style.needs_source_unscale(base.format) {
             let mut s = base.style.clone();
             crate::plan::dims::apply_unscale_cogs(&mut s, &cogs, None);
@@ -525,7 +538,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         let scene_req = TileDispatch { format, ..dispatch };
         let mut reading = OrderedLoads::new(
             (0..scenes.len())
-                .map(|i| self.render_mosaic_scene(&scenes[i], scene_req, reproject, false)),
+                .map(|i| self.render_mosaic_scene(&scenes[i], scene_req, reproject, false, None)),
         );
         let nothing_f64 = |scene: &[u8]| {
             scene
@@ -575,7 +588,16 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<Bytes, TilerError> {
         let dispatch = req.dispatch(&req.bands);
         Ok(self
-            .render_mosaic_impl(scenes, dispatch, None, 1, MOSAIC_SCENES_AHEAD, true, false)
+            .render_mosaic_impl(
+                scenes,
+                dispatch,
+                None,
+                1,
+                MOSAIC_SCENES_AHEAD,
+                true,
+                false,
+                None,
+            )
             .await?
             .0)
     }
@@ -587,6 +609,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         scenes: &[H],
         req: TileDispatch<'_>,
         skip_unopened: bool,
+        style_bands: Option<DefaultBands>,
     ) -> Result<(Bytes, crate::plan::RenderPath), TilerError>
     where
         H: AsRef<[U]>,
@@ -601,6 +624,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 MOSAIC_SCENES_AHEAD,
                 skip_unopened,
                 false,
+                style_bands,
             )
             .await?;
         Ok((bytes, path))
@@ -623,6 +647,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 MOSAIC_SCENES_AHEAD,
                 false,
                 false,
+                None,
             )
             .await?
             .0)
@@ -637,7 +662,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<Bytes, TilerError> {
         let dispatch = req.dispatch(&req.bands);
         Ok(self
-            .render_mosaic_impl(scenes, dispatch, Some(reproject), 1, 1, false, false)
+            .render_mosaic_impl(scenes, dispatch, Some(reproject), 1, 1, false, false, None)
             .await?
             .0)
     }
@@ -661,6 +686,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     ahead: 1,
                     max_ahead: 1,
                     skip_unopened: false,
+                    style_bands: None,
                 },
                 bands,
             )
@@ -701,6 +727,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             ahead,
             max_ahead,
             skip_unopened,
+            style_bands,
         } = *p;
         let mut tracker = SceneErrorTracker::default();
         let scene_style = scene_req.style.for_mosaic_scene();
@@ -714,7 +741,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             async move {
                 (
                     scene,
-                    self.render_mosaic_scene(scene, scene_req, reproject, unscale)
+                    self.render_mosaic_scene(scene, scene_req, reproject, unscale, style_bands)
                         .await,
                 )
             }
@@ -769,6 +796,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         max_ahead: usize,
         skip_unopened: bool,
         probe_unfilled: bool,
+        style_bands: Option<DefaultBands>,
     ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath, bool), TilerError>
     where
         H: AsRef<[U]>,
@@ -804,10 +832,15 @@ impl<S: CogBlockStore> TilerContext<S> {
             })?;
             let f64_out = matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64);
             if !f64_out || cog.index.full_res().sample_type.needs_f64() {
-                let folded = fold_scene_unscale(&cog, req.style, req.unscale);
+                let own_style = style_bands.and_then(|from| {
+                    let to = DefaultBands::of(cog.index.full_res());
+                    req.style.for_default_bands(from, to)
+                });
+                let style = own_style.as_ref().unwrap_or(req.style);
+                let folded = fold_scene_unscale(&cog, style, req.unscale);
                 let scene_req = TileDispatch {
                     resample: self.scene_resample(&cog, req.resample, reproject)?,
-                    style: folded.as_ref().unwrap_or(req.style),
+                    style: folded.as_ref().unwrap_or(style),
                     ..req
                 };
                 let (bytes, receipt) = self
@@ -846,6 +879,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         ahead,
                         max_ahead,
                         skip_unopened,
+                        style_bands,
                     },
                     f32_bands,
                 )
@@ -897,6 +931,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         ahead,
                         max_ahead,
                         skip_unopened,
+                        style_bands,
                     },
                     &mut acc,
                 )
@@ -946,6 +981,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     ahead,
                     max_ahead,
                     skip_unopened,
+                    style_bands,
                 },
                 &mut acc,
             )

@@ -1584,7 +1584,13 @@ async fn unscaled_chip_preserves_valid_zero_and_masks_packed_nodata() {
         assert!(reader.cog.index.full_res().mask_ifd.is_some());
         assert_eq!(m.nodata, None);
         let buf = reader
-            .read(&grid, &build_modality_read_opts(spec, true, true).unwrap())
+            .read(
+                &grid,
+                &build_modality_read_opts(spec, true, true, || {
+                    cogzilla_tiler::output::DefaultBands::of(reader.cog.index.full_res())
+                })
+                .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(buf.band_to_f32(0).unwrap()[0], expected);

@@ -50,6 +50,15 @@ impl ExprProgram {
             .map_err(|e| e.to_string())
     }
 
+    /// This program with each band it reads replaced by `to(band)`. A spatial program is unchanged.
+    #[cfg(feature = "mosaic")]
+    pub(crate) fn map_bands(&self, to: impl Fn(u16) -> u16) -> Self {
+        let bands = self.used_bands.iter().map(|&b| to(b)).collect();
+        self.pointwise()
+            .and_then(|p| Self::from_pointwise_ops(p.ops().to_vec(), bands).ok())
+            .unwrap_or_else(|| self.clone())
+    }
+
     /// The compiled program.
     pub fn program(&self) -> &Program {
         &self.program

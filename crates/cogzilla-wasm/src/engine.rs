@@ -12,6 +12,7 @@ use std::time::Duration;
 use rustc_hash::FxHashMap;
 
 use bytes::Bytes;
+use cogzilla_tiler::output::DefaultBands;
 use cogzilla_tiler::{
     CogReader, ColormapName, ColormapSpace, CustomColormapLookup, DatasetReader, IoError,
     MultiCogReader, OutputFormat, RenderPlan, RenderStyle, ResampleMode, TilerContext, TilerError,
@@ -354,7 +355,7 @@ fn insert_option<T>(
     Err(WasmError::internal("compiled option handles exhausted"))
 }
 
-/// Maximum distinct `(band_count, asset_count)` base [`RenderPlan`] entries cached per compiled
+/// Maximum distinct `(bands, asset_count)` base [`RenderPlan`] entries cached per compiled
 /// handle (eliminates per-tile expression VM compilation, `ColorFormula::from_str`, and option string
 /// cloning on warm handle renders; `#1323`).
 const MAX_COMPILED_BASE_PLANS: usize = 4;
@@ -367,7 +368,7 @@ struct Compiled<T> {
     #[cfg(feature = "mosaic")]
     pixel_selection: Option<Selection>,
     custom_colormap: Option<CustomColormapLookup>,
-    base_plans: std::sync::RwLock<Vec<((u16, usize), RenderPlan)>>,
+    base_plans: std::sync::RwLock<Vec<((DefaultBands, usize), RenderPlan)>>,
 }
 
 enum Call<'a, T> {
@@ -467,13 +468,13 @@ impl Call<'_, RenderOptions> {
 
     fn build_base_plan_with_preparsed(
         &self,
-        band_count: u16,
+        bands: DefaultBands,
         asset_count: usize,
         preparsed_raw: Option<&PreparsedRawRender>,
     ) -> Result<RenderPlan, WasmError> {
         match self {
             Self::Compiled(compiled) => {
-                let key = (band_count, asset_count);
+                let key = (bands, asset_count);
                 if let Some((_, cached)) = compiled
                     .base_plans
                     .read()
@@ -486,7 +487,7 @@ impl Call<'_, RenderOptions> {
 
                 let mut plan = build_render_plan_with_parsed(
                     &compiled.opts,
-                    band_count,
+                    bands,
                     asset_count,
                     compiled.resample,
                     compiled.colormap,
@@ -512,7 +513,7 @@ impl Call<'_, RenderOptions> {
                     .ok_or_else(|| WasmError::internal("raw render options were not pre-parsed"))?;
                 let mut plan = build_render_plan_with_parsed(
                     opts,
-                    band_count,
+                    bands,
                     asset_count,
                     parsed.resample,
                     parsed.colormap,
@@ -1366,10 +1367,11 @@ impl WasmEngine {
             return Err(WasmError::bad_request("bidx is 1-based"));
         }
         let reader = self.open_reader(url).await?;
-        let count = cogzilla_tiler::output::data_band_count(reader.cog.index.full_res());
-        if bidx.is_some_and(|band| band > count) {
+        let data_bands = cogzilla_tiler::output::DefaultBands::of(reader.cog.index.full_res());
+        let count = data_bands.count();
+        if bidx.is_some_and(|band| data_bands.iter().all(|data| data != band)) {
             return Err(WasmError::bad_request(format!(
-                "bidx exceeds the {count} available data bands"
+                "bidx is not one of the {count} available data bands"
             )));
         }
         if count != 1 && bidx.is_none() {
@@ -1533,19 +1535,20 @@ impl WasmEngine {
         out_fmt: OutputFormat,
         plan_errors_as_tiler: bool,
     ) -> Result<(PreparedCogBatchReader, RenderPlan), AttemptError> {
-        let make_plan = |band_count: u16, asset_count: usize| -> Result<RenderPlan, AttemptError> {
-            match call.build_base_plan_with_preparsed(band_count, asset_count, preparsed_raw) {
-                Ok(mut plan) => {
-                    plan.format = TilerOutputFormat::Raster(out_fmt);
-                    Ok(plan)
+        let make_plan =
+            |bands: DefaultBands, asset_count: usize| -> Result<RenderPlan, AttemptError> {
+                match call.build_base_plan_with_preparsed(bands, asset_count, preparsed_raw) {
+                    Ok(mut plan) => {
+                        plan.format = TilerOutputFormat::Raster(out_fmt);
+                        Ok(plan)
+                    }
+                    Err(e) if plan_errors_as_tiler => Err(TilerError::BadRequest(e.message).into()),
+                    Err(e) => Err(e.into()),
                 }
-                Err(e) if plan_errors_as_tiler => Err(TilerError::BadRequest(e.message).into()),
-                Err(e) => Err(e.into()),
-            }
-        };
+            };
         if call.opts().extra_urls.is_empty() {
             let reader = CogReader::open(Arc::clone(&self.ctx), &resolved_urls[0]).await?;
-            let mut plan = make_plan(reader.cog.index.full_res().samples_per_pixel, 1)?;
+            let mut plan = make_plan(DefaultBands::of(reader.cog.index.full_res()), 1)?;
             apply_embedded_palette_if_applicable(
                 &mut plan,
                 call.opts(),
@@ -1555,14 +1558,14 @@ impl WasmEngine {
             return Ok((PreparedCogBatchReader::Single(reader), plan));
         }
         let cogs = try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u))).await?;
-        let band_count = cogs.first().map(|c| c.index.full_res().samples_per_pixel);
+        let bands = cogs.first().map(|c| DefaultBands::of(c.index.full_res()));
         #[cfg(feature = "mosaic")]
         if let Some(method) = pixel_selection {
-            let plan = make_plan(band_count.unwrap_or(3), 1)?;
+            let plan = make_plan(bands.unwrap_or(3.into()), 1)?;
             let reader = self.build_mosaic_reader(resolved_urls, &cogs, method);
             return Ok((PreparedCogBatchReader::Mosaic(Box::new(reader)), plan));
         }
-        let plan = make_plan(band_count.unwrap_or(1), cogs.len())?;
+        let plan = make_plan(bands.unwrap_or(1.into()), cogs.len())?;
         let reader = MultiCogReader::new(Arc::clone(&self.ctx), cogs);
         Ok((PreparedCogBatchReader::Multi(reader), plan))
     }
@@ -2335,7 +2338,7 @@ impl WasmEngine {
         let preparsed_raw = call.preparse_raw()?;
         if preparsed_raw.is_some() {
             // Validate raw options before any I/O, even for empty or all-invalid batches.
-            call.build_base_plan_with_preparsed(1, 1, preparsed_raw.as_ref())?;
+            call.build_base_plan_with_preparsed(1.into(), 1, preparsed_raw.as_ref())?;
         }
         if coords.is_empty() {
             return Ok(WasmTileBatch::empty(format));

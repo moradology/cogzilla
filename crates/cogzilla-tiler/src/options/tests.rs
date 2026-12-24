@@ -594,3 +594,65 @@ fn optional_encoders_report_features_or_use_quality_overrides() {
         );
     }
 }
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn default_and_preset_bands_skip_alpha() {
+    use crate::output::select::DefaultBands;
+    let layout = |bands: u16, extra: Vec<u16>| {
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(4, 4)
+            .bands(bands)
+            .extra_samples(extra)
+            .build();
+        DefaultBands::of(&ifd)
+    };
+    let gray = layout(3, vec![2, 0]);
+    let style = |expression: Option<&str>, bands: DefaultBands| {
+        RenderOptions {
+            expression: expression.map(str::to_string),
+            ..Default::default()
+        }
+        .resolve_style(|| bands)
+    };
+    match style(Some("sar_rgb"), gray).unwrap() {
+        RenderStyle::SarRgb { bands_1based, .. } => assert_eq!(bands_1based, [1, 3]),
+        other => panic!("{other:?}"),
+    }
+    for (expr, used) in [("ndwi", [1, 3]), ("b1/b2", [1, 2])] {
+        match style(Some(expr), gray).unwrap() {
+            RenderStyle::ExprVm { prog, .. } => assert_eq!(prog.used_bands, used, "{expr}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let err = style(Some("bsi"), layout(4, vec![2])).unwrap_err();
+    assert!(err.to_string().contains("requires 4 bands, got 3"), "{err}");
+    // Two data bands and alpha are not a picture.
+    assert!(!matches!(
+        style(None, gray).unwrap(),
+        RenderStyle::Rgb { .. }
+    ));
+    match style(None, layout(4, vec![2, 0, 0])).unwrap() {
+        RenderStyle::Rgb { bands_1based, .. } => assert_eq!(bands_1based, [1, 3, 4]),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn presets_read_chosen_bands_and_refuse_too_few() {
+    let opts = |expression: &str, bands: &[u16]| RenderOptions {
+        expression: Some(expression.into()),
+        bands: Some(bands.to_vec()),
+        ..Default::default()
+    };
+    for expr in ["ndwi", "sar_rgb", "ndwi;b1"] {
+        let err = opts(expr, &[5]).resolve_style(|| 6).unwrap_err();
+        let few = err.to_string().contains("requires 2 bands, got 1");
+        assert!(few && matches!(err, TilerError::BadRequest(_)), "{err}");
+    }
+    assert!(opts("ndwi", &[5]).into_read_opts().is_err());
+    match opts("ndwi", &[5, 1]).resolve_style(|| 6).unwrap() {
+        RenderStyle::ExprVm { prog, .. } => assert_eq!(prog.used_bands, [5, 1]),
+        other => panic!("{other:?}"),
+    }
+}

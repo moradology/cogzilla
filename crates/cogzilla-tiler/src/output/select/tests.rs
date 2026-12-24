@@ -228,6 +228,78 @@ async fn data_band_count_excludes_alpha_and_floors_at_one() {
 }
 
 #[test]
+fn default_bands_skip_alpha_at_any_position() {
+    for (spp, extra, want, alpha) in [
+        (6, &[2, 0, 0][..], &[1, 2, 3, 5, 6][..], Some(4)),
+        (6, &[0, 2, 0], &[1, 2, 3, 4, 6], Some(5)),
+        (6, &[0, 0, 2], &[1, 2, 3, 4, 5], Some(6)),
+        (6, &[0, 0, 0], &[1, 2, 3, 4, 5, 6], None),
+        (4, &[2], &[1, 2, 3], Some(4)),
+        (4, &[1], &[1, 2, 3], Some(4)),
+        // Gray photometrics have one color sample.
+        (2, &[2], &[1], Some(2)),
+        (3, &[2, 0], &[1, 3], Some(2)),
+        (4, &[0, 2, 0], &[1, 2, 4], Some(3)),
+        (1, &[], &[1], None),
+        // Only the first declared alpha is the mask.
+        (5, &[2, 2], &[1, 2, 3, 5], Some(4)),
+    ] {
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(4, 4)
+            .bands(spp)
+            .extra_samples(extra.to_vec())
+            .build();
+        let bands = DefaultBands::of(&ifd);
+        assert_eq!(bands.iter().collect::<Vec<_>>(), want, "{spp} {extra:?}");
+        assert_eq!(usize::from(bands.count()), want.len(), "{spp} {extra:?}");
+        assert_eq!(bands.source_count(), spp, "{spp} {extra:?}");
+        assert_eq!(
+            (1..=spp).find(|b| !want.contains(b)),
+            alpha,
+            "{spp} {extra:?}"
+        );
+    }
+    assert_eq!(DefaultBands::from(3).first::<3>(), Some([1, 2, 3]));
+}
+
+#[test]
+fn default_bands_lookup_is_bounded() {
+    let gray = cogzilla_tiff::fixture::IfdMetaBuilder::new(4, 4)
+        .bands(3)
+        .extra_samples(vec![2, 0])
+        .build();
+    let gray = DefaultBands::of(&gray);
+    assert_eq!([0, 1, 2].map(|i| gray.nth(i)), [Some(1), Some(3), None]);
+    assert_eq!(gray.first::<2>(), Some([1, 3]));
+    assert_eq!(gray.first::<3>(), None);
+
+    let one = DefaultBands::from(1);
+    assert_eq!(one.first::<3>(), None);
+    assert_eq!([0, 1, u16::MAX].map(|i| one.nth(i)), [Some(1), None, None]);
+    assert_eq!(DefaultBands::from(0).nth(0), None);
+    let all = DefaultBands::from(u16::MAX);
+    assert_eq!(all.nth(u16::MAX), None);
+    assert_eq!(all.nth(u16::MAX - 1), Some(u16::MAX));
+    assert_eq!(all.iter().last(), Some(u16::MAX));
+}
+
+#[cfg(feature = "mosaic")]
+#[test]
+fn default_bands_keep_their_place_in_another_layout() {
+    let gray = cogzilla_tiff::fixture::IfdMetaBuilder::new(4, 4)
+        .bands(3)
+        .extra_samples(vec![2, 0])
+        .build();
+    let gray = DefaultBands::of(&gray);
+    // A band the other layout lacks becomes a number past its end.
+    assert_eq!(
+        [1, 2, 3].map(|b| DefaultBands::from(3).band_in(gray, b)),
+        [1, 3, 4]
+    );
+    assert_eq!([1, 3].map(|b| gray.band_in(3.into(), b)), [1, 2]);
+    assert_eq!(gray.band_in(gray, 3), 3);
+}
+
+#[test]
 fn wants_f32_geotiff_respects_visual_overrides_and_styles() {
     let single = band_style(1, (0.0, 255.0), cogzilla_kernel::ColormapName::Grayscale);
     let q = default_inputs();

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use cogzilla_tiler::output::DefaultBands;
 use cogzilla_tiler::{
     ByteStore, CatalogError, CatalogQuery, CogReader, ColormapName, DEFAULT_WEBP_QUALITY, Dataset,
     DatasetInfo, DatasetReader, DatasetStatsOpts, GeoBox, GeoparquetCatalog, GeoparquetOptions,
@@ -134,6 +135,36 @@ pub fn build_read_opts(
     nodata: Option<f64>,
     ortho_dem: Option<String>,
 ) -> PyResult<ReadOpts> {
+    build_read_opts_for(
+        || u16::MAX.into(),
+        bands,
+        expression,
+        resample,
+        unscale,
+        nodata,
+        ortho_dem,
+    )
+}
+
+/// Default data bands for `ReadOpts` construction: mosaics report a placeholder band count of `1`
+/// before scenes are opened, so defer preset band-count validation until per-scene read time.
+pub(crate) fn read_default_bands(reader: &AnyReader) -> DefaultBands {
+    match reader {
+        AnyReader::Mosaic(_) => u16::MAX.into(),
+        other => other.default_bands(),
+    }
+}
+
+/// Build [`ReadOpts`] from Python keyword arguments using the target reader's default data bands.
+pub fn build_read_opts_for(
+    data_bands: impl FnOnce() -> DefaultBands,
+    bands: Option<Vec<u16>>,
+    expression: Option<&str>,
+    resample: &str,
+    unscale: bool,
+    nodata: Option<f64>,
+    ortho_dem: Option<String>,
+) -> PyResult<ReadOpts> {
     let parsed_resample = parse_resample(resample)?;
     RenderOptions {
         bands: bands.filter(|b| !b.is_empty()),
@@ -144,7 +175,7 @@ pub fn build_read_opts(
         ortho: build_ortho_opts(ortho_dem),
         ..Default::default()
     }
-    .into_read_opts()
+    .into_read_opts_for(data_bands)
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
@@ -162,7 +193,7 @@ struct RenderGeoboxParams<'a> {
 }
 
 fn build_render_plan(
-    band_count: impl FnOnce() -> u16,
+    data_bands: impl FnOnce() -> DefaultBands,
     params: RenderGeoboxParams<'_>,
 ) -> PyResult<RenderPlan> {
     let resample = parse_resample(params.resample)?;
@@ -184,7 +215,7 @@ fn build_render_plan(
         ortho: build_ortho_opts(params.ortho_dem),
         ..Default::default()
     }
-    .into_render_plan(band_count)
+    .into_render_plan(data_bands)
     .map_err(|e| BadRequestError::new_err(e.to_string()))?;
     plan.format = format;
     if let Some(return_mask) = params.return_mask {
@@ -269,16 +300,24 @@ async fn read_batch_async<R: DatasetReader + 'static>(
 }
 
 async fn read_pairs_async(
-    pairs: Vec<(AnyReader, PyGeoBox)>,
-    opts: ReadOpts,
+    pairs: Vec<(AnyReader, PyGeoBox, ReadOpts)>,
     max_concurrency: usize,
 ) -> Result<Vec<PyRasterArray>, TilerError> {
-    read_concurrent_async(pairs, opts, max_concurrency, |(r, gbox), o| async move {
-        r.read(&gbox.inner, &o)
-            .await
-            .map(|buf| PyRasterArray::on_grid(buf, &gbox))
-    })
-    .await
+    let conc = max_concurrency.max(1);
+    let mut results: Vec<Option<PyRasterArray>> = vec![None; pairs.len()];
+    let mut futs = stream::iter(pairs.into_iter().enumerate().map(
+        |(idx, (r, gbox, o))| async move {
+            let buf = r.read(&gbox.inner, &o).await?;
+            Ok::<_, TilerError>((idx, PyRasterArray::on_grid(buf, &gbox)))
+        },
+    ))
+    .buffer_unordered(conc);
+
+    while let Some(res) = futs.next().await {
+        let (idx, arr) = res?;
+        results[idx] = Some(arr);
+    }
+    Ok(results.into_iter().flatten().collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -506,7 +545,17 @@ impl PyDatasetReader {
         gbox: GeoBox,
         params: RenderGeoboxParams<'_>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let plan = build_render_plan(|| reader.band_count(), params)?;
+        let has_expr = params.expression.is_some();
+        let plan = build_render_plan(
+            || {
+                if matches!(reader, AnyReader::Mosaic(_)) && has_expr {
+                    u16::MAX.into()
+                } else {
+                    reader.default_bands()
+                }
+            },
+            params,
+        )?;
         let out = self.ctx.run_gil_free(
             py,
             async move { reader.render(&gbox, &plan).await },
@@ -600,7 +649,9 @@ impl PyDatasetReader {
     ) -> PyResult<PyRasterArray> {
         let resolved_bands = resolve_bands_arg(bands)?;
         let resampling = resampling.unwrap_or("bilinear");
-        let opts = build_read_opts(
+        let reader = self.current_reader(py)?;
+        let opts = build_read_opts_for(
+            || read_default_bands(&reader),
             resolved_bands,
             expression,
             resampling,
@@ -608,7 +659,6 @@ impl PyDatasetReader {
             nodata,
             ortho_dem,
         )?;
-        let reader = self.current_reader(py)?;
         let gbox = resolve_geobox(&reader, geobox, max_size)?;
         let buf = self.ctx.run_gil_free(
             py,
@@ -656,7 +706,9 @@ impl PyDatasetReader {
         let resolved_bands = resolve_bands_arg(bands)?;
         let resampling = resampling.unwrap_or("bilinear");
         let gbox = tile_geobox_for(tms, z, x, y, Some(tile_size))?;
-        let opts = build_read_opts(
+        let reader = self.current_reader(py)?;
+        let opts = build_read_opts_for(
+            || read_default_bands(&reader),
             resolved_bands,
             expression,
             resampling,
@@ -664,7 +716,6 @@ impl PyDatasetReader {
             nodata,
             ortho_dem,
         )?;
-        let reader = self.current_reader(py)?;
         let buf = self.ctx.run_gil_free(
             py,
             async move { reader.read(&gbox, &opts).await },
@@ -820,7 +871,9 @@ impl PyDatasetReader {
     ) -> PyResult<Vec<PyRasterArray>> {
         let resolved_bands = resolve_bands_arg(bands)?;
         let resampling = resampling.unwrap_or("bilinear");
-        let opts = build_read_opts(
+        let reader = Arc::new(self.current_reader(py)?);
+        let opts = build_read_opts_for(
+            || read_default_bands(&reader),
             resolved_bands,
             expression,
             resampling,
@@ -828,7 +881,6 @@ impl PyDatasetReader {
             nodata,
             ortho_dem,
         )?;
-        let reader = Arc::new(self.current_reader(py)?);
         self.ctx.run_gil_free(
             py,
             read_batch_async(reader, geoboxes, opts, max_concurrency),
@@ -1573,14 +1625,6 @@ pub fn read_batch(
 ) -> PyResult<Vec<PyRasterArray>> {
     let resolved_bands = resolve_bands_arg(bands)?;
     let resampling = resampling.unwrap_or("bilinear");
-    let opts = build_read_opts(
-        resolved_bands,
-        expression,
-        resampling,
-        unscale,
-        nodata,
-        ortho_dem,
-    )?;
 
     if let Some(geoboxes) = geoboxes {
         let ds = reader
@@ -1591,6 +1635,15 @@ pub fn read_batch(
                 )
             })?;
         let active = ds.current_reader(py)?;
+        let opts = build_read_opts_for(
+            || read_default_bands(&active),
+            resolved_bands,
+            expression,
+            resampling,
+            unscale,
+            nodata,
+            ortho_dem,
+        )?;
         ds.ctx.run_gil_free(
             py,
             read_batch_async(Arc::new(active), geoboxes, opts, max_concurrency),
@@ -1602,7 +1655,7 @@ pub fn read_batch(
                 "when geoboxes is omitted, first argument must be an iterable of (reader, geobox) pairs",
             )
         })?;
-        let mut pairs: Vec<(AnyReader, PyGeoBox)> = Vec::new();
+        let mut pairs: Vec<(AnyReader, PyGeoBox, ReadOpts)> = Vec::new();
         let mut ctx_opt: Option<ContextInner> = None;
         for item in iter {
             let item = item?;
@@ -1615,16 +1668,30 @@ pub fn read_batch(
             if ctx_opt.is_none() {
                 ctx_opt = Some(ds.ctx.clone());
             }
-            pairs.push((ds.current_reader(py)?, gbox));
+            let active = ds.current_reader(py)?;
+            let opts = build_read_opts_for(
+                || read_default_bands(&active),
+                resolved_bands.clone(),
+                expression,
+                resampling,
+                unscale,
+                nodata,
+                ortho_dem.clone(),
+            )?;
+            pairs.push((active, gbox, opts));
         }
         let Some(ctx) = ctx_opt else {
+            let _ = build_read_opts(
+                resolved_bands,
+                expression,
+                resampling,
+                unscale,
+                nodata,
+                ortho_dem,
+            )?;
             return Ok(Vec::new());
         };
-        ctx.run_gil_free(
-            py,
-            read_pairs_async(pairs, opts, max_concurrency),
-            tiler_err,
-        )
+        ctx.run_gil_free(py, read_pairs_async(pairs, max_concurrency), tiler_err)
     }
 }
 

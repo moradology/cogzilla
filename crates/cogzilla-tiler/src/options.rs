@@ -10,9 +10,11 @@ use cogzilla_kernel::{
     ColorFormula, ColormapName, OutputFormat, ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
 
+use crate::algorithm_math::preset_bands;
 use crate::algorithms::{AlgorithmDef, DemParams, ParamDefault, lookup_algorithm};
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
+use crate::output::select::DefaultBands;
 use crate::plan::{BandSelection, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat};
 use crate::style::resolve::{
     bind_speckle_inputs, compile_expr_cached, preset_program, resolve_dem_style,
@@ -212,14 +214,19 @@ enum BoundOp<'a> {
         algorithm: SpeckleAlgorithm,
         post: Option<SpectralExpr>,
     },
-    Preset(SpectralExpr),
+    Preset(SpectralExpr, DefaultBands),
     Exprs(Vec<ExprProgram>),
     Bands(&'a [u16]),
 }
 
-fn compile_scalar_part(raw: &str, target: OpTarget) -> Result<ExprProgram, TilerError> {
+fn compile_scalar_part(
+    raw: &str,
+    target: OpTarget,
+    bidx: &[u16],
+    data_bands: DefaultBands,
+) -> Result<ExprProgram, TilerError> {
     if let Some(preset) = resolve_expression_preset(raw) {
-        preset_program(preset).ok_or_else(|| match target {
+        preset_program(preset, bidx, data_bands)?.ok_or_else(|| match target {
             OpTarget::Read => TilerError::NotImplemented(format!(
                 "multi-band spectral preset '{raw}' cannot be represented in ReadOpts; use into_render_plan() instead"
             )),
@@ -310,7 +317,12 @@ impl Default for RenderOptions {
 }
 
 impl RenderOptions {
-    fn bind_op(&self, target: OpTarget) -> Result<BoundOp<'_>, TilerError> {
+    /// `data_bands` is asked only for an operation whose bands the request leaves out.
+    fn bind_op(
+        &self,
+        target: OpTarget,
+        data_bands: impl FnOnce() -> DefaultBands,
+    ) -> Result<BoundOp<'_>, TilerError> {
         if let Some(bands) = &self.bands {
             let cap = match target {
                 OpTarget::Read => usize::MAX,
@@ -333,8 +345,12 @@ impl RenderOptions {
                 self.speckle_looks,
                 self.speckle_to_db,
             ) {
-                let (bands_1based, post) =
-                    bind_speckle_inputs(def.name, self.bands.as_deref().unwrap_or(&[]), expr_opt)?;
+                let (bands_1based, post) = bind_speckle_inputs(
+                    def.name,
+                    self.bands.as_deref().unwrap_or(&[]),
+                    data_bands(),
+                    expr_opt,
+                )?;
                 return Ok(BoundOp::Speckle {
                     bands_1based,
                     algorithm,
@@ -349,11 +365,17 @@ impl RenderOptions {
             if parts.len() == 1
                 && let Some(preset) = resolve_expression_preset(parts[0])
             {
-                return Ok(BoundOp::Preset(preset));
+                return Ok(BoundOp::Preset(preset, data_bands()));
             }
+            let data_bands = if parts.iter().any(|p| resolve_expression_preset(p).is_some()) {
+                data_bands()
+            } else {
+                0.into()
+            };
+            let bidx = self.bands.as_deref().unwrap_or(&[]);
             let progs = parts
                 .into_iter()
-                .map(|p| compile_scalar_part(p, target))
+                .map(|p| compile_scalar_part(p, target, bidx, data_bands))
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(BoundOp::Exprs(progs));
         }
@@ -363,11 +385,10 @@ impl RenderOptions {
 
     /// Resolve these options into a canonical [`RenderStyle`].
     ///
-    /// `band_count` is invoked lazily only when neither `algorithm`, `expression`, nor explicit
-    /// `bands` determines the band selection.
-    pub fn resolve_style(
+    /// `data_bands` is invoked lazily, only when the request does not itself say which bands to read.
+    pub fn resolve_style<B: Into<DefaultBands>>(
         &self,
-        band_count: impl FnOnce() -> u16,
+        data_bands: impl FnOnce() -> B,
     ) -> Result<RenderStyle, TilerError> {
         let explicit_colormap = self
             .colormap
@@ -376,17 +397,18 @@ impl RenderOptions {
             .filter(|s| !s.is_empty())
             .map(parse_colormap)
             .transpose()?;
-        self.resolve_style_with_colormap(band_count, explicit_colormap)
+        self.resolve_style_with_colormap(data_bands, explicit_colormap)
     }
 
     /// Resolve a [`RenderStyle`] using a pre-parsed optional explicit [`ColormapName`],
     /// skipping string parsing of `self.colormap`.
-    pub fn resolve_style_with_colormap(
+    pub fn resolve_style_with_colormap<B: Into<DefaultBands>>(
         &self,
-        band_count: impl FnOnce() -> u16,
+        data_bands: impl FnOnce() -> B,
         explicit_colormap: Option<ColormapName>,
     ) -> Result<RenderStyle, TilerError> {
-        match self.bind_op(OpTarget::Render)? {
+        let data_bands = std::cell::LazyCell::new(|| data_bands().into());
+        match self.bind_op(OpTarget::Render, || *data_bands)? {
             BoundOp::Algorithm(def) => {
                 let band_1based = self
                     .bands
@@ -433,25 +455,28 @@ impl RenderOptions {
                     colormap: explicit_colormap.unwrap_or(DEFAULT_COLORMAP),
                 })
             }
-            BoundOp::Preset(SpectralExpr::SarRgb) => {
+            BoundOp::Preset(preset @ SpectralExpr::SarRgb, data_bands) => {
                 if explicit_colormap.is_some() {
                     return Err(TilerError::BadRequest(
                         "colormap cannot be applied to multi-band or RGB output".into(),
                     ));
                 }
-                let bands_1based = match self.bands.as_deref() {
-                    Some(b) if b.len() >= 2 => [b[0], b[1]],
-                    _ => [1, 2],
-                };
+                let bands = preset_bands(
+                    preset.as_str(),
+                    preset,
+                    self.bands.as_deref().unwrap_or(&[]),
+                    data_bands,
+                )?;
                 let [r, g, b] = self.rescale_rgb.unwrap_or(DEFAULT_SAR_RGB_RESCALE);
                 Ok(RenderStyle::SarRgb {
-                    bands_1based,
+                    bands_1based: [bands[0], bands[1]],
                     rescale_min: [r.0, g.0, b.0],
                     rescale_max: [r.1, g.1, b.1],
                 })
             }
-            BoundOp::Preset(preset) => {
-                let prog = preset_program(preset).ok_or_else(|| {
+            BoundOp::Preset(preset, data_bands) => {
+                let bidx = self.bands.as_deref().unwrap_or(&[]);
+                let prog = preset_program(preset, bidx, data_bands)?.ok_or_else(|| {
                     TilerError::BadRequest(format!("unsupported spectral preset '{preset:?}'"))
                 })?;
                 Ok(RenderStyle::ExprVm {
@@ -512,11 +537,13 @@ impl RenderOptions {
                 })
             }
             BoundOp::Bands(_) => {
-                if explicit_colormap.is_none() && band_count() >= 3 {
+                if explicit_colormap.is_none()
+                    && let Some(bands_1based) = data_bands.first()
+                {
                     let (rescale_min, rescale_max) = self.rgb_rescale();
                     Ok(RenderStyle::Rgb {
                         require_all_valid: false,
-                        bands_1based: [1, 2, 3],
+                        bands_1based,
                         rescale_min,
                         rescale_max,
                     })
@@ -532,9 +559,9 @@ impl RenderOptions {
     }
 
     /// Resolve these options into a complete [`RenderPlan`].
-    pub fn into_render_plan(
+    pub fn into_render_plan<B: Into<DefaultBands>>(
         &self,
-        band_count: impl FnOnce() -> u16,
+        data_bands: impl FnOnce() -> B,
     ) -> Result<RenderPlan, TilerError> {
         let explicit_colormap = self
             .colormap
@@ -552,18 +579,18 @@ impl RenderOptions {
             Some(r) => parse_resample_mode(r)?,
             None => DEFAULT_RESAMPLE_MODE,
         };
-        self.into_render_plan_with_parsed(band_count, explicit_colormap, resample)
+        self.into_render_plan_with_parsed(data_bands, explicit_colormap, resample)
     }
 
     /// Build a [`RenderPlan`] using pre-parsed `explicit_colormap` and `resample`, skipping
     /// repeated string parsing of `self.colormap` and `self.resample`.
-    pub fn into_render_plan_with_parsed(
+    pub fn into_render_plan_with_parsed<B: Into<DefaultBands>>(
         &self,
-        band_count: impl FnOnce() -> u16,
+        data_bands: impl FnOnce() -> B,
         explicit_colormap: Option<ColormapName>,
         resample: ResampleMode,
     ) -> Result<RenderPlan, TilerError> {
-        let style = self.resolve_style_with_colormap(band_count, explicit_colormap)?;
+        let style = self.resolve_style_with_colormap(data_bands, explicit_colormap)?;
         let format = match self
             .format
             .as_deref()
@@ -599,6 +626,15 @@ impl RenderOptions {
 
     /// Resolve these options into [`ReadOpts`] for [`crate::DatasetReader::read`].
     pub fn into_read_opts(&self) -> Result<ReadOpts, TilerError> {
+        self.into_read_opts_for(|| u16::MAX.into())
+    }
+
+    /// Resolve these options into [`ReadOpts`], supplying the dataset's default data bands so
+    /// implicit spectral presets skip non-data (e.g. alpha) bands.
+    pub fn into_read_opts_for(
+        &self,
+        data_bands: impl FnOnce() -> DefaultBands,
+    ) -> Result<ReadOpts, TilerError> {
         let resample = match self
             .resample
             .as_deref()
@@ -608,7 +644,7 @@ impl RenderOptions {
             Some(r) => parse_resample_mode(r)?,
             None => DEFAULT_RESAMPLE_MODE,
         };
-        let bands = match self.bind_op(OpTarget::Read)? {
+        let bands = match self.bind_op(OpTarget::Read, data_bands)? {
             BoundOp::Algorithm(def) => {
                 return Err(TilerError::NotImplemented(format!(
                     "algorithm '{}' ({:?}) cannot be represented in ReadOpts; use into_render_plan() instead",
@@ -624,17 +660,20 @@ impl RenderOptions {
                 algorithm,
                 post,
             },
-            BoundOp::Preset(preset) => {
-                BandSelection::Expr(preset_program(preset).ok_or_else(|| {
+            BoundOp::Preset(preset, data_bands) => {
+                let bidx = self.bands.as_deref().unwrap_or(&[]);
+                BandSelection::Expr(preset_program(preset, bidx, data_bands)?.ok_or_else(|| {
                     TilerError::NotImplemented(format!(
                         "multi-band spectral preset '{}' cannot be represented in ReadOpts; use into_render_plan() instead",
                         self.expression.as_deref().unwrap_or("").trim()
                     ))
                 })?)
             }
-            BoundOp::Exprs(mut progs) if progs.len() == 1 => {
-                BandSelection::Expr(progs.pop().unwrap_or_else(|| unreachable!("checked len == 1")))
-            }
+            BoundOp::Exprs(mut progs) if progs.len() == 1 => BandSelection::Expr(
+                progs
+                    .pop()
+                    .unwrap_or_else(|| unreachable!("checked len == 1")),
+            ),
             BoundOp::Exprs(progs) => BandSelection::ExprMulti(progs),
             BoundOp::Bands(b) if !b.is_empty() => BandSelection::Indices(b.to_vec()),
             BoundOp::Bands(_) => BandSelection::All,

@@ -267,7 +267,7 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
 
     // build_resolved_style_for_assets & target_grid_asset & stac_reader_from_assets
     let spec = OutputStyleSpec {
-        default_bands: 1,
+        default_bands: 1.into(),
         sample_type: SampleType::Uint8,
         fmt: cogzilla_tiler::OutputFormat::Png,
         ct: "image/png",

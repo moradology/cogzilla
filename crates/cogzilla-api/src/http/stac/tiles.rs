@@ -7,8 +7,7 @@ use crate::http::Resp;
 use crate::http::array_resolve::{ArrayAsked, stac_array_in_its_type_opened};
 use crate::http::band_request::resolve_resample;
 use crate::http::format::{
-    FormatRequest, FormatSource, data_band_count, default_band_count, target_grid_cog,
-    widest_sample_type,
+    FormatRequest, FormatSource, default_bands, target_grid_cog, widest_sample_type,
 };
 use crate::http::ogc::{
     TileRequestParams, build_resolved_tile_request_for_tms, build_tile_request_for_tms,
@@ -178,7 +177,7 @@ pub(super) async fn handle_tile(
                     TileCoord::new(z, x, y),
                     r.assets[0].as_cog().map(|c| c.as_ref()),
                 );
-                let db = default_band_count(&r.assets);
+                let db = default_bands(&r.assets);
                 let st = widest_sample_type(&r.assets);
                 let vector_alg = pq_stac
                     .algorithm
@@ -199,11 +198,7 @@ pub(super) async fn handle_tile(
                         .iter()
                         .filter_map(|a| a.as_cog().cloned())
                         .collect();
-                    let db_cog = if cogs.len() > 1 {
-                        cogs.len() as u16
-                    } else {
-                        data_band_count(cogs[0].index.full_res())
-                    };
+                    let db_cog = default_bands(&cogs);
                     let (mut tr, ct, etag) = build_resolved_tile_request_for_tms(
                         engine,
                         &mut pq_stac,

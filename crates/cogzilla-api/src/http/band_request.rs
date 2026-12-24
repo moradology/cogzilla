@@ -7,6 +7,7 @@ use crate::http::query::RescaleSpec;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::ResampleMode;
 use cogzilla_tiler::TilerError;
+use cogzilla_tiler::output::select::DefaultBands;
 use cogzilla_tiler::plan::dims as core_dims;
 use cogzilla_tiler::style::resolve as core_style;
 
@@ -142,7 +143,7 @@ pub(super) fn algorithm_over_expression(
 
 pub(super) fn build_render_style(
     pq: &ParsedQuery,
-    default_bands: u16,
+    default_bands: impl Into<DefaultBands>,
     sample_type: cogzilla_tiler::SampleType,
 ) -> Result<RenderStyle, TilerError> {
     let inputs = to_style_inputs(pq);

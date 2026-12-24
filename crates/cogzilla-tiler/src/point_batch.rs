@@ -19,6 +19,7 @@ use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, ZarrSparseChunks, ZarrStore};
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
+use crate::output::select::DefaultBands;
 
 /// 2-D Morton Z-order space-filling key interleaving `(x, y)` 16-bit/32-bit coordinates so
 /// adjacent sparse blocks sort tightly for coalesced HTTP/S3 range requests and CPU cache reuse.
@@ -422,10 +423,10 @@ fn eval_stencil_on_axis(
 }
 
 fn select_cog_bands(
-    count: usize,
-    extra_samples: &[u16],
+    ifd: &cogzilla_tiff::IfdMeta,
     selected_1based: Option<&[u16]>,
 ) -> Result<(Vec<usize>, Vec<String>), TilerError> {
+    let count = usize::from(ifd.samples_per_pixel);
     if let Some(sel) = selected_1based
         && !sel.is_empty()
     {
@@ -440,10 +441,10 @@ fn select_cog_bands(
         }
         return Ok((bands, names));
     }
-    let alpha_idx = cogzilla_codec::alpha_channel_index(count, extra_samples);
-    let data_bands: Vec<usize> = (0..count).filter(|&b| Some(b) != alpha_idx).collect();
-    let names = data_bands.iter().map(|&b| format!("b{}", b + 1)).collect();
-    Ok((data_bands, names))
+    Ok(DefaultBands::of(ifd)
+        .iter()
+        .map(|b| (usize::from(b - 1), format!("b{b}")))
+        .unzip())
 }
 
 /// Sample a batch of WGS84 `(lon, lat)` points against an `OpenedCog` at IFD index `ifd_idx`,
@@ -592,9 +593,7 @@ pub(crate) async fn sample_cog_inner<S: CogBlockStore>(
     } else {
         0
     };
-    let count = ifd.samples_per_pixel as usize;
-    let (data_bands, band_names) =
-        select_cog_bands(count, &ifd.extra_samples, selected_bands_1based)?;
+    let (data_bands, band_names) = select_cog_bands(ifd, selected_bands_1based)?;
     if lonlat_pts.is_empty() {
         return Ok(SampledPointMatrix::empty(band_names.clone(), band_names, 0));
     }
@@ -1054,13 +1053,42 @@ pub async fn sample_zarr_points_bands(
 #[cfg(test)]
 mod tests;
 
+/// Which bands of a dataset a point query reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointBands {
+    /// The data bands, without alpha.
+    Data,
+    /// Every source band including alpha, so that `bidx` and `bN` index the values directly.
+    Source,
+}
+
+impl PointBands {
+    /// Read every source band when the request names bands itself.
+    pub const fn for_request(names_bands: bool) -> Self {
+        if names_bands {
+            Self::Source
+        } else {
+            Self::Data
+        }
+    }
+
+    /// Band selection for [`CogPointSampleOptions::selected_bands_1based`], `None` for the default.
+    pub(crate) fn selection(self, cog: &OpenedCog) -> Option<Vec<u16>> {
+        match self {
+            Self::Data => None,
+            Self::Source => Some((1..=cog.index.full_res().samples_per_pixel).collect()),
+        }
+    }
+}
+
 /// Canonical single-COG WGS84 point sample: normalizes longitude, drops a redundant
-/// `nodata_override`, samples IFD 0 with nearest resampling and all bands, and maps an
+/// `nodata_override`, samples `bands` of IFD 0 with nearest resampling, and maps an
 /// outside-bounds point to [`TilerError::NotFound`].
 pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cog: &OpenedCog,
     (lon, lat): (f64, f64),
+    bands: PointBands,
     unscale: bool,
     nodata_override: Option<f64>,
     ortho: &crate::ortho::OrthoOptions,
@@ -1074,7 +1102,7 @@ pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
         &[(norm_lon, lat)],
         &CogPointSampleOptions {
             ifd_idx: 0,
-            selected_bands_1based: None,
+            selected_bands_1based: bands.selection(cog).as_deref(),
             resample: ResampleMode::Nearest,
             unscale,
             nodata_override,

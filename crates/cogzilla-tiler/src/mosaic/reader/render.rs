@@ -1,4 +1,6 @@
 use super::*;
+use crate::output::select::{DefaultBands, default_bands};
+use crate::point_batch::PointBands;
 
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     /// Shared WebMercator XYZ fast-path eligibility check for [`Self::try_render_fast_scenes`]
@@ -92,6 +94,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     dispatch,
                     self.query.tolerate_asset_failure,
                     probe_unfilled,
+                    self.style_bands,
                 )
                 .await?
         } else {
@@ -101,6 +104,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     scenes,
                     dispatch,
                     self.query.tolerate_asset_failure,
+                    self.style_bands,
                 )
                 .await?;
             (raw, Vec::new(), path, false)
@@ -204,6 +208,20 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         my: f64,
         opts: &PointOpts,
     ) -> Result<(Vec<MosaicAssetPoint>, Vec<String>), TilerError> {
+        self.point_assets_bands(lon, lat, mx, my, PointBands::Data, opts)
+            .await
+    }
+
+    /// [`Self::point_assets`], reading `bands` of each scene with a single asset.
+    pub async fn point_assets_bands(
+        &self,
+        lon: f64,
+        lat: f64,
+        mx: f64,
+        my: f64,
+        bands: PointBands,
+        opts: &PointOpts,
+    ) -> Result<(Vec<MosaicAssetPoint>, Vec<String>), TilerError> {
         let probe = crate::work::current_cancel_probe();
         let cq = CatalogQuery {
             bbox_3857: [mx, my, mx, my],
@@ -234,12 +252,18 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 continue;
             }
             let mut points = Vec::with_capacity(hrefs.len());
+            let mut data_bands = DefaultBands::from(hrefs.len() as u16);
             for href in hrefs.iter() {
                 let point = match CogReader::open(Arc::clone(&self.ctx), href).await {
-                    Ok(reader) => match reader.point(lon, lat, opts).await {
-                        Err(e) if e.is_outside_coverage() => continue 'scenes,
-                        point => point,
-                    },
+                    Ok(reader) => {
+                        if hrefs.len() == 1 {
+                            data_bands = DefaultBands::of(reader.cog.index.full_res());
+                        }
+                        match reader.point_bands(lon, lat, bands, opts).await {
+                            Err(e) if e.is_outside_coverage() => continue 'scenes,
+                            point => point,
+                        }
+                    }
                     Err(e) => Err(e),
                 };
                 match point {
@@ -260,6 +284,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     exact_values: pt.exact_values,
                     band_descriptions: pt.band_names.clone(),
                     band_names: pt.band_names,
+                    data_bands,
                 },
                 // Several assets: the first band of each.
                 Err(points) => {
@@ -280,6 +305,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             .map(|(i, b)| self.query.assets.get(i).unwrap_or(b).clone())
                             .collect(),
                         band_names,
+                        data_bands,
                     }
                 }
             });
@@ -411,6 +437,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     continue;
                 }
             };
+            let own_style = self
+                .style_bands
+                .and_then(|from| plan.style.for_default_bands(from, default_bands(&cogs)));
+            let bands = own_style
+                .as_ref()
+                .and_then(RenderStyle::direct_band_indices)
+                .unwrap_or(bands);
             let kind = exact_output_kind(&cogs, bands);
             if !matches!(kind, SampleType::Int64 | SampleType::Uint64)
                 || (fold.is_some() && kind != req.out_kind)
@@ -418,6 +451,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 return Ok(None);
             }
             req.out_kind = kind;
+            let scene_req = ExactF64RenderRequest {
+                bands_1based: bands,
+                ..req
+            };
             let limit = self.query.max_fold_bytes;
             type WideFold = Fold<Option<i64>>;
             WideFold::check_working_limit(method, bands.len(), pixels, limit, "mosaic dimensions")?;
@@ -442,7 +479,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 lease.try_grow_to(bytes)?;
             }
             let res = if cogs.len() == 1 {
-                sample_exact_array(&self.ctx, &cogs[0], &req).await
+                sample_exact_array(&self.ctx, &cogs[0], &scene_req).await
             } else {
                 let slots = bands
                     .iter()
@@ -451,7 +488,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             .map(|slot| (slot.as_usize(), 1))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                sample_exact_stack(&self.ctx, &cogs, &slots, req, false, false).await
+                sample_exact_stack(&self.ctx, &cogs, &slots, scene_req, false, false).await
             };
             let Some(mut scene) =
                 tracker.observe_render(res, hrefs, self.query.tolerate_asset_failure)?

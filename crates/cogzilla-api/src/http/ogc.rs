@@ -15,7 +15,7 @@ use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::TileCoord;
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::output::select::data_band_count;
+use cogzilla_tiler::output::select::DefaultBands;
 use cogzilla_tiler::plan::tile::{self as core_tile, ResolvedTileRequest};
 use cogzilla_tiler::statistics::options as core_stats_opts;
 use hyper::StatusCode;
@@ -140,7 +140,7 @@ fn maybe_upgrade_multiband_default(
     fmt: OutputFormat,
     ct: &str,
     pq: &ParsedQuery,
-    default_bands: u16,
+    default_bands: DefaultBands,
 ) -> RenderStyle {
     core_tile::maybe_upgrade_multiband_default(
         style,
@@ -165,7 +165,7 @@ fn keep_algorithm_bands(
     fmt: OutputFormat,
     ct: &str,
     pq: &ParsedQuery,
-    default_bands: u16,
+    default_bands: DefaultBands,
 ) -> RenderStyle {
     core_tile::keep_algorithm_bands(
         style,
@@ -185,7 +185,7 @@ fn keep_algorithm_bands(
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OutputStyleSpec<'a> {
     pub(super) slot_bands: Option<&'a [u16]>,
-    pub(super) default_bands: u16,
+    pub(super) default_bands: DefaultBands,
     pub(super) sample_type: cogzilla_tiler::SampleType,
     pub(super) fmt: OutputFormat,
     pub(super) ct: &'a str,
@@ -214,7 +214,7 @@ pub(super) struct TileRequestParams<'a> {
     pub(super) tile: TileCoord,
     pub(super) scale_opt: Option<u32>,
     pub(super) ext_opt: Option<&'a str>,
-    pub(super) default_bands: u16,
+    pub(super) default_bands: DefaultBands,
     pub(super) sample_type: cogzilla_tiler::SampleType,
 }
 
@@ -259,18 +259,12 @@ pub(super) async fn build_resolved_tile_request_for_tms(
 ) -> Result<(ResolvedTileRequest, &'static str, Option<String>), TilerError> {
     prevalidate_tile_grid_for_tms(pq, params.tile, params.scale_opt, params.ext_opt, tms_id)?;
     let source_cog = cogs.first().map(Arc::as_ref);
-    let eff_default_bands = match source_cog {
-        Some(c) if params.default_bands == c.index.full_res().samples_per_pixel => {
-            data_band_count(c.index.full_res())
-        }
-        _ => params.default_bands,
-    };
     let etag_extra = crate::stats::auto_rescale::resolve_cog_rescale(
         engine,
         pq,
         cogs,
         slot_bands,
-        eff_default_bands,
+        params.default_bands,
         params.sample_type,
     )
     .await?;
@@ -454,11 +448,12 @@ pub(super) fn finalize_prepared_render_style(
 
 pub(super) fn build_style_for_output(
     pq: &ParsedQuery,
-    default_bands: u16,
+    default_bands: impl Into<DefaultBands>,
     sample_type: cogzilla_tiler::SampleType,
     fmt: OutputFormat,
     ct: &str,
 ) -> Result<RenderStyle, TilerError> {
+    let default_bands = default_bands.into();
     let style = build_render_style(pq, default_bands, sample_type)?;
     let style = maybe_upgrade_multiband_default(style, fmt, ct, pq, default_bands);
     let style = keep_algorithm_bands(style, fmt, ct, pq, default_bands);
@@ -596,7 +591,7 @@ pub(super) fn compile_stats_parts(
     read: Option<cogzilla_tiler::SampleType>,
 ) -> Result<core_stats_opts::CompiledStatsParts, TilerError> {
     let inputs = stats_inputs(pq);
-    core_stats_opts::compile_stats_parts(&inputs, parts, read)
+    core_stats_opts::compile_stats_parts(&inputs, parts, read, u16::MAX.into())
 }
 
 pub(super) fn build_stats_options(
@@ -609,7 +604,7 @@ pub(super) fn build_stats_options(
 pub(super) fn build_stats_options_with_bands(
     pq: &ParsedQuery,
     allow_expr: bool,
-    default_bands: u16,
+    default_bands: impl Into<DefaultBands>,
     read: Option<cogzilla_tiler::SampleType>,
 ) -> Result<StatsOptions, TilerError> {
     let inputs = stats_inputs(pq);
@@ -619,7 +614,7 @@ pub(super) fn build_stats_options_with_bands(
     Ok(opts)
 }
 
-pub(super) use core_ogc::apply_point_filters;
+pub(super) use core_ogc::{apply_point_filters, apply_source_point_filters};
 
 #[cfg(test)]
 mod tests;

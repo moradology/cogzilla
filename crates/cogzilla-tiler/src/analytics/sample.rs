@@ -10,8 +10,6 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 #[cfg(feature = "mosaic")]
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
-#[cfg(any(feature = "stac", feature = "mosaic"))]
-use cogzilla_kernel::point_expr::NumexprProgram as PointProgram;
 #[cfg(feature = "zarr")]
 use cogzilla_proj::CrsModel;
 #[cfg(feature = "zarr")]
@@ -24,6 +22,7 @@ use crate::error::TilerError;
 #[cfg(feature = "mosaic")]
 use crate::error::asset_fetch_error;
 use crate::ortho::OrthoOptions;
+use crate::output::select::DefaultBands;
 #[cfg(feature = "stac")]
 use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
 use crate::point_batch::{CogPointSampleOptions, SampledPointMatrix};
@@ -35,11 +34,24 @@ use crate::profile::profile_ifd;
 #[cfg(feature = "stac")]
 use crate::stac::server_helpers::PointStackMode;
 
-#[cfg(any(feature = "stac", feature = "mosaic"))]
+#[cfg(feature = "stac")]
 use super::parse::expression_parts;
-use super::parse::{apply_batch_expression, select_matrix_bands};
+use super::parse::{PointExpr, apply_batch_expression, place_sampled_bands, select_matrix_bands};
 #[cfg(feature = "zarr")]
 use super::parse::{build_points_response_json, build_profile_response_json};
+
+/// Every source band, alpha included.
+fn all_bands(bands: DefaultBands) -> Vec<u16> {
+    (1..=bands.source_count()).collect()
+}
+
+/// The bands `expr` names, or the data bands when it names none.
+fn named_or_data(expr: &PointExpr, data_bands: DefaultBands) -> Vec<u16> {
+    match expr.named() {
+        [] => data_bands.iter().collect(),
+        named => named.to_vec(),
+    }
+}
 
 /// Sample one or more COGs at `lonlat_pts`, applying `expr_raw` or `bidx` selection.
 #[allow(clippy::too_many_arguments)]
@@ -57,9 +69,16 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
     ds_m: Option<f64>,
 ) -> Result<SampledPointMatrix, TilerError> {
     if cogs.len() == 1 {
-        let band_sel = (expr_raw.is_none() && !bidx.is_empty()).then_some(bidx);
+        let data_bands = DefaultBands::of(cogs[0].index.full_res());
+        let expr = expr_raw
+            .map(|raw| PointExpr::compile(raw, bidx, data_bands))
+            .transpose()?;
+        let expr_bands = expr.as_ref().map(|expr| named_or_data(expr, data_bands));
+        let band_sel = expr_bands
+            .as_deref()
+            .or_else(|| (!bidx.is_empty()).then_some(bidx));
         let ifd_idx = profile_ifd(tiler, &cogs[0], ds_m)?;
-        let mut mat = crate::point_batch::sample_cog_inner(
+        let mat = crate::point_batch::sample_cog_inner(
             tiler,
             &cogs[0],
             lonlat_pts,
@@ -75,12 +94,17 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
             expr_raw.is_none(),
         )
         .await?;
-        if expr_raw.is_some() {
-            mat = apply_batch_expression(mat, expr_raw)?;
-        }
-        Ok(mat)
+        Ok(match (expr, &expr_bands) {
+            (Some(expr), Some(sampled)) => {
+                expr.apply(place_sampled_bands(mat, sampled, &all_bands(data_bands)))
+            }
+            _ => mat,
+        })
     } else {
         let n = cogs.len();
+        let expr = expr_raw
+            .map(|raw| PointExpr::compile(raw, bidx, (n as u16).into()))
+            .transpose()?;
         let futs = cogs.into_iter().map(|cog| async move {
             let ifd_idx = profile_ifd(tiler, &cog, ds_m)?;
             crate::point_batch::sample_cog_inner(
@@ -89,7 +113,8 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
                 lonlat_pts,
                 &CogPointSampleOptions {
                     ifd_idx,
-                    selected_bands_1based: None,
+                    // Only the first band of each goes on the stack.
+                    selected_bands_1based: Some(&[1]),
                     resample,
                     unscale,
                     nodata_override: nodata,
@@ -129,8 +154,8 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
             blocks_fetched: total_blocks,
             in_bounds_points: max_in_bounds,
         };
-        if expr_raw.is_some() {
-            mat = apply_batch_expression(mat, expr_raw)?;
+        if let Some(expr) = expr {
+            mat = expr.apply(mat);
         } else if !bidx.is_empty() {
             mat = select_matrix_bands(mat, bidx)?;
         }
@@ -167,34 +192,136 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
     ds_m: Option<f64>,
 ) -> Result<SampledPointMatrix, TilerError> {
     let entry_opts = opts.entry_opts;
+    let route_mode = crate::stac::server_helpers::StacRouteMode::from_prefix(opts.stac_prefix);
     let mode = PointStackMode::prepare(
         &names,
         &entry_opts,
-        crate::stac::server_helpers::StacRouteMode::from_prefix(opts.stac_prefix),
+        route_mode,
         opts.expr_raw,
         rewritten_expr.is_some(),
     )?;
 
-    let n_assets = names.len();
-    let futs = cogs.into_iter().enumerate().map(|(idx, cog)| {
-        let sel = if mode.is_single_asset() {
-            None
-        } else {
-            entry_opts[idx].1.clone()
+    let point_bands = crate::stac::server_helpers::stac_point_bands(
+        &names,
+        &entry_opts,
+        opts.stac_prefix,
+        opts.expr_raw,
+        rewritten_expr.is_some(),
+        opts.asset_as_band,
+        opts.bidx,
+    )?;
+
+    // Lay the stack out, and find which of its bands are wanted, before reading anything.
+    let mut assets = Vec::with_capacity(names.len());
+    for (idx, (name, cog)) in names.iter().zip(&cogs).enumerate() {
+        let data_bands = DefaultBands::of(cog.index.full_res());
+        let (own, sel) = &entry_opts[idx];
+        let own_expr = own
+            .as_deref()
+            .filter(|_| !mode.is_single_asset())
+            .map(|own| PointExpr::compile_band_math(own, data_bands.source_count()))
+            .transpose()?;
+        let columns = match (&own_expr, sel) {
+            (Some(own), _) => named_or_data(own, data_bands),
+            (None, Some(sel)) => {
+                let nb = data_bands.source_count();
+                if let Some(&b) = sel.iter().find(|&&b| b == 0 || b > nb) {
+                    return Err(TilerError::band_out_of_range(usize::from(b), nb.into()));
+                }
+                if mode.is_single_asset() {
+                    // The expression is rewritten to the file's own bands.
+                    all_bands(data_bands)
+                } else {
+                    sel.clone()
+                }
+            }
+            (None, None) => point_bands[idx]
+                .selection(cog)
+                .unwrap_or_else(|| data_bands.iter().collect()),
         };
+        if opts.asset_as_band {
+            crate::stac::server_helpers::validate_asset_as_band_single(
+                name,
+                own.as_deref(),
+                sel.as_deref(),
+                columns.len(),
+            )?;
+        }
+        let stacked = match own_expr {
+            Some(ref own) => vec![0; own.output_count()],
+            None => columns.clone(),
+        };
+        assets.push((own_expr, columns, stacked));
+    }
+    let effective_expr = match opts.expr_raw {
+        Some(expr) if matches!(mode, PointStackMode::Named) => {
+            let stacked: Vec<_> = assets.iter().map(|(_, _, s)| s.clone()).collect();
+            Some(crate::stac::server_helpers::rewrite_named_stac_point_expr(
+                expr, &names, &stacked,
+            )?)
+        }
+        Some(expr) if let Some(sel) = mode.pick() => Some(
+            crate::stac::server_helpers::rewrite_picked_point_expr(expr, &names, sel, route_mode)?,
+        ),
+        _ => rewritten_expr,
+    };
+    let stack_len: usize = assets.iter().map(|(_, _, stacked)| stacked.len()).sum();
+    let expr = effective_expr
+        .map(|raw| {
+            let whole = mode.is_single_asset() && (mode.pick().is_some() || !opts.asset_as_band);
+            let data_bands = match cogs.as_slice() {
+                [only] if whole => DefaultBands::of(only.index.full_res()),
+                _ => (stack_len as u16).into(),
+            };
+            PointExpr::compile(&raw, mode.preset_bidx(route_mode, opts.bidx), data_bands)
+        })
+        .transpose()?;
+    let pick = (expr.is_none()
+        && !opts.bidx.is_empty()
+        && entry_opts.iter().all(|(o, s)| o.is_none() && s.is_none()))
+    .then_some(opts.bidx);
+    if let Some(&b) = pick
+        .iter()
+        .copied()
+        .flatten()
+        .find(|&&b| b == 0 || usize::from(b) > stack_len)
+    {
+        return Err(TilerError::band_out_of_range(usize::from(b), stack_len));
+    }
+    // 1-based places on the stack that are wanted; every one when empty.
+    let wanted = expr.as_ref().map(PointExpr::named).or(pick).unwrap_or(&[]);
+
+    let mut offset = 0;
+    let futs = cogs.into_iter().zip(&assets).map(|(cog, asset)| {
+        let (own_expr, columns, stacked) = asset;
+        let mut sampled: Vec<u16> = columns
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| {
+                own_expr.is_some()
+                    || wanted.is_empty()
+                    || wanted.iter().any(|&w| usize::from(w) == offset + i + 1)
+            })
+            .map(|(_, &b)| b)
+            .collect();
+        if sampled.is_empty() {
+            // Still says which points the asset covers.
+            sampled.extend(columns.first());
+        }
+        offset += stacked.len();
         let ortho_ref = &opts.ortho;
         let unscale = opts.unscale;
         let nodata = opts.nodata;
         let max_blocks = opts.max_batch_blocks;
         async move {
             let ifd_idx = profile_ifd(tiler, &cog, ds_m)?;
-            sample_cog_points_at_ifd_with_ortho(
+            let mat = sample_cog_points_at_ifd_with_ortho(
                 tiler,
                 &cog,
                 lonlat_pts,
                 &CogPointSampleOptions {
                     ifd_idx,
-                    selected_bands_1based: sel.as_deref(),
+                    selected_bands_1based: Some(&sampled),
                     resample,
                     unscale,
                     nodata_override: nodata,
@@ -202,109 +329,51 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
                     ortho: ortho_ref,
                 },
             )
-            .await
+            .await?;
+            Ok::<_, TilerError>(match own_expr {
+                Some(own) => {
+                    let source = all_bands(DefaultBands::of(cog.index.full_res()));
+                    own.apply(place_sampled_bands(mat, &sampled, &source))
+                }
+                None => place_sampled_bands(mat, &sampled, columns),
+            })
         }
     });
     let ordered = try_join_all(futs).await?;
 
-    let n_pts = lonlat_pts.len();
-    let mut stack_rows: Vec<Vec<f64>> = vec![Vec::new(); n_pts];
-    let mut stack_descs: Vec<String> = Vec::new();
-    let mut stacked_bands: Vec<Vec<u16>> = Vec::with_capacity(n_assets);
+    let mut stack_rows: Vec<Vec<f64>> = vec![Vec::with_capacity(stack_len); lonlat_pts.len()];
+    let mut stack_descs: Vec<String> = Vec::with_capacity(stack_len);
     let mut total_blocks = 0usize;
     let mut max_in_bounds = 0usize;
-
-    for ((name, mat), (own, sel)) in names.iter().zip(ordered).zip(&entry_opts) {
+    for (((name, mat), (own, _)), (own_expr, columns, _)) in
+        names.iter().zip(ordered).zip(&entry_opts).zip(&assets)
+    {
         total_blocks += mat.blocks_fetched;
         max_in_bounds = max_in_bounds.max(mat.in_bounds_points);
-        let mut on_stack = Vec::new();
-        let nb = mat.band_names.len();
-        if opts.asset_as_band {
-            crate::stac::server_helpers::validate_asset_as_band_single(
-                name,
-                own.as_deref(),
-                sel.as_deref(),
-                nb,
-            )?;
+        match own.as_deref().filter(|_| own_expr.is_some()) {
+            Some(own) => {
+                stack_descs.extend(expression_parts(own).map(|part| format!("{name}_{part}")));
+            }
+            None if opts.asset_as_band => stack_descs.extend(columns.iter().map(|_| name.clone())),
+            None => stack_descs.extend(columns.iter().map(|b| format!("{name}_b{b}"))),
         }
-        if !mode.is_single_asset()
-            && let Some(own_expr) = own.as_deref()
-        {
-            let prog = PointProgram::compile(own_expr, nb)
-                .map_err(|e| TilerError::BadRequest(e.to_string()))?;
-            let inputs = crate::shims::shared_point_inputs(&prog);
-            for (r_i, row) in mat.rows.iter().enumerate() {
-                if inputs.iter().any(|&i| !row[i].is_finite()) {
-                    stack_rows[r_i].extend(std::iter::repeat_n(f64::NAN, prog.outputs().len()));
-                    continue;
-                }
-                for part in 0..prog.outputs().len() {
-                    stack_rows[r_i].push(crate::shims::point_eval(&prog, part, row));
-                }
-            }
-            for part_str in expression_parts(own_expr) {
-                stack_descs.push(format!("{name}_{part_str}"));
-                on_stack.push(0);
-            }
-        } else {
-            let keep_cols: usize = if opts.asset_as_band && mode.pick().is_none() {
-                nb.min(1)
-            } else {
-                nb
-            };
-            for c in 0..keep_cols {
-                let orig_b = if let Some(sel) = sel.as_deref()
-                    && !mode.is_single_asset()
-                {
-                    sel[c]
-                } else {
-                    (c + 1) as u16
-                };
-                let desc = if opts.asset_as_band {
-                    name.clone()
-                } else {
-                    format!("{name}_b{orig_b}")
-                };
-                stack_descs.push(desc);
-                on_stack.push(orig_b);
-            }
-            for (r_i, row) in mat.rows.iter().enumerate() {
-                stack_rows[r_i].extend_from_slice(&row[..keep_cols]);
-            }
+        for (stack_row, row) in stack_rows.iter_mut().zip(&mat.rows) {
+            stack_row.extend_from_slice(row);
         }
-        stacked_bands.push(on_stack);
     }
-
-    let effective_expr = match opts.expr_raw {
-        Some(expr) if matches!(mode, PointStackMode::Named) => {
-            Some(crate::stac::server_helpers::rewrite_named_stac_point_expr(
-                expr,
-                &names,
-                &stacked_bands,
-            )?)
-        }
-        _ => rewritten_expr,
-    };
-
-    let stack_names: Vec<String> = (1..=stack_descs.len()).map(|i| format!("b{i}")).collect();
-    let mut matrix = SampledPointMatrix {
+    let matrix = SampledPointMatrix {
         exact_values: Vec::new(),
-        band_names: stack_names,
+        band_names: (1..=stack_len).map(|i| format!("b{i}")).collect(),
         band_descriptions: stack_descs,
         rows: stack_rows,
         blocks_fetched: total_blocks,
         in_bounds_points: max_in_bounds,
     };
-
-    if let Some(ref expr_str) = effective_expr {
-        if let Some(sel) = mode.pick() {
-            matrix = select_matrix_bands(matrix, sel)?;
-        }
-        matrix = apply_batch_expression(matrix, Some(expr_str))?;
-    } else if !opts.bidx.is_empty() && entry_opts.iter().all(|(o, s)| o.is_none() && s.is_none()) {
-        matrix = select_matrix_bands(matrix, opts.bidx)?;
+    match (expr, pick) {
+        (Some(expr), _) => Ok(expr.apply(matrix)),
+        (None, Some(bidx)) => select_matrix_bands(matrix, bidx),
+        (None, None) => Ok(matrix),
     }
-    Ok(matrix)
 }
 
 /// Options for [`sample_mosaic_matrix`].
@@ -422,7 +491,27 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     } else {
         None
     };
-    let mut asset_samples: HashMap<String, SampledPointMatrix> = HashMap::new();
+    // Scenes of several assets share one stack; each other scene resolves presets on its own bands.
+    let stack_len = opts.assets.len().max(
+        point_scene_order
+            .iter()
+            .flatten()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(1),
+    );
+    let stack_expr = match opts.expr_raw {
+        Some(raw) if is_multi_asset_scene => Some(PointExpr::compile(
+            raw,
+            opts.bidx,
+            (stack_len as u16).into(),
+        )?),
+        _ => None,
+    };
+    let bidx = opts.bidx;
+    let scene_expr_raw = opts.expr_raw.filter(|_| !is_multi_asset_scene);
+    let mut asset_samples: HashMap<String, (SampledPointMatrix, Option<PointExpr>)> =
+        HashMap::new();
     let mut total_blocks = 0usize;
     let mut max_in_bounds = 0usize;
     let mut last_open_err: Option<TilerError> = None;
@@ -453,6 +542,24 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 }
                 Err(e) => return Ok((asset_url, Err(e))),
             };
+            let data_bands = DefaultBands::of(cog.index.full_res());
+            let expr = match scene_expr_raw
+                .map(|raw| PointExpr::compile(raw, bidx, data_bands))
+                .transpose()
+            {
+                Ok(expr) => expr,
+                Err(e) => return Ok((asset_url, Err(e))),
+            };
+            let expr_bands = expr.as_ref().map(|expr| {
+                let mut bands = expr.named().to_vec();
+                if expr.fills_missing() {
+                    // Its value alone does not tell whether the scene has a pixel here.
+                    bands.extend(data_bands.iter());
+                    bands.sort_unstable();
+                    bands.dedup();
+                }
+                bands
+            });
             let ifd_idx = profile_ifd(tiler, &cog, ds_m)?;
             let mat = sample_cog_points_at_ifd_with_ortho(
                 tiler,
@@ -460,7 +567,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 &sub_pts,
                 &CogPointSampleOptions {
                     ifd_idx,
-                    selected_bands_1based: band_sel,
+                    selected_bands_1based: expr_bands.as_deref().or(band_sel),
                     resample,
                     unscale,
                     nodata_override: None,
@@ -469,21 +576,31 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 },
             )
             .await?;
-            Ok((asset_url, Ok(mat)))
+            let mat = match &expr_bands {
+                Some(sampled) => place_sampled_bands(mat, sampled, &all_bands(data_bands)),
+                None => mat,
+            };
+            Ok((asset_url, Ok((mat, expr))))
         }
     });
     let sampled_assets = try_join_all(futs).await?;
 
     for (asset_url, res) in sampled_assets {
         match res {
-            Ok(mat) => {
+            Ok((mat, expr)) => {
                 opened_any = true;
                 total_blocks += mat.blocks_fetched;
                 max_in_bounds = max_in_bounds.max(mat.in_bounds_points);
                 if !is_multi_asset_scene && ref_names.is_none() {
-                    ref_names = Some((mat.band_names.clone(), mat.band_descriptions.clone()));
+                    ref_names = Some(match &expr {
+                        Some(expr) => (
+                            (1..=expr.output_count()).map(|i| format!("b{i}")).collect(),
+                            expr.describe(&mat.band_descriptions),
+                        ),
+                        None => (mat.band_names.clone(), mat.band_descriptions.clone()),
+                    });
                 }
-                asset_samples.insert(asset_url, mat);
+                asset_samples.insert(asset_url, (mat, expr));
             }
             Err(e) => {
                 last_open_err = Some(e);
@@ -496,16 +613,8 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     }
 
     let (mut band_names, mut band_descriptions) = if is_multi_asset_scene {
-        let n_assets = opts.assets.len().max(
-            point_scene_order
-                .iter()
-                .flatten()
-                .map(Vec::len)
-                .max()
-                .unwrap_or(1),
-        );
-        let bnames: Vec<String> = (1..=n_assets).map(|i| format!("b{i}")).collect();
-        let bdescs: Vec<String> = (0..n_assets)
+        let bnames: Vec<String> = (1..=stack_len).map(|i| format!("b{i}")).collect();
+        let bdescs: Vec<String> = (0..stack_len)
             .map(|i| {
                 opts.assets
                     .get(i)
@@ -513,11 +622,17 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                     .unwrap_or_else(|| format!("b{}", i + 1))
             })
             .collect();
-        (bnames, bdescs)
+        match &stack_expr {
+            Some(expr) => (
+                (1..=expr.output_count()).map(|i| format!("b{i}")).collect(),
+                expr.describe(&bdescs),
+            ),
+            None => (bnames, bdescs),
+        }
     } else {
         ref_names.unwrap_or_else(|| (vec!["b1".into()], vec!["b1".into()]))
     };
-    let raw_nb = band_names.len().max(1);
+    let fold_nb = band_names.len().max(1);
 
     let mut scene_local_pos: HashMap<String, HashMap<usize, usize>> = HashMap::new();
     for (url, idxs) in &asset_point_indices {
@@ -528,22 +643,6 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         scene_local_pos.insert(url.clone(), m);
     }
 
-    let expr_prog = if let Some(expr) = opts.expr_raw {
-        let expanded = super::parse::expand_batch_spectral_presets(expr, raw_nb)?;
-        let prog = cogzilla_kernel::point_expr::NumexprProgram::compile(&expanded, raw_nb)
-            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
-        let out_len = prog.outputs().len();
-        band_descriptions = crate::shims::point_describe(&prog, &band_descriptions);
-        band_names = (1..=out_len).map(|i| format!("b{i}")).collect();
-        Some(prog)
-    } else {
-        None
-    };
-    let inputs = expr_prog
-        .as_ref()
-        .map(crate::shims::shared_point_inputs)
-        .unwrap_or_default();
-    let fold_nb = expr_prog.as_ref().map_or(raw_nb, |p| p.outputs().len());
     if opts.pixel_selection.by_last_band() && fold_nb < 2 {
         return Err(TilerError::BadRequest(
             "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands".into(),
@@ -569,25 +668,30 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         if let Some(nd) = opts.nodata {
             fold = fold.absent_as(nd);
         }
-        let mut stacked = Vec::with_capacity(raw_nb);
+        let mut stacked = Vec::with_capacity(stack_len);
         for scene_hrefs in scenes {
-            let row: &[f64] = if scene_hrefs.len() == 1 {
+            let (row, expr): (&[f64], _) = if scene_hrefs.len() == 1 {
                 let url = &scene_hrefs[0];
-                let Some(mat) = asset_samples.get(url) else {
+                let Some((mat, expr)) = asset_samples.get(url) else {
                     continue;
                 };
                 let Some(&local_i) = scene_local_pos.get(url).and_then(|m| m.get(&pt_i)) else {
                     continue;
                 };
                 let r = &mat.rows[local_i];
-                if r.len() != raw_nb {
+                let expr = expr.as_ref().or(stack_expr.as_ref());
+                let fits = match expr {
+                    Some(expr) => expr.named().iter().all(|&b| usize::from(b) <= r.len()),
+                    None => r.len() == fold_nb,
+                };
+                if !fits {
                     continue;
                 }
-                r
-            } else if scene_hrefs.len() == raw_nb {
+                (r, expr)
+            } else if scene_hrefs.len() == stack_len {
                 stacked.clear();
                 for url in scene_hrefs {
-                    if let Some(mat) = asset_samples.get(url)
+                    if let Some((mat, _)) = asset_samples.get(url)
                         && let Some(&local_i) = scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
                         && let Some(&v) = mat.rows[local_i].first()
                     {
@@ -596,21 +700,20 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                         break;
                     }
                 }
-                if stacked.len() != raw_nb {
+                if stacked.len() != stack_len {
                     continue;
                 }
-                &stacked
+                (&stacked, stack_expr.as_ref())
             } else {
                 continue;
             };
-            if let Some(prog) = &expr_prog {
-                if row.iter().all(|v| v.is_nan()) || inputs.iter().any(|&i| !row[i].is_finite()) {
+            if let Some(expr) = expr {
+                let hidden = row.iter().all(|v| v.is_nan());
+                let Some(values) = expr.eval(row).filter(|_| !hidden) else {
                     continue;
-                }
+                };
                 expr_row.clear();
-                for part in 0..prog.outputs().len() {
-                    expr_row.push(crate::shims::point_eval(prog, part, row));
-                }
+                expr_row.extend(values);
                 fold.add(expr_row.iter().copied(), false);
             } else {
                 fold.add(row.iter().copied(), false);

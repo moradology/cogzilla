@@ -815,7 +815,7 @@ async fn resolve_mosaic_stats_bands_expr_bidx_bounds_and_descriptions() {
     let opts_all = default_stats_opts(Selection::First);
     let (bidx, descs, tmpl) = resolve_mosaic_stats_bands(
         std::slice::from_ref(&c1),
-        3,
+        3.into(),
         SampleType::Float32,
         &opts_all,
         &no_expr,
@@ -830,7 +830,7 @@ async fn resolve_mosaic_stats_bands_expr_bidx_bounds_and_descriptions() {
     opts_sub.bidx = &[3, 1];
     let (bidx, descs, _) = resolve_mosaic_stats_bands(
         std::slice::from_ref(&c1),
-        3,
+        3.into(),
         SampleType::Float32,
         &opts_sub,
         &no_expr,
@@ -845,7 +845,7 @@ async fn resolve_mosaic_stats_bands_expr_bidx_bounds_and_descriptions() {
     assert!(matches!(
         resolve_mosaic_stats_bands(
             std::slice::from_ref(&c1),
-            3,
+            3.into(),
             SampleType::Float32,
             &opts_zero,
             &no_expr
@@ -857,7 +857,7 @@ async fn resolve_mosaic_stats_bands_expr_bidx_bounds_and_descriptions() {
     assert!(matches!(
         resolve_mosaic_stats_bands(
             std::slice::from_ref(&c1),
-            3,
+            3.into(),
             SampleType::Float32,
             &opts_high,
             &no_expr
@@ -871,7 +871,7 @@ async fn resolve_mosaic_stats_bands_expr_bidx_bounds_and_descriptions() {
     opts_multi.assets = &assets;
     let (bidx, descs, _) = resolve_mosaic_stats_bands(
         &[c1.clone(), c2.clone()],
-        2,
+        2.into(),
         SampleType::Float32,
         &opts_multi,
         &no_expr,
@@ -885,7 +885,7 @@ async fn resolve_mosaic_stats_bands_expr_bidx_bounds_and_descriptions() {
     opts_expr.expr_raw = Some("b1+b2;b2-b1;b3");
     opts_expr.orig_expr_raw = Some(" sum ; ; diff ");
     let (bidx, descs, tmpl) =
-        resolve_mosaic_stats_bands(&[c1], 3, SampleType::Float32, &opts_expr, &|_, _| {
+        resolve_mosaic_stats_bands(&[c1], 3.into(), SampleType::Float32, &opts_expr, &|_, _| {
             Ok(RenderStyle::ExprMulti {
                 progs: vec![
                     ExprProgram::compile("b1+b2").unwrap(),

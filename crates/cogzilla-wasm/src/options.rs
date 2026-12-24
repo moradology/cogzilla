@@ -8,6 +8,7 @@
 
 #[cfg(feature = "mosaic")]
 use cogzilla_tiler::Selection;
+use cogzilla_tiler::output::DefaultBands;
 use cogzilla_tiler::{
     AlgorithmId, ColormapName, CurvatureKind, DEFAULT_RESAMPLE_MODE, DemParams, GeoBox,
     RenderOptions as TilerRenderOptions, RenderPlan, RenderStyle, ResampleMode, lookup_tms,
@@ -534,33 +535,33 @@ fn to_tiler_options_inner(
 }
 
 /// Multi-COG renders read one band per COG.
-fn total_bands(band_count: u16, multi_cog_count: usize) -> u16 {
+fn total_bands(bands: impl Into<DefaultBands>, multi_cog_count: usize) -> DefaultBands {
     if multi_cog_count > 1 {
-        multi_cog_count as u16
+        (multi_cog_count as u16).into()
     } else {
-        band_count
+        bands.into()
     }
 }
 
 /// Resolve [`RenderOptions`] into a canonical [`RenderStyle`] via [`cogzilla_tiler::RenderOptions`].
 pub fn resolve_render_style(
     opts: &RenderOptions,
-    band_count: u16,
+    bands: impl Into<DefaultBands>,
     multi_cog_count: usize,
 ) -> Result<RenderStyle, String> {
     to_tiler_options_inner(opts, true, true)?
-        .resolve_style(|| total_bands(band_count, multi_cog_count))
+        .resolve_style(|| total_bands(bands, multi_cog_count))
         .map_err(|e| e.to_string())
 }
 
 /// Build a PNG [`RenderPlan`] from [`RenderOptions`] via [`cogzilla_tiler::RenderOptions`].
 pub fn build_render_plan(
     opts: &RenderOptions,
-    band_count: u16,
+    bands: impl Into<DefaultBands>,
     multi_cog_count: usize,
 ) -> Result<RenderPlan, String> {
     to_tiler_options_inner(opts, true, true)?
-        .into_render_plan(|| total_bands(band_count, multi_cog_count))
+        .into_render_plan(|| total_bands(bands, multi_cog_count))
         .map_err(|e| e.to_string())
 }
 
@@ -569,14 +570,14 @@ pub fn build_render_plan(
 /// parsing.
 pub(crate) fn build_render_plan_with_parsed(
     opts: &RenderOptions,
-    band_count: u16,
+    bands: impl Into<DefaultBands>,
     multi_cog_count: usize,
     resample: ResampleMode,
     explicit_colormap: Option<ColormapName>,
 ) -> Result<RenderPlan, String> {
     to_tiler_options_inner(opts, false, false)?
         .into_render_plan_with_parsed(
-            || total_bands(band_count, multi_cog_count),
+            || total_bands(bands, multi_cog_count),
             explicit_colormap,
             resample,
         )

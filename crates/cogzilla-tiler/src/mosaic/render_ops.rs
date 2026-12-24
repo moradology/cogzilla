@@ -28,6 +28,7 @@ use crate::mosaic::fold::{
 use crate::mosaic::loader::OrderedLoads;
 pub use crate::mosaic::loader::headers::MosaicHeaders;
 use crate::ortho::OrthoOptions;
+use crate::output::select::DefaultBands;
 use crate::plan::RenderStyle;
 use crate::plan::dims::apply_unscale_cogs;
 use crate::plan::tile::ResolvedTileRequest;
@@ -55,13 +56,19 @@ pub fn default_raw_band_count(bands: &RenderStyle, pixel_selection: Selection) -
 pub use crate::plan::dims::reads_whole_numbers;
 
 pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) {
-    if cogs.len() == 1 {
-        let full = cogs[0].index.full_res();
-        (crate::output::data_band_count(full), full.sample_type)
+    let (bands, sample_type) = scene_default_bands_and_dtype(cogs);
+    (bands.count(), sample_type)
+}
+
+/// The bands a scene gives by default: a lone raster's data bands, or one band per asset.
+pub fn scene_default_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (DefaultBands, SampleType) {
+    if let [cog] = cogs {
+        let full = cog.index.full_res();
+        (DefaultBands::of(full), full.sample_type)
     } else {
         let st = wider_type_many(cogs.iter().map(|c| c.index.full_res().sample_type))
             .unwrap_or(SampleType::Float32);
-        (cogs.len().min(u16::MAX as usize) as u16, st)
+        ((cogs.len().min(u16::MAX as usize) as u16).into(), st)
     }
 }
 
@@ -612,7 +619,7 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     has_expr: bool,
     method: Selection,
-    data_bands: u16,
+    data_bands: DefaultBands,
     cogs: &[Arc<OpenedCog>],
     base: &BboxRenderRequest<'_>,
     nodata_override: Option<f64>,
@@ -638,11 +645,11 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     };
     let score_raw = if has_expr
         && method.accepts_quality_expr()
-        && data_bands >= 1
+        && data_bands.count() >= 1
         && !style_is_full_identity_bands(base.style, data_bands)
     {
         let raw_style = RenderStyle::MultiBand {
-            bands_1based: (1..=data_bands).collect(),
+            bands_1based: data_bands.iter().collect(),
         };
         Some(
             crate::bbox::core::with_scene_scratch(
@@ -821,6 +828,19 @@ pub struct MosaicTileRenderOpts<'a> {
     pub has_algorithm: bool,
     pub look: MosaicLook<'a>,
     pub quality_expr: Option<&'a str>,
+    /// Default bands the style was built for, when the request leaves each scene to its own.
+    pub style_bands: Option<DefaultBands>,
+}
+
+impl MosaicTileRenderOpts<'_> {
+    /// `style` over the bands of the scene `cogs`.
+    fn scene_style(&self, style: &RenderStyle, cogs: &[Arc<OpenedCog>]) -> RenderStyle {
+        self.style_bands
+            .and_then(|from| {
+                style.for_default_bands(from, crate::output::select::default_bands(cogs))
+            })
+            .unwrap_or_else(|| style.clone())
+    }
 }
 
 /// How selected mosaic pixels are coloured and resampled, as the request gave it.
@@ -1015,10 +1035,11 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
             if let Some(nd) = opts.common_nodata {
                 nd.observe(&cogs);
             }
-            let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
-            let mut scene_bands = treq_style
+            let (data_bands, sample_type) = scene_default_bands_and_dtype(&cogs);
+            let scene_style = opts.scene_style(treq_style, &cogs);
+            let mut scene_bands = scene_style
                 .terrain_elevation_scene_style()
-                .unwrap_or_else(|| treq_style.clone());
+                .unwrap_or(scene_style);
             scene_bands.drop_terrain_nodata_height();
             promote_by_last_band_style(
                 &mut scene_bands,
@@ -1377,7 +1398,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                         .map(|c| c.index.full_res().sample_type)
                         .collect::<DtypeRule>()
                 });
-                let mut scene_bands = treq.style.clone();
+                let mut scene_bands = opts.scene_style(&treq.style, &cogs);
                 scene_bands.drop_terrain_nodata_height();
                 if opts.unscale {
                     apply_unscale_cogs(&mut scene_bands, &cogs, None);
@@ -1547,7 +1568,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             ..dispatch
         };
         let (raw, failed) = tiler
-            .render_mosaic_scenes_style_with_report(scenes, dispatch)
+            .render_mosaic_scenes_style_with_report(scenes, dispatch, opts.style_bands)
             .await?;
         failed_out.extend(failed);
         let has_unfilled_pixels =
@@ -1569,7 +1590,13 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         })
     } else {
         let (raw, failed, _, has_unfilled) = tiler
-            .render_mosaic_scenes_style_with_coverage(scenes, dispatch, true, probe_unfilled)
+            .render_mosaic_scenes_style_with_coverage(
+                scenes,
+                dispatch,
+                true,
+                probe_unfilled,
+                opts.style_bands,
+            )
             .await?;
         failed_out.extend(failed);
         let has_unfilled_pixels = treq.style.terrain_nodata_fill().is_some() || has_unfilled;

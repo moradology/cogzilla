@@ -6,7 +6,7 @@ use super::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs, resolve_feature_t
 use crate::engine::TileEngine;
 use crate::http::array_resolve::{ArrayAsked, stac_array_in_its_type_opened};
 use crate::http::band_request::BboxDimsQuery;
-use crate::http::format::{default_band_count, widest_sample_type};
+use crate::http::format::{default_bands, widest_sample_type};
 use crate::http::geo::{bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds};
 use crate::http::ogc::{
     FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec,
@@ -54,7 +54,7 @@ async fn prepare_render_style(
         .or(pq.format_param.as_deref())
         .unwrap_or("png")
         .to_string();
-    let db = default_band_count(assets);
+    let db = default_bands(assets);
     let (raw_fmt, ct) = parse_pq_ext_format(&ext, pq)?;
     let st = widest_sample_type(assets);
     let style = build_resolved_style_for_assets(

@@ -30,9 +30,10 @@ use crate::mosaic::fold::{
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, MosaicHeaders, OpacityFold, RawSceneFoldParams, RenderedFoldScene,
     SceneFoldMeta, default_raw_band_count, reads_whole_numbers, render_first_scene_payload,
-    render_scene_crs_bbox, render_scene_with_prepaid_score_raw, scene_data_bands_and_dtype,
+    render_scene_crs_bbox, render_scene_with_prepaid_score_raw, scene_default_bands_and_dtype,
     try_open_scene_cogs, visual_rgb_fold,
 };
+use crate::output::select::DefaultBands;
 use crate::plan::RenderStyle;
 use crate::plan::dims::apply_unscale_cogs;
 use crate::zonal_ext::native::compute_native_exact_mosaic_fold_stats_with_style;
@@ -145,7 +146,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     opts: &MosaicBboxCompositeOpts<'_>,
     fmt: OutputFormat,
     ct: &'static str,
-    build_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
+    build_bands: impl Fn(DefaultBands, SampleType) -> Result<RenderStyle, TilerError>,
     resolve_scene_fmt: impl Fn(&OpenedCog, &RenderStyle, SampleType) -> OutputFormat,
     resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormapLookup>, TilerError>,
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
@@ -235,7 +236,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         if let Some(nd) = opts.common_nodata.or(inherited) {
             nd.observe(&cogs);
         }
-        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
+        let (data_bands, sample_type) = scene_default_bands_and_dtype(&cogs);
         let scene_rule: DtypeRule = cogs
             .iter()
             .map(|c| c.index.full_res().sample_type)
@@ -355,7 +356,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         let mut scratch = scene_bytes;
         if method.accepts_quality_expr() && opts.has_expr {
             scratch = scratch.saturating_add(
-                usize::from(data_bands)
+                usize::from(data_bands.count())
                     .saturating_mul(total_px)
                     .saturating_mul(if use_f64 { 8 } else { 4 }),
             );
@@ -790,7 +791,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     poly_mask: Option<&PolygonMask>,
     opts: &MosaicStatsOpts<'_>,
     stats_opts: &StatsOptions,
-    build_expr_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
+    build_expr_bands: impl Fn(DefaultBands, SampleType) -> Result<RenderStyle, TilerError>,
     resolve_fallback_dims: impl Fn(&OpenedCog, [f64; 4], u32) -> (u32, u32),
 ) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     let probe = crate::work::current_cancel_probe();
@@ -836,7 +837,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         let mut direct_style = None;
         if opts.expr_raw.is_some() {
             let cogs = std::slice::from_ref(&opened[0].1);
-            let (bands, dtype) = scene_data_bands_and_dtype(cogs);
+            let (bands, dtype) = scene_default_bands_and_dtype(cogs);
             let (_, descriptions, style) =
                 resolve_mosaic_stats_bands(cogs, bands, dtype, opts, &build_expr_bands)?;
             // Compiling direct reads into programs loses their integer fold semantics.
@@ -861,7 +862,16 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 band_dtype
             });
         }
-        if (opts.expr_raw.is_none() || exact_opts.expressions.is_some())
+        // The compiled programs hold one scene's band numbers, which a preset does not fix.
+        let same_bands = opts.expr_raw.is_none_or(|expr| {
+            !crate::algorithm_math::names_preset(expr)
+                || opened
+                    .iter()
+                    .map(|(_, cog)| DefaultBands::of(cog.index.full_res()))
+                    .all(|bands| bands == DefaultBands::of(opened[0].1.index.full_res()))
+        });
+        if same_bands
+            && (opts.expr_raw.is_none() || exact_opts.expressions.is_some())
             && let Some(exact) = compute_native_exact_mosaic_fold_stats_with_style(
                 tiler,
                 &opened,
@@ -888,7 +898,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     let mut first_sample_type: Option<SampleType> = None;
     let mut selected_bidx: Vec<u16> = Vec::new();
     let mut band_descs: Vec<String> = Vec::new();
-    let mut expr_bands_tmpl: Option<RenderStyle> = None;
+    let mut expr_bands_tmpl: Option<(DefaultBands, RenderStyle)> = None;
     let can_use_f64 = !opts.unscale
         && opts.expr_raw.is_none()
         && crate::output::select::supports_exact_f64_resample(opts.resample);
@@ -923,7 +933,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             continue;
         };
         let full = cogs[0].index.full_res();
-        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
+        let (data_bands, sample_type) = scene_default_bands_and_dtype(&cogs);
         first_sample_type.get_or_insert(sample_type);
         let (out_w, out_h) = match out_dims {
             Some(d) => d,
@@ -999,16 +1009,32 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 )?;
                 selected_bidx = bidx;
                 band_descs = descs;
-                expr_bands_tmpl = expr_tmpl;
+                expr_bands_tmpl = expr_tmpl.map(|style| (data_bands, style));
                 dims
             }
         };
         let total_px = (out_w as usize).saturating_mul(out_h as usize);
-        let bands = expr_bands_tmpl
-            .clone()
-            .unwrap_or_else(|| RenderStyle::MultiBand {
-                bands_1based: selected_bidx.clone(),
-            });
+        let bands = match &expr_bands_tmpl {
+            Some((from, style)) if *from == data_bands => style.clone(),
+            // A preset reads this scene's own data bands.
+            Some(_) => build_expr_bands(data_bands, sample_type)?,
+            None => {
+                let bands_1based: Vec<u16> = if opts.bidx.is_empty() {
+                    data_bands.iter().take(selected_bidx.len()).collect()
+                } else {
+                    selected_bidx.clone()
+                };
+                // As on the native grid, a scene without all the bands gives none. Selection by the
+                // last band refuses it in the fold, and a count needs only one band.
+                if bands_1based.len() < selected_bidx.len()
+                    && method != Selection::Count
+                    && !method.by_last_band()
+                {
+                    continue;
+                }
+                RenderStyle::MultiBand { bands_1based }
+            }
+        };
         if can_use_f64 && headers.is_none() {
             let hrefs = scenes[scene_i + 1..].iter().flatten().cloned().collect();
             let prepared = MosaicHeaders::scan(tiler, hrefs, &cogs, true).await;
@@ -1024,7 +1050,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         let stats_cap = if tiler.working_mem_configured {
             let nb = bands.output_bands().max(1);
             let score_bands = if method.accepts_quality_expr() && opts.expr_raw.is_some() {
-                usize::from(data_bands)
+                usize::from(data_bands.count())
             } else {
                 0
             };
@@ -1251,10 +1277,10 @@ type ResolvedMosaicStatsBands = (Vec<u16>, Vec<String>, Option<RenderStyle>);
 
 fn resolve_mosaic_stats_bands(
     cogs: &[Arc<OpenedCog>],
-    data_bands: u16,
+    data_bands: DefaultBands,
     sample_type: SampleType,
     opts: &MosaicStatsOpts<'_>,
-    build_expr_bands: &impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
+    build_expr_bands: &impl Fn(DefaultBands, SampleType) -> Result<RenderStyle, TilerError>,
 ) -> Result<ResolvedMosaicStatsBands, TilerError> {
     if opts.expr_raw.is_some() {
         let req = build_expr_bands(data_bands, sample_type)?;
@@ -1281,13 +1307,13 @@ fn resolve_mosaic_stats_bands(
         return Ok((selected_bidx, band_descs, Some(req)));
     }
     let selected_bidx = if opts.bidx.is_empty() {
-        (1..=data_bands.max(1)).collect()
+        data_bands.iter().collect()
     } else {
         for &b in opts.bidx {
-            if b == 0 || b > data_bands {
+            if b == 0 || b > data_bands.source_count() {
                 return Err(TilerError::band_out_of_range(
                     usize::from(b),
-                    usize::from(data_bands),
+                    usize::from(data_bands.source_count()),
                 ));
             }
         }
@@ -1402,7 +1428,7 @@ pub async fn compute_mosaic_empty_polygon_stats_with_failures<S: CogBlockStore>(
     mask: &PolygonMask,
     opts: &MosaicStatsOpts<'_>,
     stats_opts: &StatsOptions,
-    build_expr_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
+    build_expr_bands: impl Fn(DefaultBands, SampleType) -> Result<RenderStyle, TilerError>,
 ) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     let geom_kind = (!mask.is_empty()).then(|| cogzilla_zonal::geom_kind_for_mask(mask));
     let method = opts.pixel_selection;
@@ -1424,7 +1450,7 @@ pub async fn compute_mosaic_empty_polygon_stats_with_failures<S: CogBlockStore>(
         else {
             continue;
         };
-        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
+        let (data_bands, sample_type) = scene_default_bands_and_dtype(&cogs);
         let (selected_bidx, band_descs, _) =
             resolve_mosaic_stats_bands(&cogs, data_bands, sample_type, opts, &build_expr_bands)?;
         probed = Some((selected_bidx, band_descs, sample_type));

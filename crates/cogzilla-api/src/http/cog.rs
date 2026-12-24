@@ -10,7 +10,7 @@ use crate::http::band_request::{
     resolve_resample,
 };
 use crate::http::format::{
-    FormatRequest, FormatSource, GEOTIFF_CONTENT_TYPE, data_band_count, target_grid_cog,
+    FormatRequest, FormatSource, GEOTIFF_CONTENT_TYPE, default_bands, target_grid_cog,
     widest_sample_type,
 };
 use crate::http::geo::{
@@ -19,9 +19,9 @@ use crate::http::geo::{
 };
 use crate::http::ogc::{
     FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams,
-    apply_point_filters, build_resolved_style_for_output, build_resolved_tile_request_for_tms,
-    build_stats_options, build_stats_options_with_bands, build_wmts_params,
-    effective_bbox_max_size, finalize_prepared_render_style, lookup_tms_or_404,
+    apply_source_point_filters, build_resolved_style_for_output,
+    build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands,
+    build_wmts_params, effective_bbox_max_size, finalize_prepared_render_style, lookup_tms_or_404,
     method_not_allowed_resp, ogc_tileset_resp, ogc_tilesets_list_resp, reads_type,
     resolve_geotiff_nodata, utc_now_rfc3339,
 };
@@ -62,6 +62,8 @@ use cogzilla_tiler::metadata::{
     build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate,
 };
 use cogzilla_tiler::ortho::cog_tms_zoom_range_with_ortho;
+use cogzilla_tiler::output::select::DefaultBands;
+use cogzilla_tiler::point_batch::PointBands;
 use cogzilla_tiler::statistics::compute_cog_stack_statistics;
 use cogzilla_tiler::{
     CogReader, DatasetReader, MultiCogReader, PointOpts, RenderPath, RenderPlan, TilerOutputFormat,
@@ -278,7 +280,7 @@ async fn prepare_cog_render(
     let ortho = pq.ortho_options();
     let cogs =
         open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
-    let db = cog_band_count(&cogs);
+    let db = default_bands(&cogs);
     let (raw_fmt, ct) =
         parse_pq_ext_format(ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"), pq)?;
     let st = widest_sample_type(&cogs);
@@ -923,7 +925,7 @@ async fn render_cog_raster_tile(
     let cogs = source
         .open(engine, pq.nodata, pq.nodata_i64, pq.nodata_u64)
         .await?;
-    let db = cog_band_count(&cogs);
+    let db = default_bands(&cogs);
     let st = widest_sample_type(&cogs);
     let vector_alg = pq
         .algorithm
@@ -1364,7 +1366,14 @@ async fn handle_cog_map(
             )
         }
     } else {
-        r.resolve_dims(engine, pq, &r.cogs[0], (&dst_crs, wgs_bbox, out_bbox), pq.image_max_size(), None)
+        r.resolve_dims(
+            engine,
+            pq,
+            &r.cogs[0],
+            (&dst_crs, wgs_bbox, out_bbox),
+            pq.image_max_size(),
+            None,
+        )
     };
     let resample = cogzilla_tiler::plan::dims::resolve_resample_for_crs(
         Some(engine.tiler.as_ref()),
@@ -1378,11 +1387,24 @@ async fn handle_cog_map(
         .render_bbox(
             engine,
             pq,
-            BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h },
+            BboxRenderTarget {
+                bbox: out_bbox,
+                crs: dst_crs,
+                w: out_w,
+                h: out_h,
+            },
             resample,
         )
         .await?;
-    r.finalize_and_retype(engine, pq, data, (out_w, out_h, out_bbox, Some(dst_epsg)), cog_array, geo_meta).await
+    r.finalize_and_retype(
+        engine,
+        pq,
+        data,
+        (out_w, out_h, out_bbox, Some(dst_epsg)),
+        cog_array,
+        geo_meta,
+    )
+    .await
 }
 
 async fn handle_cog_wmts(
@@ -1465,8 +1487,13 @@ pub(super) async fn cog_point_json(
         Some(_) => Some(crate::http::vertical::elevation_band(pq, &cogs)?),
         None => None,
     };
+    let data_bands = default_bands(&cogs);
     let mut pt = if cogs.len() == 1 {
-        cog_reader(engine, &cogs[0]).point(lon, lat, &opts).await?
+        // `bidx` and `expression` name source bands, alpha included.
+        let bands = PointBands::for_request(pq.expr_raw.is_some() || !pq.bidx.is_empty());
+        cog_reader(engine, &cogs[0])
+            .point_bands(lon, lat, bands, &opts)
+            .await?
     } else {
         MultiCogReader::new(Arc::clone(&engine.tiler), cogs)
             .point(lon, lat, &opts)
@@ -1487,7 +1514,7 @@ pub(super) async fn cog_point_json(
         &pt.band_names,
         &pt.band_names,
     );
-    apply_point_filters(&mut json, pq.expr_raw.as_deref(), &pq.bidx)?;
+    apply_source_point_filters(&mut json, pq.expr_raw.as_deref(), &pq.bidx, data_bands)?;
     Ok(json)
 }
 
@@ -1522,8 +1549,14 @@ async fn handle_cog_preview(
         let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
         let dst_bbox =
             crate::api::parsing::project_bounds_to_crs(bbox, native_ref, dst_crs, dst_epsg)?;
-        let (out_w, out_h) =
-            r.resolve_dims(engine, pq, grid_cog, (dst_crs, bbox, dst_bbox), pq.image_max_size(), explicit_dims);
+        let (out_w, out_h) = r.resolve_dims(
+            engine,
+            pq,
+            grid_cog,
+            (dst_crs, bbox, dst_bbox),
+            pq.image_max_size(),
+            explicit_dims,
+        );
         let rs = resolve_resample(Some(engine), pq, Some(grid_cog), dst_epsg);
         let d = r
             .render_bbox(
@@ -1670,18 +1703,37 @@ async fn handle_cog_bbox(
             pq.coord_crs_epsg,
             pq.coord_crs_3857,
         )?;
-    let (out_w, out_h) =
-        r.resolve_dims(engine, pq, grid_cog, (&dst_crs, wgs_bbox, out_bbox), bbox_max, explicit_dims);
+    let (out_w, out_h) = r.resolve_dims(
+        engine,
+        pq,
+        grid_cog,
+        (&dst_crs, wgs_bbox, out_bbox),
+        bbox_max,
+        explicit_dims,
+    );
     let rs = resolve_resample(Some(engine), pq, Some(grid_cog), epsg);
     let data = r
         .render_bbox(
             engine,
             pq,
-            BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h },
+            BboxRenderTarget {
+                bbox: out_bbox,
+                crs: dst_crs,
+                w: out_w,
+                h: out_h,
+            },
             rs,
         )
         .await?;
-    r.finalize_and_retype(engine, pq, data, (out_w, out_h, out_bbox, Some(Some(epsg))), cog_array, geo_meta).await
+    r.finalize_and_retype(
+        engine,
+        pq,
+        data,
+        (out_w, out_h, out_bbox, Some(Some(epsg))),
+        cog_array,
+        geo_meta,
+    )
+    .await
 }
 
 async fn handle_cog_feature<B>(
@@ -1772,15 +1824,15 @@ where
         )
         .await?
     };
-    r.finalize_and_retype(engine, pq, data, (out_w, out_h, out_bbox, Some(Some(out_epsg))), cog_array, geo_meta).await
-}
-
-fn cog_band_count(cogs: &[Arc<cogzilla_tiler::OpenedCog>]) -> u16 {
-    if cogs.len() > 1 {
-        cogs.len() as u16
-    } else {
-        data_band_count(cogs[0].index.full_res())
-    }
+    r.finalize_and_retype(
+        engine,
+        pq,
+        data,
+        (out_w, out_h, out_bbox, Some(Some(out_epsg))),
+        cog_array,
+        geo_meta,
+    )
+    .await
 }
 
 fn build_dem_bands(
@@ -1788,7 +1840,7 @@ fn build_dem_bands(
     cogs: &[Arc<cogzilla_tiler::OpenedCog>],
 ) -> Result<RenderStyle, TilerError> {
     let full = cogs[0].index.full_res();
-    let mut style = build_render_style(pq, cog_band_count(cogs), full.sample_type)?;
+    let mut style = build_render_style(pq, default_bands(cogs), full.sample_type)?;
     if pq.unscale {
         apply_unscale_cogs(&mut style, cogs, None);
     }
@@ -1799,10 +1851,10 @@ fn build_dem_bands(
 async fn prepare_cog_stats_inputs(
     engine: &Arc<TileEngine>,
     pq: &ParsedQuery,
-) -> Result<(Vec<Arc<cogzilla_tiler::OpenedCog>>, u16, bool), TilerError> {
+) -> Result<(Vec<Arc<cogzilla_tiler::OpenedCog>>, DefaultBands, bool), TilerError> {
     let cogs =
         open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
-    let db = cog_band_count(&cogs);
+    let db = default_bands(&cogs);
     let (_, is_dem_alg) =
         cogzilla_tiler::stac::server_helpers::check_stats_algorithm(pq.algorithm.as_deref(), true)?;
     Ok((cogs, db, is_dem_alg))

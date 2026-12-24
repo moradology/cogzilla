@@ -507,7 +507,7 @@ async fn handle_temporal_tile(
                         tile: TileCoord::new(tg.z, tg.x, tg.y),
                         scale_opt: scale,
                         ext_opt: (!ext.is_empty()).then_some(ext),
-                        default_bands: 1,
+                        default_bands: 1.into(),
                         sample_type: SampleType::Float32,
                     },
                     false,

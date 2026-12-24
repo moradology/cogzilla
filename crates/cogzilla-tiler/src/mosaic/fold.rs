@@ -30,6 +30,11 @@ use crate::mosaic::render_ops::{
     test,
     all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
 ))]
+use crate::output::select::DefaultBands;
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
 use crate::plan::RenderStyle;
 
 #[cfg(any(
@@ -450,7 +455,10 @@ impl<T: Sample> OpenFold<T> {
 
 impl<T: Sample> ClosedFold<T> {
     /// Finalize on CPU, returning `(Selected<T>, first_st, widest_st)`.
-    #[cfg_attr(any(target_arch = "wasm32", not(feature = "native-io")), allow(dead_code))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(feature = "native-io")),
+        allow(dead_code)
+    )]
     pub(crate) fn finish_cpu(self) -> Option<(Selected<T>, SampleType, SampleType)> {
         let Self {
             fold,
@@ -1073,16 +1081,19 @@ impl SceneErrorTracker {
     }
 }
 
-/// Whether a [`RenderStyle`] reads all `data_bands` in identity order `1..=data_bands`.
+/// Whether a [`RenderStyle`] reads exactly the `data_bands`, in file order.
 #[inline]
 #[cfg(any(
     test,
     all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
 ))]
-pub(crate) fn style_is_full_identity_bands(style: &RenderStyle, data_bands: u16) -> bool {
-    style.direct_band_indices().is_some_and(|bands| {
-        bands.len() == usize::from(data_bands) && bands.iter().copied().eq(1..=data_bands)
-    })
+pub(crate) fn style_is_full_identity_bands(
+    style: &RenderStyle,
+    data_bands: impl Into<DefaultBands>,
+) -> bool {
+    style
+        .direct_band_indices()
+        .is_some_and(|bands| bands.iter().copied().eq(data_bands.into().iter()))
 }
 
 /// Whether every pixel in an RGBA buffer is fully opaque (`alpha == 255`).

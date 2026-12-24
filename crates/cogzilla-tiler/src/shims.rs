@@ -94,6 +94,10 @@ impl ExprProgram {
         Err("band-math expressions require the `expr-vm` feature".into())
     }
 
+    pub(crate) fn map_bands(&self, _to: impl Fn(u16) -> u16) -> Self {
+        self.clone()
+    }
+
     pub fn halo_pixels(&self) -> usize {
         0
     }

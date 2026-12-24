@@ -15,8 +15,7 @@ use cogzilla_tiler::encode::encode_rgba_output;
 use super::{Resp, parse_coord_crs_with_epsg, query_key};
 use crate::http::array_resolve::{finalize_route_output, geotiff_stage_options};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::format::{data_band_count, output_inputs, widest_sample_type};
-use cogzilla_tiler::output::select as core_format;
+use crate::http::format::{default_bands, output_inputs, widest_sample_type};
 use crate::http::geo::cog_native_epsg_and_bounds;
 use crate::http::parsing::{parse_bbox4, percent_decode, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
@@ -25,6 +24,7 @@ use crate::http::request_helpers::{
     open_query_urls, open_query_urls_exact, plain_resp, resolve_custom_lut,
 };
 use crate::http::responses::{attach_geo_headers, to_http_response};
+use cogzilla_tiler::output::select as core_format;
 
 #[cfg(test)]
 pub(super) use crate::api::wms::parse_wms_format;
@@ -351,13 +351,7 @@ async fn handle_cog_wms_inner(
             let full = cogs[0].index.full_res();
             let bounds = cogzilla_tiler::geo::ifd_wgs84_bounds(&crs, full);
             let native = wms_native_crs(&cogs[0]);
-            let xml = build_wms_capabilities(
-                host,
-                raw_query,
-                bounds,
-                native,
-                version,
-            );
+            let xml = build_wms_capabilities(host, raw_query, bounds, native, version);
             return Ok(WmsOutcome::Payload(Bytes::from(xml), content_type));
         }
         Ok(WmsCall::Map {
@@ -409,10 +403,8 @@ async fn handle_cog_wms_inner(
                     expression.split(';').count()
                 } else if !pq.bidx.is_empty() {
                     pq.bidx.len()
-                } else if cogs.len() > 1 {
-                    cogs.len()
                 } else {
-                    usize::from(data_band_count(cogs[0].index.full_res()))
+                    usize::from(default_bands(&cogs).count())
                 };
                 let point = match super::cog::cog_point_json(
                     engine,
@@ -433,12 +425,7 @@ async fn handle_cog_wms_inner(
                     feature_info_body(&point, kind, info_format, dst_crs.to_lonlat_deg_raw(x, y));
                 return Ok(WmsOutcome::Payload(Bytes::from(body), info_format));
             }
-            let full = cogs[0].index.full_res();
-            let db = if cogs.len() > 1 {
-                cogs.len() as u16
-            } else {
-                data_band_count(full)
-            };
+            let db = default_bands(&cogs);
             let st = widest_sample_type(&cogs);
             let mut pq_wms = pq.clone();
             let mut bands = crate::http::ogc::build_resolved_style_for_output(

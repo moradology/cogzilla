@@ -8,6 +8,7 @@ use cogzilla_kernel::SpectralExpr;
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
+use crate::output::select::DefaultBands;
 use crate::point_batch::SampledPointMatrix;
 use crate::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
@@ -15,20 +16,18 @@ use crate::profile::{
 };
 
 pub(crate) use crate::algorithm_math::expression_parts;
+use crate::algorithm_math::{preset_bands, substitute_band_tokens};
 
-pub(super) fn expand_batch_spectral_presets(
+/// Replace each [`SpectralExpr`] preset with band math over its [`preset_bands`].
+fn expand_batch_spectral_presets(
     expr: &str,
-    n_bands: usize,
+    bidx: &[u16],
+    data_bands: DefaultBands,
 ) -> Result<String, TilerError> {
     let mut out = Vec::new();
     for part in expression_parts(expr) {
         if let Some(preset) = SpectralExpr::from_str_opt(part) {
-            let need = preset.required_bands();
-            if n_bands < need {
-                return Err(TilerError::BadRequest(format!(
-                    "spectral expression '{part}' requires {need} bands, got {n_bands}"
-                )));
-            }
+            let bands = preset_bands(part, preset, bidx, data_bands)?;
             let expanded = match preset {
                 SpectralExpr::Db => "10.0*log10(b1)",
                 SpectralExpr::SarRgb => {
@@ -44,7 +43,9 @@ pub(super) fn expand_batch_spectral_presets(
                 SpectralExpr::Rvi => "4.0*b2/(b1+b2)",
                 SpectralExpr::Bsi => "((b1+b2)-(b3+b4))/((b1+b2)+(b3+b4))",
             };
-            out.push(expanded.to_string());
+            out.push(substitute_band_tokens(expanded, |k| {
+                bands.get(k.wrapping_sub(1)).map(|b| format!("b{b}"))
+            }));
         } else {
             out.push(part.to_string());
         }
@@ -55,8 +56,129 @@ pub(super) fn expand_batch_spectral_presets(
     Ok(out.join(";"))
 }
 
+/// A `;`-separated point expression, compiled before anything is read so that only the bands it
+/// names need to be.
+pub(super) struct PointExpr {
+    prog: PointProgram,
+    /// 1-based bands it names, ascending.
+    named: Vec<u16>,
+    /// 0-based bands that must all be finite for any output to be.
+    shared_inputs: Vec<usize>,
+}
+
+impl PointExpr {
+    /// Compile `expr`, whose `bN` are source bands and whose presets read [`preset_bands`].
+    pub(super) fn compile(
+        expr: &str,
+        bidx: &[u16],
+        data_bands: DefaultBands,
+    ) -> Result<Self, TilerError> {
+        let expanded = expand_batch_spectral_presets(expr, bidx, data_bands)?;
+        Self::compile_band_math(&expanded, data_bands.source_count())
+    }
+
+    /// [`Self::compile`] for band math without presets, over `n_bands` bands.
+    pub(super) fn compile_band_math(expr: &str, n_bands: u16) -> Result<Self, TilerError> {
+        let prog = PointProgram::compile(expr, usize::from(n_bands))
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+        let mut named = Vec::new();
+        substitute_band_tokens(expr, |b| {
+            named.extend(u16::try_from(b));
+            None
+        });
+        named.sort_unstable();
+        named.dedup();
+        Ok(Self {
+            shared_inputs: crate::shims::shared_point_inputs(&prog),
+            prog,
+            named,
+        })
+    }
+
+    pub(super) fn named(&self) -> &[u16] {
+        &self.named
+    }
+
+    pub(super) fn output_count(&self) -> usize {
+        self.prog.outputs().len()
+    }
+
+    pub(super) fn describe(&self, band_descriptions: &[String]) -> Vec<String> {
+        crate::shims::point_describe(&self.prog, band_descriptions)
+    }
+
+    /// Whether some output has a value even where every band is missing, as a constant does.
+    #[cfg(feature = "mosaic")]
+    pub(super) fn fills_missing(&self) -> bool {
+        let missing = vec![f64::NAN; self.named.last().map_or(0, |&b| usize::from(b))];
+        self.eval(&missing)
+            .is_some_and(|mut out| out.any(|v| !v.is_nan()))
+    }
+
+    /// Outputs over `row`, `None` when a missing input leaves them all without a value.
+    pub(super) fn eval<'a>(&'a self, row: &'a [f64]) -> Option<impl Iterator<Item = f64> + 'a> {
+        self.shared_inputs
+            .iter()
+            .all(|&i| row.get(i).is_some_and(|v| v.is_finite()))
+            .then(|| {
+                (0..self.output_count())
+                    .map(move |part| crate::shims::point_eval(&self.prog, part, row))
+            })
+    }
+
+    /// Evaluate over every row of `matrix`.
+    pub(super) fn apply(&self, matrix: SampledPointMatrix) -> SampledPointMatrix {
+        let n_out = self.output_count();
+        SampledPointMatrix {
+            exact_values: Vec::new(),
+            band_names: (1..=n_out).map(|i| format!("b{i}")).collect(),
+            band_descriptions: self.describe(&matrix.band_descriptions),
+            rows: matrix
+                .rows
+                .iter()
+                .map(|row| {
+                    self.eval(row)
+                        .map_or_else(|| vec![f64::NAN; n_out], Iterator::collect)
+                })
+                .collect(),
+            blocks_fetched: matrix.blocks_fetched,
+            in_bounds_points: matrix.in_bounds_points,
+        }
+    }
+}
+
+/// Lay the columns of `matrix`, sampled from bands `sampled`, out as `columns`. A column that was
+/// not sampled has no values.
+pub(super) fn place_sampled_bands(
+    matrix: SampledPointMatrix,
+    sampled: &[u16],
+    columns: &[u16],
+) -> SampledPointMatrix {
+    let from: Vec<Option<usize>> = columns
+        .iter()
+        .map(|c| sampled.iter().position(|s| s == c))
+        .collect();
+    let names: Vec<String> = columns.iter().map(|b| format!("b{b}")).collect();
+    SampledPointMatrix {
+        exact_values: Vec::new(),
+        band_names: names.clone(),
+        band_descriptions: names,
+        rows: matrix
+            .rows
+            .iter()
+            .map(|row| {
+                from.iter()
+                    .map(|i| i.map_or(f64::NAN, |i| row[i]))
+                    .collect()
+            })
+            .collect(),
+        blocks_fetched: matrix.blocks_fetched,
+        in_bounds_points: matrix.in_bounds_points,
+    }
+}
+
 /// Apply `;`-separated `expression=` (including [`SpectralExpr`] presets) over every row in a
-/// sampled point matrix in full `f64`.
+/// sampled point matrix of data bands in full `f64`.
 pub fn apply_batch_expression(
     matrix: SampledPointMatrix,
     expr_raw: Option<&str>,
@@ -64,37 +186,8 @@ pub fn apply_batch_expression(
     let Some(expr) = expr_raw else {
         return Ok(matrix);
     };
-    let n_bands = matrix.band_names.len();
-    let expanded = expand_batch_spectral_presets(expr, n_bands)?;
-    let prog = PointProgram::compile(&expanded, n_bands)
-        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
-    let out_len = prog.outputs().len();
-    let descs = crate::shims::point_describe(&prog, &matrix.band_descriptions);
-    let names: Vec<String> = (1..=out_len).map(|i| format!("b{i}")).collect();
-    let mut rows = Vec::with_capacity(matrix.rows.len());
-    let inputs = crate::shims::shared_point_inputs(&prog);
-    for row in &matrix.rows {
-        if inputs
-            .iter()
-            .any(|&i| row.get(i).is_none_or(|v| !v.is_finite()))
-        {
-            rows.push(vec![f64::NAN; out_len]);
-            continue;
-        }
-        let mut out_row = Vec::with_capacity(out_len);
-        for part in 0..out_len {
-            out_row.push(crate::shims::point_eval(&prog, part, row));
-        }
-        rows.push(out_row);
-    }
-    Ok(SampledPointMatrix {
-        exact_values: Vec::new(),
-        band_names: names,
-        band_descriptions: descs,
-        rows,
-        blocks_fetched: matrix.blocks_fetched,
-        in_bounds_points: matrix.in_bounds_points,
-    })
+    let n_bands = matrix.band_names.len() as u16;
+    Ok(PointExpr::compile(expr, &[], n_bands.into())?.apply(matrix))
 }
 
 pub fn select_matrix_bands(

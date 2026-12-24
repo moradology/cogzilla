@@ -305,10 +305,17 @@ async fn raw_point_integers_3179() {
             GeoTiffBuilder::new(2, 1).build_raw_ifd(1, 64, format, &bits.to_le_bytes().repeat(2)),
         )
         .await;
-        let point =
-            sample_single_cog_point(&ctx, &cog, (0.5, 0.5), false, None, &Default::default())
-                .await
-                .unwrap();
+        let point = sample_single_cog_point(
+            &ctx,
+            &cog,
+            (0.5, 0.5),
+            PointBands::Data,
+            false,
+            None,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(point.values, [expected.as_f64()]);
         let doc = serde_json::to_value(&point).unwrap();
         assert_eq!(doc["values"][0], expected);

@@ -333,3 +333,105 @@ async fn sample_mosaic_matrix_aborts_on_cancelled_asset_instead_of_partial_succe
         "{err:?}"
     );
 }
+
+#[cfg(feature = "expr-vm")]
+#[tokio::test]
+async fn planar_expressions_read_only_the_bands_they_name() {
+    let store = MemoryByteStore::new();
+    // West half opaque, east half transparent.
+    let planes = [10u8, 20, 30, 255, 50, 60].map(|v| {
+        (0..64)
+            .map(|i| if v == 255 && i % 8 >= 4 { 0 } else { v })
+            .collect::<Vec<u8>>()
+    });
+    store.insert(
+        "mem://planar.tif",
+        cogzilla_tiff::fixture::RawTiffBuilder::new(8, 8)
+            .bands(6)
+            .photometric(2)
+            .planar(2)
+            .extra_tag(338, 3, 3, vec![2, 0, 0, 0, 0, 0])
+            .geo_4326_bbox([-10.0, -10.0, 10.0, 10.0])
+            .tiles_bytes(planes.to_vec())
+            .build(),
+    );
+    let tiler = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+    let cog = tiler.open_cog("mem://planar.tif").await.unwrap();
+    let pts = [(-5.0, 5.0), (5.0, 5.0)];
+    let ortho = OrthoOptions::default();
+    let sample = |expr: &'static str, max_blocks| {
+        let near = ResampleMode::Nearest;
+        let cogs = vec![cog.clone()];
+        sample_cog_matrix(
+            &tiler,
+            cogs,
+            &pts,
+            &[],
+            Some(expr),
+            near,
+            false,
+            None,
+            max_blocks,
+            &ortho,
+            None,
+        )
+    };
+    for (expr, blocks, west, east) in [
+        ("b1+b2", 2, 30.0, f64::NAN),
+        // Alpha hides the colour bands only.
+        ("b6-b5", 2, 10.0, 10.0),
+        ("b4", 1, 255.0, 0.0),
+        ("ndvi", 2, -1.0 / 3.0, f64::NAN),
+    ] {
+        let mat = sample(expr, blocks).await.unwrap();
+        assert_eq!(mat.blocks_fetched, blocks, "{expr}");
+        assert!(
+            (mat.rows[0][0] - west).abs() < 1e-9,
+            "{expr}: {:?}",
+            mat.rows
+        );
+        let got = mat.rows[1][0];
+        assert!(
+            got == east || got.is_nan() && east.is_nan(),
+            "{expr}: {got}"
+        );
+    }
+    assert!(sample("b1+b2", 1).await.is_err());
+    // A bad band number is refused before any block is read.
+    let err = sample("b7", 1).await.unwrap_err().to_string();
+    assert!(!err.contains("blocks"), "{err}");
+
+    #[cfg(feature = "stac")]
+    for (expr, entry, blocks) in [
+        (Some("data_b1+data_b2"), (None, None), 2),
+        (None, (Some("b6-b5".to_string()), None), 2),
+    ] {
+        let rewritten =
+            expr.map(|e| crate::stac::item::rewrite_stac_expr(e, &["data".into()]).unwrap());
+        let mat = sample_stac_matrix(
+            &tiler,
+            StacSampleOpts {
+                stac_prefix: "stac",
+                entry_opts: vec![entry],
+                expr_raw: expr,
+                bidx: &[],
+                asset_as_band: false,
+                unscale: false,
+                nodata: None,
+                max_batch_blocks: blocks,
+                ortho: OrthoOptions::default(),
+            },
+            vec!["data".into()],
+            vec![cog.clone()],
+            rewritten,
+            &pts,
+            ResampleMode::Nearest,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mat.blocks_fetched, blocks);
+        assert_eq!(mat.rows[0], [if expr.is_some() { 30.0 } else { 10.0 }]);
+        assert_eq!(mat.rows[1][0].is_nan(), expr.is_some());
+    }
+}

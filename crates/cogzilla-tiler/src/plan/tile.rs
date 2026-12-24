@@ -10,8 +10,8 @@ use crate::context::TilerContext;
 use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
 use crate::output::select::{
-    JxlStyling, OutputInputs, geotiff_render_format, is_unstyled, parse_ext_format_with_quality,
-    wants_scientific_jxl,
+    DefaultBands, JxlStyling, OutputInputs, geotiff_render_format, is_unstyled,
+    parse_ext_format_with_quality, wants_scientific_jxl,
 };
 use crate::plan::RenderStyle;
 use crate::plan::dims::resolve_resample;
@@ -44,8 +44,9 @@ pub fn maybe_upgrade_multiband_default(
     fmt: OutputFormat,
     ct: &str,
     hints: MultibandDefaultHints,
-    default_bands: u16,
+    default_bands: impl Into<DefaultBands>,
 ) -> RenderStyle {
+    let default_bands = default_bands.into();
     if matches!(
         bands,
         RenderStyle::Complex { .. } | RenderStyle::ComplexCoherence { .. }
@@ -55,7 +56,7 @@ pub fn maybe_upgrade_multiband_default(
     if hints.bidx_empty
         && !hints.has_expr
         && !hints.has_algorithm
-        && (default_bands == 2 || default_bands >= 4)
+        && matches!(default_bands.count(), 2 | 4..)
         && (matches!(
             fmt,
             OutputFormat::Npy | OutputFormat::NpyF64 | OutputFormat::RawF32 | OutputFormat::RawF64
@@ -66,7 +67,7 @@ pub fn maybe_upgrade_multiband_default(
             && !hints.has_color_formula))
     {
         return RenderStyle::MultiBand {
-            bands_1based: (1..=default_bands).collect(),
+            bands_1based: default_bands.iter().collect(),
         };
     }
     bands
@@ -86,8 +87,8 @@ pub struct AlgorithmBandHints<'a> {
     pub is_shown: bool,
     /// Whether per-asset expressions were supplied.
     pub has_asset_exprs: bool,
-    /// Default band count of the source dataset.
-    pub default_bands: u16,
+    /// Data bands of the source dataset.
+    pub default_bands: DefaultBands,
 }
 
 /// Preserve multi-band selections (2 or 4+ bands) when running
@@ -101,7 +102,7 @@ pub fn keep_algorithm_bands(
     let array =
         matches!(fmt, OutputFormat::Npy | OutputFormat::NpyF64) || ct == GEOTIFF_CONTENT_TYPE;
     let asked = if hints.bidx.is_empty() {
-        usize::from(hints.default_bands)
+        usize::from(hints.default_bands.count())
     } else {
         hints.bidx.len()
     };
@@ -113,7 +114,7 @@ pub fn keep_algorithm_bands(
         && (asked == 2 || asked >= 4)
     {
         let bands_1based = if hints.bidx.is_empty() {
-            (1..=hints.default_bands).collect()
+            hints.default_bands.iter().collect()
         } else {
             hints.bidx.to_vec()
         };
@@ -174,14 +175,15 @@ pub fn upgrade_scientific_jxl_multiband_default(
             && !alg_hints.is_shown
             && !alg_hints.has_asset_exprs);
     let default_bands = alg_hints.default_bands;
-    if allow_alg && (default_bands == 2 || default_bands >= 4) {
-        if usize::from(default_bands) + usize::from(return_mask) > 259 {
+    let count = default_bands.count();
+    if allow_alg && matches!(count, 2 | 4..) {
+        if usize::from(count) + usize::from(return_mask) > 259 {
             return Err(TilerError::BadRequest(format!(
-                "band count {default_bands} (with mask={return_mask}) exceeds JPEG-XL 259-channel limit"
+                "band count {count} (with mask={return_mask}) exceeds JPEG-XL 259-channel limit"
             )));
         }
         return Ok(RenderStyle::MultiBand {
-            bands_1based: (1..=default_bands).collect(),
+            bands_1based: default_bands.iter().collect(),
         });
     }
     Ok(bands)
@@ -340,7 +342,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     scale_opt: Option<u32>,
     ext_opt: Option<&str>,
     q: &TileInputs<'_>,
-    default_bands: u16,
+    default_bands: impl Into<DefaultBands>,
     sample_type: SampleType,
     tms_id: &str,
     source_cog: Option<&cogzilla_io::OpenedCog>,
@@ -365,7 +367,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     if q.accept_negotiated {
         format = format.visual_jxl();
     }
-    let eff_default_bands = default_bands;
+    let default_bands = default_bands.into();
     let bq = &q.style;
     let changes_layout = q.pixel_selection.by_last_band() || q.pixel_selection == Selection::Count;
     let style = if q.colormap_2d.is_some() {
@@ -373,12 +375,12 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     } else if changes_layout {
         crate::style::resolve::build_selection_read_style(
             bq,
-            eff_default_bands,
+            default_bands,
             sample_type,
             q.pixel_selection,
         )?
     } else {
-        build_render_style(bq, eff_default_bands, sample_type)?
+        build_render_style(bq, default_bands, sample_type)?
     };
     let mb_hints = MultibandDefaultHints {
         bidx_empty: bq.bidx.is_empty(),
@@ -395,10 +397,10 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         has_expr: bq.expr_raw.is_some(),
         is_shown: q.is_shown,
         has_asset_exprs: q.has_asset_exprs,
-        default_bands: eff_default_bands,
+        default_bands,
     };
     let style =
-        maybe_upgrade_multiband_default(style, format, content_type, mb_hints, eff_default_bands);
+        maybe_upgrade_multiband_default(style, format, content_type, mb_hints, default_bands);
     let style = if typed_arrays && !changes_layout {
         keep_algorithm_bands(style, format, content_type, &alg_hints)
     } else {
@@ -519,7 +521,7 @@ pub fn validate_bivariate_output(
 /// expressions, or both bands of a 2-band source when neither is given.
 pub fn build_bivariate_style(
     inputs: &StyleInputs<'_>,
-    default_bands: u16,
+    default_bands: DefaultBands,
     sample_type: SampleType,
 ) -> Result<RenderStyle, TilerError> {
     if let Ok(ranges) = &inputs.rescale_vals
@@ -532,8 +534,14 @@ pub fn build_bivariate_style(
     }
     // Resolve the default before validating ranges, exactly as for bidx=1&bidx=2.
     let mut inputs = inputs.clone();
-    if default_bands == 2 && inputs.bidx.is_empty() && inputs.expr_raw.is_none() {
-        inputs.bidx = &[1, 2];
+    let pair = default_bands
+        .first::<2>()
+        .filter(|_| default_bands.count() == 2);
+    if let Some(pair) = &pair
+        && inputs.bidx.is_empty()
+        && inputs.expr_raw.is_none()
+    {
+        inputs.bidx = pair;
     }
     let style = build_render_style(&inputs, default_bands, sample_type)?;
     match style {

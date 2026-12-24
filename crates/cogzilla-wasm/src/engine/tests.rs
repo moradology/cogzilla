@@ -1076,7 +1076,7 @@ async fn batch_render_revalidates_warm_no_store_cog_once_and_caches_compiled_bas
         let entry = t.compiled_render_opts.get(&handle).unwrap();
         let plans = entry.base_plans.read().unwrap();
         assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].0, (1, 1));
+        assert_eq!(plans[0].0, (1.into(), 1));
     });
 
     // Warm repeat of 16 tiles on a `no-store` COG opens CogReader ONCE -> 1-byte probe total!

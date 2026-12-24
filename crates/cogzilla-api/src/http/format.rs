@@ -8,7 +8,7 @@ use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::output::select as core_format;
 
 pub(super) use core_format::{
-    GEOTIFF_CONTENT_TYPE, ScientificJxlKind, StacAssetLike, data_band_count, default_band_count,
+    DefaultBands, GEOTIFF_CONTENT_TYPE, ScientificJxlKind, StacAssetLike, default_bands,
     target_grid_cog, widest_sample_type,
 };
 

@@ -8,6 +8,8 @@ use crate::engine::TileEngine;
 
 mod accept;
 mod algorithm_params;
+#[cfg(test)]
+mod alpha_band_tests;
 mod analytics;
 mod array_resolve;
 pub(crate) mod array_type;

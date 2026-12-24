@@ -19,7 +19,7 @@ use crate::mosaic::bitemporal::{
 };
 use crate::mosaic::fold::SceneErrorTracker;
 use crate::ortho::OrthoOptions;
-use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd};
+use crate::point_batch::{PointBands, SampledPointMatrix, sample_cog_points_at_ifd};
 use crate::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
     discretize_native_profile, profile_ifd,
@@ -74,6 +74,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
     let mut used_assets = Vec::new();
     let mut failed_assets = Vec::new();
     let default_ortho = OrthoOptions::default();
+    let bands = PointBands::for_request(!bidx.is_empty());
 
     for (w_idx, win) in windows.iter().enumerate() {
         let urls = &window_urls[w_idx][..window_urls[w_idx].len().min(64)];
@@ -90,7 +91,8 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
                 }
             };
             let sampled =
-                query_cog_point_json(ctx, &cog, lon, lat, unscale, None, &default_ortho).await;
+                query_cog_point_json(ctx, &cog, lon, lat, bands, unscale, None, &default_ortho)
+                    .await;
             let Some(pt) = tracker.observe_render(sampled, scene, true)? else {
                 continue;
             };

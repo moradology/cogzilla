@@ -1,5 +1,5 @@
 use crate::engine::TileEngine;
-use crate::http::format::{StacAssetLike, data_band_count, widest_sample_type};
+use crate::http::format::{StacAssetLike, default_bands, widest_sample_type};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::resolve_custom_lut;
 use crate::http::stac::helpers::{expand_stac_asset_bidx, stac_entry_options};
@@ -139,11 +139,7 @@ async fn resolve_shown(
         return asked;
     };
     if pq.has_percentile_rescale() && !cogs.is_empty() {
-        let db = if cogs.len() > 1 {
-            cogs.len() as u16
-        } else {
-            data_band_count(cogs[0].index.full_res())
-        };
+        let db = default_bands(cogs);
         let _ = crate::stats::auto_rescale::resolve_cog_rescale(
             engine,
             &mut pq,

@@ -130,8 +130,14 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
         }
     }
 
+    /// Default data bands read when a request names none (skipping any alpha channel).
+    fn default_bands(&self) -> crate::output::DefaultBands {
+        self.info().band_count.into()
+    }
+
     /// Render a 256×256 `WebMercatorQuad` PNG tile at `(x, y, z)` with `rio-tiler`-style defaults:
-    /// RGB bands `[1, 2, 3]` when the dataset has at least 3 bands, otherwise grayscale band 1.
+    /// the first three data bands (skipping any alpha channel) when the dataset has at least 3
+    /// data bands, otherwise single-band grayscale on the first data band.
     ///
     /// `z` is a `u8` so an `(x, y, z)` vs `(z, x, y)` mix-up fails to compile for large values.
     /// Use [`Self::tile_with`] to control rescaling, colormaps, or output format.
@@ -142,10 +148,11 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
         z: u8,
     ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
         async move {
-            let plan = if self.try_info()?.band_count >= 3 {
-                RenderPlan::rgb([1, 2, 3])
-            } else {
-                RenderPlan::single_band(1)
+            let _ = self.try_info()?;
+            let bands = self.default_bands();
+            let plan = match bands.first::<3>() {
+                Some(rgb) => RenderPlan::rgb(rgb),
+                None => RenderPlan::single_band(bands.nth(0).unwrap_or(1)),
             };
             self.tile_with(x, y, z, &plan).await
         }
@@ -278,6 +285,17 @@ impl<S: DatasetStore> Dataset<S> {
             other => other.info().band_count,
         }
     }
+
+    /// The bands a render reads when it names none, which leave out the alpha band of a COG.
+    pub fn default_bands(&self) -> crate::output::DefaultBands {
+        match self {
+            Self::Cog(r) => crate::output::DefaultBands::of(r.cog.index.full_res()),
+            #[cfg(feature = "stac")]
+            Self::Stac(r) => r.default_bands(),
+            Self::Custom(r) => r.default_bands(),
+            other => other.band_count().into(),
+        }
+    }
 }
 
 impl<S: DatasetStore> DatasetReader for Dataset<S> {
@@ -287,6 +305,10 @@ impl<S: DatasetStore> DatasetReader for Dataset<S> {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         dispatch_dataset!(self, r => r.try_info())
+    }
+
+    fn default_bands(&self) -> crate::output::DefaultBands {
+        Dataset::default_bands(self)
     }
 
     #[cfg(feature = "polygon-stats")]
@@ -359,6 +381,10 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         (**self).try_info()
+    }
+
+    fn default_bands(&self) -> crate::output::DefaultBands {
+        (**self).default_bands()
     }
 
     #[cfg(feature = "polygon-stats")]

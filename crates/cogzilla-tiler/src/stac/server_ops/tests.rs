@@ -68,32 +68,68 @@ async fn query_cog_point_json_in_bounds_oob_nan_and_nodata() {
     let ortho = OrthoOptions::default();
 
     // In-bounds hit
-    let pt = query_cog_point_json(&ctx, &cog, -9.5, 40.5, false, None, &ortho)
-        .await
-        .expect("in-bounds point");
+    let pt = query_cog_point_json(
+        &ctx,
+        &cog,
+        -9.5,
+        40.5,
+        PointBands::Data,
+        false,
+        None,
+        &ortho,
+    )
+    .await
+    .expect("in-bounds point");
     assert_eq!(pt["coordinates"], json!([-9.5, 40.5]));
     assert_eq!(pt["values"], json!([42.0, 100.0]));
     assert_eq!(pt["band_names"].as_array().map(Vec::len), Some(2));
 
     // Out-of-bounds returns NotFound
-    let err = query_cog_point_json(&ctx, &cog, 20.0, 20.0, false, None, &ortho)
-        .await
-        .expect_err("oob should fail");
+    let err = query_cog_point_json(
+        &ctx,
+        &cog,
+        20.0,
+        20.0,
+        PointBands::Data,
+        false,
+        None,
+        &ortho,
+    )
+    .await
+    .expect_err("oob should fail");
     assert!(matches!(err, TilerError::OutOfBounds(_)), "got {err:?}");
 
     // Non-finite longitude returns NotFound via normalize_geographic_lon
-    let err_nan = query_cog_point_json(&ctx, &cog, f64::NAN, 40.5, false, None, &ortho)
-        .await
-        .expect_err("NaN lon should fail");
+    let err_nan = query_cog_point_json(
+        &ctx,
+        &cog,
+        f64::NAN,
+        40.5,
+        PointBands::Data,
+        false,
+        None,
+        &ortho,
+    )
+    .await
+    .expect_err("NaN lon should fail");
     assert!(
         matches!(err_nan, TilerError::OutOfBounds(_)),
         "got {err_nan:?}"
     );
 
     // nodata_override masks matching value to null
-    let masked = query_cog_point_json(&ctx, &cog, -9.5, 40.5, false, Some(42.0), &ortho)
-        .await
-        .expect("nodata point");
+    let masked = query_cog_point_json(
+        &ctx,
+        &cog,
+        -9.5,
+        40.5,
+        PointBands::Data,
+        false,
+        Some(42.0),
+        &ortho,
+    )
+    .await
+    .expect("nodata point");
     assert_eq!(masked["values"], json!([null, 100.0]));
 }
 
@@ -1019,10 +1055,18 @@ async fn semicolon_cog_stac_statistics_and_points_share_input_mask() {
         );
     }
     for (lat, expected) in [(1.5, json!([null, null])), (0.5, json!([4.0, 30.0]))] {
-        let mut pt =
-            query_cog_point_json(&ctx, &cog, 0.5, lat, false, None, &OrthoOptions::default())
-                .await
-                .unwrap();
+        let mut pt = query_cog_point_json(
+            &ctx,
+            &cog,
+            0.5,
+            lat,
+            PointBands::Data,
+            false,
+            None,
+            &OrthoOptions::default(),
+        )
+        .await
+        .unwrap();
         let stac = crate::stac::server_helpers::assemble_multi_epoch_stac_point(
             &[None],
             &[2],

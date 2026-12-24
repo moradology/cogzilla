@@ -245,11 +245,12 @@ impl ZarrRenderSpec {
                     ),
                 });
             }
-            crate::style::resolve::preset_program(preset).ok_or_else(|| {
-                ZarrError::InvalidSelection {
+            crate::style::resolve::preset_program(preset, &[], 1.into())
+                .ok()
+                .flatten()
+                .ok_or_else(|| ZarrError::InvalidSelection {
                     detail: format!("expression '{s}' is not single-output"),
-                }
-            })?
+                })?
         } else {
             crate::style::resolve::compile_expr_cached(s, ExprProgram::MAX_OPS).map_err(|e| {
                 ZarrError::InvalidSelection {

@@ -6,17 +6,17 @@ use crate::api::ogc_docs::tms_zoom_bounds;
 use crate::engine::{RegisterCatalogError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::{array_asked, mosaic_array_in_its_type};
-use crate::http::format::data_band_count;
+use crate::http::format::DefaultBands;
 use crate::http::geo::{bbox_to_wgs84, coord_to_lonlat};
 use crate::http::mosaic_composite::{MosaicCompositeTarget, render_mosaic_scenes_bbox_composite};
 use crate::http::mosaic_render::filter_params_from_pq;
 use crate::http::mosaic_render::{
-    prepare_mosaic_pq, prepare_mosaic_tile_format, render_mosaic_scenes_styled_with_coverage,
-    validate_mosaic_tile_params,
+    implicit_style_bands, prepare_mosaic_pq, prepare_mosaic_tile_format,
+    render_mosaic_scenes_styled_with_coverage, validate_mosaic_tile_params,
 };
 use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_wgs84, tiles};
 use crate::http::ogc::{
-    TileRequestParams, apply_point_filters, build_tile_request, build_wmts_params,
+    TileRequestParams, apply_source_point_filters, build_tile_request, build_wmts_params,
     lookup_tms_or_404, ogc_tileset_resp, ogc_tilesets_list_resp, strip_null_object_fields,
 };
 use crate::http::parsing::{
@@ -47,6 +47,7 @@ use cogzilla_tiler::mosaic::catalog_ops::{
     resolve_geoparquet_catalog_cached, resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid,
     validate_catalog_name, validate_dynamic_mosaic_tile_urls, validate_mosaicjson_bytes,
 };
+use cogzilla_tiler::point_batch::PointBands;
 use cogzilla_tiler::{DatasetReader, PointOpts};
 use hyper::{Request, StatusCode};
 use std::sync::Arc;
@@ -318,7 +319,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
             let pq = eff_pq.as_ref();
             let first_cog = open_first_mosaic_cog(engine, &pq.urls).await?;
             let (db, st) = (
-                data_band_count(first_cog.index.full_res()),
+                DefaultBands::of(first_cog.index.full_res()),
                 first_cog.index.full_res().sample_type,
             );
             let (mut treq, ct) = build_tile_request(
@@ -385,6 +386,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
                     .then_some(&common),
                 headers.as_ref(),
                 None,
+                implicit_style_bands(pq, db),
             )
             .await?
             .bytes;
@@ -801,7 +803,10 @@ pub(super) async fn handle_mosaic_get(
                 nodata_override: pq.nodata,
                 ortho: cogzilla_tiler::ortho::OrthoOptions::default(),
             };
-            let (raw_pts, failed) = reader.point_assets(lon, lat, mx, my, &opts).await?;
+            let bands = PointBands::for_request(eff_pq.expr_raw.is_some() || !pq.bidx.is_empty());
+            let (raw_pts, failed) = reader
+                .point_assets_bands(lon, lat, mx, my, bands, &opts)
+                .await?;
             meta.failed_assets = failed;
             let mut assets_out = Vec::with_capacity(raw_pts.len());
             for ap in raw_pts {
@@ -810,7 +815,12 @@ pub(super) async fn handle_mosaic_get(
                     "band_names": ap.band_names,
                     "band_descriptions": ap.band_descriptions,
                 });
-                apply_point_filters(&mut pt, eff_pq.expr_raw.as_deref(), &pq.bidx)?;
+                apply_source_point_filters(
+                    &mut pt,
+                    eff_pq.expr_raw.as_deref(),
+                    &pq.bidx,
+                    ap.data_bands,
+                )?;
                 let vals = pt["values"].clone();
                 let names = pt["band_names"].clone();
                 let descs = pt

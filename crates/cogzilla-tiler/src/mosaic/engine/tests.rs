@@ -503,6 +503,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
                 reproject: ResampleMode::Nearest,
             },
             quality_expr: None,
+            style_bands: None,
         };
         let treq = crate::plan::tile::ResolvedTileRequest {
             tile,
@@ -688,7 +689,7 @@ async fn out_of_bounds_multi_cog_scene_carries_empty_receipt() {
         unscale: false,
     };
     let (scene, rule, resample) = ctx
-        .render_mosaic_scene(&assets, req.dispatch(&req.bands), None, false)
+        .render_mosaic_scene(&assets, req.dispatch(&req.bands), None, false, None)
         .await
         .map_err(SceneFailure::into_error)
         .unwrap();
@@ -820,6 +821,7 @@ async fn unscale_cancellation_cog_tile_expression_and_mosaic_selection() {
                 reproject: ResampleMode::Nearest,
             },
             quality_expr: None,
+            style_bands: None,
         };
         let treq = crate::plan::tile::ResolvedTileRequest {
             tile,

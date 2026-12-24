@@ -33,7 +33,7 @@ use super::{EpochFootprintMode, StacItem};
 use crate::block_store::CogBlockStore;
 use crate::ortho::OrthoOptions;
 use crate::output::select::{
-    StacAssetLike, default_band_count, item_stack_names, reads_type, widest_sample_type,
+    DefaultBands, StacAssetLike, default_bands, item_stack_names, reads_type, widest_sample_type,
 };
 use crate::plan::dims::apply_unscale_cogs;
 use crate::statistics::options::{
@@ -88,9 +88,12 @@ pub trait StatsQuery: Clone {
         if rewritten_expr.is_none() && options.iter().all(|(own, _)| own.is_none()) {
             return Ok((cogs, None, None));
         }
-        let counts: Vec<u16> = cogs.iter().map(StacAssetLike::asset_band_count).collect();
-        let stack_names = item_stack_names(names, &counts, &options, self.settings().asset_as_band);
-        let one_band_each = counts.iter().all(|&c| c == 1)
+        let bands: Vec<_> = cogs
+            .iter()
+            .map(StacAssetLike::asset_default_bands)
+            .collect();
+        let stack_names = item_stack_names(names, &bands, &options, self.settings().asset_as_band);
+        let one_band_each = bands.iter().all(|b| b.count() == 1)
             && options
                 .iter()
                 .all(|(own, sel)| own.is_none() && sel.is_none());
@@ -121,6 +124,7 @@ pub trait StatsQuery: Clone {
             &expanded.as_ref().unwrap_or(self).settings().stats,
             described,
             Some(reads_type(&cogs)),
+            stacked_bands(&cogs, slot_bands.as_deref()),
         )?;
         Ok((cogs, slot_bands, Some(compiled)))
     }
@@ -128,6 +132,11 @@ pub trait StatsQuery: Clone {
     fn set_expression(&mut self, expr: String);
     fn entry_options(&self, names: &[String]) -> Vec<Entry>;
     fn selected_bands(&self, name: &str) -> Option<&[u16]>;
+}
+
+/// Bands an expression over `assets` reads: one for each chosen slot, else the assets' own.
+fn stacked_bands<A: StacAssetLike>(assets: &[A], slots: Option<&[u16]>) -> DefaultBands {
+    slots.map_or_else(|| default_bands(assets), |s| (s.len() as u16).into())
 }
 
 /// Resolves missing epoch footprints using the caller's asset store.
@@ -246,7 +255,12 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                         expr,
                         r.slot_descriptions.as_deref().unwrap_or_default(),
                     );
-                    math = Some(compile_stats_parts(q, parts, Some(reads_type(&r.assets)))?);
+                    math = Some(compile_stats_parts(
+                        q,
+                        parts,
+                        Some(reads_type(&r.assets)),
+                        stacked_bands(&r.assets, r.slot_bands.as_deref()),
+                    )?);
                 }
                 (
                     r.names,
@@ -276,7 +290,12 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                             let parts = expression_parts(expr)
                                 .map(|p| (p.to_owned(), p.to_owned()))
                                 .collect();
-                            math = Some(compile_stats_parts(q, parts, Some(reads_type(&assets)))?);
+                            math = Some(compile_stats_parts(
+                                q,
+                                parts,
+                                Some(reads_type(&assets)),
+                                default_bands(&assets),
+                            )?);
                         }
                         let has_expr = q.expr_raw.is_some() || settings.has_asset_expr;
                         if (polygon && has_expr) || (!polygon && (!all_cog || dem && has_expr)) {
@@ -309,7 +328,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
             let opts = build_stats_options_with_bands(
                 q,
                 true,
-                default_band_count(&assets),
+                default_bands(&assets),
                 Some(reads_type(&assets)),
             )?;
             let wrapped = opts
@@ -547,7 +566,7 @@ fn spatial_style(
     } else {
         widest_sample_type(assets)
     };
-    let mut bands = build_render_style(&s.style, default_band_count(assets), ty)?;
+    let mut bands = build_render_style(&s.style, default_bands(assets), ty)?;
     if s.stats.unscale {
         apply_unscale_cogs(&mut bands, assets, slots);
     }
