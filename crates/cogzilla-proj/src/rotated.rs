@@ -25,7 +25,7 @@ pub(crate) enum Pole {
 /// (ordered) of a rotated-pole CRS.
 pub(crate) fn poles(crs: &CrsModel, [x0, y0, x1, y1]: [f64; 4]) -> [Pole; 2] {
     let full_turn = x1 - x0 >= 360.0 - EDGE_TOLERANCE;
-    [90.0, -90.0].map(|lat| {
+    let classify = |lat: f64| {
         let (px, py) = crs.from_lonlat_deg_raw(0.0, lat);
         if !(px.is_finite() && py >= y0 - EDGE_TOLERANCE && py <= y1 + EDGE_TOLERANCE) {
             return Pole::Outside;
@@ -51,7 +51,8 @@ pub(crate) fn poles(crs: &CrsModel, [x0, y0, x1, y1]: [f64; 4]) -> [Pole; 2] {
         } else {
             Pole::Boundary
         }
-    })
+    };
+    [classify(90.0), classify(-90.0)]
 }
 
 /// Pull a box that touches a pole just inside it, so the pole no longer lies on its boundary.
