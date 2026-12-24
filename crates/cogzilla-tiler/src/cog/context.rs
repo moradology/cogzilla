@@ -523,7 +523,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                             grid_w,
                             grid_h,
                             &refs,
-                        );
+                        )
+                        .with_origin(plan.origin());
                         if req.unscale
                             && !req
                                 .style

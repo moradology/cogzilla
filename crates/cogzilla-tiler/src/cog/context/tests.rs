@@ -327,6 +327,120 @@ async fn straight_alpha_tile_downsampling_uses_cpu() {
     assert_eq!(&rgba[offset..offset + 4], &[40, 0, 200, 153]);
 }
 
+/// #3310: translucent RGB must keep the plan origin through alpha weighting. The oracle is an
+/// `f32` COG holding `color * alpha` and `alpha`, rendered through the ordinary resampler.
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn straight_alpha_tile_keeps_the_plan_origin_3310() {
+    let parent = TileCoord::new(6, 10, 20);
+    // The south-east child reads the source from about pixel (127, 127).
+    let child = TileCoord::new(7, 21, 41);
+    let builder = || {
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(256, 256)
+            .bounds(tile_bounds_3857(parent).to_array())
+            .epsg(3857)
+    };
+    let color = |band: usize, col: u32, row: u32| match band {
+        0 => col,
+        1 => row,
+        _ => 255 - col,
+    };
+    let constant: fn(u32) -> u32 = |_| 128;
+    let ramp: fn(u32) -> u32 = |col| col;
+    for (name, alpha) in [("constant", constant), ("ramp", ramp)] {
+        let pixels: Vec<u8> = (0..256 * 256)
+            .flat_map(|i| {
+                let (col, row) = (i % 256, i / 256);
+                [
+                    color(0, col, row) as u8,
+                    color(1, col, row) as u8,
+                    color(2, col, row) as u8,
+                    alpha(col) as u8,
+                ]
+            })
+            .collect();
+        let rgba_tif = builder()
+            .raw_photometric(2)
+            .extra_samples(&[2])
+            .build_raw_ifd(4, 8, 1, &pixels);
+        let product_tif = builder().build_f32_fn(4, |band, col, row| match band {
+            3 => alpha(col) as f32,
+            _ => (color(band, col, row) * alpha(col)) as f32,
+        });
+        let (ctx, cog) = crate::test_support::open_mem_cog("mem://rgba3310.tif", rgba_tif).await;
+        let (ref_ctx, ref_cog) =
+            crate::test_support::open_mem_cog("mem://product3310.tif", product_tif).await;
+
+        for resample in [
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::Average,
+            ResampleMode::Lanczos,
+        ] {
+            let ortho = crate::ortho::OrthoOptions::default();
+            let plan = ctx
+                .build_tile_plan_with_ortho::<256>(&cog, child, &ortho)
+                .await
+                .unwrap()
+                .unwrap()
+                .2;
+            assert!(plan.origin().col > 100 && plan.origin().row > 100);
+
+            let render = async |ctx: &TilerContext<MemoryByteStore>,
+                                cog: &OpenedCog,
+                                bands: [u16; 3],
+                                format| {
+                let style = rgb_style(bands, [0.0; 3], [255.0; 3]);
+                let req = TileDispatch {
+                    tile: child,
+                    tile_size: 256,
+                    style: &style,
+                    resample,
+                    format,
+                    unscale: false,
+                };
+                ctx.render_tile_style_with_ortho_and_path(cog, req, &ortho)
+                    .await
+                    .unwrap()
+                    .0
+            };
+            let planes = async |bands| {
+                let npy = render(&ref_ctx, &ref_cog, bands, OutputFormat::Npy).await;
+                npy[npy.len() - 4 * 256 * 256 * 4..]
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect::<Vec<_>>()
+            };
+            let rgba = render(&ctx, &cog, [1, 2, 3], OutputFormat::RawRgba).await;
+            let products = planes([1, 2, 3]).await;
+            let alphas = planes([4, 4, 4]).await;
+
+            let mut wrong = Vec::new();
+            for (i, px) in rgba.chunks_exact(4).enumerate() {
+                let a = alphas[i];
+                assert!(a > 0.0, "the child tile is fully covered");
+                let expected: [u8; 4] = std::array::from_fn(|c| {
+                    let v = if c == 3 {
+                        a
+                    } else {
+                        products[c * 256 * 256 + i] / a
+                    };
+                    v.round().clamp(0.0, 255.0) as u8
+                });
+                if px.iter().zip(expected).any(|(&g, e)| g.abs_diff(e) > 1) {
+                    wrong.push((i % 256, i / 256, px.to_vec(), expected));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "{name} alpha, {resample}: {} wrong pixels, first {:?}",
+                wrong.len(),
+                wrong.first()
+            );
+        }
+    }
+}
+
 async fn xyz_14m(n: u32, x: f64, y: f64, tile: TileCoord, resample: ResampleMode) -> Vec<f32> {
     let span = 14. * f64::from(n);
     let bytes = cogzilla_tiff::fixture::GeoTiffBuilder::new(n, n)
