@@ -1066,6 +1066,78 @@ fn encode_single_band_rows_with_scratch_png_modes_and_palette_transparency() {
     }
 }
 
+/// A colormap with no identical adjacent entries has no room for a nodata slot, so a masked
+/// PNG must be RGBA rather than merge two colours (#3269, #3328).
+#[test]
+fn masked_png_keeps_every_colormap_entry() {
+    let mut img_buf = Vec::new();
+    let mut row_buf = Vec::new();
+    let style = |colormap| {
+        SingleBandStyle::default()
+            .rescale(0.0, 255.0)
+            .colormap(colormap)
+            .format(OutputFormat::Png)
+    };
+    // Entries 0..=255 in order, with the last pixel of the first row masked out.
+    let ramp = |py: usize, row: &mut [f32; 16]| {
+        for (px, out) in row.iter_mut().enumerate() {
+            *out = (py * 16 + px) as f32;
+        }
+        if py == 0 {
+            row[15] = f32::NAN;
+        }
+    };
+
+    for (colormap, entry, want) in [
+        (ColormapName::Plasma, 25, [64, 3, 156, 255]),
+        (
+            "cfastie".parse::<ColormapName>().unwrap(),
+            240,
+            [255, 1, 1, 255],
+        ),
+    ] {
+        let png = decode_png(&encode_single_band_rows_with_scratch::<16, false>(
+            &style(colormap),
+            &mut img_buf,
+            &mut row_buf,
+            ramp,
+        ));
+        assert_eq!(png.color_type, 6, "{colormap}");
+        assert!(png.plte.is_none() && png.trns.is_none(), "{colormap}");
+        assert_eq!(png.pixels[entry * 4..entry * 4 + 4], want, "{colormap}");
+        for (v, got) in png.pixels.chunks_exact(4).enumerate() {
+            let want = if v == 15 {
+                [0; 4]
+            } else {
+                colormap.lut().rgba_u32()[v].to_le_bytes()
+            };
+            assert_eq!(got, want, "{colormap} entry {v}");
+        }
+    }
+
+    let viridis = decode_png(&encode_single_band_rows_with_scratch::<16, false>(
+        &style(ColormapName::Viridis),
+        &mut img_buf,
+        &mut row_buf,
+        ramp,
+    ));
+    assert_eq!(viridis.color_type, 3);
+    assert_eq!(viridis.trns.as_deref(), Some(&[0u8][..]));
+
+    let opaque = decode_png(&encode_single_band_rows_with_scratch::<16, true>(
+        &style(ColormapName::Plasma),
+        &mut img_buf,
+        &mut row_buf,
+        |py, row| {
+            for (px, out) in row.iter_mut().enumerate() {
+                *out = (py * 16 + px) as f32;
+            }
+        },
+    ));
+    assert_eq!(opaque.color_type, 3);
+    assert!(opaque.trns.is_none());
+}
+
 /// An infinite pixel encodes to the same bytes as a NaN one, whether or not its block holds
 /// another NaN (#3489).
 #[test]

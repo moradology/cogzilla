@@ -9,7 +9,7 @@ use cogzilla_proj::CoordPlan;
 use crate::colormap::ColormapLut;
 use crate::png_fast::{
     encode_filtered_png_from_scratch, encode_indexed_png_from_scratch, filter_sub_ga_row,
-    filter_sub_u8_row, prepare_png_scratch,
+    filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
 };
 use crate::source::{BandSource, sample_at, transform_wide};
 
@@ -821,7 +821,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                     filter_sub_ga_row(row_ga, &mut img_buf[py * ga_stride..(py + 1) * ga_stride]);
                 }
                 encode_filtered_png_from_scratch(width as u32, height as u32, 4, img_buf, ga_total)
-            } else {
+            } else if crate::colormap::lut_supports_lossless_indexed_nodata(lut.rgb_table()) {
                 let stride = 1 + width;
                 let total = height * stride;
                 prepare_png_scratch(img_buf, total);
@@ -846,6 +846,26 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                     img_buf,
                     total,
                 )
+            } else {
+                // A nodata slot would merge two colours, so write RGBA instead.
+                let stride = 1 + width * 4;
+                let total = height * stride;
+                prepare_png_scratch(img_buf, total);
+                if row_buf.len() < width * 4 {
+                    row_buf.resize(width * 4, 0);
+                }
+                for py in 0..height {
+                    sample_row(py, row_f32);
+                    let row_rgba = &mut row_buf[..width * 4];
+                    for px in 0..width {
+                        let px_u32 = ramp
+                            .apply_finite_u8(row_f32[px])
+                            .map_or(0, |byte| lut.rgba_u32()[usize::from(byte)]);
+                        row_rgba[px * 4..px * 4 + 4].copy_from_slice(&px_u32.to_le_bytes());
+                    }
+                    filter_sub_rgba_row(row_rgba, &mut img_buf[py * stride..(py + 1) * stride]);
+                }
+                encode_filtered_png_from_scratch(width as u32, height as u32, 6, img_buf, total)
             }
         }
         OutputFormat::Webp { .. }

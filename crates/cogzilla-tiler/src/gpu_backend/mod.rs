@@ -739,12 +739,12 @@ fn is_rgba_format(format: OutputFormat) -> bool {
     )
 }
 
-/// True iff the 256-entry colormap LUT can be emitted via `IndexedU8` PNG (#3269, #3307).
+/// True iff the 256-entry colormap LUT can be emitted via `IndexedU8` PNG (#3269, #3307, #3328).
 ///
-/// Grayscale routes through `Rgba8` because CPU emits unmerged L/LA PNG; all non-grayscale
-/// palettes match CPU `build_plte_nodata` bit-for-bit via `NodataPalette::from_rgb`.
+/// Shares the CPU predicate: grayscale (L/LA on CPU) and palettes that would lose a colour to
+/// the nodata slot route through `Rgba8`.
 fn lut_supports_indexed_u8(rgb: &[[u8; 3]; 256]) -> bool {
-    !rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2])
+    cogzilla_kernel::colormap::lut_supports_lossless_indexed_nodata(rgb)
 }
 
 const fn bytes_per_pixel(output: GpuPixelOutput) -> usize {
@@ -789,7 +789,7 @@ fn encode_indexed_u8_png(idx_bytes: &[u8], width: u32, height: u32, rgb: &[[u8; 
     let w = width as usize;
     let h = height as usize;
     let plte = build_plte_nodata(rgb);
-    if !lut_supports_indexed_u8(rgb) {
+    if cogzilla_kernel::colormap::is_grayscale_lut(rgb) {
         // Grayscale LUT: emit PNG L (color_type=0) when opaque or LA (color_type=4) when any
         // nodata pixel is present, matching CPU/TiTiler's L/LA PNG mode instead of palette `P`.
         let all_opaque = !idx_bytes.contains(&0);
