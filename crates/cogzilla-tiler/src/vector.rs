@@ -463,7 +463,10 @@ pub fn resolve_isoband_breaks(
     if multiple(k_start) > lo {
         k_start = k_start.saturating_sub(1);
     }
-    if multiple(k_end) < hi {
+    // Bands are half-open `[lo, hi)`, so a data maximum on a break needs one
+    // more multiple unless `maxz` caps the top edge there.
+    let top = multiple(k_end);
+    if top < hi || (top == hi && spec.maxz.is_none_or(|maxz| maxz > hi)) {
         k_end = k_end.saturating_add(1);
     }
     // A flat grid on a break belongs to the band above it.
@@ -517,9 +520,9 @@ fn reproject_chain(
     grid_crs: &CrsModel,
     dst_crs: &CrsModel,
     is_dst_geo: bool,
+    mut prev_lon: Option<f64>,
 ) -> Vec<[f64; 2]> {
     let mut coords: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
-    let mut prev_lon: Option<f64> = None;
     for &pt in pts {
         let Some(mut rp) = reproject_xy(grid_crs, dst_crs, pt) else {
             continue;
@@ -585,7 +588,7 @@ pub fn extract_contours_geojson(
             if line.len() < 2 {
                 continue;
             }
-            let coords = reproject_chain(&line, grid_crs, dst_crs, is_dst_geo);
+            let coords = reproject_chain(&line, grid_crs, dst_crs, is_dst_geo, None);
             if coords.len() >= 2 {
                 out_lines.push(coords);
             }
@@ -607,6 +610,27 @@ pub fn extract_contours_geojson(
     serialize_geojson_fc(features)
 }
 
+fn lon_range(ring: &[[f64; 2]]) -> (f64, f64) {
+    ring.iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), p| {
+            (min.min(p[0]), max.max(p[0]))
+        })
+}
+
+/// Move a hole that left its unwrapped shell by one turn back inside it.
+fn shift_hole_into_shell(hole: &mut [[f64; 2]], (min, max): (f64, f64)) {
+    let (h_min, h_max) = lon_range(hole);
+    if h_min >= min && h_max <= max {
+        return;
+    }
+    if let Some(turn) = [360.0, -360.0]
+        .into_iter()
+        .find(|turn| h_min + turn >= min && h_max + turn <= max)
+    {
+        hole.iter_mut().for_each(|p| p[0] += turn);
+    }
+}
+
 fn reproject_polygons_geojson(
     polygons: Vec<Vec<Vec<[f64; 2]>>>,
     grid_crs: &CrsModel,
@@ -616,8 +640,11 @@ fn reproject_polygons_geojson(
     let mut out_polys = Vec::with_capacity(polygons.len());
     for poly in polygons {
         let mut out_rings = Vec::with_capacity(poly.len());
+        // Unwrapped longitude range of a geographic exterior, which anchors its holes.
+        let mut shell_lons: Option<(f64, f64)> = None;
         for (ring_idx, ring) in poly.into_iter().enumerate() {
-            let mut coords = reproject_chain(&ring, grid_crs, dst_crs, is_dst_geo);
+            let shell_mid = shell_lons.map(|(min, max)| 0.5 * (min + max));
+            let mut coords = reproject_chain(&ring, grid_crs, dst_crs, is_dst_geo, shell_mid);
             if coords.len() < 4 {
                 if ring_idx == 0 {
                     out_rings.clear();
@@ -627,6 +654,11 @@ fn reproject_polygons_geojson(
             }
             if coords.first() != coords.last() {
                 coords.push(coords[0]);
+            }
+            if ring_idx == 0 {
+                shell_lons = is_dst_geo.then(|| lon_range(&coords));
+            } else if let Some(shell) = shell_lons {
+                shift_hole_into_shell(&mut coords, shell);
             }
             orient_ring_y_up(&mut coords, ring_idx == 0);
             out_rings.push(coords);
