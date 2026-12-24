@@ -2085,7 +2085,7 @@ impl TerrainParams {
                 u.altitude_deg = altitude_deg;
                 u._pad1 = blend_intensity.clamp(0.0, 1.0);
                 u._pad2 = if multidirectional { 1.0 } else { 0.0 };
-                u._pad3 = azimuth_deg.to_radians();
+                u._pad3 = azimuth_deg.rem_euclid(360.0).to_radians();
                 u.horizon_radius = u32::from(shadow_radius.clamp(8, 64));
                 u.horizon_dirs = 8u32 | if cast_shadows { 0x100u32 } else { 0u32 };
                 u.penumbra_deg = penumbra_deg.max(0.0);
@@ -2137,7 +2137,7 @@ impl TerrainParams {
             } => {
                 u.z_factor = z_factor;
                 u.altitude_deg = altitude_deg;
-                u._pad3 = azimuth_deg.to_radians();
+                u._pad3 = azimuth_deg.rem_euclid(360.0).to_radians();
                 u.horizon_radius = u32::from(radius.clamp(8, 64));
                 u.horizon_dirs = 1;
                 u.penumbra_deg = penumbra_deg.max(0.0);

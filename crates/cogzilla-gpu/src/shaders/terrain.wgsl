@@ -899,6 +899,41 @@ fn tpi_vert_indexed_u8(
 }
 
 const TAU_F32: f32 = 6.283185307179586;
+const FRAC_1_SQRT_2_F32: f32 = 0.7071067811865476;
+
+// `(sin, cos)` of the azimuth `oct * 45 deg`, matching the CPU ray table: `f32` trig leaves
+// residues that drift long anisotropic rays off their pixel column or row.
+fn octant_sin_cos(oct: u32) -> vec2<f32> {
+    const D = FRAC_1_SQRT_2_F32;
+    switch oct {
+        case 0u: { return vec2<f32>(0.0, 1.0); }
+        case 1u: { return vec2<f32>(D, D); }
+        case 2u: { return vec2<f32>(1.0, 0.0); }
+        case 3u: { return vec2<f32>(D, -D); }
+        case 4u: { return vec2<f32>(0.0, -1.0); }
+        case 5u: { return vec2<f32>(-D, -D); }
+        case 6u: { return vec2<f32>(-1.0, 0.0); }
+        default: { return vec2<f32>(-D, D); }
+    }
+}
+
+// Direction `d` of `d_count` evenly spaced azimuths.
+fn horizon_dir_sin_cos(d: u32, d_count: u32) -> vec2<f32> {
+    if ((d * 8u) % d_count == 0u) {
+        return octant_sin_cos(((d * 8u) / d_count) & 7u);
+    }
+    let az = f32(d) * (TAU_F32 / f32(d_count));
+    return vec2<f32>(sin(az), cos(az));
+}
+
+// Direction of a sun azimuth, which may be any winding of an octant.
+fn shadow_dir_sin_cos(az_rad: f32) -> vec2<f32> {
+    let oct = round(az_rad * (8.0 / TAU_F32));
+    if (abs(az_rad - oct * (TAU_F32 / 8.0)) < 1e-6) {
+        return octant_sin_cos(u32(((i32(oct) % 8) + 8) % 8));
+    }
+    return vec2<f32>(sin(az_rad), cos(az_rad));
+}
 
 // Interpolate destination DEM samples. Snap near-integral offsets like the CPU ray table.
 fn ray_elevation(pixel: vec2<i32>, offset: vec2<f32>) -> f32 {
@@ -956,9 +991,14 @@ fn eval_horizon_pixel(px: u32, py: u32) -> f32 {
     var shadow_max_tan: f32 = 0.0;
 
     for (var d: u32 = 0u; d < d_count; d += 1u) {
-        let az = select(f32(d) * (TAU_F32 / f32(d_count)), params._pad3, is_shadow);
-        let vx = sin(az) * params.inv_dx;
-        let vy = -cos(az) * params.inv_dy;
+        var dir: vec2<f32>;
+        if (is_shadow) {
+            dir = shadow_dir_sin_cos(params._pad3);
+        } else {
+            dir = horizon_dir_sin_cos(d, d_count);
+        }
+        let vx = dir.x * params.inv_dx;
+        let vy = -dir.y * params.inv_dy;
         let max_v = max(max(abs(vx), abs(vy)), 1e-12);
         let step_x = vx / max_v;
         let step_y = vy / max_v;
@@ -1165,13 +1205,14 @@ fn dem_shaded_relief_horizon_rgba8(@builtin(global_invocation_id) gid: vec3<u32>
         var shadow_max_tan: f32 = 0.0;
         for (var r: u32 = 0u; r < total_rays; r += 1u) {
             let is_shadow_ray = r < shadow_count;
-            let az = select(
-                f32(r - shadow_count) * (TAU_F32 / f32(svf_dirs)),
-                params._pad3,
-                is_shadow_ray,
-            );
-            let vx = sin(az) * params.inv_dx;
-            let vy = -cos(az) * params.inv_dy;
+            var dir: vec2<f32>;
+            if (is_shadow_ray) {
+                dir = shadow_dir_sin_cos(params._pad3);
+            } else {
+                dir = horizon_dir_sin_cos(r - shadow_count, svf_dirs);
+            }
+            let vx = dir.x * params.inv_dx;
+            let vy = -dir.y * params.inv_dy;
             let max_v = max(max(abs(vx), abs(vy)), 1e-12);
             let step_x = vx / max_v;
             let step_y = vy / max_v;
