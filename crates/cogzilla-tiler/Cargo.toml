@@ -93,7 +93,7 @@ mosaic = ["stac", "dep:cogzilla-catalog", "writer"]
 test-util = ["cogzilla-io/test-util", "cogzilla-tiff/test-util", "writer"]
 
 [dependencies]
-cogzilla-raster.workspace = true
+cogzilla-raster = { workspace = true, features = ["geojson"] }
 cogzilla-rt.workspace = true
 cogzilla-tiff.workspace = true
 cogzilla-codec.workspace = true
