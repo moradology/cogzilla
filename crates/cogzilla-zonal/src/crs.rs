@@ -19,6 +19,7 @@ use exactcover::{
 
 use crate::band_stats::{BandStats, StatsFlavor, StatsOptions};
 use crate::error::ZonalError;
+use crate::lift::{Lift, is_collinear, lon_near, may_reach_cut, unroll};
 use crate::zone_types::ZoneFeature;
 
 pub use exactcover::BurnMerge;
@@ -170,6 +171,11 @@ pub struct PolygonMask {
     // Straight edges in projected coordinates need not be straight in WGS84.
     // Keep the original vertices so exactcover subdivides edges in source space.
     source_geometry: Option<std::sync::Arc<(CrsModel, exactcover::PolygonMask)>>,
+    /// A projected source geometry may cross the antimeridian or enclose a pole, where its
+    /// geographic image is not that of its points one by one (see [`crate::lift`]).
+    may_reach_cut: bool,
+    /// `inner` follows the edges of such a source geometry.
+    lifted: bool,
     /// `[min_lon, min_lat, max_lon, max_lat]` of the mask (zero for an empty mask).
     pub bbox: [f64; 4],
     /// Raw `[min_x, min_y, max_x, max_y]` of the incoming coordinates in their source system,
@@ -219,6 +225,9 @@ impl PolygonMask {
     /// source segment can bow outside the bounds of its projected endpoints.
     pub fn densified_bbox_in_crs(&self, dst: &CrsModel) -> Option<[f64; 4]> {
         let (src, mask) = self.source();
+        if let Some(bounds) = self.lifted_bbox(dst) {
+            return Some(bounds);
+        }
         let mut bounds = self.bbox_in_crs(dst)?;
         if same_crs(src, dst) {
             return Some(bounds);
@@ -268,6 +277,8 @@ impl PolygonMask {
             Self {
                 inner,
                 source_geometry: None,
+                may_reach_cut: false,
+                lifted: false,
                 bbox,
                 raw_bbox,
                 coord_crs_projected: false,
@@ -283,6 +294,84 @@ impl PolygonMask {
         }
     }
 
+    /// The source geometry on the plane of the geographic CRS `dst`, placed around longitude
+    /// `center` and following its edges to a fraction of a `pixel` (in degrees). `None` when
+    /// projecting [`Self::source`] point by point is right.
+    fn lift(
+        &self,
+        dst: &CrsModel,
+        center: f64,
+        pixel: [f64; 2],
+    ) -> Result<Option<exactcover::PolygonMask>, ZonalError> {
+        let (src, mask) = self.source();
+        if !self.may_reach_cut || !dst.is_geographic() {
+            return Ok(None);
+        }
+        let lift = Lift {
+            src,
+            dst,
+            center,
+            pixel,
+        };
+        lift.mask(mask, false)
+    }
+
+    /// [`Self::lift`] onto a geographic grid.
+    fn lift_to_grid(
+        &self,
+        dst: &CrsModel,
+        grid: &Grid,
+    ) -> Result<Option<exactcover::PolygonMask>, ZonalError> {
+        let t = grid.affine();
+        // A grid that does not wrap is one of several the caller shifts by whole turns.
+        let center = if grid.is_geographic() {
+            t.forward(
+                0.5 * f64::from(grid.width()),
+                0.5 * f64::from(grid.height()),
+            )
+            .0
+        } else {
+            0.0
+        };
+        self.lift(dst, center, [t.a.hypot(t.b), t.d.hypot(t.e)])
+    }
+
+    fn lifted_bbox(&self, dst: &CrsModel) -> Option<[f64; 4]> {
+        if self.lifted && dst.is_wgs84_degrees() {
+            return Some(self.bbox);
+        }
+        self.lift(dst, 0.0, LIFT_PIXEL_DEG)
+            .ok()??
+            .bbox()
+            .map(canonical_turn)
+    }
+
+    /// Whether `(lon, lat)`, or the same place a turn away, lies inside any polygon.
+    pub fn contains(&self, lon: f64, lat: f64) -> bool {
+        // The engine leaves the upper edge of a polygon out, but no place is north of the pole.
+        let below_pole = |lat: f64| {
+            if lat == 90.0 { lat.next_down() } else { lat }
+        };
+        let turns = [0.0, 360.0, -360.0];
+        // A lifted mask follows the source edges and holds every turn the source reaches. Others
+        // have exact edges only in the source CRS, where a place has one position.
+        if !self.lifted
+            && let Some((src, mask)) = self.source_geometry.as_deref()
+            && let Some((x, y)) = place_in_crs(src, lon, lat)
+        {
+            return if src.is_geographic() {
+                turns
+                    .iter()
+                    .any(|turn| mask.contains(x + turn, below_pole(y)))
+            } else {
+                mask.contains(x, y)
+            };
+        }
+        turns
+            .iter()
+            .any(|turn| self.inner.contains(lon + turn, below_pole(lat)))
+    }
+
     /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` in WGS84 degrees. Returns
     /// the mask and its bbox.
     pub fn from_geojson(val: &serde_json::Value) -> Result<(Self, [f64; 4]), ZonalError> {
@@ -293,6 +382,7 @@ impl PolygonMask {
             }
             other => other,
         })?;
+        validate_rings(&inner)?;
         Ok(Self::wrap(inner, None))
     }
 
@@ -311,10 +401,9 @@ impl PolygonMask {
 
     /// Build a mask from a [`ZoneGeometry`] in WGS84 degrees.
     pub fn from_zone_geometry(geom: &ZoneGeometry) -> Result<(Self, [f64; 4]), ZonalError> {
-        Ok(Self::wrap(
-            exactcover::PolygonMask::from_lonlat_geometry(geom)?,
-            None,
-        ))
+        let inner = exactcover::PolygonMask::from_lonlat_geometry(geom)?;
+        validate_rings(&inner)?;
+        Ok(Self::wrap(inner, None))
     }
 
     /// [`Self::from_zone_geometry`] for coordinates mapped to WGS84 `(lon, lat)` by `to_lonlat`.
@@ -362,16 +451,147 @@ pub fn geom_kind_for_mask(pm: &PolygonMask) -> GeomKind {
     pm.geom_kind()
 }
 
-fn finish_crs_mask(
-    built: Result<(PolygonMask, [f64; 4]), ZonalError>,
-    crs: Option<&CrsModel>,
-    source_geometry: impl FnOnce() -> Result<exactcover::PolygonMask, ZonalError>,
-) -> Result<(PolygonMask, [f64; 4]), ZonalError> {
-    let (mut mask, bbox) = built?;
-    if let Some(source) = crs.filter(|c| !c.is_wgs84_degrees()) {
-        mask.coord_crs_projected = !source.is_geographic();
-        mask.source_geometry = Some(std::sync::Arc::new((source.clone(), source_geometry()?)));
+/// Bounds that span a whole turn, wherever it starts, as `[-180, 180]`.
+fn canonical_turn([west, south, east, north]: [f64; 4]) -> [f64; 4] {
+    if east - west >= 360.0 - 1e-9 {
+        [-180.0, south, 180.0, north]
+    } else {
+        [west, south, east, north]
     }
+}
+
+/// WGS84 `(lon, lat)` in `crs`, if `crs` maps it to a point that stands for the same place.
+fn place_in_crs(crs: &CrsModel, lon: f64, lat: f64) -> Option<(f64, f64)> {
+    let (x, y) = transform_between(&WGS84, crs)(lon, lat)?;
+    let (lon1, lat1) = transform_between(crs, &WGS84)(x, y)?;
+    let east = (lon_near(lon1, lon) - lon) * lat.to_radians().cos();
+    // Some 10 cm, more than the round trip through a datum shift loses.
+    (x.is_finite() && y.is_finite() && (lat1 - lat).abs() < 1e-6 && east.abs() < 1e-6)
+        .then_some((x, y))
+}
+
+/// Whether projected coordinates continue past the edge of the map (e.g. Web Mercator beyond
+/// `±180°`), where the CRS puts the same places elsewhere.
+fn beyond_map_edge(source: &exactcover::PolygonMask, crs: &CrsModel) -> bool {
+    let Some(b) = source.bbox() else {
+        return false;
+    };
+    let round_trip = |x: f64, y: f64| {
+        let (lon, lat) = crs.to_lonlat_deg_raw(x, y);
+        crs.from_lonlat_deg_raw(lon, lat)
+    };
+    let size = b.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let tolerance = 1e-6 * size + 0.01;
+    source
+        .polygons()
+        .iter()
+        .filter_map(|p| p.first())
+        .flatten()
+        .any(|&[x, y]| {
+            let (x1, y1) = round_trip(x, y);
+            (x1 - x).hypot(y1 - y) > tolerance
+        })
+}
+
+/// Check what the engine does not: every ring must have an area. A nonlinear mapping would give a
+/// collapsed one some.
+fn validate_rings(mask: &exactcover::PolygonMask) -> Result<(), ZonalError> {
+    if mask.polygons().iter().flatten().any(|r| is_collinear(r)) {
+        return Err(ZonalError::InvalidInput(
+            "empty or degenerate geometry: the vertices of a ring lie on one line".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// [`validate_rings`], and geographic coordinates must be degrees.
+fn validate_source(source: &exactcover::PolygonMask, crs: &CrsModel) -> Result<(), ZonalError> {
+    validate_rings(source)?;
+    if crs.is_geographic() {
+        let rings = source.polygons().iter().flatten().flatten();
+        let mut all = rings
+            .chain(source.lines().iter().flatten())
+            .chain(source.points());
+        if let Some([x, y]) = all.find(|p| !(p[0].abs() <= 360.0 && p[1].abs() <= 90.0)) {
+            return Err(ZonalError::InvalidInput(format!(
+                "zone coordinate [{x}, {y}] is outside geographic lon/lat bounds \
+                 ([-360, 360] x [-90, 90])"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Pixel size for lifting a geometry without a grid: its curves are then followed to about 1 m.
+const LIFT_PIXEL_DEG: [f64; 2] = [1.0, 1.0];
+
+/// A mask of `source`, whose coordinates are in `crs` (not WGS84 degrees).
+fn mask_from_source(
+    source: exactcover::PolygonMask,
+    crs: &CrsModel,
+) -> Result<(PolygonMask, [f64; 4]), ZonalError> {
+    validate_source(&source, crs)?;
+    let raw = RawBounds::new();
+    let to_wgs84 = transform_between(crs, &WGS84);
+    let map = |&[x, y]: &[f64; 2]| {
+        raw.see(x, y);
+        match to_wgs84(x, y) {
+            Some((lon, lat)) if lon.is_finite() && lat.is_finite() => Ok([lon, lat]),
+            _ => Err(ZonalError::InvalidInput(
+                "reprojected zone coordinates are non-finite".into(),
+            )),
+        }
+    };
+    let map_path = |path: &Vec<[f64; 2]>| path.iter().map(map).collect::<Result<Vec<_>, _>>();
+    let polygons = source
+        .polygons()
+        .iter()
+        .map(|rings| rings.iter().map(map_path).collect())
+        .collect::<Result<Vec<Vec<_>>, _>>()?;
+    let lines = source
+        .lines()
+        .iter()
+        .map(map_path)
+        .collect::<Result<_, _>>()?;
+    let points = source.points().iter().map(map).collect::<Result<_, _>>()?;
+
+    let may_reach_cut = !crs.is_geographic() && may_reach_cut(&source, crs, &WGS84);
+    let lift = Lift {
+        src: crs,
+        dst: &WGS84,
+        center: 0.0,
+        pixel: LIFT_PIXEL_DEG,
+    };
+    // The exteriors of a valid mask can have all their vertices on one parallel or meridian; their
+    // edges do not lie there.
+    let flat = |axis: usize| {
+        let exteriors = polygons.iter().filter_map(|p: &Vec<Vec<_>>| p.first());
+        let mut values = exteriors.flatten().map(|p: &[f64; 2]| p[axis]);
+        let first = values.next();
+        first.is_some() && values.all(|v| Some(v) == first)
+    };
+    let only_polygons = source.lines().is_empty() && source.points().is_empty();
+    let always = !crs.is_geographic()
+        && (only_polygons && (flat(0) || flat(1)) || beyond_map_edge(&source, crs));
+    let lifted = if may_reach_cut || always {
+        lift.mask(&source, always)?
+    } else {
+        None
+    };
+    let is_lifted = lifted.is_some();
+    let inner = match lifted {
+        Some(mask) => mask,
+        None => exactcover::PolygonMask::from_parts(polygons, lines, points)?,
+    };
+    let (mut mask, mut bbox) = PolygonMask::wrap(inner, raw.get());
+    if is_lifted {
+        bbox = canonical_turn(bbox);
+        mask.bbox = bbox;
+    }
+    mask.coord_crs_projected = !crs.is_geographic();
+    mask.may_reach_cut = may_reach_cut;
+    mask.lifted = is_lifted;
+    mask.source_geometry = Some(std::sync::Arc::new((crs.clone(), source)));
     Ok((mask, bbox))
 }
 
@@ -389,13 +609,12 @@ impl PolygonMask {
             None
         };
         let effective = coord_crs.or(owned_geojson_crs.as_ref());
-        let built = match effective {
-            Some(crs) => Self::from_geojson_with(val, |x, y| Some(crs.to_lonlat_deg_raw(x, y))),
+        // WGS84 degrees stay as they are: wrapping each longitude would turn a ring written
+        // across ±180° (e.g. 178° to 182°) inside out.
+        match effective.filter(|crs| !crs.is_wgs84_degrees()) {
+            Some(crs) => mask_from_source(exactcover::PolygonMask::from_geojson(val)?, crs),
             None => Self::from_geojson(val),
-        };
-        finish_crs_mask(built, effective, || {
-            exactcover::PolygonMask::from_geojson(val)
-        })
+        }
     }
 
     /// Build a mask directly from a cloud-native [`ZoneGeometry`] without a JSON round-trip.
@@ -403,23 +622,24 @@ impl PolygonMask {
         geom: &ZoneGeometry,
         effective_crs: Option<&CrsModel>,
     ) -> Result<(Self, [f64; 4]), ZonalError> {
-        let built = match effective_crs {
-            Some(crs) => {
-                Self::from_zone_geometry_with(geom, |x, y| Some(crs.to_lonlat_deg_raw(x, y)))
-            }
+        match effective_crs.filter(|crs| !crs.is_wgs84_degrees()) {
+            Some(crs) => mask_from_source(exactcover::PolygonMask::from_geometry(geom)?, crs),
             None => Self::from_zone_geometry(geom),
-        };
-        finish_crs_mask(built, effective_crs, || {
-            exactcover::PolygonMask::from_geometry(geom)
-        })
+        }
     }
 
     /// Exact tight bounding box of this feature's vertices directly in `dst_crs` (avoiding the
     /// area expansion caused by reprojecting an axis-aligned WGS84 envelope).
+    ///
+    /// In a geographic CRS, a geometry across the antimeridian extends beyond `±180°` and one
+    /// around a pole spans the whole turn up to `±90°`.
     pub fn bbox_in_crs(&self, dst_crs: &CrsModel) -> Option<[f64; 4]> {
         let (src, mask) = self.source();
         if same_crs(src, dst_crs) {
             return mask.bbox();
+        }
+        if let Some(bounds) = self.lifted_bbox(dst_crs) {
+            return Some(bounds);
         }
         mask.bbox_in_grid(transform_between(src, dst_crs))
     }
@@ -437,11 +657,21 @@ impl PolygonMask {
         rasterize_on_bbox(w, h, bbox, dst_crs.is_geographic(), |grid| {
             if same_crs(src, dst_crs) {
                 mask.rasterize_all_touched(grid)
+            } else if let Some(lifted) = self.lift_to_grid(dst_crs, grid)? {
+                let id = |x, y| Some((x, y));
+                lifted.rasterize_all_touched_with(
+                    grid,
+                    &id as &dyn Fn(f64, f64) -> Option<(f64, f64)>,
+                )
             } else {
                 // Keep source edges intact so exactcover subdivides them adaptively
                 // in pixel space; projecting vertices first loses cells touched only
                 // by the curve between those vertices.
-                mask.rasterize_all_touched_with(grid, transform_between(src, dst_crs))
+                let to_grid = transform_between(src, dst_crs);
+                mask.rasterize_all_touched_with(
+                    grid,
+                    &to_grid as &dyn Fn(f64, f64) -> Option<(f64, f64)>,
+                )
             }
         })
     }
@@ -514,7 +744,7 @@ pub fn cell_areas_in_crs(crs: &CrsModel, grid: &Grid, window: Window) -> CellAre
             );
         }
     }
-    let mapped = CellAreas::from_mapping(grid, window, |x, y| crs.to_lonlat_deg_raw(x, y));
+    let mapped = CellAreas::from_mapping(grid, window, |x, y| grid_to_lonlat(crs, x, y));
     // Every cell of an ellipsoidal equal-area projection has the same ground area; a spherical
     // one does not once measured on the ellipsoid, which the mapped lattice reveals.
     if is_equal_area_projection(crs)
@@ -587,8 +817,13 @@ pub fn project_mask_to_grid(
             let ec = ec_grid(&grid.pixel_to_crs, grid.width, grid.height, is_geo)?;
             if same_crs(src, crs) {
                 Ok(mask.project(&ec))
+            } else if let Some(lifted) = pm.lift_to_grid(crs, &ec)? {
+                // The identity mapping makes the engine snap round-off at cell edges.
+                let id = |x, y| Some((x, y));
+                Ok(lifted.project_with(&ec, &id as &dyn Fn(f64, f64) -> Option<(f64, f64)>))
             } else {
-                Ok(mask.project_with(&ec, transform_between(src, crs)))
+                let to_grid = transform_between(src, crs);
+                Ok(mask.project_with(&ec, &to_grid as &dyn Fn(f64, f64) -> Option<(f64, f64)>))
             }
         }
         Some(poly) => {
@@ -601,13 +836,77 @@ pub fn project_mask_to_grid(
                 f: 0.0,
             };
             let ec = ec_grid(&identity, grid.width, grid.height, false)?;
-            let to_grid = transform_between(src, crs);
-            Ok(mask.project_with(&ec, |x, y| {
+            let unrolled = unroll_for_gcps(pm, crs, grid, poly)?;
+            let (target_mask, map_src) = match &unrolled {
+                Some((image, in_crs)) => (image, if *in_crs { crs } else { src }),
+                None => (mask, src),
+            };
+            let to_grid = transform_between(map_src, crs);
+            let to_px = |x, y| {
                 let (sx, sy) = to_grid(x, y)?;
                 Some(poly.crs_to_pixel(sx, sy))
-            }))
+            };
+            Ok(target_mask.project_with(&ec, &to_px as &dyn Fn(f64, f64) -> Option<(f64, f64)>))
         }
     }
+}
+
+/// The geometry of `pm` laid out over the longitudes of a GCP-warped geographic raster, whose
+/// pixel grid does not wrap: in `crs` when the flag is set, else in its geographic source CRS.
+/// `None` when it lies there as it is.
+fn unroll_for_gcps(
+    pm: &PolygonMask,
+    crs: &CrsModel,
+    grid: &GridDesc<'_>,
+    poly: &GcpPoly,
+) -> Result<Option<(exactcover::PolygonMask, bool)>, ZonalError> {
+    if !crs.is_geographic() || pm.is_empty() {
+        return Ok(None);
+    }
+    let (w, h) = (f64::from(grid.width), f64::from(grid.height));
+    const STEPS: u32 = 16;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for i in 0..=STEPS {
+        let t = f64::from(i) / f64::from(STEPS);
+        for (col, row) in [(t * w, 0.0), (t * w, h), (0.0, t * h), (w, t * h)] {
+            let lon = poly.pixel_to_crs(col, row).0;
+            if !lon.is_finite() {
+                return Ok(None);
+            }
+            (lo, hi) = (lo.min(lon), hi.max(lon));
+        }
+    }
+    let center = 0.5 * (lo + hi);
+    // Round-off in the fit must not make a whole turn overlap itself.
+    let half = if hi - lo > 360.0 + 1e-6 {
+        0.5 * (hi - lo)
+    } else {
+        180.0
+    };
+    let (west, east) = (center - half, center + half);
+    let (src, mask) = pm.source();
+    let fits = !pm.may_reach_cut
+        && pm
+            .densified_bbox_in_crs(crs)
+            .is_some_and(|b| west <= b[0] && b[2] <= east);
+    if fits {
+        return Ok(None);
+    }
+    if src.is_geographic() {
+        return Ok(Some((unroll(mask, west, east)?, false)));
+    }
+    let (x0, y0) = poly.pixel_to_crs(0.5 * w, 0.5 * h);
+    let (x1, y1) = poly.pixel_to_crs(0.5 * w + 1.0, 0.5 * h + 1.0);
+    let lift = Lift {
+        src,
+        dst: crs,
+        center,
+        pixel: [(x1 - x0).abs(), (y1 - y0).abs()].map(|d| d.max(1e-9)),
+    };
+    let Some(lifted) = lift.mask(mask, true)? else {
+        return Ok(None);
+    };
+    Ok(Some((unroll(&lifted, west, east)?, true)))
 }
 
 /// How the cells of a projected mask's grid map to the ground.
@@ -643,10 +942,10 @@ impl GroundMapping<'_> {
     #[allow(clippy::wrong_self_convention)]
     fn to_lonlat(&self, x: f64, y: f64) -> (f64, f64) {
         match self {
-            Self::Crs(crs) => crs.to_lonlat_deg_raw(x, y),
+            Self::Crs(crs) => grid_to_lonlat(crs, x, y),
             Self::Gcp { crs, poly } => {
                 let (sx, sy) = poly.pixel_to_crs(x, y);
-                crs.to_lonlat_deg_raw(sx, sy)
+                grid_to_lonlat(crs, sx, sy)
             }
             Self::Mapped(f) => f(x, y),
         }
@@ -1022,18 +1321,67 @@ fn same_crs(a: &CrsModel, b: &CrsModel) -> bool {
     std::ptr::eq(a, b) || a == b
 }
 
-fn transform_between<'a>(
+/// Point by point mapping between CRSs. Longitudes mapped to longitudes keep their turn, so a
+/// geometry written beyond `±180°` stays connected; those of projected coordinates come back in
+/// `[-180, 180]`.
+pub(crate) fn transform_between<'a>(
     src: &'a CrsModel,
     dst: &'a CrsModel,
 ) -> impl Fn(f64, f64) -> Option<(f64, f64)> + 'a {
     let identity = same_crs(src, dst);
+    let geographic = src.is_geographic() && dst.is_geographic();
     move |x, y| {
         if identity {
             return Some((x, y));
         }
         let (lon, lat) = src.to_lonlat_deg_raw(x, y);
-        Some(dst.from_lonlat_deg_raw(lon, lat))
+        let (u, v) = dst.from_lonlat_deg_raw(lon, lat);
+        Some((if geographic { lon_near(u, x) } else { u }, v))
     }
+}
+
+/// WGS84 degrees of a point of a grid in `crs`, without a jump inside a geographic grid that
+/// extends beyond `±180°`.
+fn grid_to_lonlat(crs: &CrsModel, x: f64, y: f64) -> (f64, f64) {
+    let (lon, lat) = crs.to_lonlat_deg_raw(x, y);
+    (
+        if crs.is_geographic() {
+            lon_near(lon, x)
+        } else {
+            lon
+        },
+        lat,
+    )
+}
+
+/// A zone in `src` on the plane of the geographic `grid` in `dst`, when it crosses the
+/// antimeridian or encloses a pole.
+fn lift_zone(
+    geometry: &ZoneGeometry,
+    src: &CrsModel,
+    dst: &CrsModel,
+    grid: &Grid,
+) -> Result<Option<ZoneGeometry>, ZonalError> {
+    // The burner reports invalid zones.
+    let Ok(source) = exactcover::PolygonMask::from_geometry(geometry) else {
+        return Ok(None);
+    };
+    let may_reach_cut = may_reach_cut(&source, src, dst);
+    if !may_reach_cut {
+        return Ok(None);
+    }
+    let pm = PolygonMask {
+        may_reach_cut,
+        source_geometry: Some(std::sync::Arc::new((src.clone(), source))),
+        ..PolygonMask::default()
+    };
+    Ok(pm.lift_to_grid(dst, grid)?.map(|mask| {
+        ZoneGeometry::GeometryCollection(vec![
+            ZoneGeometry::MultiPolygon(mask.polygons().to_vec()),
+            ZoneGeometry::MultiLineString(mask.lines().to_vec()),
+            ZoneGeometry::MultiPoint(mask.points().to_vec()),
+        ])
+    }))
 }
 
 fn burn_with<F>(
@@ -1056,11 +1404,26 @@ where
         burner = burner.max_bytes(n);
     }
     if !same_crs(source_crs, target_crs) {
-        let mut burner = burner.reproject(reproject);
+        // One burner numbers and merges all zones, also those that arrive in grid coordinates.
+        let on_grid = Cell::new(false);
+        let mut burner = burner.reproject(|x, y| {
+            if on_grid.get() {
+                Some((x, y))
+            } else {
+                reproject(x, y)
+            }
+        });
+        let may_lift = target_crs.is_geographic() && !source_crs.is_geographic();
         for feat in features {
             let f = feat?;
             let f = f.borrow();
-            burner.push_geometry(&f.geometry, &f.properties)?;
+            let lifted = if may_lift {
+                lift_zone(&f.geometry, source_crs, target_crs, &grid)?
+            } else {
+                None
+            };
+            on_grid.set(lifted.is_some());
+            burner.push_geometry(lifted.as_ref().unwrap_or(&f.geometry), &f.properties)?;
         }
         Ok(burner.finish()?.into())
     } else {
@@ -1172,10 +1535,17 @@ pub fn compute_exact_polygon_stats_on_grid<T: exactcover::Sample>(
     } else {
         // The forward closure receives source coordinates, while ground areas
         // always need the inverse mapping from the destination to WGS84.
+        let lifted = pm.lift_to_grid(crs, grid)?;
+        let project = transform_between(src, crs);
         let mapping = exactcover::CrsMapping {
-            lonlat_to_grid: &transform_between(src, crs),
-            grid_to_lonlat: &|x, y| crs.to_lonlat_deg_raw(x, y),
+            lonlat_to_grid: if lifted.is_some() {
+                &|x, y| Some((x, y))
+            } else {
+                &project
+            },
+            grid_to_lonlat: &|x, y| grid_to_lonlat(crs, x, y),
         };
+        let mask = lifted.as_ref().unwrap_or(mask);
         exactcover::zonal_stats_with(grid, mask, &bands, &core, Some(mapping))?
     };
     for (&(key, desc, _), s) in planes.iter().zip(stats) {

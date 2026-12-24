@@ -7,13 +7,22 @@ crates:
   - cogzilla-proj
   - cogzilla-catalog
   - cogzilla-zarr
+  - cogzilla-zonal
 paths:
   - crates/cogzilla-raster/src/axis.rs
   - crates/cogzilla-tiler/src/zarr/grid_coords.rs
   - crates/cogzilla-zarr/src/geo.rs
   - crates/cogzilla-catalog/src/geoparquet/query.rs
   - crates/cogzilla-proj/src/lib.rs
+  - crates/cogzilla-zonal/src/lift.rs
 enforced_by:
+  - crates/cogzilla-zonal/tests/antimeridian_polar.rs::unwrapped_wgs84_rings_keep_their_longitudes
+  - crates/cogzilla-zonal/tests/antimeridian_polar.rs::north_polar_coverage_matches_samples
+  - crates/cogzilla-zonal/tests/antimeridian_polar.rs::south_polar_coverage_matches_samples
+  - crates/cogzilla-zonal/tests/antimeridian_polar.rs::hole_around_both_poles_leaves_an_annulus
+  - crates/cogzilla-zonal/tests/antimeridian_polar.rs::holes_on_both_ends_of_a_gcp_grid_stay_within_the_ring_limit
+  - crates/cogzilla-tiler/src/pgstac_ops/tms_ops/tests.rs::zones_burn_onto_grids_a_turn_away
+  - crates/cogzilla-zonal/tests/antimeridian_polar.rs::geographic_gcp_grids_wrap
   - crates/cogzilla-tiler/tests/zarr_reader_tests_1021.rs::greenwich_sampling_3031
   - crates/cogzilla-tiler/src/zarr/grid_coords/tests.rs::periodic_stencils_and_bounded_longitude_controls
   - crates/cogzilla-zarr/src/geo/tests.rs::uneven_global_longitudes_meet_at_the_circular_midpoint_3281
@@ -63,6 +72,37 @@ Bilinear and cubic interpolate from centre to centre in the pixel coordinates th
 cells define: integers are edges, halves are centres, and positions continue across
 the seam. The exception is a duplicate endpoint (`0` and `360`): it always merges
 into the first cell, whatever its bounds say.
+
+## Zone geometries
+
+Never wrap the vertices of a ring one by one: a ring from 178° to 182° turns inside
+out when 182 becomes -178 (#3273). `PolygonMask` keeps WGS84 degrees as written, and
+mapping between two geographic CRSs keeps each longitude's turn.
+
+An inverse projection does return longitudes in [-180°, 180°]. For a projected
+zone that crosses ±180° or encloses a pole, `lift.rs` follows the longitude along
+the subdivided source edges instead. A ring that gains 360° on the way round
+encloses a pole: it becomes one turn of a polar cap, closed along ±90° and centred
+on the grid, and the engine repeats it a turn away. If cutting holes at the ends
+of that turn exceeds the ring limit, it starts at the meridian that crosses the
+fewest holes instead; if that is still too many, report the error and never drop
+holes. Validate such a zone in its source CRS, since the corners of a square
+around the pole all have the same latitude. Its WGS84 bounds span [-180°, 180°]
+and reach the pole; those of a zone across ±180° extend beyond it.
+
+A ring can also enclose both poles without coming near one or ±180° (#3273). Its image
+then encloses what lies outside it, so the zone is the whole turn less that image. If a
+hole does the same, the zone is the image of the hole less that of the exterior.
+
+The pixel grid of a GCP warp does not wrap. Lay the zone out over the raster's own
+longitudes first, one turn of it, so that no part is missing or counted twice. A
+hole on ±180° then lies at both ends of a `[-180°, 180°]` raster. If such halves
+exceed the ring limit, those along one end share a ring, joined along that
+meridian.
+
+Code that burns `PolygonMask::polygons()` itself, as `rings_on_grid` does for pgSTAC, must
+place each polygon at every turn that reaches the grid, like the engine: a zone can span
+[178°, 182°], and a polar cap any turn.
 
 ## GeoParquet partition pruning
 
