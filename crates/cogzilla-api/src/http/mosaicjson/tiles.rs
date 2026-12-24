@@ -505,6 +505,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                                 ct
                             },
                             epsg,
+                            tms: Some(tms),
                         },
                         pq,
                         native_dtype.filter(|_| native_array),

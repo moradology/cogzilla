@@ -14,7 +14,7 @@ use crate::output::select::{
     parse_ext_format_with_quality, wants_scientific_jxl,
 };
 use crate::plan::RenderStyle;
-use crate::plan::dims::resolve_resample;
+use crate::plan::dims::resolve_resample_for_tms;
 use crate::style::resolve::{StyleInputs, build_render_style};
 
 /// Query-level flags controlling whether [`maybe_upgrade_multiband_default`]
@@ -348,7 +348,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     source_cog: Option<&cogzilla_io::OpenedCog>,
     typed_arrays: bool,
 ) -> Result<(ResolvedTileRequest, &'static str), TilerError> {
-    let (target_epsg, tile_size) = validate_tile_grid_for_tms(
+    let (_, tile_size) = validate_tile_grid_for_tms(
         tms_id,
         tile,
         scale_opt,
@@ -476,7 +476,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
             tile,
             tile_size,
             style,
-            resample: resolve_resample(tiler, bq.resample, q.reproject, source_cog, target_epsg),
+            resample: resolve_resample_for_tms(tiler, bq.resample, q.reproject, source_cog, tms_id),
             format,
             unscale: bq.unscale,
         },

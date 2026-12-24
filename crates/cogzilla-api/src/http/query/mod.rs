@@ -65,7 +65,10 @@ pub(super) struct ZarrParams {
     pub(super) trend_unit: Option<String>,
     pub(super) threshold_explicit: Option<f64>,
     pub(super) bidx: Vec<u64>,
+    /// `resampling=` (or `resample=`): reads in the source's own CRS.
     pub(super) resample: ResampleMode,
+    /// `reproject=`: warps into another CRS.
+    pub(super) reproject: ResampleMode,
     pub(super) coord_crs_raw_epsg: Option<u16>,
     pub(super) dst_crs_raw_epsg: Option<u16>,
 }
@@ -87,6 +90,7 @@ impl Default for ZarrParams {
             threshold_explicit: None,
             bidx: Vec::new(),
             resample: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
             coord_crs_raw_epsg: None,
             dst_crs_raw_epsg: None,
         }
@@ -127,7 +131,11 @@ pub(super) fn apply_zarr_param(zp: &mut ZarrParams, k: &str, v: &str) {
         }
         "resample" | "resampling" | "reproject" => {
             if let Some(m) = parse_resample_mode(&percent_decode(v).trim().to_ascii_lowercase()) {
-                zp.resample = m;
+                if k == "reproject" {
+                    zp.reproject = m;
+                } else {
+                    zp.resample = m;
+                }
             }
         }
         "coord_crs" => {

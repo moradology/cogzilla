@@ -478,6 +478,7 @@ async fn composite_and_attach(
             },
             ct,
             epsg: dst_epsg,
+            tms: None,
         },
         pq,
         (native && pq.unscale).then_some(cogzilla_tiler::SampleType::Float32),

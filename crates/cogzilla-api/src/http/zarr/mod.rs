@@ -187,4 +187,4 @@ pub(super) fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
 mod tests_mod;
 
 #[cfg(test)]
-pub(super) mod test_fixtures;
+pub(in crate::http) mod test_fixtures;

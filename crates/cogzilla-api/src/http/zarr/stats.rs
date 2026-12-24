@@ -120,7 +120,11 @@ pub(super) async fn handle_statistics(
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
 
     opts.dst_crs = parse_coord_crs_opt(q.dst_crs)?;
-    opts.resample = q.zp.resample;
+    let wgs84 = CrsModel::WGS84;
+    let stats_dst_crs = opts.dst_crs.as_ref().unwrap_or(&wgs84);
+    opts.resample = q
+        .resample_for(&reader.asset.geo.crs.model, stats_dst_crs, false)
+        .0;
     let ds_bounds = reader.info().bounds_wgs84;
     let runner = ZarrMaskRunner {
         reader: Arc::clone(&reader),
@@ -289,10 +293,13 @@ pub(super) async fn handle_post_feature(
     let spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(engine, q, true, false).await?;
-    let (opts, _) = resolve_zarr_auto_rescale(engine, &reader, q, &spec).await?;
+    let (mut opts, _) = resolve_zarr_auto_rescale(engine, &reader, q, &spec).await?;
     let (out_w, out_h) = dims.unwrap_or((256, 256));
     let (dst_crs, dst_epsg, dst_bounds) =
         resolve_zarr_feature_bounds(&mask, wgs_bbox, q.coord_crs, q.dst_crs)?;
+    opts.resample = q
+        .resample_for(&reader.asset.geo.crs.model, &dst_crs, false)
+        .0;
     let encoded = render_zarr_via_reader(
         &reader,
         &ZarrRenderGrid {

@@ -165,6 +165,21 @@ pub(super) fn resolve_resample(
     )
 }
 
+pub(super) fn resolve_resample_for_tms(
+    engine: Option<&TileEngine>,
+    pq: &ParsedQuery,
+    source_cog: Option<&cogzilla_tiler::OpenedCog>,
+    tms_id: &str,
+) -> ResampleMode {
+    core_dims::resolve_resample_for_tms(
+        engine.map(|e| e.tiler.as_ref()),
+        pq.resample,
+        pq.reproject,
+        source_cog,
+        tms_id,
+    )
+}
+
 pub(crate) fn to_auto_channel_query(
     pq: &ParsedQuery,
 ) -> cogzilla_tiler::auto_rescale::AutoChannelQuery {

@@ -108,9 +108,28 @@ fn zarr_query_distinguishes_omitted_vs_explicit_nearest_resample_and_wide_bidx()
     assert_eq!(explicit_nearest.zp.resample, ResampleMode::Nearest);
     assert!(explicit_nearest.resample_explicit());
 
-    let last_wins = to_zq("url=/tmp/a.zarr&resample=bilinear&reproject=cubic");
-    assert_eq!(last_wins.zp.resample, ResampleMode::Cubic);
-    assert!(last_wins.resample_explicit());
+    for qs in [
+        "url=/tmp/a.zarr&resample=bilinear&reproject=cubic",
+        "url=/tmp/a.zarr&reproject=cubic&resampling=bilinear",
+    ] {
+        let both = to_zq(qs);
+        assert_eq!(both.zp.resample, ResampleMode::Bilinear, "{qs}");
+        assert_eq!(both.zp.reproject, ResampleMode::Cubic, "{qs}");
+        assert!(both.resample_explicit(), "{qs}");
+    }
+
+    let warp_only = to_zq("url=/tmp/a.zarr&reproject=cubic");
+    assert_eq!(warp_only.zp.resample, ResampleMode::Nearest);
+    assert!(!warp_only.resample_explicit());
+
+    let wgs84 = cogzilla_tiler::CrsModel::WGS84;
+    let web = cogzilla_tiler::CrsModel::WEB_MERCATOR;
+    let cubic = (ResampleMode::Cubic, true);
+    let unset = (ResampleMode::Nearest, false);
+    assert_eq!(warp_only.resample_for(&wgs84, &wgs84, false), unset);
+    assert_eq!(warp_only.resample_for(&web, &web, false), unset);
+    assert_eq!(warp_only.resample_for(&wgs84, &wgs84, true), cubic);
+    assert_eq!(warp_only.resample_for(&wgs84, &web, false), cubic);
 
     let wide_bidx = to_zq("url=/tmp/a.zarr&bidx=70001");
     assert!(

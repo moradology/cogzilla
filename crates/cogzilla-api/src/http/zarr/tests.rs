@@ -1575,3 +1575,190 @@ async fn zarr_get_retries_when_shard_changes_mid_read_3518() {
         assert_eq!(body, fresh_body, "{route}: stale data after retry");
     }
 }
+
+/// `resampling=` governs a same-CRS read and `reproject=` a warp, whatever the query order.
+/// `OGC:CRS84` is not `EPSG:4326`, so `WorldCRS84Quad` is a warp (#3289).
+#[tokio::test]
+async fn zarr_tiles_route_resampling_and_reproject_by_crs_3289() {
+    let mut wrong = Vec::new();
+    let dir = super::test_fixtures::make_temp_dir("resample_route");
+    let vals: [f32; 16] = std::array::from_fn(|i| (i * i) as f32);
+    let url = super::test_fixtures::write_geo_zarr_v3(&dir.0, &vals);
+    let engine = Arc::new(crate::TileEngine::new(4 * 1024 * 1024));
+    for (tile, warps) in [
+        ("WebMercatorQuad/6/32/31", true),
+        ("WorldCRS84Quad/5/32/15", true),
+        ("WGS1984Quad/5/32/15", false),
+    ] {
+        for ext in ["npy", "tif"] {
+            let get = async |query: &str| {
+                let uri = format!("/zarr/tiles/{tile}.{ext}?url={url}&variable=band&{query}");
+                let (status, _, body) = zarr_get(&engine, &uri).await;
+                let msg = String::from_utf8_lossy(&body);
+                assert_eq!(status, StatusCode::OK, "{uri}: {msg}");
+                body
+            };
+            let nearest = get("resampling=nearest&reproject=nearest").await;
+            let bilinear = get("resampling=bilinear&reproject=bilinear").await;
+            assert_ne!(
+                nearest, bilinear,
+                "{tile}.{ext}: fixture cannot tell modes apart"
+            );
+            let want = if warps { &bilinear } else { &nearest };
+            for query in [
+                "reproject=bilinear&resampling=nearest",
+                "resampling=nearest&reproject=bilinear",
+                "reproject=bilinear&resample=nearest",
+            ] {
+                if get(query).await != *want {
+                    wrong.push(format!("{tile}.{ext}?{query}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong pixels for {wrong:#?}");
+}
+
+/// The other Zarr routes: a window in the source CRS reads with `resampling=`, a warped one with
+/// `reproject=`, and vector tiles keep their default unless the governing parameter is set (#3289).
+#[tokio::test]
+async fn zarr_bbox_preview_and_vector_routes_resampling_by_crs_3289() {
+    let dir = super::test_fixtures::make_temp_dir("resample_window");
+    let vals: [f32; 16] = std::array::from_fn(|i| (i * i) as f32);
+    let url = super::test_fixtures::write_geo_zarr_v3(&dir.0, &vals);
+    let engine = Arc::new(crate::TileEngine::new(4 * 1024 * 1024));
+    let get = async |route: &str, query: &str| {
+        let sep = if route.contains('?') { '&' } else { '?' };
+        let uri = format!("/zarr/{route}{sep}url={url}&variable=band&{query}");
+        let (status, _, body) = zarr_get(&engine, &uri).await;
+        let msg = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::OK, "{uri}: {msg}");
+        body
+    };
+    for (route, warps) in [
+        ("bbox/0,0,4,4/16x16.npy", false),
+        ("bbox/0,0,4,4/16x16.npy?dst_crs=EPSG:3857", true),
+        ("preview/16x16.npy", false),
+    ] {
+        let nearest = get(route, "resampling=nearest&reproject=nearest").await;
+        let bilinear = get(route, "resampling=bilinear&reproject=bilinear").await;
+        assert_ne!(nearest, bilinear, "{route}: modes look alike");
+        let want = if warps { &bilinear } else { &nearest };
+        for query in [
+            "reproject=bilinear&resampling=nearest",
+            "resampling=nearest&reproject=bilinear",
+        ] {
+            assert!(get(route, query).await == *want, "{route} {query}");
+        }
+    }
+
+    // Contour default is bilinear; only the parameter that governs the warp overrides it.
+    for (tile, governing, other) in [
+        ("WorldCRS84Quad/5/32/15", "reproject", "resampling"),
+        ("WGS1984Quad/5/32/15", "resampling", "reproject"),
+    ] {
+        let route = format!("tiles/{tile}.geojson?algorithm=contours&increment=20");
+        let default = get(&route, "").await;
+        let bilinear = get(&route, "resampling=bilinear&reproject=bilinear").await;
+        let nearest = get(&route, "resampling=nearest&reproject=nearest").await;
+        assert_eq!(default, bilinear, "{tile}");
+        assert_ne!(default, nearest, "{tile}: modes look alike");
+        let ignored = get(&route, &format!("{other}=nearest")).await;
+        assert_eq!(ignored, default, "{tile}: {other}= applied");
+        let applied = get(&route, &format!("{governing}=nearest")).await;
+        assert_eq!(applied, nearest, "{tile}: {governing}= ignored");
+    }
+}
+
+#[tokio::test]
+async fn zarr_feature_route_resampling_by_crs_3289() {
+    let dir = super::test_fixtures::make_temp_dir("resample_feature");
+    let vals: [f32; 16] = std::array::from_fn(|i| (i * i) as f32);
+    let url = super::test_fixtures::write_geo_zarr_v3(&dir.0, &vals);
+    let engine = Arc::new(crate::TileEngine::new(4 * 1024 * 1024));
+    let polygon = r#"{"type":"Polygon","coordinates":[[[0,0],[4,0],[4,4],[0,4],[0,0]]]}"#;
+    for (crs, warps) in [("", false), ("&dst_crs=EPSG:3857", true)] {
+        let get = async |query: &str| {
+            let uri = format!("/zarr/feature/16x16.npy?url={url}&variable=band{crs}&{query}");
+            let body = Bytes::from_static(polygon.as_bytes());
+            let (status, _, body) = zarr_req(&engine, Method::POST, &uri, None, body).await;
+            let msg = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::OK, "{uri}: {msg}");
+            body
+        };
+        let nearest = get("resampling=nearest&reproject=nearest").await;
+        let bilinear = get("resampling=bilinear&reproject=bilinear").await;
+        assert_ne!(nearest, bilinear, "{crs}: modes look alike");
+        let want = if warps { &bilinear } else { &nearest };
+        for query in [
+            "reproject=bilinear&resampling=nearest",
+            "resampling=nearest&reproject=bilinear",
+        ] {
+            assert!(get(query).await == *want, "{crs}&{query}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn zarr_statistics_route_resampling_by_crs_3289() {
+    let dir_geo = super::test_fixtures::make_temp_dir("resample_stats_geo");
+    let dir_proj = super::test_fixtures::make_temp_dir("resample_stats_3857");
+    let vals: [f32; 16] = std::array::from_fn(|i| (i * i) as f32);
+    let url_geo = super::test_fixtures::write_geo_zarr_v3(&dir_geo.0, &vals);
+    let band_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+        .consolidated(true)
+        .group_attrs(serde_json::json!({"crs": "EPSG:3857"}))
+        .coord_f64(
+            "x",
+            &[50_000.0, 150_000.0, 250_000.0, 350_000.0],
+            serde_json::json!({}),
+        )
+        .coord_f64(
+            "y",
+            &[350_000.0, 250_000.0, 150_000.0, 50_000.0],
+            serde_json::json!({}),
+        )
+        .array_meta(
+            "band",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .chunk("band", &[0, 0], band_bytes)
+        .write_to_dir(&dir_proj.0);
+    let url_proj = dir_proj.0.to_string_lossy().to_string();
+
+    let engine = Arc::new(crate::TileEngine::new(4 * 1024 * 1024));
+    let polygon =
+        r#"{"type":"Polygon","coordinates":[[[0.5,0.5],[3.0,0.5],[3.0,3.0],[0.5,3.0],[0.5,0.5]]]}"#;
+    for (label, url, crs, warps) in [
+        ("geo_default_wgs84", &url_geo, "", false),
+        ("geo_dst_3857", &url_geo, "&dst_crs=EPSG:3857", true),
+        ("proj_default_wgs84", &url_proj, "", true),
+        ("proj_dst_3857", &url_proj, "&dst_crs=EPSG:3857", false),
+    ] {
+        let post = async |query: &str| {
+            let uri =
+                format!("/zarr/statistics?url={url}&variable=band&width=16&height=16{crs}&{query}");
+            let body = Bytes::from_static(polygon.as_bytes());
+            let (status, _, body) = zarr_req(&engine, Method::POST, &uri, None, body).await;
+            let msg = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::OK, "{label} {uri}: {msg}");
+            body
+        };
+        let nearest = post("resampling=nearest&reproject=nearest").await;
+        let bilinear = post("resampling=bilinear&reproject=bilinear").await;
+        assert_ne!(nearest, bilinear, "{label}: modes look alike");
+        let want = if warps { &bilinear } else { &nearest };
+        for query in [
+            "reproject=bilinear&resampling=nearest",
+            "resampling=nearest&reproject=bilinear",
+        ] {
+            assert_eq!(post(query).await, *want, "{label} {query}");
+        }
+    }
+}

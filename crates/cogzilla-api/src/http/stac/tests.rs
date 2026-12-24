@@ -411,3 +411,80 @@ async fn pgstac_item_named_bands_with_math_and_indexes() {
         }
     }
 }
+
+/// `/stac/tiles` on `WorldCRS84Quad` warps an `EPSG:4326` asset with `reproject=`, including the
+/// pansharpen path that resolves resampling again from the pan asset's grid (#3289).
+#[tokio::test]
+async fn stac_tiles_apply_reproject_on_world_crs84_quad_3289() {
+    let mut wrong = Vec::new();
+    let asset = |side: u32, scale: f64| {
+        let values: Vec<f64> = (0..side * side)
+            .map(|v| scale * f64::from(v * v % 251))
+            .collect();
+        TempTestFile::write_geotiff(
+            "crs84",
+            4326,
+            [0.0, 0.0, 4.0, 4.0],
+            1,
+            SampleType::Float32,
+            &values,
+            side,
+            side,
+        )
+    };
+    let (r, g, b, pan) = (asset(4, 1.0), asset(4, 2.0), asset(4, 3.0), asset(8, 4.0));
+    let entry = |f: &TempTestFile| json!({"href":f.url(),"type":"image/tiff"});
+    let item = TempTestFile::write_json(
+        "crs84",
+        &json!({
+            "type":"Feature", "id":"crs84", "stac_version":"1.0.0",
+            "geometry":null, "properties":{}, "bbox":[0.0, 0.0, 4.0, 4.0],
+            "assets":{"r":entry(&r),"g":entry(&g),"b":entry(&b),"pan":entry(&pan)}
+        }),
+    );
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    for assets in ["assets=r", "assets=r&assets=g"] {
+        for (tms, warps) in [("WorldCRS84Quad", true), ("WGS1984Quad", false)] {
+            let get = async |query: &str| {
+                let uri = format!(
+                    "/stac/tiles/{tms}/5/32/15.npy?url={}&{assets}&{query}",
+                    item.url()
+                );
+                let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], "").await;
+                let msg = String::from_utf8_lossy(&body);
+                assert_eq!(status, StatusCode::OK, "{uri}: {msg}");
+                body
+            };
+            let nearest = get("resampling=nearest&reproject=nearest").await;
+            let bilinear = get("resampling=bilinear&reproject=bilinear").await;
+            assert_ne!(nearest, bilinear, "{tms} {assets}: modes look alike");
+            let want = if warps { &bilinear } else { &nearest };
+            for query in [
+                "reproject=bilinear&resampling=nearest",
+                "resampling=nearest&reproject=bilinear",
+            ] {
+                if get(query).await != *want {
+                    wrong.push(format!("{tms} {assets}&{query}"));
+                }
+            }
+        }
+    }
+    // `resampling=` also picks how pansharpening upsamples its bands, so hold it fixed.
+    let pansharpen = "assets=r&assets=g&assets=b&assets=pan&algorithm=pansharpen&rescale=0,1000&resampling=nearest";
+    for (tms, warps) in [("WorldCRS84Quad", true), ("WGS1984Quad", false)] {
+        let get = async |reproject: &str| {
+            let uri = format!(
+                "/stac/tiles/{tms}/5/32/15.npy?url={}&{pansharpen}&reproject={reproject}",
+                item.url()
+            );
+            let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], "").await;
+            let msg = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::OK, "{uri}: {msg}");
+            body
+        };
+        if (get("bilinear").await != get("nearest").await) != warps {
+            wrong.push(format!("{tms} pansharpen"));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong pixels for {wrong:#?}");
+}

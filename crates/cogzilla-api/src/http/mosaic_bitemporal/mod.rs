@@ -30,7 +30,7 @@ use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::TilerError;
 
 use super::Resp;
-use crate::http::band_request::resolve_resample;
+use crate::http::band_request::{resolve_resample, resolve_resample_for_tms};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, ScientificJxlKind};
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_render::MAX_MEDIAN_BUFFER_BYTES;
@@ -360,6 +360,7 @@ pub(super) async fn render_temporal_mosaic_tile(
     );
     let auto_fmt = crate::http::format::FormatRequest::is_auto_request(ext, pq);
     let (pq_owned, windows_owned, urls_owned) = (pq.clone(), windows, plan.window_urls.clone());
+    let tms_owned = tms.to_string();
     let (buf_bbox, dst_crs, dst_epsg, out_dim) =
         (plan.buf_bbox, plan.dst_crs, plan.dst_epsg, plan.out_dim);
 
@@ -396,7 +397,7 @@ pub(super) async fn render_temporal_mosaic_tile(
                     out_dim,
                     None,
                     || cogzilla_tiler::TilerError::Empty,
-                    |cog| resolve_resample(Some(engine), &pq_owned, Some(cog), dst_epsg),
+                    |cog| resolve_resample_for_tms(Some(engine), &pq_owned, Some(cog), &tms_owned),
                 )
                 .await?;
                 let used = if comp.used_assets.is_empty() {

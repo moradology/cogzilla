@@ -3,7 +3,7 @@
 use super::StacRouteMode;
 use crate::engine::TileEngine;
 use crate::http::band_request::{
-    BboxDimsQuery, resolve_bbox_query_dims_with_ortho, resolve_resample,
+    BboxDimsQuery, resolve_bbox_query_dims_with_ortho, resolve_resample, resolve_resample_for_tms,
 };
 use crate::http::format::StacAssetLike;
 use crate::http::geo::{dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds};
@@ -283,7 +283,29 @@ pub(super) fn primary_resample(
 ) -> ResampleMode {
     match asset {
         StacRasterAsset::Cog(cog) => resolve_resample(Some(engine), pq, Some(cog), dst_epsg),
-        StacRasterAsset::Zarr(_) => pq.resample,
+        StacRasterAsset::Zarr(z) => {
+            let same_crs = CrsModel::from_epsg(u32::from(dst_epsg)).is_ok_and(|dst| {
+                cogzilla_tiler::plan::dims::is_same_resample_crs(&z.geo.crs.model, &dst, false)
+            });
+            if same_crs { pq.resample } else { pq.reproject }
+        }
+    }
+}
+
+pub(super) fn primary_resample_for_tms(
+    engine: &TileEngine,
+    pq: &ParsedQuery,
+    asset: &StacRasterAsset,
+    tms_id: &str,
+) -> ResampleMode {
+    match asset {
+        StacRasterAsset::Cog(cog) => resolve_resample_for_tms(Some(engine), pq, Some(cog), tms_id),
+        StacRasterAsset::Zarr(z) => cogzilla_tiler::plan::dims::resolve_resample_for_crs_and_tms(
+            pq.resample,
+            pq.reproject,
+            &z.geo.crs.model,
+            tms_id,
+        ),
     }
 }
 

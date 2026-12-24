@@ -360,3 +360,34 @@ async fn zarr_float64_vector_tiles_preserve_contours_and_band_areas() {
         }
     }
 }
+
+#[tokio::test]
+async fn zarr_uv_tiles_resample_by_crs_3289() {
+    let tmp = make_temp_dir("uv_resample");
+    let url = write_uv_store(&tmp.0);
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    for (tile, warps) in [
+        ("WorldCRS84Quad/5/32/15", true),
+        ("WGS1984Quad/5/32/15", false),
+    ] {
+        let get = async |query: &str| {
+            let uri = format!(
+                "/zarr/tiles/{tile}.npy?url={url}&variables=u,v&algorithm=divergence&{query}"
+            );
+            let (status, _, body) = zarr_get(&engine, &uri).await;
+            let msg = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::OK, "{uri}: {msg}");
+            body
+        };
+        let nearest = get("resampling=nearest&reproject=nearest").await;
+        let bilinear = get("resampling=bilinear&reproject=bilinear").await;
+        assert_ne!(nearest, bilinear, "{tile}: modes look alike");
+        let want = if warps { &bilinear } else { &nearest };
+        for query in [
+            "reproject=bilinear&resampling=nearest",
+            "resampling=nearest&reproject=bilinear",
+        ] {
+            assert!(get(query).await == *want, "{tile}?{query}");
+        }
+    }
+}
