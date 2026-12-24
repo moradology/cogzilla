@@ -95,9 +95,11 @@ fn decimal_isobands_avoid_lower_sliver_at_large_offset() {
 fn narrow_isoband_range_at_large_elevation() {
     let spec = ContourExtractSpec::from_opts(Some(1e-6), None, None).unwrap();
     let breaks = resolve_isoband_breaks(1024.0, 1024.000010, &spec).unwrap();
-    assert_eq!(breaks.len(), 11);
+    // The data maximum sits on a break, so one more band covers it.
+    assert_eq!(breaks.len(), 12);
     assert_eq!(breaks[0], 1024.0);
     assert_eq!(breaks[10], 1024.000010);
+    assert_eq!(breaks[11], 1024.000011);
     assert!(breaks.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
@@ -448,4 +450,213 @@ fn assert_wide_ramp(values: Vec<f64>, masked: bool, unscale: bool) {
         features(&grid, VectorExtractMode::Isobands, &spec).is_empty(),
         masked
     );
+}
+
+/// Signed shoelace area, relative to the first vertex for precision at large offsets.
+fn signed_area(ring: &[[f64; 2]]) -> f64 {
+    let [x0, y0] = ring[0];
+    ring.windows(2)
+        .map(|p| (p[0][0] - x0) * (p[1][1] - y0) - (p[1][0] - x0) * (p[0][1] - y0))
+        .sum::<f64>()
+        / 2.
+}
+
+type MultiPolygon = Vec<Vec<Vec<[f64; 2]>>>;
+
+fn multi_polygon(feature: &serde_json::Value) -> MultiPolygon {
+    serde_json::from_value(feature["geometry"]["coordinates"].clone()).unwrap()
+}
+
+fn plateau() -> ContourGrid {
+    let values = vec![1.0f32, 100., 100., 1., 100., 100.];
+    ContourGrid::from_pixel_centers_values([0., 0., 3., 2.], 3, 2, values).unwrap()
+}
+
+#[test]
+fn isobands_keep_maximum_plateau_on_a_break() {
+    let grid = plateau();
+    let mode = VectorExtractMode::Isobands;
+    // The pixel-center lattice spans x = 0.5..2.5 and y = 0.5..1.5 (two cells).
+    for (maxz, breaks) in [
+        (None, vec![0., 100., 200.]),
+        (Some(150.), vec![0., 100., 150.]),
+        (Some(100.), vec![0., 100.]),
+    ] {
+        let spec = ContourExtractSpec::from_opts(Some(100.), None, maxz).unwrap();
+        assert_eq!(resolve_isoband_breaks(1., 100., &spec).unwrap(), breaks);
+
+        let bands = features(&grid, mode, &spec);
+        assert_eq!(bands.len(), breaks.len() - 1, "maxz={maxz:?}");
+        let mut areas = Vec::new();
+        for (band, pair) in bands.iter().zip(breaks.windows(2)) {
+            assert_eq!(band["properties"]["min_elevation"], pair[0]);
+            assert_eq!(band["properties"]["max_elevation"], pair[1]);
+            let area: f64 = multi_polygon(band)
+                .iter()
+                .flatten()
+                .map(|ring| signed_area(ring))
+                .sum();
+            areas.push(area);
+        }
+        // `[0, 100)` is the left cell; the plateau band is the right cell.
+        assert!(areas.iter().all(|a| (a - 1.).abs() < 1e-9), "{areas:?}");
+
+        let mut expected = MvtLayer::with_extent(mode.as_str(), mvt::DEFAULT_EXTENT, 0).unwrap();
+        for (i, band) in grid
+            .try_isobands(&breaks, MAX_CONTOUR_VERTICES)
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            assert!(!band.polygons.is_empty());
+            expected.push_polygons_in_bbox(
+                Some(i as u64 + 1),
+                &band.polygons,
+                grid.bbox(),
+                [
+                    ("min_elevation", MvtValue::Double(breaks[i])),
+                    ("max_elevation", MvtValue::Double(breaks[i + 1])),
+                ],
+            );
+        }
+        assert_eq!(expected.len(), breaks.len() - 1);
+        assert_eq!(
+            extract_vector_mvt(&grid, grid.bbox(), mode, &spec, 0).unwrap(),
+            mvt::encode_tile(&[expected]).unwrap()
+        );
+    }
+}
+
+fn bounds(ring: &[[f64; 2]], axis: usize) -> (f64, f64) {
+    ring.iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p[axis]), hi.max(p[axis]))
+        })
+}
+
+/// Every hole lies strictly inside its shell, with RFC 7946 winding. Returns the hole count.
+fn assert_holes_inside_shells(polygons: &MultiPolygon) -> usize {
+    let mut holes = 0;
+    for polygon in polygons {
+        let (shell, rest) = polygon.split_first().unwrap();
+        assert!(signed_area(shell) > 0., "exterior must be CCW: {shell:?}");
+        for hole in rest {
+            assert!(signed_area(hole) < 0., "hole must be CW: {hole:?}");
+            for axis in [0, 1] {
+                let (lo, hi) = bounds(shell, axis);
+                assert!(
+                    hole.iter().all(|p| lo < p[axis] && p[axis] < hi),
+                    "hole {hole:?} escapes shell {shell:?} on axis {axis}"
+                );
+            }
+            holes += 1;
+        }
+    }
+    holes
+}
+
+/// A center peak (isobands) or a distinct center class (polygonize) cuts one hole.
+fn assert_peak_hole(grid_crs: &CrsModel, bbox: [f64; 4]) {
+    let values = vec![1.0f32, 1., 1., 1., 15., 1., 1., 1., 1.];
+    let spec = ContourExtractSpec::from_opts(Some(10.), None, None).unwrap();
+    for mode in [VectorExtractMode::Isobands, VectorExtractMode::Polygonize] {
+        let grid = ContourGrid::from_pixel_centers_values(bbox, 3, 3, values.clone()).unwrap();
+        let bytes = extract_vector_geojson(&grid, grid_crs, &CrsModel::WGS84, mode, &spec).unwrap();
+        let fc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut holes = 0;
+        for feature in fc["features"].as_array().unwrap() {
+            let polygons = multi_polygon(feature);
+            // The whole grid is tiny, so no ring may span the globe.
+            for ring in polygons.iter().flatten() {
+                let (lo, hi) = bounds(ring, 0);
+                assert!(hi - lo < 1., "{mode:?} {bbox:?}: {ring:?}");
+            }
+            holes += assert_holes_inside_shells(&polygons);
+        }
+        assert_eq!(holes, 1, "{mode:?} {bbox:?}");
+    }
+}
+
+#[test]
+fn antimeridian_holes_stay_in_geographic_shells() {
+    // Shift the grid by fractions of a cell so rings start on either side of 180.
+    for center in [180., -180.] {
+        for offset in [-0.005, -0.002, 0., 0.002, 0.005] {
+            let x = center + offset;
+            assert_peak_hole(&CrsModel::WGS84, [x - 0.01, -0.01, x + 0.01, 0.01]);
+        }
+    }
+}
+
+#[test]
+fn antimeridian_holes_stay_in_web_mercator_shells() {
+    let (edge, _) = cogzilla_proj::lonlat_deg_to_mercator(180., 0.);
+    for center in [edge, -edge] {
+        for offset in [-500., -200., 0., 200., 500.] {
+            let x = center + offset;
+            assert_peak_hole(
+                &CrsModel::WEB_MERCATOR,
+                [x - 1000., -1000., x + 1000., 1000.],
+            );
+        }
+    }
+}
+
+#[test]
+fn antimeridian_holes_stay_in_nztm_shells() {
+    // EPSG:2193 is the NZTM2000Quad grid CRS.
+    let nztm = CrsModel::from_epsg(2193).unwrap();
+    for lon in [180., -180.] {
+        let (x, y) = nztm.from_lonlat_deg_raw(lon, -40.);
+        for offset in [-500., -200., 0., 200., 500.] {
+            let x = x + offset;
+            assert_peak_hole(&nztm, [x - 1000., y - 1000., x + 1000., y + 1000.]);
+        }
+    }
+}
+
+#[test]
+fn isoband_cap_counts_the_band_above_a_maximum_on_a_break() {
+    let mut spec = ContourExtractSpec::from_opts(Some(10.), None, None).unwrap();
+    spec.max_levels = 3;
+    assert_eq!(
+        resolve_isoband_breaks(0., 20., &spec).unwrap(),
+        [0., 10., 20., 30.]
+    );
+    assert!(resolve_isoband_breaks(0., 30., &spec).is_err());
+    spec.maxz = Some(30.);
+    assert_eq!(resolve_isoband_breaks(0., 30., &spec).unwrap().len(), 4);
+}
+
+#[test]
+fn wide_shell_holes_stay_inside_their_shell() {
+    let rect =
+        |x0: f64, x1: f64, y0: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+    // Shells wider than 180 degrees need intermediate vertices to unwrap continuously.
+    for sign in [1., -1.] {
+        let shell: Vec<[f64; 2]> = [
+            [0., 0.],
+            [150., 0.],
+            [300., 0.],
+            [300., 10.],
+            [150., 10.],
+            [0., 10.],
+            [0., 0.],
+        ]
+        .into_iter()
+        .map(|[x, y]| [sign * x, y])
+        .collect();
+        // Holes near both ends and the middle of the shell.
+        let holes = [(5., 15.), (145., 155.), (280., 290.)].map(|(a, b): (f64, f64)| {
+            rect((sign * a).min(sign * b), (sign * a).max(sign * b), 2., 8.)
+        });
+        let mut polygon = vec![shell];
+        polygon.extend(holes.clone());
+        let out =
+            reproject_polygons_geojson(vec![polygon], &CrsModel::WGS84, &CrsModel::WGS84, true);
+        assert_eq!(assert_holes_inside_shells(&out), 3);
+        for (got, want) in out[0][1..].iter().zip(&holes) {
+            assert_eq!(bounds(got, 0), bounds(want, 0));
+        }
+    }
 }
