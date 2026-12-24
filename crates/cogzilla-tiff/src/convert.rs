@@ -113,6 +113,12 @@ fn block_layout(v: ch::BlockLayout) -> Result<cc::BlockLayout, TiffError> {
     let planar_config = planar_config(v.planar_config());
     let compression = compression(v.compression())?;
     let predictor = predictor(v.predictor())?;
+    // Only 8-bit JPEG is decodable; refuse here so metadata routes fail like pixel routes (#3274).
+    if compression == cc::Compression::Jpeg && sample_type != cr::SampleType::Uint8 {
+        return Err(TiffError::Unsupported(
+            "JPEG compression requires uint8 samples",
+        ));
+    }
     let byte_order = byte_order(v.byte_order());
     let photometric = checked_photometric(v.photometric())?;
     let is_stripped = matches!(v.chunking(), ch::Chunking::Strips { .. });

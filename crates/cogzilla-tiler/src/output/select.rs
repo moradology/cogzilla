@@ -814,11 +814,15 @@ pub fn geotiff_render_format(
 
 /// Return true when an unrescaled `Uint16` `.png` request should emit a 16-bit PNG
 /// matching TiTiler / GDAL's PNG driver instead of downscaling to 8-bit.
+///
+/// `MinIsWhite` sources are excluded: raw samples would draw `0` black, so they take the 8-bit
+/// visual path, which inverts them.
 #[doc(hidden)]
 pub fn wants_u16_png(
     fmt: OutputFormat,
     ct: &str,
     q: &OutputInputs<'_>,
+    source_cog: Option<&cogzilla_io::OpenedCog>,
     bands: &RenderStyle,
     sample_type: SampleType,
 ) -> bool {
@@ -833,6 +837,7 @@ pub fn wants_u16_png(
         && q.algorithm.is_none()
         && !q.has_expr_raw
         && !q.has_embedded_palette
+        && source_cog.is_none_or(|c| miniswhite_visual_max(c).is_none())
         && matches!(
             bands,
             RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. }
@@ -872,9 +877,7 @@ pub fn render_output_format(
     sample_type: SampleType,
     allow_f64: bool,
 ) -> OutputFormat {
-    if wants_u16_png(fmt, ct, q, bands, sample_type)
-        && source_cog.is_none_or(|c| miniswhite_visual_max(c).is_none())
-    {
+    if wants_u16_png(fmt, ct, q, source_cog, bands, sample_type) {
         masked_f32_render_format(source_cog, q.return_mask)
     } else {
         geotiff_render_format(fmt, ct, q, source_cog, bands, sample_type, allow_f64)

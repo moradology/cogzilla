@@ -404,6 +404,7 @@ fn wants_u16_png_and_render_output_format_select_raw_f32_for_u16() {
         OutputFormat::Png,
         "image/png",
         &q,
+        None,
         &single,
         SampleType::Uint16
     ));
@@ -411,6 +412,7 @@ fn wants_u16_png_and_render_output_format_select_raw_f32_for_u16() {
         OutputFormat::Png,
         "image/png",
         &q,
+        None,
         &single,
         SampleType::Uint12
     ));
@@ -418,6 +420,7 @@ fn wants_u16_png_and_render_output_format_select_raw_f32_for_u16() {
         OutputFormat::Png,
         "image/png",
         &q,
+        None,
         &single,
         SampleType::Uint8
     ));
@@ -428,6 +431,7 @@ fn wants_u16_png_and_render_output_format_select_raw_f32_for_u16() {
             has_rescale: true,
             ..q
         },
+        None,
         &single,
         SampleType::Uint16
     ));
@@ -438,6 +442,7 @@ fn wants_u16_png_and_render_output_format_select_raw_f32_for_u16() {
             has_embedded_palette: true,
             ..q
         },
+        None,
         &single,
         SampleType::Uint16
     ));
