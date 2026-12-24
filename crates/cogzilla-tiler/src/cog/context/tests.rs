@@ -505,3 +505,125 @@ async fn xyz_14m_nearest_local_boundary() {
         assert_eq!(&row[199..202], &[34., 34., 35.]);
     }
 }
+
+#[tokio::test]
+async fn float_rgba_alpha_is_normalized_3331() {
+    use cogzilla_kernel::OutputFormat;
+
+    let tile = TileCoord::new(4, 8, 5);
+    let bbox = tile_bounds_3857(tile).to_array();
+    let style = rgb_style([1, 2, 3], [0.0; 3], [1.0; 3]);
+    let formats = [
+        OutputFormat::RawRgba,
+        OutputFormat::Png,
+        OutputFormat::Webp { quality: None },
+    ];
+    let mut wrong = Vec::new();
+    for bits in [16u16, 32, 64] {
+        for extra in [1u16, 2] {
+            // One opacity per image takes the opaque or masked fast path. The mixed image
+            // makes the opaque and transparent pixels go through the continuous plane.
+            for alphas in [&[1.0f64][..], &[0.5], &[0.0], &[1.0, 0.5, 0.0]] {
+                let samples = alphas.iter().flat_map(|&a| [1.0, 0.5, 0.25, a]);
+                let data: Vec<u8> = match bits {
+                    16 => samples
+                        .flat_map(|v| half::f16::from_f64(v).to_le_bytes())
+                        .collect(),
+                    32 => samples.flat_map(|v| (v as f32).to_le_bytes()).collect(),
+                    _ => samples.flat_map(f64::to_le_bytes).collect(),
+                };
+                let width = alphas.len();
+                let tif = cogzilla_tiff::fixture::GeoTiffBuilder::new(width as u32, 1)
+                    .bounds(bbox)
+                    .epsg(3857)
+                    .raw_photometric(2)
+                    .extra_samples(&[extra])
+                    .build_raw_ifd(4, bits, 3, &data);
+                let (ctx, cog) = crate::test_support::open_mem_cog("mem://3331.tif", tif).await;
+                let cogs = [cog];
+                for resample in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+                    // Interpolation between the mixed pixels is covered elsewhere.
+                    if width > 1 && resample != ResampleMode::Nearest {
+                        continue;
+                    }
+                    let mut raw_tile = bytes::Bytes::new();
+                    for format in formats {
+                        let case = format!("f{bits} es={extra} {alphas:?} {resample} {format:?}");
+                        let pixel = |a: f64| match a {
+                            0.0 => [0; 4],
+                            a => [255, 127, 63, (a * 255.0).round() as u8],
+                        };
+
+                        let rgba: Vec<u8> = alphas.iter().flat_map(|&a| pixel(a)).collect();
+                        let want = crate::encode::encode_rgba_output(width, 1, &rgba, format, true);
+                        let got = crate::bbox::render_bbox_with_request(
+                            &ctx,
+                            &cogs,
+                            &crate::bbox::BboxRenderRequest::new(
+                                bbox,
+                                width as u32,
+                                1,
+                                &style,
+                                format,
+                            )
+                            .dst_crs(&cogzilla_proj::CrsModel::WEB_MERCATOR)
+                            .return_mask(true)
+                            .resample(resample),
+                        )
+                        .await
+                        .unwrap();
+                        if got != want {
+                            let seen = (format == OutputFormat::RawRgba).then(|| got.to_vec());
+                            wrong.push(format!("bbox {case}: {seen:?}"));
+                        }
+
+                        let req = TileDispatch {
+                            tile,
+                            tile_size: 256,
+                            style: &style,
+                            resample,
+                            format,
+                            unscale: false,
+                        };
+                        let got = ctx
+                            .render_tile_style_with_ortho_and_path(
+                                &cogs[0],
+                                req,
+                                &crate::ortho::OrthoOptions::default(),
+                            )
+                            .await
+                            .unwrap()
+                            .0;
+                        if format == OutputFormat::RawRgba {
+                            // Sample the middle of each source column. Half opacity is a
+                            // rounding tie (127.5), so resampling may land on either side.
+                            for (i, &a) in alphas.iter().enumerate() {
+                                let x = (2 * i + 1) * 128 / width;
+                                let px = &got[(128 * 256 + x) * 4..][..4];
+                                let slack = u8::from(a == 0.5);
+                                if px[..3] != pixel(a)[..3] || px[3].abs_diff(pixel(a)[3]) > slack {
+                                    wrong.push(format!("tile {case}: column {i} is {px:?}"));
+                                }
+                            }
+                            raw_tile = got;
+                        } else if alphas != [0.0] {
+                            // A transparent tile short-circuits to the shared empty tile.
+                            let want = crate::encode::encode_rgba_output(
+                                256, 256, &raw_tile, format, true,
+                            );
+                            if got != want {
+                                wrong.push(format!("tile {case}: differs from RawRgba"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong renders:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}

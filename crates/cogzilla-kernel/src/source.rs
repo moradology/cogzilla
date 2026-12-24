@@ -1166,11 +1166,14 @@ fn quad_to_f32<T: Copy + PartialEq + Into<f32>>(
     }
 }
 
-/// Full-opaque sample value for an `ExtraSamples` alpha band of `sample_type`.
+/// Full-opaque stored value for an `ExtraSamples` alpha band of `sample_type`. Float alpha
+/// is normalized to `[0, 1]`.
 #[inline]
 pub fn alpha_full_opaque(sample_type: cogzilla_raster::SampleType) -> f32 {
+    use cogzilla_raster::SampleType;
     match sample_type {
-        cogzilla_raster::SampleType::Uint16 => 65535.0,
+        SampleType::Uint16 => 65535.0,
+        SampleType::Float16 | SampleType::Float32 | SampleType::Float64 => 1.0,
         _ => 255.0,
     }
 }
