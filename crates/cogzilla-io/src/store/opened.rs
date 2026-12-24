@@ -212,6 +212,9 @@ pub struct OpenedCog {
     /// [`Self::nodata_view`], so nested views (`7 -> 10 -> 12`) and direct views (`7 -> 12`)
     /// always derive the same physical fill (#3353).
     pub(crate) physical_fill: Option<cogzilla_raster::ScalarValue>,
+    /// `true` when this handle was produced by [`Self::nodata_view`] (an explicit query override)
+    /// rather than directly opened from the underlying file's metadata.
+    pub(crate) nodata_overridden: bool,
     /// Location used to open the dataset.
     pub uri: String,
     /// Parsed TIFF image and overview directories.
@@ -300,6 +303,12 @@ pub(super) fn resolve_exact_nodata_ints(
 }
 
 impl OpenedCog {
+    /// Returns `true` when this handle was constructed as an explicit `?nodata=` override view.
+    #[inline]
+    pub const fn has_nodata_override(&self) -> bool {
+        self.nodata_overridden
+    }
+
     /// Create a distinct decode view with replacement nodata, or return None for no change.
     /// Supply integer tokens directly when the sentinel cannot round-trip through f64.
     pub fn nodata_view(
@@ -318,9 +327,44 @@ impl OpenedCog {
                     && self.index.nodata_i64 == nd_i64
                     && self.index.nodata_u64 == nd_u64
             }
-            None => nd.is_nan(),
+            None => {
+                nd.is_nan()
+                    && !self.index.ifds.iter().any(|ifd| {
+                        ifd.alpha_channel().is_some()
+                            && cogzilla_codec::TileNodata::from_f64(Some(nd))
+                                .replaces_alpha(ifd.sample_type)
+                    })
+            }
         };
         if same {
+            // Preserve explicit exact 64-bit override provenance (without allocating a new block
+            // cache id) when the caller explicitly requested an exact integer matching on-disk
+            // metadata, so downstream narrowed f64 forwarding cannot overwrite it (#3330).
+            if (exact_i64.is_some() || exact_u64.is_some()) && !self.nodata_overridden {
+                return Some(Self {
+                    id: self.id,
+                    source_id: self.source_id,
+                    sparse_fill: self.sparse_fill,
+                    sparse_fill_scalar: self.sparse_fill_scalar,
+                    physical_fill: self.physical_fill,
+                    nodata_overridden: true,
+                    uri: self.uri.clone(),
+                    index: Arc::clone(&self.index),
+                    validator: self.validator.clone(),
+                    wgs84_bounds: self
+                        .wgs84_bounds
+                        .get()
+                        .copied()
+                        .map(std::sync::OnceLock::from)
+                        .unwrap_or_default(),
+                    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                    physical_indices: self.physical_indices.clone(),
+                    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                    source: self.source.clone(),
+                    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                    freshness: self.freshness.as_ref().map(SourceFreshness::snapshot),
+                });
+            }
             return None;
         }
         // GDAL fills an unwritten tile with the file's immutable physical nodata (0 with none);
@@ -349,6 +393,7 @@ impl OpenedCog {
             sparse_fill,
             sparse_fill_scalar,
             physical_fill: self.physical_fill,
+            nodata_overridden: true,
             uri: self.uri.clone(),
             index: Arc::new(index),
             validator: self.validator.clone(),
@@ -385,6 +430,7 @@ impl OpenedCog {
             sparse_fill: self.sparse_fill,
             sparse_fill_scalar: self.sparse_fill_scalar,
             physical_fill: self.physical_fill,
+            nodata_overridden: self.nodata_overridden,
             uri: self.uri.clone(),
             index: Arc::new(index),
             validator: self.validator.clone(),
@@ -481,6 +527,7 @@ impl OpenedCog {
             sparse_fill,
             sparse_fill_scalar,
             physical_fill,
+            nodata_overridden: false,
             uri: uri.into(),
             index: Arc::new(index),
             validator: None,

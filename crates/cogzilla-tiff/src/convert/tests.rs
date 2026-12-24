@@ -117,3 +117,47 @@ fn header_bridge_preserves_variant_and_kind() {
         K::Unsupported
     );
 }
+
+/// GDAL reads `COLORINTERP` as the color interpretation only with `role="colorinterp"`. Without
+/// the role it is a tag of the user, such as rasterio's `update_tags(4, COLORINTERP=...)`.
+#[test]
+fn only_the_colorinterp_role_changes_alpha_3330() {
+    const ROLE: &str = " role=\"colorinterp\"";
+    for (extra_samples, value, role, expected) in [
+        (&[0][..], "Alpha", "", None),
+        (&[], "Alpha", "", None),
+        (&[2], "Undefined", "", Some(3)),
+        (&[1], "Undefined", "", Some(3)),
+        (&[0], "Alpha", ROLE, Some(3)),
+        (&[], "Alpha", ROLE, Some(3)),
+        (&[2], "Undefined", ROLE, None),
+        (&[1], "Undefined", ROLE, None),
+        (&[2], "Alpha", ROLE, Some(3)),
+        (&[0], "Undefined", ROLE, None),
+    ] {
+        let bytes = crate::fixture::GeoTiffBuilder::new(1, 1)
+            .raw_photometric(2)
+            .extra_samples(extra_samples)
+            .gdal_metadata(format!(
+                "<GDALMetadata><Item name=\"COLORINTERP\" sample=\"3\"{role}>{value}</Item></GDALMetadata>"
+            ))
+            .build_raw_ifd(4, 8, 1, &[11, 22, 33, 0]);
+        let index = crate::parse_cog(&bytes).unwrap();
+        let context = format!("{extra_samples:?} {value}{role}");
+        let alpha = index.full_res().alpha_channel().map(|(band, _)| band);
+        assert_eq!(alpha, expected, "{context}");
+        let layout = &index.full_res().layout;
+        assert_eq!(
+            cogzilla_codec::alpha_channel_index(4, &layout.extra_samples),
+            expected,
+            "{context}"
+        );
+        for (band, raw) in [11, 22, 33, 0].into_iter().enumerate() {
+            let band_index = cr::BandIndex::new(band as u16 + 1).unwrap();
+            let block = index.block(0, (0, 0), band_index).unwrap().unwrap();
+            let sample = block.decode_from_slice(&bytes).unwrap().sample(0).unwrap();
+            assert_eq!(sample.value, cr::SampleValue::U8(raw), "{context}");
+            assert_eq!(sample.valid, expected.is_none() || band == 3, "{context}");
+        }
+    }
+}

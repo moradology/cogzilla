@@ -1223,6 +1223,15 @@ pub fn has_intermediate_alpha(alpha_src: &BandSource<'_>, full_opaque: f32) -> b
     false
 }
 
+/// Returns `true` when any decoded block in `alpha_src` holds a sample below `full_opaque`,
+/// zero alpha included. Uses block statistics only.
+pub fn has_transparency(alpha_src: &BandSource<'_>, full_opaque: f32) -> bool {
+    alpha_src.blocks.iter().flatten().any(|blk| {
+        let s = blk.stats;
+        s.all_nodata || !s.no_nodata || s.min < full_opaque
+    })
+}
+
 /// Resample one straight color channel through the same kernel as its alpha.
 /// Temporary products leave cached blocks raw. Both alpha inputs use the same units.
 pub fn sample_alpha_weighted(

@@ -1022,7 +1022,7 @@ async fn with_rpc_evicts_lru_without_clearing_warm_views() {
     );
     assert!(
         (1..MAX_RPC_VIEWS).any(|i| {
-            let k = RpcViewKey::new(cog.id, &sample_valid_rpc(30.0 + (i as f64) * 0.01));
+            let k = RpcViewKey::new(cog.id, false, &sample_valid_rpc(30.0 + (i as f64) * 0.01));
             store.inner.rpc_views.get(&k).is_none()
         }),
         "at least one cold RPC entry must have been evicted"
@@ -1849,6 +1849,7 @@ fn validator_free_disk_cache_uri_isolates_distinct_stores_1626() {
         sparse_fill: None,
         sparse_fill_scalar: None,
         physical_fill: None,
+        nodata_overridden: false,
         uri: "https://example.com/no-validator.tif".to_string(),
         index: Arc::clone(&dummy_idx),
         validator: None,
@@ -1922,10 +1923,13 @@ fn select_validity_sidecar_prefers_internal_mask_exclusively_over_planar_alpha_1
     ifd.layout.extra_samples = vec![2];
     // No mask IFD -> selects PlanarAlpha when apply_mask=true, None when apply_mask=false.
     assert!(matches!(
-        ifd.validity_sidecar(true),
+        ifd.validity_sidecar(true, Default::default()),
         ValiditySidecar::PlanarAlpha(3)
     ));
-    assert!(matches!(ifd.validity_sidecar(false), ValiditySidecar::None));
+    assert!(matches!(
+        ifd.validity_sidecar(false, Default::default()),
+        ValiditySidecar::None
+    ));
 
     // Attach matching internal mask IFD -> exclusively selects Mask even when planar alpha is present.
     ifd.mask_ifd = Some(Box::new(cogzilla_tiff::MaskIfdMeta {
@@ -1950,11 +1954,14 @@ fn select_validity_sidecar_prefers_internal_mask_exclusively_over_planar_alpha_1
         },
     }));
     assert!(matches!(
-        ifd.validity_sidecar(true),
+        ifd.validity_sidecar(true, Default::default()),
         ValiditySidecar::Mask(_)
     ));
     // APPLY_MASK=false disables both mask and planar alpha.
-    assert!(matches!(ifd.validity_sidecar(false), ValiditySidecar::None));
+    assert!(matches!(
+        ifd.validity_sidecar(false, Default::default()),
+        ValiditySidecar::None
+    ));
     // Clear to avoid unused mut warning on `idx`.
     let _ = &mut idx;
 }
@@ -1995,7 +2002,7 @@ fn shared_single_strip_mask_counted_once_against_compressed_cap() {
             predictor: cogzilla_tiff::Predictor::None,
         },
     }));
-    validate_block_request_caps(&ifd, 0u32..144)
+    validate_block_request_caps(&ifd, Default::default(), 0u32..144)
         .expect("shared 1.9 MB single-strip mask must be counted once across 144 tiles");
 }
 
@@ -3397,4 +3404,139 @@ async fn mounted_store_confirmed_change_reopens_3515() {
     store.remote_cache_ttl = Duration::ZERO;
     let first = store.open_uri(uri).await.unwrap();
     assert_ne!(store.open_uri(uri).await.unwrap().id, first.id);
+}
+
+/// On an untagged floating-point RGBA COG, a `NaN` nodata override changes alpha precedence
+/// (`GMF_NODATA` replaces `GMF_ALPHA`), so `nodata_view` must return a distinct view (#3330).
+#[tokio::test]
+async fn float_rgba_nan_nodata_override_creates_distinct_view_3330() {
+    let px: Vec<u8> = [7.0f32, 8.0, 9.0, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let bytes = cogzilla_tiff::fixture::RawTiffBuilder::new(1, 1)
+        .bands(4)
+        .bps(32)
+        .sample_format(3)
+        .photometric(2)
+        .extra_samples(2)
+        .geo_4326(0.0, 1.0, 1.0)
+        .pixels_bytes(px)
+        .build();
+    let mem = crate::MemoryByteStore::new();
+    mem.insert("mem://float-rgba.tif", bytes);
+    let store = CogStore::builder()
+        .register_scheme_store("mem", mem)
+        .unwrap()
+        .build();
+    let cog = store.open_uri("mem://float-rgba.tif").await.unwrap();
+    // Without nodata, zero alpha masks RGB to NaN.
+    let masked = store.get_blocks(&cog, 0, &[Some(0)]).await.unwrap();
+    assert!(
+        masked[0].as_ref().unwrap().bands[0]
+            .data
+            .get_f32(0)
+            .is_nan()
+    );
+
+    // With NaN override, nodata replaces alpha and recovers [7, 8, 9].
+    let view = store.with_nodata(&cog, Some(f64::NAN));
+    assert_ne!(view.id, cog.id);
+    let unmasked = store.get_blocks(&view, 0, &[Some(0)]).await.unwrap();
+    let bands = &unmasked[0].as_ref().unwrap().bands;
+    assert_eq!(
+        [
+            bands[0].data.get_f32(0),
+            bands[1].data.get_f32(0),
+            bands[2].data.get_f32(0),
+        ],
+        [7.0, 8.0, 9.0]
+    );
+}
+
+/// Caching an RPC view on an original COG must not strip `has_nodata_override()` from a matching
+/// exact 64-bit override view (or vice versa) even though they share decoded-block `id` (#3330).
+#[tokio::test]
+async fn rpc_view_cache_preserves_exact_nodata_override_provenance_both_orders_3330() {
+    let v_mask: u64 = 9_007_199_254_740_993;
+    let px: Vec<u8> = [9_007_199_254_740_992u64, v_mask]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let bytes = cogzilla_tiff::fixture::RawTiffBuilder::new(2, 1)
+        .bands(1)
+        .bps(64)
+        .sample_format(1)
+        .photometric(1)
+        .nodata(v_mask.to_string())
+        .geo_4326(0.0, 1.0, 1.0)
+        .pixels_bytes(px)
+        .build();
+    let rpc = cogzilla_tiff::RpcCoeffs {
+        err_bias: 0.0,
+        err_rand: 0.0,
+        line_off: 1.0,
+        samp_off: 1.0,
+        lat_off: 0.5,
+        long_off: 0.5,
+        height_off: 0.0,
+        line_scale: 1.0,
+        samp_scale: 1.0,
+        lat_scale: 1.0,
+        long_scale: 1.0,
+        height_scale: 1.0,
+        line_num_coeff: {
+            let mut a = [0.0; 20];
+            a[0] = 1.0;
+            a
+        },
+        line_den_coeff: {
+            let mut a = [0.0; 20];
+            a[0] = 1.0;
+            a
+        },
+        samp_num_coeff: {
+            let mut a = [0.0; 20];
+            a[0] = 1.0;
+            a
+        },
+        samp_den_coeff: {
+            let mut a = [0.0; 20];
+            a[0] = 1.0;
+            a
+        },
+        pixel_is_area: true,
+    };
+
+    for override_first in [false, true] {
+        let mem = crate::MemoryByteStore::new();
+        mem.insert("mem://u64-rpc.tif", bytes.clone());
+        let store = CogStore::builder()
+            .register_scheme_store("mem", mem)
+            .unwrap()
+            .build();
+        let orig = store.open_uri("mem://u64-rpc.tif").await.unwrap();
+        let exact = store.with_nodata_exact(&orig, Some(v_mask as f64), None, Some(v_mask));
+        assert_eq!(orig.id, exact.id);
+        assert!(!orig.has_nodata_override());
+        assert!(exact.has_nodata_override());
+
+        let (rpc_orig, rpc_exact) = if override_first {
+            let re = store.with_rpc(&exact, rpc.clone());
+            let ro = store.with_rpc(&orig, rpc.clone());
+            (ro, re)
+        } else {
+            let ro = store.with_rpc(&orig, rpc.clone());
+            let re = store.with_rpc(&exact, rpc.clone());
+            (ro, re)
+        };
+        assert!(
+            !rpc_orig.has_nodata_override(),
+            "override_first={override_first}: original RPC view must stay unoverridden"
+        );
+        assert!(
+            rpc_exact.has_nodata_override(),
+            "override_first={override_first}: exact-override RPC view must retain provenance"
+        );
+    }
 }

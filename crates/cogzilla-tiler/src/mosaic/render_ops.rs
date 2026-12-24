@@ -789,6 +789,7 @@ async fn render_scene_inner<S: CogBlockStore>(
 ) -> Result<Bytes, TilerError> {
     if visual_rgb
         && let [cog] = cogs
+        && !cog.index.full_res().has_usable_mask_ifd()
         && let Some((idx, _)) = cog.index.full_res().alpha_channel()
         && let RenderStyle::Rgb { bands_1based, .. } = req.style
         && !bands_1based.contains(&(idx as u16 + 1))

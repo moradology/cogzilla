@@ -171,10 +171,11 @@ async fn replacement_nodata_3142() {
     );
     let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
     let pts = [(0.5, 0.5), (1.5, 0.5), (2.5, 0.5)];
-    for (uri, last) in [
-        ("mem://plain", json!(17.)),
-        ("mem://alpha", json!(null)),
-        ("mem://mask", json!(null)),
+    // Zero alpha hides the last pixel only while no nodata value replaces it, as in GDAL (#3330).
+    for (uri, last, last_without_nodata) in [
+        ("mem://plain", json!(17.), json!(17.)),
+        ("mem://alpha", json!(17.), json!(null)),
+        ("mem://mask", json!(null), json!(null)),
     ] {
         let cog = ctx.open_cog(uri).await.unwrap();
         let cog = if uri == "mem://mask" {
@@ -186,7 +187,7 @@ async fn replacement_nodata_3142() {
         for (nd, expected) in [
             (None, json!([[null], [42.], [last]])),
             (Some(42.), json!([[99.], [null], [last]])),
-            (Some(f64::NAN), json!([[99.], [42.], [last]])),
+            (Some(f64::NAN), json!([[99.], [42.], [last_without_nodata]])),
         ] {
             let m = sample_cog_matrix(
                 &ctx,

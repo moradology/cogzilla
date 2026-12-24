@@ -98,7 +98,7 @@ fn encode_raster_buffer_writes_masks_that_gdal_reads() {
 
 #[cfg(feature = "writer")]
 #[tokio::test]
-async fn geotiff_buffer_mask_combines_source_alpha_and_effective_nodata() {
+async fn geotiff_buffer_mask_uses_effective_nodata_and_alpha_without_one() {
     let store = MemoryByteStore::new();
     let bytes = GeoTiffBuilder::new(3, 1)
         .nodata(Some(0.0))
@@ -110,7 +110,12 @@ async fn geotiff_buffer_mask_combines_source_alpha_and_effective_nodata() {
     let ctx = Arc::new(TilerContext::new(store, 1 << 20));
     let reader = CogReader::open(ctx, "mem://gray-alpha.tif").await.unwrap();
     let grid = Target::preview(0).geobox(|| reader.try_info()).unwrap();
-    for (nodata_override, expected) in [(None, [0, 255, 0]), (Some(1.), [255, 0, 0])] {
+    // As in GDAL, alpha is the mask only without a nodata value of the type (#3330).
+    for (nodata_override, expected) in [
+        (None, [0, 255, 255]),
+        (Some(1.), [255, 0, 255]),
+        (Some(f64::NAN), [255, 255, 0]),
+    ] {
         let opts = ReadOpts {
             resample: ResampleMode::Nearest,
             nodata_override,

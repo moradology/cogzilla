@@ -218,7 +218,7 @@ pub use source::{
     BandSource, BandSourceError, alpha_full_opaque, apply_continuous_alpha_to_rgba,
     band_math_nan_to_num, band_math_nan_to_num_f64, copy_band_data_rect_to_f32_with_f64_scale,
     copy_band_data_rect_to_f32_with_f64_scale_scalar, copy_band_data_rect_to_f64,
-    has_intermediate_alpha, sample_alpha_weighted,
+    has_intermediate_alpha, has_transparency, sample_alpha_weighted,
 };
 #[cfg(feature = "expr-vm")]
 pub use source::{band_math_blocks, band_math_blocks_with_f64_scale};

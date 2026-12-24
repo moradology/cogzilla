@@ -207,6 +207,19 @@ pub(crate) async fn render_bbox_style_with_ortho_and_affine<S: CogBlockStore>(
     req: &BboxRenderRequest<'_>,
     dst_affine: Option<cogzilla_raster::Affine2D>,
 ) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
+    let nodata_cogs: Vec<Arc<OpenedCog>>;
+    let req_resolved: BboxRenderRequest<'_>;
+    let (cogs, req) = if req.nodata_override.is_some() {
+        let (resolved, eff_nd) = engine.resolve_nodata_views(cogs, req.nodata_override);
+        nodata_cogs = resolved;
+        req_resolved = BboxRenderRequest {
+            nodata_override: eff_nd,
+            ..*req
+        };
+        (&nodata_cogs[..], &req_resolved)
+    } else {
+        (cogs, req)
+    };
     if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
         return Box::pin(self::mixed_grid::render_asset_slots_bbox_with_receipt(
             engine, cogs, req, None, dst_affine,
@@ -230,6 +243,19 @@ pub(crate) async fn render_bbox_to_slab_with_ortho_and_affine<S: CogBlockStore>(
     ),
     TilerError,
 > {
+    let nodata_cogs: Vec<Arc<OpenedCog>>;
+    let req_resolved: BboxRenderRequest<'_>;
+    let (cogs, req) = if req.nodata_override.is_some() {
+        let (resolved, eff_nd) = engine.resolve_nodata_views(cogs, req.nodata_override);
+        nodata_cogs = resolved;
+        req_resolved = BboxRenderRequest {
+            nodata_override: eff_nd,
+            ..*req
+        };
+        (&nodata_cogs[..], &req_resolved)
+    } else {
+        (cogs, req)
+    };
     if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
         return Box::pin(
             self::mixed_grid::render_asset_slots_bbox_to_slab_with_receipt(

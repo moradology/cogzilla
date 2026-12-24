@@ -251,6 +251,8 @@ pub(super) struct BboxSampler<'a> {
     params: BboxSamplerParams<'a>,
     pub grid_len: usize,
     pub straight_alpha: Option<(u16, f32)>,
+    /// Block decoding left samples under zero alpha in place, so images draw binary alpha too.
+    pub draw_binary_alpha: bool,
     wide_cell: OnceCell<Option<WidenedSampler>>,
     ms_wide_cell: OnceCell<Option<WidenedSampler>>,
     nearest_grid: OnceCell<Option<NearestGrid>>,
@@ -312,6 +314,7 @@ impl<'a> BboxSampler<'a> {
             params,
             grid_len,
             straight_alpha: None,
+            draw_binary_alpha: false,
             wide_cell: OnceCell::new(),
             ms_wide_cell: OnceCell::new(),
             nearest_grid: OnceCell::new(),
@@ -624,7 +627,9 @@ impl<'a> BboxSampler<'a> {
         let alpha_src = self
             .make_raw_src(&refs)
             .with_scale_offset(255.0 / full_opaque, 0.0);
-        if !cogzilla_kernel::has_intermediate_alpha(&alpha_src, full_opaque) {
+        let draw_binary =
+            self.draw_binary_alpha && cogzilla_kernel::has_transparency(&alpha_src, full_opaque);
+        if !draw_binary && !cogzilla_kernel::has_intermediate_alpha(&alpha_src, full_opaque) {
             return None;
         }
         let mut plane = self.sample_plane(&alpha_src);

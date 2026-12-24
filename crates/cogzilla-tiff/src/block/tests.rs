@@ -457,7 +457,7 @@ fn tiff_block_mismatched_mask_grid_65x49_with_sparse_quadrant_and_edge_tiles() {
 
     let idx = parse_cog(&buf).expect("parse 65x49 mismatched-grid masked TIFF");
     assert!(matches!(
-        idx.ifds[0].validity_sidecar(true),
+        idx.ifds[0].validity_sidecar(true, idx.tile_nodata()),
         ValiditySidecar::Mask(_)
     ));
 
@@ -519,4 +519,241 @@ fn tiff_block_mismatched_mask_grid_65x49_with_sparse_quadrant_and_edge_tiles() {
     }
     assert!(valid_count > 0 && masked_count > 0);
     assert_eq!(valid_count + masked_count, (w * h) as usize);
+}
+
+/// Planar files go through the alpha sidecar, chunky ones through the codec. Both have to hide
+/// the same bands.
+#[test]
+fn zero_alpha_hides_the_same_bands_chunky_and_planar_3330() {
+    const F: bool = false;
+    const T: bool = true;
+    type Case = (
+        &'static [u16],
+        Option<&'static str>,
+        &'static [u8],
+        &'static [bool],
+    );
+    let cases: &[Case] = &[
+        (&[2], None, &[0, 0, 0, 0], &[F, F, F, T]),
+        (&[0, 1], None, &[0, 0, 0, 79, 0], &[F, F, F, T, T]),
+        (&[0, 2], None, &[0, 0, 0, 79, 0], &[F, F, F, T, T]),
+        (&[1, 0], None, &[0, 0, 0, 0, 79], &[F, F, F, T, T]),
+        (&[2, 0], None, &[0, 0, 0, 0, 79], &[F, F, F, T, T]),
+        (&[1], Some("193"), &[0, 0, 0, 0], &[T; 4]),
+        (&[2], Some("193"), &[0, 0, 0, 0], &[T; 4]),
+        (&[2], Some("193"), &[193, 10, 20, 255], &[F, T, T, T]),
+        (&[2], Some("193"), &[0, 0, 0, 193], &[T; 4]),
+        (&[0, 2], Some("193"), &[0, 0, 0, 79, 0], &[T; 5]),
+        // Fractional nodata on an integer type is unrepresentable, so alpha stays in charge.
+        (&[2], Some("0.5"), &[0, 7, 9, 0], &[F, F, F, T]),
+        (&[2], Some("256"), &[0, 0, 0, 0], &[F, F, F, T]),
+        (&[2], Some("nan"), &[0, 0, 0, 0], &[F, F, F, T]),
+    ];
+    for (layout, planar) in [(GeoTiffLayout::Chunky, 1u16), (GeoTiffLayout::Planar, 2)] {
+        for &(extra_samples, nodata, pixel, valid) in cases {
+            let extra_bytes: Vec<u8> = extra_samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let tiles = if planar == 2 {
+                pixel.iter().map(|&b| vec![b]).collect()
+            } else {
+                vec![pixel.to_vec()]
+            };
+            let mut tif = crate::fixture::RawTiffBuilder::new(1, 1)
+                .bands(pixel.len() as u16)
+                .photometric(2)
+                .planar(planar)
+                .extra_tag(338, 3, extra_samples.len() as u32, extra_bytes)
+                .geo_4326(0.0, 1.0, 1.0)
+                .tiles_bytes(tiles);
+            if let Some(nodata) = nodata {
+                tif = tif.nodata(nodata);
+            }
+            let bytes = tif.build();
+            let index = parse_cog(&bytes).unwrap();
+            for (band, (&raw, &valid)) in pixel.iter().zip(valid).enumerate() {
+                let band_index = BandIndex::new(band as u16 + 1).unwrap();
+                let block = index.block(0, (0, 0), band_index).unwrap().unwrap();
+                let sample = block.decode_from_slice(&bytes).unwrap().sample(0).unwrap();
+                assert_eq!(sample.value, SampleValue::U8(raw));
+                assert_eq!(
+                    sample.valid, valid,
+                    "{layout:?} {extra_samples:?} nodata={nodata:?} {pixel:?} band {band}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn complex_int_fractional_and_oob_nodata_agree_across_block_and_tile_3330() {
+    for (bps, sample_format, px_bytes, valid_nd, bad_nds) in [
+        (
+            32u16,
+            5u16,
+            [10i16, 20, 0, 0]
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+            "193",
+            ["0.5", "193.000001", "40000"],
+        ),
+        (
+            64u16,
+            5u16,
+            [10i32, 20, 0, 0]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<u8>>(),
+            "193",
+            ["0.5", "193.000001", "3000000000"],
+        ),
+    ] {
+        for (nd, want_valid) in [
+            (valid_nd, true),
+            (bad_nds[0], false),
+            (bad_nds[1], false),
+            (bad_nds[2], false),
+        ] {
+            let bytes = crate::fixture::RawTiffBuilder::new(1, 1)
+                .bands(2)
+                .bps(bps)
+                .sample_format(sample_format)
+                .photometric(1)
+                .extra_samples(2)
+                .nodata(nd)
+                .geo_4326(0.0, 1.0, 1.0)
+                .pixels_bytes(px_bytes.clone())
+                .build();
+            let index = parse_cog(&bytes).unwrap();
+            let block = index
+                .block(0, (0, 0), BandIndex::new(1).unwrap())
+                .unwrap()
+                .unwrap();
+            let sample = block.decode_from_slice(&bytes).unwrap().sample(0).unwrap();
+            assert_eq!(
+                sample.valid, want_valid,
+                "bps={bps} nd={nd} CogIndex::block"
+            );
+
+            let ifd = index.full_res();
+            let (off, len) = ifd.tile_byte_range(0, 0, 0).unwrap();
+            let tile = cogzilla_codec::decode_tile_rows_with_mode(
+                &bytes[off as usize..(off + len as u64) as usize],
+                &ifd.layout,
+                index.tile_nodata(),
+                1,
+                cogzilla_codec::TileDecodeMode::Masked,
+            )
+            .unwrap();
+            let tile_valid = !tile.bands[0].data.get_f32(0).is_nan();
+            assert_eq!(tile_valid, want_valid, "bps={bps} nd={nd} decode_tile");
+        }
+    }
+}
+
+#[test]
+fn int64_and_uint64_float_formatted_nodata_agree_across_block_and_tile_3330() {
+    for (sample_format, px_bytes) in [
+        (
+            1u16,
+            [7u64, 0]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        ),
+        (
+            2u16,
+            [7i64, 0]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        ),
+    ] {
+        for nd in ["193", "193.0", "1.93e2"] {
+            let bytes = crate::fixture::RawTiffBuilder::new(1, 1)
+                .bands(2)
+                .bps(64)
+                .sample_format(sample_format)
+                .photometric(1)
+                .extra_samples(2)
+                .nodata(nd)
+                .geo_4326(0.0, 1.0, 1.0)
+                .pixels_bytes(px_bytes.clone())
+                .build();
+            let index = parse_cog(&bytes).unwrap();
+            let block = index
+                .block(0, (0, 0), BandIndex::new(1).unwrap())
+                .unwrap()
+                .unwrap();
+            let sample = block.decode_from_slice(&bytes).unwrap().sample(0).unwrap();
+            assert!(sample.valid, "sf={sample_format} nd={nd} CogIndex::block");
+
+            let ifd = index.full_res();
+            let (off, len) = ifd.tile_byte_range(0, 0, 0).unwrap();
+            let tile = cogzilla_codec::decode_tile_rows_with_mode(
+                &bytes[off as usize..(off + len as u64) as usize],
+                &ifd.layout,
+                index.tile_nodata(),
+                1,
+                cogzilla_codec::TileDecodeMode::Masked,
+            )
+            .unwrap();
+            assert!(
+                !tile.bands[0].data.get_f32(0).is_nan(),
+                "sf={sample_format} nd={nd} decode_tile"
+            );
+        }
+    }
+}
+
+#[test]
+fn complex_int_near_integer_nodata_does_not_mask_opaque_colliding_sample_3330() {
+    for (bps, px_bytes) in [
+        (
+            32u16,
+            [193i16, 0, 255, 0]
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        ),
+        (
+            64u16,
+            [193i32, 0, 255, 0]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        ),
+    ] {
+        let bytes = crate::fixture::RawTiffBuilder::new(1, 1)
+            .bands(2)
+            .bps(bps)
+            .sample_format(5)
+            .photometric(1)
+            .extra_samples(2)
+            .nodata("193.000001")
+            .geo_4326(0.0, 1.0, 1.0)
+            .pixels_bytes(px_bytes)
+            .build();
+        let index = parse_cog(&bytes).unwrap();
+        let block = index
+            .block(0, (0, 0), BandIndex::new(1).unwrap())
+            .unwrap()
+            .unwrap();
+        let sample = block.decode_from_slice(&bytes).unwrap().sample(0).unwrap();
+        assert!(sample.valid, "bps={bps} CogIndex::block");
+
+        let ifd = index.full_res();
+        let (off, len) = ifd.tile_byte_range(0, 0, 0).unwrap();
+        let tile = cogzilla_codec::decode_tile_rows_with_mode(
+            &bytes[off as usize..(off + len as u64) as usize],
+            &ifd.layout,
+            index.tile_nodata(),
+            1,
+            cogzilla_codec::TileDecodeMode::Masked,
+        )
+        .unwrap();
+        assert!(
+            !tile.bands[0].data.get_f32(0).is_nan(),
+            "bps={bps} decode_tile must not mask (193,0) under fractional nodata 193.000001"
+        );
+    }
 }
