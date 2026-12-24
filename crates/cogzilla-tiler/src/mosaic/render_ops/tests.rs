@@ -1111,7 +1111,11 @@ async fn visual_rgb_folds_preserve_straight_alpha_3216() {
                     16 => {
                         data.extend((u16::from(v) * if i % 4 == 3 { 257 } else { 1 }).to_le_bytes())
                     }
-                    _ => data.extend(f32::from(v).to_le_bytes()),
+                    // Float alpha is normalized to `[0, 1]`.
+                    _ => {
+                        let full = if i % 4 == 3 { 255.0 } else { 1.0 };
+                        data.extend((f32::from(v) / full).to_le_bytes())
+                    }
                 }
             }
             let uri = "mem://alpha3216.tif";

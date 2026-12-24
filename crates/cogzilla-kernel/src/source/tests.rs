@@ -1258,3 +1258,17 @@ fn same_grid_as_requires_the_same_origin_3310() {
             .same_grid_as(&src.with_origin(origin))
     );
 }
+
+#[test]
+fn float_alpha_is_fully_opaque_at_one_3331() {
+    use cogzilla_raster::SampleType;
+    for (sample_type, full) in [
+        (SampleType::Float16, 1.0),
+        (SampleType::Float32, 1.0),
+        (SampleType::Float64, 1.0),
+        (SampleType::Uint8, 255.0),
+        (SampleType::Uint16, 65_535.0),
+    ] {
+        assert_eq!(alpha_full_opaque(sample_type), full, "{sample_type:?}");
+    }
+}
