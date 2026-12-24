@@ -166,7 +166,30 @@ pub fn grid_extent_wgs84_mercator(
     (wgs84, mercator, i64::from(minzoom), i64::from(maxzoom))
 }
 
-/// Project a WGS84 [`PolygonMask`] onto pixel coordinates of a grid over `bounds`.
+/// The turns in degrees by which to move a path so that it covers the longitudes `[west, east]`.
+/// One that only touches an end from outside stays there.
+fn turns_onto(path: &[[f64; 2]], (west, east): (f64, f64)) -> Vec<f64> {
+    let (lo, hi) = path
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p[0]), hi.max(p[0]))
+        });
+    let mut turns: Vec<f64> = [-360.0, 360.0]
+        .into_iter()
+        .filter(|turn| {
+            // A path along a meridian has no width.
+            let inside = lo == hi && west <= lo + turn && lo + turn < east;
+            inside || (lo + turn < east && hi + turn > west)
+        })
+        .collect();
+    if turns.is_empty() || (lo <= east && hi >= west) {
+        turns.push(0.0);
+    }
+    turns
+}
+
+/// Project a WGS84 [`PolygonMask`] onto pixel coordinates of a grid over `bounds`. Its longitudes
+/// can lie a turn away from those of the grid, so each part appears wherever it falls on it.
 pub fn rings_on_grid(
     mask: &PolygonMask,
     bounds: [f64; 4],
@@ -177,26 +200,50 @@ pub fn rings_on_grid(
         (bounds[2] - bounds[0]) / width as f64,
         (bounds[3] - bounds[1]) / height as f64,
     );
-    let on_grid = |&[lon, lat]: &[f64; 2]| {
+    let on_grid = |[lon, lat]: [f64; 2], turn: f64| {
         let (across, up) = if mercator {
-            lonlat_deg_to_mercator(lon, lat)
+            lonlat_deg_to_mercator(lon + turn, lat)
         } else {
-            (lon, lat)
+            (lon + turn, lat)
         };
         ((across - bounds[0]) / dx, (bounds[3] - up) / dy)
     };
+    let per_degree = if mercator {
+        lonlat_deg_to_mercator(180.0, 0.0).0 / 180.0
+    } else {
+        1.0
+    };
+    let span = (bounds[0] / per_degree, bounds[2] / per_degree);
+    let path = |path: &[[f64; 2]], turn: f64| path.iter().map(|&p| on_grid(p, turn)).collect();
     GridShape {
         polygons: mask
             .polygons()
             .iter()
-            .map(|p| p.iter().map(|r| r.iter().map(on_grid).collect()).collect())
+            .flat_map(|rings| {
+                let exterior = rings.first().map_or(&[][..], Vec::as_slice);
+                turns_onto(exterior, span)
+                    .into_iter()
+                    .map(move |turn| rings.iter().map(|ring| path(ring, turn)).collect())
+            })
             .collect(),
         lines: mask
             .lines()
             .iter()
-            .map(|l| l.iter().map(on_grid).collect())
+            .flat_map(|line| {
+                turns_onto(line, span)
+                    .into_iter()
+                    .map(move |turn| path(line, turn))
+            })
             .collect(),
-        points: mask.points().iter().map(on_grid).collect(),
+        points: mask
+            .points()
+            .iter()
+            .flat_map(|&p| {
+                turns_onto(&[p], span)
+                    .into_iter()
+                    .map(move |turn| on_grid(p, turn))
+            })
+            .collect(),
     }
 }
 

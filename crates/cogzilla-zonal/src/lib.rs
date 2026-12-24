@@ -78,6 +78,7 @@ pub mod band_stats;
 pub mod crs;
 pub mod error;
 pub mod geom_util;
+mod lift;
 pub mod segment;
 pub mod zone_types;
 pub use geom_util::{
