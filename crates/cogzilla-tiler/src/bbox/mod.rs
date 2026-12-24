@@ -339,3 +339,6 @@ mod tests;
 
 #[cfg(test)]
 mod oriented_tests;
+
+#[cfg(test)]
+mod halo_seam_tests;
