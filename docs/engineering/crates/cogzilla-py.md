@@ -14,7 +14,7 @@ PyO3 (ABI3 py39+) bindings that expose Cogzilla readers, rasters, GeoBox, zonal 
 ## Module map
 
 - `src/lib.rs` — `#[pymodule] _cogzilla` registration, `colormaps()`, `resampling_modes()`
-- `src/context.rs` (+ `context/tests.rs`) — `Context`; fork-safe runtime and store ownership via `ForkSafe<T>`
+- `src/context.rs` (+ `context/tests.rs`) — `Context`; fork-safe runtime and store ownership via `ForkSafe<T>`; `run_gil_free`, which every async wait goes through so that signals such as Ctrl-C interrupt it
 - `src/store.rs` (+ `store/tests.rs`) — store construction exposed to Python
 - `src/readers.rs` (+ `readers/tests.rs`) — `DatasetReader`, `CogReader`, `ZarrReader`, `StacReader`, `MosaicReader`, `Catalog`
 - `src/raster.rs` (+ `raster/tests.rs`) — `RasterArray`

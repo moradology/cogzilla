@@ -21,6 +21,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use cogzilla_tiler::{CogStore, DiskBlockCache, TilerContext};
 use parking_lot::Mutex;
@@ -221,6 +222,31 @@ impl ForkSafeRuntime {
     }
 }
 
+/// How long a call waits before, and between, checks for pending Python signals.
+const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Run `fut` on `rt` from a thread detached from Python, giving up if a signal handler raises.
+///
+/// Signals are checked between `block_on` calls, not inside one: a Python handler may itself call
+/// into Cogzilla, and Tokio panics on a nested `block_on`. A call that completes within the first
+/// interval never attaches to Python.
+fn block_on_interruptible<F: Future>(rt: &tokio::runtime::Runtime, fut: F) -> PyResult<F::Output> {
+    // Declared before `fut` so that an abandoned future is dropped inside the runtime context.
+    let _enter = rt.enter();
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        let step =
+            rt.block_on(async { tokio::time::timeout(SIGNAL_CHECK_INTERVAL, fut.as_mut()).await });
+        if let Ok(output) = step {
+            return Ok(output);
+        }
+        // Unlike `attach`, `try_attach` does not panic if Python cannot be attached to.
+        if let Some(checked) = Python::try_attach(|py| py.check_signals()) {
+            checked?;
+        }
+    }
+}
+
 type PidTilerState = Arc<TilerContext<PyByteStore>>;
 
 /// Shared execution context holding block caches, connection pools, optional tier-2 disk cache,
@@ -317,6 +343,9 @@ impl ContextInner {
     }
 
     /// Run an async future to completion while releasing the Python GIL (`py.detach`).
+    ///
+    /// If a Python signal handler raises during the wait (`KeyboardInterrupt` on Ctrl-C), `fut`
+    /// is dropped and that exception is returned as is.
     pub fn run_gil_free<F, T, E>(
         &self,
         py: Python<'_>,
@@ -329,12 +358,11 @@ impl ContextInner {
         E: Send,
     {
         let rt = Arc::clone(&self.runtime);
-        let res = py.detach(move || rt.block_on(fut));
-        match res {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(e)) => Err(map_err(e)),
-            Err(rt_err) => Err(CogzillaError::new_err(rt_err)),
-        }
+        let res = py.detach(move || {
+            let rt = rt.handle().map_err(CogzillaError::new_err)?;
+            block_on_interruptible(&rt, fut)
+        })?;
+        res.map_err(map_err)
     }
 }
 
