@@ -37,7 +37,7 @@ pub(crate) fn preset_bands(
     Ok(bands)
 }
 
-/// Compile band math, whose `bN` are source bands, or a named preset over [`preset_bands`].
+/// Compile band math, whose `bN` are source bands, or a named preset over `preset_bands`.
 pub fn compile_expr_or_preset(
     text: &str,
     max_ops: usize,

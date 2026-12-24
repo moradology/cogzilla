@@ -1625,6 +1625,7 @@ pub fn read_batch(
 ) -> PyResult<Vec<PyRasterArray>> {
     let resolved_bands = resolve_bands_arg(bands)?;
     let resampling = resampling.unwrap_or("bilinear");
+    let _ = parse_resample(resampling)?;
 
     if let Some(geoboxes) = geoboxes {
         let ds = reader

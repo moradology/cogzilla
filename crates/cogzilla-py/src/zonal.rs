@@ -24,7 +24,8 @@ use crate::ffi_buffer::burned_labels_to_numpy;
 use crate::geobox::{PyGeoBox, parse_crs};
 use crate::path_or_input;
 use crate::readers::{
-    PyBandIndex, PyDatasetReader, build_read_opts_for, read_default_bands, resolve_bands_arg,
+    PyBandIndex, PyDatasetReader, build_read_opts_for, parse_resample, read_default_bands,
+    resolve_bands_arg,
 };
 pub use crate::table::{PyTable, json_to_py, py_to_json};
 
@@ -553,6 +554,7 @@ pub fn zonal_stats(
 ) -> PyResult<PyTable> {
     let resolved_bands = resolve_bands_arg(bands)?;
     let resampling = resampling.unwrap_or("nearest");
+    let _ = parse_resample(resampling)?;
     let (stats_opts, requested_keys) = build_stats_options(stats.as_deref())?;
     let reader_ref = reader
         .extract::<PyRef<'_, PyDatasetReader>>()
