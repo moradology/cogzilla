@@ -3468,3 +3468,101 @@ async fn bboxless_native_point_geometry_is_rejected_3250() {
         matches!(result,Err(CatalogError::BadRequest(msg)) if msg.contains("no bbox covering columns or WKB geometry column"))
     );
 }
+
+/// Opens one single-row file per partition segment (ids "0", "1", ...) and
+/// checks the ids returned for each filter.
+async fn assert_hive_filters(segments: &[&str], cases: &[(&str, &[&str])]) {
+    use crate::parquet_fixture::writer::{WriteColumn as Col, WriteColumnData::*, write_parquet};
+    let bbox = [0., 0., 1., 1.];
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    for (i, segment) in segments.iter().enumerate() {
+        let cols = [
+            Col::required("bbox", BboxStruct(vec![bbox])),
+            Col::required("id", Utf8(vec![Some(i.to_string())])),
+            Col::required(
+                "href",
+                Utf8(vec![Some(format!("https://example.org/{i}.tif"))]),
+            ),
+        ];
+        store.insert(
+            format!("mem://hive/{segment}/p.parquet"),
+            write_parquet(&cols, &Default::default()).unwrap(),
+        );
+    }
+    let cat = open(&store, "mem://hive/").await.unwrap();
+    for &(filter, expected) in cases {
+        let q = CatalogQuery {
+            filter: Some(filter.into()),
+            ..Default::default()
+        };
+        let hits = cat
+            .query_scenes_wgs84_with_opts([-1., -1., 1., 1.], None, &q)
+            .await
+            .unwrap();
+        let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_deref().unwrap()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{segments:?} {filter}");
+    }
+}
+
+#[tokio::test]
+async fn hive_calendar_keys_unify_as_strings_3301() {
+    assert_hive_filters(
+        &["year=2021", "year=future"],
+        &[("year = 'future'", &["1"]), ("year = '2021'", &["0"])],
+    )
+    .await;
+    assert_hive_filters(
+        &["month=1", "month=bad"],
+        &[("month = 'bad'", &["1"]), ("month = '1'", &["0"])],
+    )
+    .await;
+    assert_hive_filters(
+        &["day=1", "day=bad"],
+        &[("day = 'bad'", &["1"]), ("day = '1'", &["0"])],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hive_out_of_range_calendar_values_are_kept_3301() {
+    assert_hive_filters(
+        &["month=1", "month=13"],
+        &[("month = 13", &["1"]), ("month = 1", &["0"])],
+    )
+    .await;
+    assert_hive_filters(
+        &["year=2021/month=1", "year=2021/month=13"],
+        &[("month = 13", &["1"]), ("year = 2021", &["0", "1"])],
+    )
+    .await;
+    assert_hive_filters(
+        &["day=0", "day=15"],
+        &[("day = 0", &["0"]), ("day = 15", &["1"])],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hive_non_integer_numbers_stay_strings_3301() {
+    assert_hive_filters(
+        &["code=20", "code=1.5"],
+        &[("code = '20'", &["0"]), ("code = '1.5'", &["1"])],
+    )
+    .await;
+    assert_hive_filters(
+        &["code=1.5", "code=2.5"],
+        &[("code = '1.5'", &["0"]), ("code = '2.5'", &["1"])],
+    )
+    .await;
+    assert_hive_filters(&["code=+5"], &[("code = '+5'", &["0"])]).await;
+}
+
+#[tokio::test]
+async fn hive_all_integer_year_stays_int_3301() {
+    assert_hive_filters(
+        &["year=2021", "year=2022"],
+        &[("year = 2021", &["0"]), ("year >= 2022", &["1"])],
+    )
+    .await;
+}

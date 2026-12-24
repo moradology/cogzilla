@@ -318,37 +318,31 @@ pub(super) fn infer_hive_types<'a>(
     for column in columns.into_values() {
         let Some(numbers) = column
             .iter()
-            .map(|bound| hive_number(bound))
+            .map(|bound| hive_int(bound))
             .collect::<Option<Vec<_>>>()
         else {
             continue;
         };
-        let promote = numbers
-            .iter()
-            .any(|n| matches!(n, PropertyBound::Float(..)));
-        for (bound, number) in column.into_iter().zip(numbers) {
-            *bound = match number {
-                PropertyBound::Int(n, _) if promote => PropertyBound::Float(n as f64, n as f64),
-                other => other,
-            };
+        for (bound, n) in column.into_iter().zip(numbers) {
+            *bound = PropertyBound::Int(n, n);
         }
     }
 }
 
-fn hive_number(bound: &PropertyBound) -> Option<PropertyBound> {
+// As in DuckDB and PyArrow, integers are the only numeric Hive type.
+fn hive_int(bound: &PropertyBound) -> Option<i64> {
     let PropertyBound::StrValues(values) = bound else {
         return None;
     };
     let [v] = values.as_slice() else { return None };
-    if let Ok(n) = v.parse::<i64>() {
-        return Some(PropertyBound::Int(n, n));
-    }
-    // An overflowing integer must not silently round to a float.
-    if !v.contains(['.', 'e', 'E']) {
+    parse_hive_int(v)
+}
+
+fn parse_hive_int(v: &str) -> Option<i64> {
+    if v.starts_with('+') {
         return None;
     }
-    let n = v.parse::<f64>().ok()?;
-    n.is_finite().then_some(PropertyBound::Float(n, n))
+    v.parse().ok()
 }
 
 pub(super) fn parse_hive_partition_metadata(rel_path: &str) -> HivePartitionMetadata {
@@ -375,16 +369,18 @@ pub(super) fn parse_hive_partition_metadata(rel_path: &str) -> HivePartitionMeta
         if k.is_empty() || v == "__HIVE_DEFAULT_PARTITION__" {
             continue;
         }
-        let bound = match k.as_str() {
+        match k.as_str() {
+            // Calendar keys only feed the temporal bounds here. The property keeps
+            // its spelling, so its type is inferred like any other column.
             "year" | "month" | "day" => {
-                let Ok(n) = v.parse::<i64>() else { continue };
-                match k.as_str() {
-                    "year" => year = Some(n),
-                    "month" if (1..=12).contains(&n) => month = Some(n),
-                    "day" if (1..=31).contains(&n) => day = Some(n),
-                    _ => continue,
+                if let Some(n) = parse_hive_int(&v) {
+                    match k.as_str() {
+                        "year" => year = Some(n),
+                        "month" if (1..=12).contains(&n) => month = Some(n),
+                        "day" if (1..=31).contains(&n) => day = Some(n),
+                        _ => {}
+                    }
                 }
-                PropertyBound::Int(n, n)
             }
             "date" | "datetime" => {
                 if let Ok(DatetimeRange {
@@ -394,18 +390,14 @@ pub(super) fn parse_hive_partition_metadata(rel_path: &str) -> HivePartitionMeta
                 {
                     date_range = Some((a, b));
                 }
-                PropertyBound::StrValues(vec![v])
             }
-            "collection" => {
-                collections = Some(vec![v.clone()]);
-                PropertyBound::StrValues(vec![v])
-            }
-            _ => PropertyBound::StrValues(vec![v]),
-        };
+            "collection" => collections = Some(vec![v.clone()]),
+            _ => {}
+        }
         props.insert(
             k,
             ColumnStatSummary {
-                bound: Some(bound),
+                bound: Some(PropertyBound::StrValues(vec![v])),
                 // A physical column can still contain NULLs and takes precedence at scan time.
                 null_count: None,
                 num_rows: None,
