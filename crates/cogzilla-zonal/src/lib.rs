@@ -100,9 +100,9 @@ pub use self::crs::{
     GroundMapping, PolygonMask, ZonalGeom, ZonalGeomParts, burn_zone_iter_to_grid,
     burn_zones_to_grid, cell_areas_in_crs, compute_exact_grid_polygon_stats,
     compute_exact_grid_polygon_stats_in_crs, compute_exact_polygon_stats_on_grid,
-    covered_areas_for_with, ec_affine, ec_grid, extract_geojson_crs, geom_kind_for_mask,
-    lon_period_px, lonlat_to_dataset_crs, project_mask_to_grid, zone_geometry_to_geojson,
-    zone_value_to_json,
+    covered_areas_for_with, covered_areas_from_values, ec_affine, ec_grid, extract_geojson_crs,
+    geom_kind_for_mask, lon_period_px, lonlat_to_dataset_crs, project_mask_to_grid,
+    zone_geometry_to_geojson, zone_value_to_json,
 };
 pub use self::error::{ErrorKind, ZonalError, ZonalErrorExt};
 pub use self::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};

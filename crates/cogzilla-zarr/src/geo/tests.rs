@@ -1030,3 +1030,426 @@ async fn coordinates_string_and_array_both_override_spatial_transform() {
         assert_eq!(value, 3040.0, "{coordinates}");
     }
 }
+
+const UNEVEN_0_360: [f64; 9] = [5., 25., 60., 100., 150., 200., 250., 300., 350.];
+
+fn lon_geo(xs: &[f64], x_bounds: Option<Vec<f64>>) -> ZarrGeo {
+    let axis = |name: &str, centers, bounds: Option<Vec<f64>>| AxisCoordinates {
+        name: name.into(),
+        centers,
+        dtype: SampleType::Float64,
+        bounds: bounds.map(|b| (b, SampleType::Float64)),
+    };
+    derive_1d_geo(
+        geo_crs(),
+        axis("x", xs, x_bounds),
+        axis("y", &[-10., 0., 15.], None),
+    )
+    .unwrap()
+}
+
+fn x_axis(geo: &ZarrGeo) -> &RectilinearAxis {
+    match &geo.grid {
+        ZarrGrid::Rectilinear1D(rect) => &rect.x,
+        other => panic!("expected a rectilinear grid, got {other:?}"),
+    }
+}
+
+/// CF bounds as `cf_xarray` and similar tools guess them: extrapolated from the end spacings.
+fn guessed_bounds(xs: &[f64]) -> Vec<f64> {
+    let axis = RectilinearAxis::from_centers("x", xs).unwrap();
+    (0..xs.len())
+        .flat_map(|i| [axis.edge(i), axis.edge(i + 1)])
+        .collect()
+}
+
+#[test]
+fn uneven_global_longitudes_meet_at_the_circular_midpoint_3281() {
+    let reversed = |xs: &[f64]| xs.iter().rev().copied().collect::<Vec<_>>();
+    let shifted = [-180., -165., -140., -90., -20., 40., 100., 150., 168.];
+    let mut axes: Vec<Vec<f64>> = vec![UNEVEN_0_360.to_vec(), shifted.to_vec()];
+    axes.extend([reversed(&UNEVEN_0_360), reversed(&shifted)]);
+    // Evenly spaced, but one more step does not close the turn.
+    axes.push((0..8).map(|i| f64::from(i) * 50.).collect());
+    for xs in &axes {
+        for bounds in [None, Some(guessed_bounds(xs))] {
+            let geo = lon_geo(xs, bounds.clone());
+            let axis = x_axis(&geo);
+            assert!(axis.is_periodic(), "{xs:?}");
+            assert_eq!(axis.max_val - axis.min_val, 360., "{xs:?}");
+            let (lo, hi) = if axis.ascending {
+                (xs[0], xs[xs.len() - 1])
+            } else {
+                (xs[xs.len() - 1], xs[0])
+            };
+            assert_eq!(axis.min_val, 0.5 * (lo + hi - 360.), "{xs:?}");
+            assert_eq!(geo.bounds, [-180., -15., 180., 22.5]);
+
+            // Nearest matches the smallest circular distance, whichever turn is requested.
+            for i in 0..7200 {
+                let lon = -180. + 0.05 * (f64::from(i) + 0.37);
+                let distance = |x: f64| {
+                    let d = (x - lon).rem_euclid(360.);
+                    d.min(360. - d)
+                };
+                let nearest = (0..xs.len())
+                    .min_by(|&a, &b| distance(xs[a]).total_cmp(&distance(xs[b])))
+                    .unwrap();
+                for turn in [0., 360.] {
+                    let col = geo.crs_to_pixel(lon + turn, 0.).unwrap().0;
+                    assert_eq!(col.floor(), nearest as f64, "{lon}+{turn} on {xs:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn seam_interpolation_is_linear_between_last_and_first_center_3281() {
+    for descending in [false, true] {
+        let mut xs = UNEVEN_0_360.to_vec();
+        if descending {
+            xs.reverse();
+        }
+        let geo = lon_geo(&xs, None);
+        let n = xs.len() as f64;
+        let topology = geo.x_topology();
+        assert_eq!(topology.unique_samples(), Some(xs.len()));
+        for (lon, t) in [(-10., 0.), (-7., 0.2), (-2.5, 0.5), (-1., 0.6), (5., 1.)] {
+            // `t` runs from the center at 350° to the one at 5°.
+            let from_350 = if descending { 0.5 - t } else { n - 0.5 + t };
+            let got = geo.crs_to_pixel(lon, 0.).unwrap().0;
+            let delta = topology.local_delta(from_350.rem_euclid(n), got);
+            assert!(
+                delta.abs() < 1e-12 || (delta.abs() - n).abs() < 1e-12,
+                "{lon}: {got}"
+            );
+        }
+    }
+}
+
+#[test]
+fn regional_and_antimeridian_centred_axes_stay_bounded_3281() {
+    for xs in [
+        &[150., 170., 210.][..],
+        &[150., 180., 220.],
+        &[10., 40., 100., 200.],
+    ] {
+        let mut xs = xs.to_vec();
+        for _ in 0..2 {
+            let plain = RectilinearAxis::from_centers("x", &xs).unwrap();
+            let geo = lon_geo(&xs, None);
+            assert!(!x_axis(&geo).is_periodic(), "{xs:?}");
+            assert_eq!(geo.x_topology(), AxisTopology::Bounded, "{xs:?}");
+            assert_eq!(
+                (x_axis(&geo).edge_lo, x_axis(&geo).edge_hi),
+                (plain.edge_lo, plain.edge_hi)
+            );
+            xs.reverse();
+        }
+    }
+    // Longitudes outside a Pacific grid must not reach its opposite end.
+    let geo = lon_geo(&[150., 170., 210.], None);
+    assert!(geo.crs_to_pixel(0., 0.).unwrap().0 > 3.);
+    assert_eq!(geo.crs_to_pixel(-150., 0.).unwrap().0, 2.5);
+
+    // Declared bounds that leave a gap are authoritative.
+    let bounds = vec![0., 100., 100., 200., 200., 340.];
+    assert!(!x_axis(&lon_geo(&[60., 120., 330.], Some(bounds))).is_periodic());
+
+    // An even global axis centred on ±180° keeps the half-cell clamp (#862), here next to uneven
+    // latitudes that make the grid rectilinear.
+    let even: Vec<f64> = (0..36).map(|i| -180. + 10. * f64::from(i)).collect();
+    let geo = lon_geo(&even, None);
+    assert!(!x_axis(&geo).is_periodic());
+    assert_eq!(geo.crs_to_pixel(178., 0.).unwrap().0.floor(), 35.);
+}
+
+#[test]
+fn duplicate_longitude_endpoint_counts_once_3281() {
+    let xs = [0., 60., 100., 200., 340., 360.];
+    for bounds in [None, Some(guessed_bounds(&xs))] {
+        let geo = lon_geo(&xs, bounds);
+        let axis = x_axis(&geo);
+        assert_eq!((axis.min_val, axis.max_val), (-10., 350.));
+        assert_eq!(axis.cell_count(), 5);
+        assert_eq!(geo.x_topology().unique_samples(), Some(5));
+        for (lon, col) in [(-25., 4.), (-9., 0.), (0., 0.), (355., 0.), (345., 4.)] {
+            assert_eq!(geo.crs_to_pixel(lon, 0.).unwrap().0.floor(), col, "{lon}");
+        }
+    }
+}
+
+#[test]
+fn cell_coordinates_are_linear_between_edges_3281() {
+    // Centers sit off the middle of their declared cells.
+    let xs = [1., 4., 7., 20.];
+    let declared = vec![0., 2., 2., 6., 6., 16., 16., 21.];
+    for descending in [false, true] {
+        for bounds in [None, Some(declared.clone())] {
+            let (mut xs, mut bounds) = (xs.to_vec(), bounds);
+            if descending {
+                xs.reverse();
+                bounds.iter_mut().for_each(|b| b.reverse());
+            }
+            let mut axis = RectilinearAxis::from_centers("x", &xs).unwrap();
+            if let Some(bounds) = &bounds {
+                axis = axis.with_bounds("x", bounds).unwrap();
+            }
+            for i in 0..4 {
+                let (a, b) = (axis.edge(i), axis.edge(i + 1));
+                for t in [0., 0.02, 0.5, 0.75] {
+                    let (x, pos) = (a + t * (b - a), i as f64 + t);
+                    assert!((axis.coord_to_cell(x) - pos).abs() < 1e-12, "{x}");
+                    assert!((axis.cell_to_coord(pos) - x).abs() < 1e-12, "{pos}");
+                }
+                // Resampling still addresses sample centers.
+                assert_eq!(axis.coord_to_pixel(xs[i]), i as f64 + 0.5);
+            }
+        }
+    }
+    // One turn is a whole number of cells, in either direction.
+    for (descending, sign) in [(false, 1.), (true, -1.)] {
+        let mut xs = UNEVEN_0_360.to_vec();
+        if descending {
+            xs.reverse();
+        }
+        let geo = lon_geo(&xs, None);
+        let axis = x_axis(&geo);
+        for lon in [-6., -2.5, 0., 100., 357.] {
+            let turn = axis.coord_to_cell(lon + 360.) - axis.coord_to_cell(lon);
+            assert!((turn - 9. * sign).abs() < 1e-12, "{lon}");
+            let back = axis.cell_to_coord(axis.coord_to_cell(lon));
+            assert!((back - lon).abs() < 1e-12, "{lon}: {back}");
+        }
+    }
+}
+
+#[test]
+fn coarse_end_spacing_does_not_close_a_regional_axis_3281() {
+    // The last spacing extrapolates to 390°, yet nothing says that 270° and 0° are neighbours.
+    let xs = [0., 10., 20., 30., 270.];
+    for descending in [false, true] {
+        let mut xs = xs.to_vec();
+        if descending {
+            xs.reverse();
+        }
+        let geo = lon_geo(&xs, None);
+        let axis = x_axis(&geo);
+        assert!(!axis.is_periodic());
+        assert_eq!(geo.x_topology(), AxisTopology::Bounded);
+        // The last cell stops at the circular midpoint instead of overlapping the first.
+        assert_eq!((axis.min_val, axis.max_val), (-5., 315.));
+        let inside = |lon: f64| {
+            let col = geo.crs_to_pixel(lon, 0.).unwrap().0;
+            (0. ..5.).contains(&col).then(|| xs[col.floor() as usize])
+        };
+        for (lon, want) in [
+            (-4., Some(0.)),
+            (4., Some(0.)),
+            (270., Some(270.)),
+            (-90., Some(270.)),
+            (-46., Some(270.)),
+            (-44., None),
+            (-6., None),
+            (340., None),
+        ] {
+            assert_eq!(inside(lon), want, "{lon}");
+        }
+        for pos in [0., 0.25, 0.5, 2., 4.75, 5.] {
+            let back = axis.coord_to_pixel(axis.pixel_to_coord(pos));
+            assert!((back - pos).abs() < 1e-12, "{pos}: {back}");
+        }
+        // Bounds that declare the overlap do close the turn.
+        let bounds = guessed_bounds(&xs);
+        assert!(x_axis(&lon_geo(&xs, Some(bounds))).is_periodic());
+    }
+    // Finely spaced ends with a gap like the typical spacing are global.
+    let xs = [1., 3., 20., 80., 140., 200., 260., 320., 340., 355.];
+    assert!(x_axis(&lon_geo(&xs, None)).is_periodic());
+}
+
+/// `UNEVEN_0_360`-like centers whose declared bounds start at 0° and overlap by 15°.
+const DECLARED: [f64; 9] = [5., 15., 60., 100., 150., 200., 250., 300., 350.];
+const DECLARED_EDGES: [f64; 10] = [0., 10., 37.5, 80., 125., 175., 225., 275., 325., 375.];
+
+#[test]
+fn declared_bounds_own_their_cells_across_the_seam_3281() {
+    for descending in [false, true] {
+        let (mut xs, mut edges) = (DECLARED.to_vec(), DECLARED_EDGES.to_vec());
+        if descending {
+            xs.reverse();
+            edges.reverse();
+        }
+        let bounds = edges.windows(2).flatten().copied().collect();
+        let geo = lon_geo(&xs, Some(bounds));
+        let axis = x_axis(&geo);
+        assert!(axis.is_periodic());
+        // The seam stays at the declared 0° instead of the midpoint at -2.5°.
+        assert_eq!((axis.min_val, axis.max_val), (0., 360.));
+        // -1° is nearer to 5° but declared as part of the 350° cell.
+        for (lon, want) in [(-1., 350.), (359., 350.), (0.5, 5.), (360.5, 5.)] {
+            let col = geo.crs_to_pixel(lon, 0.).unwrap().0.floor() as usize;
+            assert_eq!(xs[col], want, "{lon}");
+            let cell = axis.coord_to_cell(lon).rem_euclid(9.).floor() as usize;
+            assert_eq!(xs[cell], want, "{lon}");
+        }
+        // Pixel and cell coordinates agree on edges, across the seam and a turn away.
+        edges.retain(|&edge| edge < 360.);
+        edges.extend([-360., 360., 720.]);
+        for &edge in &edges {
+            let (pixel, cell) = (axis.coord_to_pixel(edge), axis.coord_to_cell(edge));
+            assert!((pixel - cell).abs() < 1e-12, "{edge}: {pixel} vs {cell}");
+        }
+        for lon in [-10., -1., -1e-9, 0., 1e-9, 3., 200., 359.5, 365.] {
+            let pos = axis.coord_to_pixel(lon);
+            let step = axis.coord_to_pixel(lon + 1e-6) - pos;
+            assert!(step.abs() < 1e-6, "{lon}: jump of {step}");
+            assert!((axis.pixel_to_coord(pos) - lon).abs() < 1e-9, "{lon}");
+            let turn = (axis.coord_to_pixel(lon + 360.) - pos).abs();
+            assert!((turn - 9.).abs() < 1e-9, "{lon}");
+        }
+    }
+}
+
+#[test]
+fn duplicate_endpoint_with_full_width_bounds_counts_once_3281() {
+    let xs = [0., 90., 270., 360.];
+    let edges = [0., 45., 180., 315., 360.];
+    for descending in [false, true] {
+        let (mut xs, mut edges) = (xs.to_vec(), edges.to_vec());
+        if descending {
+            xs.reverse();
+            edges.reverse();
+        }
+        let bounds = edges.windows(2).flatten().copied().collect();
+        let geo = lon_geo(&xs, Some(bounds));
+        let axis = x_axis(&geo);
+        assert_eq!(axis.max_val - axis.min_val, 360.);
+        assert_eq!(axis.cell_count(), 3);
+        assert_eq!(geo.x_topology().unique_samples(), Some(3));
+        for lon in [350., -10., 0., 10., 100., 300., 320.] {
+            let sample = geo.crs_to_pixel(lon, 0.).unwrap().0.floor();
+            let cell = axis.coord_to_cell(lon).rem_euclid(3.).floor();
+            assert_eq!(sample, cell, "{lon}");
+            let want = if (45. ..315.).contains(&lon) {
+                f64::from(u8::from((lon < 180.) == descending)) + 1.
+            } else {
+                0.
+            };
+            assert_eq!(sample, want, "{lon}");
+        }
+    }
+}
+
+#[test]
+fn two_sample_duplicate_endpoint_is_one_global_cell_3281() {
+    for xs in [[0., 360.], [360., 0.], [-180., 180.]] {
+        for bounds in [None, Some(guessed_bounds(&xs))] {
+            let geo = lon_geo(&xs, bounds);
+            let axis = x_axis(&geo);
+            assert_eq!(axis.max_val - axis.min_val, 360., "{xs:?}");
+            assert_eq!(axis.cell_count(), 1);
+            assert_eq!(geo.x_topology().unique_samples(), Some(1));
+            assert!(axis.uneven_edges().is_empty());
+            for lon in [-180., -90., 0., 90., 179., 180., 270., 360.] {
+                let col = geo.crs_to_pixel(lon, 0.).unwrap().0;
+                assert!((0. ..1.).contains(&col), "{xs:?} {lon}: {col}");
+            }
+        }
+    }
+}
+
+#[test]
+fn declared_longitude_gap_rejects_samples_in_gap_and_near_duplicate_keeps_sample_3281() {
+    // P1: declared edges [0, 100, 200, 340] leave a 20 deg gap [340, 360]; lon_domain must not
+    // classify the axis as global or clamp -10 deg (350 deg) onto the last column.
+    let mut x_gap = RectilinearAxis::from_centers("lon", &[60.0, 120.0, 330.0])
+        .unwrap()
+        .with_bounds("lon", &[0.0, 100.0, 100.0, 200.0, 200.0, 340.0])
+        .unwrap();
+    x_gap.close_longitude_seam();
+    assert!(!x_gap.is_periodic());
+    let y = RectilinearAxis::from_centers("lat", &[-10.0, 10.0]).unwrap();
+    let geo_gap = ZarrGeo {
+        crs: geo_crs(),
+        grid: ZarrGrid::Rectilinear1D(RectilinearGrid { x: x_gap, y }),
+        width: 3,
+        height: 2,
+        bounds: [0.0, -20.0, 340.0, 20.0],
+        x_dim: "lon".into(),
+        y_dim: "lat".into(),
+        lon_0_360: true,
+        lon_wrap_shift: 0,
+    };
+    assert!(
+        geo_gap.lon_domain().global_extent().is_none(),
+        "declared gap must not be classified as global: {:?}",
+        geo_gap.lon_domain()
+    );
+    let (col_gap, _) = geo_gap.lonlat_to_pixel(-10.0, 0.0).unwrap();
+    assert!(
+        !(0.0..3.0).contains(&col_gap),
+        "lon -10 deg lies in declared gap [340, 360], got col {col_gap}"
+    );
+
+    // Small declared gap [0, 100, 200, 359.95] (0.05 deg gap > float32 roundoff): stays non-periodic
+    // and rejects -0.025 deg in the gap.
+    let mut x_small_gap = RectilinearAxis::from_centers("lon", &[60.0, 120.0, 330.0])
+        .unwrap()
+        .with_bounds("lon", &[0.0, 100.0, 100.0, 200.0, 200.0, 359.95])
+        .unwrap();
+    x_small_gap.close_longitude_seam();
+    assert!(!x_small_gap.is_periodic());
+    let y2 = RectilinearAxis::from_centers("lat", &[-10.0, 10.0]).unwrap();
+    let geo_small_gap = ZarrGeo {
+        crs: geo_crs(),
+        grid: ZarrGrid::Rectilinear1D(RectilinearGrid {
+            x: x_small_gap,
+            y: y2,
+        }),
+        width: 3,
+        height: 2,
+        bounds: [0.0, -20.0, 359.95, 20.0],
+        x_dim: "lon".into(),
+        y_dim: "lat".into(),
+        lon_0_360: true,
+        lon_wrap_shift: 0,
+    };
+    assert!(geo_small_gap.lon_domain().global_extent().is_none());
+    let (col_small_gap, _) = geo_small_gap.lonlat_to_pixel(-0.025, 0.0).unwrap();
+    assert!(
+        !(0.0..3.0).contains(&col_small_gap),
+        "lon -0.025 deg lies in declared gap [359.95, 360], got col {col_small_gap}"
+    );
+
+    // Slightly oversized declared extent whose final cell sits past 360 must not collapse to zero width.
+    let mut x_tiny_end = RectilinearAxis::from_centers("lon", &[60.0, 120.0, 360.000_05])
+        .unwrap()
+        .with_bounds("lon", &[0.0, 100.0, 100.0, 360.0, 360.0, 360.000_1])
+        .unwrap();
+    x_tiny_end.close_longitude_seam();
+    assert!(!x_tiny_end.is_periodic());
+    assert!((x_tiny_end.edge(3) - 360.000_1).abs() < 1e-12);
+    let geo_tiny_end = ZarrGeo {
+        crs: geo_crs(),
+        grid: ZarrGrid::Rectilinear1D(RectilinearGrid {
+            x: x_tiny_end,
+            y: RectilinearAxis::from_centers("lat", &[-10.0, 10.0]).unwrap(),
+        }),
+        width: 3,
+        height: 2,
+        bounds: [0.0, -20.0, 360.000_1, 20.0],
+        x_dim: "lon".into(),
+        y_dim: "lat".into(),
+        lon_0_360: true,
+        lon_wrap_shift: 0,
+    };
+    assert_eq!(geo_tiny_end.x_topology(), AxisTopology::Bounded);
+
+    // P2: near-duplicate [0, 90, 180, 359.99] must keep all 4 distinct samples (not merge 359.99 into 0).
+    let mut x_near = RectilinearAxis::from_centers("lon", &[0.0, 90.0, 180.0, 359.99]).unwrap();
+    x_near.close_longitude_seam();
+    assert!(x_near.is_periodic());
+    assert_eq!(x_near.cell_count(), 4);
+}

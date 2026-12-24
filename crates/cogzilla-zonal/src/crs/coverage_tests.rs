@@ -168,3 +168,27 @@ fn rasterize_all_touched_densifies_curved_crs_lines() {
         "densified curved-CRS line must touch projected midpoint pixel ({cc}, {cr})"
     );
 }
+
+#[test]
+fn covered_areas_from_values_are_unchanged() {
+    let mask = mask_from_geom(
+        "Polygon",
+        serde_json::json!([[[1., 1.], [3., 1.], [3., 3.], [1., 3.], [1., 1.]]]),
+    );
+    let grid = Affine2D {
+        a: 0.5,
+        b: 0.,
+        c: 0.,
+        d: 0.,
+        e: -0.5,
+        f: 5.,
+    };
+    let projected = mask.project(&ec_grid(&grid, 10, 10, true).unwrap());
+    let window = projected.window().unwrap();
+    let values: Vec<f64> = (0..window.width * window.height)
+        .map(|i| i as f64 * 1.234_567_89e9)
+        .collect();
+    let areas = covered_areas_from_values(&projected, window, values.clone()).unwrap();
+    assert_eq!(areas.as_ref(), values);
+    assert!(covered_areas_from_values(&projected, window, vec![1.]).is_err());
+}

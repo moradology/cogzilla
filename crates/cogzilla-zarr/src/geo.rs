@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use cogzilla_proj::{CrsModel, LonDomain, Projection, normalize_geographic_lon};
-use cogzilla_raster::Affine2D;
+use cogzilla_raster::{Affine2D, AxisDirection, AxisTopology};
 use serde_json::Value;
 
 use crate::crs::{ZarrCrs, has_longitude_x, resolve_crs, resolve_crs_with_units_inner};
@@ -49,6 +49,9 @@ pub struct RectilinearAxis {
     pub min_val: f64,
     pub max_val: f64,
     pub median_step: f64,
+    /// Number of distinct samples, each with one cell, in a 360° turn of a global longitude axis.
+    /// A duplicate endpoint (`0` and `360`) counts once. Set by [`Self::close_longitude_seam`].
+    turn: Option<u32>,
 }
 
 fn validate_axis_values(dim: &str, vals: &[f64]) -> Result<(), ZarrError> {
@@ -125,7 +128,117 @@ impl RectilinearAxis {
             min_val: edge_lo.min(edge_hi),
             max_val: edge_lo.max(edge_hi),
             median_step,
+            turn: None,
         })
+    }
+
+    /// Join the ends of a global longitude axis so its cells cover exactly one 360° turn.
+    ///
+    /// Outer edges extrapolated from the end spacings of an uneven axis overlap or miss each other
+    /// across the seam. They move to the circular midpoint between the last and first centers,
+    /// which also become interpolation neighbours. Regional axes stay bounded, as do evenly spaced
+    /// axes centred on ±180°, which keep the half-cell clamp of [`LonDomain`] (#862).
+    ///
+    /// Declared CF bounds own their cells: a gap between them stays a gap, and the seam only moves
+    /// within the overlap of the end cells. So a longitude claimed by one declared cell always
+    /// belongs to it, even when the center across the seam is nearer. Interpolation still runs
+    /// between centers, in the pixel coordinates those cells define.
+    ///
+    /// Call this only for axes in degrees of longitude.
+    pub fn close_longitude_seam(&mut self) {
+        let n = self.centers.len();
+        let (first, last) = (self.centers[0], self.centers[n - 1]);
+        let dir = if self.ascending { 1.0 } else { -1.0 };
+        let center_span = (last - first).abs();
+        let width = self.max_val - self.min_val;
+        let cell = width / n as f64;
+        let eps_turn = 4.0 * f64::from(f32::EPSILON) * 360.0;
+        let full = |span: f64| (span - 360.0).abs() <= eps_turn;
+        if full(center_span) {
+            // Whatever the bounds say, the last sample repeats the first. Merge its cell into the
+            // first one and leave an empty cell behind, so sampling and areas agree.
+            let hi = self.edge(n - 1);
+            self.set_outer_edges(hi - dir * 360.0, hi);
+            self.turn = Some(n as u32 - 1);
+            return;
+        }
+        // Declared bounds are authoritative about a gap; extrapolated edges are estimates and
+        // use the global threshold of `LonDomain::from_bounds`.
+        let declared = self.edges.is_some();
+        let min_width = 360.0 - if declared { eps_turn } else { 0.5 * cell };
+        if width < min_width || center_span > 360.0 {
+            return;
+        }
+        let gap = 360.0 - center_span;
+        let (half_first, half_last) = (dir * (first - self.edge_lo), dir * (self.edge_hi - last));
+        // One coarse end spacing can extrapolate a regional axis past 360°, as in
+        // `[0, 10, 20, 30, 270]`. Closing the turn must not stretch either end cell to more than
+        // twice what its own spacing, or the typical one, suggests.
+        let plausible = |half: f64| 0.5 * gap <= (2.0 * half).max(self.median_step);
+        if !declared && !(plausible(half_first) && plausible(half_last)) {
+            // The extrapolated end cells may still not reach past each other.
+            self.set_outer_edges(
+                first - dir * half_first.min(0.5 * gap),
+                last + dir * half_last.min(0.5 * gap),
+            );
+            return;
+        }
+        let on_antimeridian = |x: f64| (x.abs() - 180.0).abs() <= (1e-3 * cell).max(1e-9);
+        if full(width) && (on_antimeridian(first) || on_antimeridian(last)) && self.is_even(gap) {
+            return;
+        }
+        let (lo, hi) = if !declared || !full(width) {
+            let mut seam = dir * first - 0.5 * gap;
+            if declared {
+                seam = seam.clamp(dir * self.edge_lo, dir * self.edge_hi - 360.0);
+            }
+            (dir * seam, dir * (seam + 360.0))
+        } else {
+            // Snap float32 roundoff so accepted periodic extents span an exact 360°.
+            (self.edge_lo, self.edge_lo + dir * 360.0)
+        };
+        if dir * lo > dir * first
+            || dir * hi < dir * last
+            || (declared && (dir * lo >= dir * self.edge(1) || dir * hi <= dir * self.edge(n - 1)))
+        {
+            return;
+        }
+        self.set_outer_edges(lo, hi);
+        self.turn = Some(n as u32);
+    }
+
+    /// Move the outer edges in axis order. Edges equal to an inner one leave an empty cell.
+    fn set_outer_edges(&mut self, lo: f64, hi: f64) {
+        if let Some(edges) = &mut self.edges {
+            edges[0] = lo;
+            edges[self.centers.len()] = hi;
+        }
+        self.edge_lo = lo;
+        self.edge_hi = hi;
+        self.min_val = lo.min(hi);
+        self.max_val = lo.max(hi);
+    }
+
+    /// Whether all centers, `gap` across the seam, and declared cells are equally spaced.
+    fn is_even(&self, gap: f64) -> bool {
+        // Coordinates stored as float32 carry up to a few ulps of 360.
+        let tol = (1e-3 * self.median_step).max(4.0 * f64::from(f32::EPSILON) * 360.0);
+        let even = |step: f64| (step.abs() - self.median_step).abs() <= tol;
+        let all_even = |v: &[f64]| v.windows(2).all(|w| even(w[1] - w[0]));
+        even(gap) && all_even(&self.centers) && self.edges.as_deref().is_none_or(all_even)
+    }
+
+    /// Whether this is a global longitude axis whose last and first cells are neighbours.
+    #[inline]
+    pub fn is_periodic(&self) -> bool {
+        self.turn.is_some()
+    }
+
+    /// Number of leading cells with an extent. Below `centers.len()` only when a duplicate
+    /// longitude endpoint was merged into the first cell.
+    #[inline]
+    pub fn cell_count(&self) -> usize {
+        self.turn.map_or(self.centers.len(), |n| n as usize)
     }
 
     #[cfg(test)]
@@ -211,6 +324,30 @@ impl RectilinearAxis {
         self.max_val += delta;
     }
 
+    /// Split `val` into a coordinate within the axis and the whole turns that separate them, in
+    /// cells. Zero turns unless the axis is periodic.
+    #[inline]
+    fn fold_coord(&self, val: f64) -> (f64, f64) {
+        let Some(n) = self.turn else {
+            return (val, 0.0);
+        };
+        let turns = ((val - self.min_val) / 360.0).floor();
+        let cells = if self.ascending { turns } else { -turns } * f64::from(n);
+        (val - 360.0 * turns, cells)
+    }
+
+    /// Split `pos` into a position within the axis and the whole turns that separate them, in
+    /// degrees. The inverse of [`Self::fold_coord`].
+    #[inline]
+    fn fold_position(&self, pos: f64) -> (f64, f64) {
+        let Some(n) = self.turn.map(f64::from) else {
+            return (pos, 0.0);
+        };
+        let turns = (pos / n).floor();
+        let degrees = if self.ascending { 360.0 } else { -360.0 } * turns;
+        (pos - turns * n, degrees)
+    }
+
     /// Outer pixel edge coordinate for pixel boundary `idx` in `0..=centers.len()`.
     #[inline]
     pub fn edge(&self, idx: usize) -> f64 {
@@ -226,10 +363,67 @@ impl RectilinearAxis {
         }
     }
 
+    /// Map a coordinate to a fractional cell coordinate that is linear inside every cell
+    /// (`[edge(i), edge(i + 1)] -> [i, i + 1]`), so distances are proportional to covered area.
+    ///
+    /// Use [`Self::coord_to_pixel`] for resampling, where `i + 0.5` must be the center of sample
+    /// `i`. Periodic longitude axes continue by [`Self::cell_count`] cells per 360° turn; other
+    /// axes extend their end cells.
+    pub fn coord_to_cell(&self, val: f64) -> f64 {
+        let n = self.cell_count();
+        let (val, turn_cells) = self.fold_coord(val);
+        // Last cell whose leading edge does not lie beyond `val`.
+        let (mut i, mut end) = (0, n - 1);
+        while i < end {
+            let mid = (i + end).div_ceil(2);
+            let edge = self.edge(mid);
+            if (self.ascending && edge <= val) || (!self.ascending && edge >= val) {
+                i = mid;
+            } else {
+                end = mid - 1;
+            }
+        }
+        let (start, stop) = (self.edge(i), self.edge(i + 1));
+        i as f64 + (val - start) / (stop - start) + turn_cells
+    }
+
+    /// Inverse of [`Self::coord_to_cell`].
+    pub fn cell_to_coord(&self, pos: f64) -> f64 {
+        let n = self.cell_count();
+        let (pos, turn) = self.fold_position(pos);
+        let i = (pos.floor().max(0.0) as usize).min(n - 1);
+        let (start, stop) = (self.edge(i), self.edge(i + 1));
+        start + (pos - i as f64) * (stop - start) + turn
+    }
+
+    /// Edges between cells of different widths, in ascending order: the only coordinates where
+    /// [`Self::coord_to_cell`] bends. On periodic axes these repeat every 360°.
+    pub fn uneven_edges(&self) -> Vec<f64> {
+        let n = self.cell_count();
+        let width = |i: usize| (self.edge(i + 1) - self.edge(i)).abs();
+        let differ = |a: f64, b: f64| (a - b).abs() > 1e-9 * a.max(b);
+        let mut out = Vec::new();
+        if self.is_periodic() && differ(width(n - 1), width(0)) {
+            out.push(self.edge(0));
+        }
+        out.extend(
+            (1..n)
+                .filter(|&i| differ(width(i - 1), width(i)))
+                .map(|i| self.edge(i)),
+        );
+        if !self.ascending {
+            out.reverse();
+        }
+        out
+    }
+
     /// Map fractional pixel coordinate `pos` (`0.5` = center of pixel `0`) to CRS coordinate.
+    ///
+    /// Integers are cell edges. On periodic axes, positions continue a whole turn away.
     #[inline]
     pub fn pixel_to_coord(&self, pos: f64) -> f64 {
         let n = self.centers.len();
+        let (pos, turn) = self.fold_position(pos);
         if let Some(edges) = &self.edges {
             let i = (pos.floor() as usize).min(n - 1);
             let t = pos - i as f64 - 0.5;
@@ -238,30 +432,38 @@ impl RectilinearAxis {
             } else {
                 edges[i + 1] - self.centers[i]
             };
-            return self.centers[i] + 2.0 * t * half;
+            return self.centers[i] + 2.0 * t * half + turn;
         }
-        if pos <= 0.5 {
-            self.centers[0] + (pos - 0.5) * (self.centers[1] - self.centers[0])
+        let coord = if pos <= 0.5 {
+            self.centers[0] + 2.0 * (pos - 0.5) * (self.centers[0] - self.edge_lo)
         } else if pos >= (n as f64) - 0.5 {
-            self.centers[n - 1]
-                + (pos - ((n as f64) - 0.5)) * (self.centers[n - 1] - self.centers[n - 2])
+            let last = self.centers[n - 1];
+            last + 2.0 * (pos - ((n as f64) - 0.5)) * (self.edge_hi - last)
         } else {
             let i = ((pos - 0.5).floor() as usize).min(n - 2);
             let t = (pos - 0.5) - (i as f64);
             self.centers[i] + t * (self.centers[i + 1] - self.centers[i])
-        }
+        };
+        coord + turn
     }
 
     /// Map CRS coordinate `val` to fractional pixel coordinate via sign-aware O(log N) binary search.
+    /// The inverse of [`Self::pixel_to_coord`].
     #[inline]
     pub fn coord_to_pixel(&self, val: f64) -> f64 {
+        let (val, turn_cells) = self.fold_coord(val);
+        self.coord_to_pixel_within(val) + turn_cells
+    }
+
+    #[inline]
+    fn coord_to_pixel_within(&self, val: f64) -> f64 {
         let n = self.centers.len();
         if let Some(edges) = &self.edges {
             let precedes = |x| if self.ascending { x <= val } else { x >= val };
             let i = edges
                 .partition_point(|&x| precedes(x))
                 .saturating_sub(1)
-                .min(n - 1);
+                .min(self.cell_count() - 1);
             let center = self.centers[i];
             let half = if precedes(center) {
                 edges[i + 1] - center
@@ -273,14 +475,12 @@ impl RectilinearAxis {
             }
             return i as f64 + 0.5 + 0.5 * (val - center) / half;
         }
-        if (self.ascending && val < self.centers[0]) || (!self.ascending && val > self.centers[0]) {
-            return 0.5 + (val - self.centers[0]) / (self.centers[1] - self.centers[0]);
+        let (first, last) = (self.centers[0], self.centers[n - 1]);
+        if (self.ascending && val < first) || (!self.ascending && val > first) {
+            return 0.5 + 0.5 * (val - first) / (first - self.edge_lo);
         }
-        if (self.ascending && val > self.centers[n - 1])
-            || (!self.ascending && val < self.centers[n - 1])
-        {
-            return ((n as f64) - 0.5)
-                + (val - self.centers[n - 1]) / (self.centers[n - 1] - self.centers[n - 2]);
+        if (self.ascending && val > last) || (!self.ascending && val < last) {
+            return ((n as f64) - 0.5) + 0.5 * (val - last) / (self.edge_hi - last);
         }
         let idx = if self.ascending {
             self.centers.partition_point(|&c| c <= val)
@@ -403,7 +603,25 @@ impl ZarrGeo {
                 if !has_longitude_x(&self.crs.model) {
                     return LonDomain::Unwrapped;
                 }
-                LonDomain::from_bounds(rect.x.min_val, rect.x.max_val, self.width)
+                let (lo, hi) = (rect.x.min_val, rect.x.max_val);
+                let domain = LonDomain::from_bounds(lo, hi, self.width);
+                let Some((_, _, px)) = domain.global_extent() else {
+                    return domain;
+                };
+                // `from_bounds` treats a gap below half a pixel as global and clamps longitudes in
+                // the half cell at ±180°. Both would override edges that `close_longitude_seam`
+                // settled, so pass it a negligible pixel width then.
+                let near_antimeridian = |d: f64| d > 0.0 && d <= 0.5 * px;
+                let settled = if rect.x.is_periodic() {
+                    near_antimeridian(lo + 180.0) || near_antimeridian(180.0 - hi)
+                } else {
+                    hi - lo < 360.0 - 4.0 * f64::from(f32::EPSILON) * 360.0
+                };
+                if settled {
+                    LonDomain::from_bounds(lo, hi, u32::MAX)
+                } else {
+                    domain
+                }
             }
             ZarrGrid::Curvilinear2D(_) => LonDomain::Unwrapped,
         }
@@ -414,16 +632,30 @@ impl ZarrGeo {
         if !has_longitude_x(&self.crs.model) {
             return None;
         }
+        if let ZarrGrid::Rectilinear1D(rect) = &self.grid {
+            let direction = if rect.x.ascending {
+                AxisDirection::Ascending
+            } else {
+                AxisDirection::Descending
+            };
+            let topology = match rect.x.turn {
+                Some(turn) => AxisTopology::Periodic {
+                    period: 360.0,
+                    unique_samples: turn as usize,
+                },
+                None => AxisTopology::Bounded,
+            };
+            return Some(cogzilla_raster::LongitudeAxis {
+                direction,
+                topology,
+            });
+        }
         let w = f64::from(self.width);
         let (edges, centers) = match &self.grid {
             ZarrGrid::Regular(aff) if aff.is_axis_aligned() => {
                 let x = |i| aff.a * i + aff.c;
                 ([x(0.), x(w)], [x(0.5), x(w - 0.5)])
             }
-            ZarrGrid::Rectilinear1D(rect) => (
-                [rect.x.edge_lo, rect.x.edge_hi],
-                [*rect.x.centers.first()?, *rect.x.centers.last()?],
-            ),
             _ => return None,
         };
         Some(cogzilla_raster::LongitudeAxis::from_samples(
@@ -433,7 +665,7 @@ impl ZarrGeo {
         ))
     }
 
-    pub fn x_topology(&self) -> cogzilla_raster::AxisTopology {
+    pub fn x_topology(&self) -> AxisTopology {
         self.longitude_axis()
             .map(|axis| axis.topology)
             .unwrap_or_default()
@@ -500,6 +732,26 @@ impl ZarrGeo {
                 Some((rect.x.coord_to_pixel(sx), rect.y.coord_to_pixel(sy)))
             }
             ZarrGrid::Curvilinear2D(curv) => curv.crs_to_pixel(sx, sy),
+        }
+    }
+
+    /// Like [`Self::crs_to_pixel_unwrapped`], but linear in the CRS between cell edges on
+    /// rectilinear grids, for measuring covered areas and lengths instead of sampling.
+    #[inline]
+    pub fn crs_to_cell_unwrapped(&self, sx: f64, sy: f64) -> Option<(f64, f64)> {
+        match &self.grid {
+            ZarrGrid::Rectilinear1D(rect) => (sx.is_finite() && sy.is_finite())
+                .then(|| (rect.x.coord_to_cell(sx), rect.y.coord_to_cell(sy))),
+            _ => self.crs_to_pixel_unwrapped(sx, sy),
+        }
+    }
+
+    /// Inverse of [`Self::crs_to_cell_unwrapped`].
+    #[inline]
+    pub fn cell_to_crs(&self, col: f64, row: f64) -> (f64, f64) {
+        match &self.grid {
+            ZarrGrid::Rectilinear1D(rect) => (rect.x.cell_to_coord(col), rect.y.cell_to_coord(row)),
+            _ => self.pixel_to_crs(col, row),
         }
     }
 
@@ -1291,6 +1543,9 @@ fn derive_1d_geo(
             }
         }
         None => {}
+    }
+    if has_longitude_x(&crs.model) {
+        x_axis.close_longitude_seam();
     }
 
     let bounds = if crs.model.is_wgs84_degrees() && x_axis.max_val - x_axis.min_val >= 360.0 - 1e-6

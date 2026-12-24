@@ -1079,3 +1079,351 @@ fn zarr_mask_max_size_scales_the_uncapped_window_once() {
     assert_eq!(dims(Some(1000), Some(7), None), (Some(7), None));
     assert_eq!(dims(Some(1000), None, Some(3)), (None, Some(3)));
 }
+
+const UNEVEN_LONS: [f64; 9] = [5., 25., 60., 100., 150., 200., 250., 300., 350.];
+
+fn derived_geo(xs: &[f64], ys: &[f64]) -> ZarrGeo {
+    let crs = ZarrCrs {
+        model: CrsModel::WGS84,
+        epsg: Some(4326),
+        description: "EPSG:4326".into(),
+    };
+    cogzilla_zarr::geo::derive_regular_geo(crs, "x".into(), xs, "y".into(), ys).unwrap()
+}
+
+fn polygon_mask(parts: &[Vec<[f64; 2]>]) -> PolygonMask {
+    let parts: Vec<_> = parts.iter().map(|ring| vec![ring.clone()]).collect();
+    let json = serde_json::json!({"type": "MultiPolygon", "coordinates": parts});
+    PolygonMask::from_geojson_in_crs(&json, None).unwrap().0
+}
+
+fn rect_ring(w: f64, s: f64, e: f64, n: f64) -> Vec<[f64; 2]> {
+    vec![[w, s], [e, s], [e, n], [w, n], [w, s]]
+}
+
+fn prepare_zone(geo: &ZarrGeo, mask: &PolygonMask) -> PreparedZarrZone {
+    let (meta, dims) = zonal_meta(geo.width, geo.height);
+    PreparedZarrZone::prepare(&meta, &dims, geo, mask, false)
+        .unwrap()
+        .unwrap()
+}
+
+/// Dense `(coverage, covered area)` over the whole grid.
+fn dense_zone(geo: &ZarrGeo, mask: &PolygonMask) -> Vec<(f64, f64)> {
+    let zone = prepare_zone(geo, mask);
+    let width = geo.width as usize;
+    let mut out = vec![(0., 0.); width * geo.height as usize];
+    for dy in 0..zone.win_h {
+        for dx in 0..zone.win_w {
+            let c = zone.cov()[dy * zone.win_w + dx];
+            out[(zone.r0 + dy) * width + zone.c0 + dx] = (c, zone.geom.covered_area_at(dx, dy, c));
+        }
+    }
+    out
+}
+
+fn axis_edges(centers: &[f64]) -> Vec<f64> {
+    let axis = RectilinearAxis::from_centers("a", centers).unwrap();
+    (0..=centers.len()).map(|i| axis.edge(i)).collect()
+}
+
+/// Area fraction of cell `[x0, x1] × [y0, y1]` inside a convex ring, clipped in lon/lat.
+fn clipped_fraction(ring: &[[f64; 2]], [x0, x1, y0, y1]: [f64; 4]) -> f64 {
+    let mut poly = ring[..ring.len() - 1].to_vec();
+    let (x0, x1) = (x0.min(x1), x0.max(x1));
+    let (y0, y1) = (y0.min(y1), y0.max(y1));
+    for (axis, limit, sign) in [(0, x0, 1.), (0, x1, -1.), (1, y0, 1.), (1, y1, -1.)] {
+        let mut out = Vec::new();
+        for i in 0..poly.len() {
+            let (a, b): ([f64; 2], [f64; 2]) = (poly[i], poly[(i + 1) % poly.len()]);
+            let (da, db) = (sign * (a[axis] - limit), sign * (b[axis] - limit));
+            if da >= 0. {
+                out.push(a);
+            }
+            if (da > 0. && db < 0.) || (da < 0. && db > 0.) {
+                let t = da / (da - db);
+                out.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+            }
+        }
+        poly = out;
+    }
+    let pts: Vec<_> = poly.iter().map(|p| (p[0], p[1])).collect();
+    cogzilla_zonal::ring_signed_area(&pts).abs() / ((x1 - x0) * (y1 - y0))
+}
+
+#[test]
+fn uneven_rectilinear_coverage_is_area_proportional_3281() {
+    // Widths alternate, so bends in cell space cancel at edge midpoints.
+    let alternating: Vec<f64> = (0..24)
+        .map(|i| f64::from(i) * 2. + if i % 2 == 0 { 0. } else { 0.7 })
+        .collect();
+    let ys = [0., 1., 4., 9., 11., 18.];
+    let big = vec![[-0.5, 0.2], [46., 3.], [40., 16.], [3., 14.], [-0.5, 0.2]];
+    let small = vec![[3., 5.], [4.2, 5.], [3.6, 6.5], [3., 5.]];
+    for flip in [false, true] {
+        let (mut xs, mut ys) = (alternating.clone(), ys.to_vec());
+        if flip {
+            xs.reverse();
+            ys.reverse();
+        }
+        let geo = derived_geo(&xs, &ys);
+        let (ex, ey) = (axis_edges(&xs), axis_edges(&ys));
+        for ring in [&big, &small, &rect_ring(1.1, 0.3, 30.3, 12.1)] {
+            let got = dense_zone(&geo, &polygon_mask(std::slice::from_ref(ring)));
+            for (i, &(c, _)) in got.iter().enumerate() {
+                let (x, y) = (i % xs.len(), i / xs.len());
+                let want = clipped_fraction(ring, [ex[x], ex[x + 1], ey[y], ey[y + 1]]);
+                assert!((c - want).abs() < 1e-9, "cell ({x}, {y}): {c} vs {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn uneven_rectilinear_cell_areas_are_exact_3281() {
+    // Tall cells, and every fourth column wider, which a coarse area lattice never samples.
+    let mut xs = vec![0.];
+    for i in 0..40 {
+        xs.push(xs[i] + if i % 4 == 2 { 3. } else { 1. });
+    }
+    let ys = [-70., -40., 5., 20., 65.];
+    let geo = derived_geo(&xs, &ys);
+    let (ex, ey) = (axis_edges(&xs), axis_edges(&ys));
+    let ring = rect_ring(ex[1] + 0.25, ey[1], ex[39], ey[5]);
+    let got = dense_zone(&geo, &polygon_mask(std::slice::from_ref(&ring)));
+    for (i, &(c, area)) in got.iter().enumerate() {
+        let (x, y) = (i % xs.len(), i / xs.len());
+        let cell =
+            cogzilla_zonal::wgs84::geographic_cell_area_m2([ex[x], ey[y]], [ex[x + 1], ey[y + 1]]);
+        let want = c * cell.abs();
+        assert!(
+            (area - want).abs() <= 1e-6 * cell.abs(),
+            "cell ({x}, {y}): {area} vs {want}"
+        );
+    }
+}
+
+#[test]
+fn overlapping_parts_share_full_cell_areas_3281() {
+    let (xs, ys) = ([0., 1., 4., 9., 11.], [-60., -30., 0., 40.]);
+    let geo = derived_geo(&xs, &ys);
+    let (ex, ey) = (axis_edges(&xs), axis_edges(&ys));
+    let part = rect_ring(ex[0], ey[0], ex[4], ey[3]);
+    let once = dense_zone(&geo, &polygon_mask(std::slice::from_ref(&part)));
+    let twice = dense_zone(&geo, &polygon_mask(&[part.clone(), part]));
+    for (i, (a, b)) in once.iter().zip(&twice).enumerate() {
+        assert_eq!(a.0, b.0, "cell {i}");
+        assert_eq!(a.1, b.1, "cell {i}");
+        let (x, y) = (i % xs.len(), i / xs.len());
+        let want = a.0
+            * cogzilla_zonal::wgs84::geographic_cell_area_m2(
+                [ex[x], ey[y]],
+                [ex[x + 1], ey[y + 1]],
+            )
+            .abs();
+        assert!(
+            (a.1 - want).abs() <= 1e-9 * want,
+            "cell {i}: {a:?} vs {want}"
+        );
+    }
+}
+
+#[test]
+fn zones_across_the_uneven_seam_count_once_3281() {
+    let ys = [-10., 0., 15.];
+    let mut descending = UNEVEN_LONS.to_vec();
+    descending.reverse();
+    for xs in [UNEVEN_LONS.to_vec(), descending] {
+        let geo = derived_geo(&xs, &ys);
+        let column = |lon: f64| xs.iter().position(|&x| x == lon).unwrap();
+        // The seam is at -2.5°; row 1 spans [-5, 7.5].
+        let rows = 5. / 12.5;
+        let west = 3.5 / 32.5 * rows;
+        let east = 2.5 / 17.5 * rows;
+        let ring = |shift: f64| rect_ring(-6. + shift, 0., shift, 5.);
+        // Parts combine by capped addition, so overlaps are exact unions on whole cells.
+        let whole = rect_ring(-35., -5., 15., 7.5);
+        let west_cell = rect_ring(325., -5., 357.5, 7.5);
+        for (parts, west, east) in [
+            (vec![ring(0.)], west, east),
+            (vec![ring(360.)], west, east),
+            (vec![whole.clone()], 1., 1.),
+            (vec![whole, west_cell], 1., 1.),
+        ] {
+            let mask = polygon_mask(&parts);
+            let got = dense_zone(&geo, &mask);
+            for (i, &(c, _)) in got.iter().enumerate() {
+                let want = match (i % 9, i / 9) {
+                    (x, 1) if x == column(350.) => west,
+                    (x, 1) if x == column(5.) => east,
+                    _ => 0.,
+                };
+                assert!((c - want).abs() < 1e-9, "cell {i}: {c} vs {want}");
+            }
+            let total = prepare_zone(&geo, &mask).total_poly_area_px().unwrap();
+            assert!((total - west - east).abs() < 1e-6, "{total}");
+        }
+        // The whole globe covers every cell once and leaves nothing outside.
+        let globe = polygon_mask(&[rect_ring(-180., -5., 180., 7.5)]);
+        let got = dense_zone(&geo, &globe);
+        assert!((got.iter().map(|g| g.0).sum::<f64>() - 9.).abs() < 1e-9);
+        let area = cogzilla_zonal::wgs84::geographic_cell_area_m2([0., -5.], [360., 7.5]);
+        let sum: f64 = got.iter().map(|g| g.1).sum();
+        assert!((sum - area).abs() < 1e-6 * area, "{sum} vs {area}");
+    }
+    // A duplicate endpoint has no cell of its own.
+    let geo = derived_geo(&[0., 60., 100., 200., 340., 360.], &ys);
+    let got = dense_zone(&geo, &polygon_mask(&[rect_ring(-20., 0., 20., 5.)]));
+    let want = [30. / 40., 0., 0., 0., 10. / 80., 0.].map(|c| c * 5. / 12.5);
+    for (x, want) in want.into_iter().enumerate() {
+        assert!((got[6 + x].0 - want).abs() < 1e-9, "column {x}: {:?}", got);
+    }
+}
+
+#[test]
+fn alternating_columns_beyond_the_area_lattice_are_exact_3281() {
+    // Wider than the engine's 1025-node lattice, and more than a million cells.
+    let edges = |n: usize, start: f64, narrow: f64, wide: f64| {
+        let mut out = vec![start];
+        for i in 0..n {
+            out.push(out[i] + if i % 2 == 0 { narrow } else { wide });
+        }
+        out
+    };
+    let (nx, ny) = (2050, 520);
+    let (ex, ey) = (edges(nx, 1., 0.02, 0.14), edges(ny, -60., 0.05, 0.35));
+    let centers = |e: &[f64]| {
+        e.windows(2)
+            .map(|w| 0.5 * (w[0] + w[1]))
+            .collect::<Vec<_>>()
+    };
+    let geo = derived_geo(&centers(&ex), &centers(&ey));
+    let ring = rect_ring(ex[0], ey[0], ex[nx], ey[ny]);
+    for parts in [vec![ring.clone()], vec![ring.clone(), ring]] {
+        let zone = prepare_zone(&geo, &polygon_mask(&parts));
+        // Cells next to the border differ: their inferred outer edges follow the end spacing.
+        for dy in 1..zone.win_h - 1 {
+            for dx in 1..zone.win_w - 1 {
+                let c = zone.cov()[dy * zone.win_w + dx];
+                assert_eq!(c, 1.);
+                let (x, y) = (zone.c0 + dx, zone.r0 + dy);
+                let axis_edge =
+                    |e: &[f64], i: usize| 0.5 * (0.5 * (e[i - 1] + e[i]) + 0.5 * (e[i] + e[i + 1]));
+                let want = cogzilla_zonal::wgs84::geographic_cell_area_m2(
+                    [axis_edge(&ex, x), axis_edge(&ey, y)],
+                    [axis_edge(&ex, x + 1), axis_edge(&ey, y + 1)],
+                )
+                .abs();
+                let got = zone.geom.covered_area_at(dx, dy, c);
+                assert!(
+                    (got - want).abs() < 1e-8 * want,
+                    "({x}, {y}): {got} vs {want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn zones_on_merged_duplicate_endpoints_cover_each_cell_once_3281() {
+    let ys = [-10., 0., 15.];
+    // `[0, 360]` is a single cell of a whole turn.
+    let geo = derived_geo(&[0., 360.], &ys);
+    for (ring, share) in [
+        (rect_ring(-180., -5., 180., 7.5), 1.),
+        (rect_ring(-20., -5., 20., 7.5), 40. / 360.),
+        (rect_ring(170., -5., 190., 7.5), 20. / 360.),
+        (rect_ring(-120., -5., 150., 7.5), 270. / 360.),
+    ] {
+        let area = cogzilla_zonal::wgs84::geographic_cell_area_m2([0., -5.], [360. * share, 7.5]);
+        let got = dense_zone(&geo, &polygon_mask(&[ring]));
+        for (i, &(c, a)) in got.iter().enumerate() {
+            let want = if i == 2 { share } else { 0. };
+            assert!((c - want).abs() < 1e-9, "cell {i}: {c} vs {want}");
+            let want = if i == 2 { area.abs() } else { 0. };
+            assert!(
+                (a - want).abs() <= 1e-6 * area.abs(),
+                "cell {i}: {a} vs {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn even_axes_with_a_duplicate_endpoint_count_it_once_3281() {
+    let ys = [0., 10., 20.];
+    for flip in [false, true] {
+        for step in [90., 360.] {
+            let n = (360. / step) as usize;
+            let mut xs: Vec<f64> = (0..=n).map(|i| i as f64 * step).collect();
+            if flip {
+                xs.reverse();
+            }
+            let geo = derived_geo(&xs, &ys);
+            assert!(matches!(geo.grid, ZarrGrid::Regular(_)));
+            for (ring, first, sum) in [
+                (rect_ring(-20., -5., 20., 5.), 40. / step, 40. / step),
+                (rect_ring(340., -5., 360., 5.), 20. / step, 20. / step),
+                (rect_ring(-180., -5., 180., 5.), 1., n as f64),
+            ] {
+                let got = dense_zone(&geo, &polygon_mask(&[ring]));
+                assert!((got[0].0 - first).abs() < 1e-9, "{xs:?}: {got:?}");
+                let total: f64 = got.iter().map(|c| c.0).sum();
+                assert!((total - sum).abs() < 1e-9, "{xs:?}: {got:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mask_max_size_counts_touched_uneven_cells_3281() {
+    // 100 columns of 0.1° next to 10 of 9°, whose average width describes neither.
+    let mut xs: Vec<f64> = (0..100).map(|i| 0.05 + 0.1 * f64::from(i)).collect();
+    xs.extend((0..10).map(|i| 14.5 + 9. * f64::from(i)));
+    let ys = [0., 1., 4., 9., 11., 18.];
+    let dims = |geo: &ZarrGeo, ring: Vec<[f64; 2]>, max_size| {
+        let mut opts = StatsOptions::default();
+        apply_mask_max_size(geo, &polygon_mask(&[ring]), &mut opts, Some(max_size));
+        (opts.width, opts.height)
+    };
+    let geo = derived_geo(&xs, &ys);
+    let window = |geo: &ZarrGeo, ring| mask_native_window(geo, &polygon_mask(&[ring]));
+    let fine = || rect_ring(1.02, 0.6, 9.02, 2.4);
+    let coarse = || rect_ring(20., 0.6, 90., 2.4);
+    assert_eq!(window(&geo, fine()), (81, 1));
+    assert_eq!(dims(&geo, fine(), 80), (Some(80), Some(1)));
+    assert_eq!(dims(&geo, fine(), 81), (None, None));
+    // By average resolution the coarse part would look 78 columns wide.
+    assert_eq!(window(&geo, coarse()), (8, 1));
+    assert_eq!(dims(&geo, coarse(), 16), (None, None));
+
+    let mut flipped = xs.clone();
+    flipped.reverse();
+    assert_eq!(window(&derived_geo(&flipped, &ys), fine()), (81, 1));
+    // Across the seam of a global axis, and beyond the edge of a regional one.
+    let global = derived_geo(&UNEVEN_LONS, &ys);
+    assert_eq!(window(&global, rect_ring(-20., 1., 20., 10.5)), (3, 4));
+    assert_eq!(window(&global, rect_ring(-180., -1., 180., 25.)), (9, 6));
+    let pacific = derived_geo(&[150., 170., 210.], &ys);
+    assert_eq!(window(&pacific, rect_ring(-175., 1., -140., 2.)), (2, 1));
+    assert_eq!(window(&pacific, rect_ring(-180., 1., 180., 2.)), (3, 1));
+}
+
+#[test]
+fn splitting_at_uneven_edges_respects_the_vertex_limit_3281() {
+    let xs: Vec<f64> = (0..2000)
+        .map(|i| 0.18 * f64::from(i) + if i % 3 == 1 { 0.05 } else { 0. })
+        .collect();
+    let geo = derived_geo(&xs, &[0., 1., 4.]);
+    let ZarrGrid::Rectilinear1D(rect) = &geo.grid else {
+        panic!("{:?}", geo.grid)
+    };
+    assert!(rect.x.is_periodic());
+    let vertices = |m: &PolygonMask| m.lines().iter().map(Vec::len).sum::<usize>();
+    let line = |b: f64| mask_from_parts(vec![], vec![vec![[0.01, 0.], [b, 3.]]], vec![]).unwrap();
+    // Ten turns fit; a line of absurd length comes back as it is, without visiting its turns.
+    assert!(vertices(&split_at_uneven_edges(&geo, line(3600.)).unwrap()) > 10_000);
+    for b in [360. * 40., 1e9, 1e300] {
+        assert_eq!(vertices(&split_at_uneven_edges(&geo, line(b)).unwrap()), 2);
+    }
+}

@@ -11,13 +11,15 @@ use std::sync::atomic::Ordering;
 use cogzilla_raster::Affine2D;
 use cogzilla_rt::WorkingMemorySite;
 use cogzilla_zarr::{
-    ArrangedDims, ArrayMeta, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrGrid, ZarrStore,
+    ArrangedDims, ArrayMeta, RectilinearAxis, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo,
+    ZarrGrid, ZarrStore,
 };
 use cogzilla_zonal::{
     AreaWeights, COV_EPS, CellAreas, CellAreasView, Coverage, CoveredAreas, GeomKind, GridDesc,
-    GroundMapping, HistDtype, PIXEL_SET_EPS, PolygonMask, StatsOptions, Window, ZonalError,
-    ZonalGeom, ZonalGeomParts, ZonalWeights, ZoneGeometry, ec_grid, lonlat_to_dataset_crs,
-    project_mask_to_grid, ring_lon_shifts, snap_near_int, visit_densified_lonlat,
+    GroundMapping, HistDtype, PIXEL_SET_EPS, PolygonMask, ProjectedMask, StatsOptions, Window,
+    ZonalError, ZonalGeom, ZonalGeomParts, ZonalWeights, ZoneGeometry, covered_areas_from_values,
+    ec_grid, lonlat_to_dataset_crs, project_mask_to_grid, ring_lon_shifts, snap_near_int,
+    visit_densified_lonlat,
 };
 use serde_json::Value;
 
@@ -212,6 +214,7 @@ pub(super) fn zonal_err(e: ZonalError) -> ZarrError {
 }
 
 type PixelPath = Vec<(f64, f64)>;
+type LonLatPath = Vec<[f64; 2]>;
 
 /// Project the mask's lines (with uniform `360°` copies on geographic 1-D grids) and points into
 /// pixel space, reporting every projected vertex to `include_px`.
@@ -245,9 +248,10 @@ pub(super) fn project_lines_and_points(
     (px_lines, px_points)
 }
 
-/// Pixel `(col, row)` -> WGS84 `(lon, lat)` degrees for any [`ZarrGeo`] grid.
+/// Cell coordinate `(col, row)` -> WGS84 `(lon, lat)` degrees for any [`ZarrGeo`] grid: the inverse
+/// of the mapping that coverage is rasterized in ([`ZarrGeo::crs_to_cell_unwrapped`]).
 pub(super) fn zarr_pixel_to_lonlat(geo: &ZarrGeo, px: f64, py: f64) -> (f64, f64) {
-    let (sx, sy) = geo.pixel_to_crs(px, py);
+    let (sx, sy) = geo.cell_to_crs(px, py);
     if !(sx.is_finite() && sy.is_finite()) {
         return (f64::NAN, f64::NAN);
     }
@@ -267,15 +271,17 @@ pub(super) fn zarr_pixel_grid(
         e: 1.0,
         f: 0.0,
     };
-    let (w, h) = (
-        u32::try_from(ifd_w).map_err(|_| ZarrError::InvalidSelection {
-            detail: "Zarr grid too wide".into(),
-        })?,
-        u32::try_from(ifd_h).map_err(|_| ZarrError::InvalidSelection {
-            detail: "Zarr grid too tall".into(),
-        })?,
-    );
+    let (w, h) = zarr_grid_dims(ifd_w, ifd_h)?;
     ec_grid(&identity, w, h, false).map_err(zonal_err)
+}
+
+fn zarr_grid_dims(w: usize, h: usize) -> Result<(u32, u32), ZarrError> {
+    let dim = |n: usize, detail: &str| {
+        u32::try_from(n).map_err(|_| ZarrError::InvalidSelection {
+            detail: detail.into(),
+        })
+    };
+    Ok((dim(w, "Zarr grid too wide")?, dim(h, "Zarr grid too tall")?))
 }
 
 /// Copy of `mask` in WGS84 degrees with each polygon and line replicated at the uniform `360°`
@@ -333,6 +339,14 @@ fn replicate_for_lon_span(
             [lon, lat]
         })
         .collect();
+    mask_from_parts(polygons, lines, points)
+}
+
+fn mask_from_parts(
+    polygons: Vec<Vec<LonLatPath>>,
+    lines: Vec<LonLatPath>,
+    points: LonLatPath,
+) -> Result<PolygonMask, ZonalError> {
     let mut parts = Vec::new();
     if !polygons.is_empty() {
         parts.push(ZoneGeometry::MultiPolygon(polygons));
@@ -352,6 +366,180 @@ fn replicate_for_lon_span(
     Ok(PolygonMask::from_zone_geometry_with(&geom, |x, y| Some((x, y)))?.0)
 }
 
+/// Add vertices to `mask` where its edges cross boundaries between cells of different sizes.
+///
+/// A straight edge bends there in cell coordinates. The engine's adaptive densification can miss
+/// such bends when they cancel at the midpoint it probes, so make them vertices. Edges parallel to
+/// an axis stay straight. Only applies where each axis maps to longitude or latitude on its own;
+/// otherwise, and beyond the engine's vertex limit, the adaptive densification remains.
+fn split_at_uneven_edges(geo: &ZarrGeo, mask: PolygonMask) -> Result<PolygonMask, ZonalError> {
+    let ZarrGrid::Rectilinear1D(rect) = &geo.grid else {
+        return Ok(mask);
+    };
+    let crs = &geo.crs.model;
+    if !super::grid::is_separable_crs_pair(&cogzilla_proj::CrsModel::WGS84, crs) {
+        return Ok(mask);
+    }
+    let ascending = |mut v: Vec<f64>| {
+        v.retain(|x| x.is_finite());
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let (mut lons, mut lats) = (rect.x.uneven_edges(), rect.y.uneven_edges());
+    if !crs.is_wgs84_degrees() {
+        let x0 = rect.x.edge(0);
+        let y0 = rect.y.edge(0);
+        lons = ascending(
+            lons.iter()
+                .map(|&x| crs.to_lonlat_deg_raw(x, y0).0)
+                .collect(),
+        );
+        lats = ascending(
+            lats.iter()
+                .map(|&y| crs.to_lonlat_deg_raw(x0, y).1)
+                .collect(),
+        );
+    }
+    if lons.is_empty() && lats.is_empty() {
+        return Ok(mask);
+    }
+    let periodic = rect.x.is_periodic();
+    let mut vertices = 0usize;
+    let mut split = |path: &[[f64; 2]]| -> Option<LonLatPath> {
+        let mut out = Vec::with_capacity(path.len());
+        let mut cuts: Vec<f64> = Vec::new();
+        for (i, &a) in path.iter().enumerate() {
+            out.push(a);
+            // Polygon rings and lines both list every vertex; rings repeat the first one.
+            let Some(&b) = path.get(i + 1) else { break };
+            if a[0] == b[0] || a[1] == b[1] {
+                continue;
+            }
+            cuts.clear();
+            for (axis, edges) in [(0, &lons), (1, &lats)] {
+                let (lo, hi) = (a[axis].min(b[axis]), a[axis].max(b[axis]));
+                let (Some(&first), Some(&last)) = (edges.first(), edges.last()) else {
+                    continue;
+                };
+                let (first_turn, last_turn) = if axis == 0 && periodic {
+                    (((lo - last) / 360.0).ceil(), ((hi - first) / 360.0).floor())
+                } else {
+                    (0.0, 0.0)
+                };
+                // Every turn between the outer two adds at least one vertex.
+                let limit = cogzilla_zonal::MAX_POLYGON_VERTICES;
+                if last_turn - first_turn > limit as f64 {
+                    return None;
+                }
+                for turn in first_turn as i64..=last_turn as i64 {
+                    let shift = turn as f64 * 360.0;
+                    let from = edges.partition_point(|e| e + shift <= lo);
+                    let to = edges.partition_point(|e| e + shift < hi).max(from);
+                    if vertices + out.len() + cuts.len() + (to - from) > limit {
+                        return None;
+                    }
+                    cuts.extend(
+                        edges[from..to]
+                            .iter()
+                            .map(|e| (e + shift - a[axis]) / (b[axis] - a[axis])),
+                    );
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+            out.extend(
+                cuts.iter()
+                    .map(|t| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]),
+            );
+        }
+        vertices += out.len();
+        Some(out)
+    };
+    let polygons = mask
+        .polygons()
+        .iter()
+        .map(|poly| poly.iter().map(|ring| split(&closed_ring(ring))).collect())
+        .collect::<Option<Vec<Vec<_>>>>();
+    let lines = mask.lines().iter().map(|line| split(line)).collect();
+    let (Some(polygons), Some(lines)) = (polygons, lines) else {
+        return Ok(mask);
+    };
+    if vertices + mask.points().len() > cogzilla_zonal::MAX_POLYGON_VERTICES {
+        return Ok(mask);
+    }
+    mask_from_parts(polygons, lines, mask.points().to_vec())
+}
+
+fn closed_ring(ring: &[[f64; 2]]) -> LonLatPath {
+    let mut out = ring.to_vec();
+    if out.first() != out.last() {
+        out.extend(ring.first());
+    }
+    out
+}
+
+/// Replace the areas of fully covered cells in `parts` with exact ones on a rectilinear grid.
+///
+/// The engine integrates partly covered cells but takes full ones from [`CellAreas::from_mapping`],
+/// which measures an area element at cell centres and may interpolate between cells, assuming that
+/// neighbours are alike. Cells here can be many degrees tall or alternate in width. Where each axis
+/// maps to longitude or latitude on its own, a cell's area is its column's width times its row's
+/// area per degree, whatever parts cover it.
+fn use_exact_full_cell_areas(
+    geo: &ZarrGeo,
+    projected: &ProjectedMask,
+    ground: &dyn Fn(f64, f64) -> (f64, f64),
+    parts: &mut ZonalGeomParts,
+) -> Result<(), ZonalError> {
+    /// Tolerance for keeping `full_cells`, like that for equal-area cells in `cogzilla-zonal`.
+    const REL_TOL: f64 = 1e-6;
+    if parts.kind != GeomKind::Polygon
+        || !matches!(geo.grid, ZarrGrid::Rectilinear1D(_))
+        || !super::grid::is_separable_crs_pair(&cogzilla_proj::CrsModel::WGS84, &geo.crs.model)
+    {
+        return Ok(());
+    }
+    let Some(covered) = &parts.covered else {
+        return Ok(());
+    };
+    let window = parts.coverage.window();
+    let coverage = parts.coverage.as_slice();
+    let (c0, r0) = (window.col0 as f64, window.row0 as f64);
+    // Longitude width through the middle, which stays below half a turn on either side.
+    let widths: Vec<f64> = (0..window.width)
+        .map(|dx| {
+            let lon = |f: f64| ground(c0 + dx as f64 + f, r0).0;
+            let half = |a: f64, b: f64| (cogzilla_proj::unwrap_lon_near(b, a) - a).abs();
+            half(lon(0.0), lon(0.5)) + half(lon(0.5), lon(1.0))
+        })
+        .collect();
+    let bands: Vec<f64> = (0..window.height)
+        .map(|dy| {
+            let lat = |f: f64| ground(c0, r0 + dy as f64 + f).1;
+            cogzilla_zonal::wgs84::geographic_cell_area_m2([0.0, lat(0.0)], [1.0, lat(1.0)]).abs()
+        })
+        .collect();
+    let mut same_cells = true;
+    let mut values = covered.as_ref().to_vec();
+    for (i, (value, _)) in values
+        .iter_mut()
+        .zip(coverage)
+        .enumerate()
+        .filter(|(_, (_, c))| **c == 1.0)
+    {
+        let (dx, dy) = (i % window.width, i / window.width);
+        *value = widths[dx] * bands[dy];
+        same_cells &= parts
+            .full_cells
+            .as_ref()
+            .is_some_and(|cells| (cells.at(dx, dy) - *value).abs() <= REL_TOL * *value);
+    }
+    if !same_cells {
+        parts.full_cells = None;
+    }
+    parts.covered = Some(covered_areas_from_values(projected, window, values)?);
+    Ok(())
+}
+
 /// Project `mask` onto the Zarr grid with the exactcover engine and prepare its coverage and
 /// weights. Returns `None` when the mask misses the grid.
 pub(super) fn prepare_engine_zone(
@@ -364,8 +552,13 @@ pub(super) fn prepare_engine_zone(
     let crs = &geo.crs.model;
     let is_geo = crs.is_geographic();
     if let ZarrGrid::Regular(aff) = &geo.grid {
+        // As in sampling, a last column that repeats the first a turn later counts once.
+        let columns = geo
+            .x_topology()
+            .unique_samples()
+            .map_or(ifd_w, |n| n.min(ifd_w));
         let desc = GridDesc {
-            width: u32::try_from(ifd_w).unwrap_or(u32::MAX),
+            width: u32::try_from(columns).unwrap_or(u32::MAX),
             height: u32::try_from(ifd_h).unwrap_or(u32::MAX),
             pixel_to_crs: *aff,
             gcp_poly: None,
@@ -384,45 +577,80 @@ pub(super) fn prepare_engine_zone(
         return Ok(Some((window, geom.into_parts())));
     }
 
-    // Rectilinear / curvilinear grids: identity pixel grid with a WGS84 -> pixel mapping.
-    let grid = zarr_pixel_grid(ifd_w, ifd_h)?;
+    // Rectilinear / curvilinear grids: identity cell grid with a WGS84 -> cell mapping.
     let is_wgs84_geo = crs.is_wgs84_degrees();
     let x_span = geo.native_x_span();
-    let to_pixel = |lon: f64, lat: f64| -> Option<(f64, f64)> {
+    let to_cell = |lon: f64, lat: f64| -> Option<(f64, f64)> {
         let (sx, sy) = lonlat_to_dataset_crs(crs, is_geo, is_wgs84_geo, 0.0, lon, lat);
         let (c, r) = if x_span.is_some() {
-            geo.crs_to_pixel_unwrapped(sx, sy)?
+            geo.crs_to_cell_unwrapped(sx, sy)?
         } else {
-            geo.crs_to_pixel_unwrapped(geo.lon_domain().wrap(sx), sy)?
+            geo.crs_to_cell_unwrapped(geo.lon_domain().wrap(sx), sy)?
         };
         Some((snap_near_int(c), snap_near_int(r)))
     };
-    let (projected, total_area_px) = match x_span {
-        Some(span) => {
-            let replicated = replicate_for_lon_span(mask, span, false).map_err(zonal_err)?;
-            let projected = replicated.project_with(&grid, to_pixel);
-            let total = if mask.polygons().is_empty() {
-                None
-            } else {
-                let first = replicate_for_lon_span(mask, span, true).map_err(zonal_err)?;
-                Some(first.project_with(&grid, to_pixel).area_px())
-            };
-            (projected, total)
+    // On a global axis a longitude turn is a whole number of cells, however uneven. Spread them
+    // evenly over 360° so the engine replicates, folds and unions parts across the seam as it does
+    // on a regular geographic grid. A merged duplicate endpoint lies beyond the grid.
+    let turn_cells = match &geo.grid {
+        ZarrGrid::Rectilinear1D(rect) if x_span.is_some() && rect.x.is_periodic() => {
+            Some(rect.x.cell_count())
         }
-        None => (mask.project_with(&grid, to_pixel), None),
+        _ => None,
+    };
+    let col_deg = turn_cells.map_or(1.0, |n| 360.0 / n as f64);
+    let (projected, total_area_px) = if let Some(n) = turn_cells {
+        let grid = Affine2D {
+            a: col_deg,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: 1.0,
+            f: 0.0,
+        };
+        let (w, h) = zarr_grid_dims(n, ifd_h)?;
+        let grid = ec_grid(&grid, w, h, true).map_err(zonal_err)?;
+        let split = split_at_uneven_edges(geo, mask.clone()).map_err(zonal_err)?;
+        let projected = split.project_with(&grid, |lon, lat| {
+            to_cell(lon, lat).map(|(c, r)| (c * col_deg, r))
+        });
+        (projected, None)
+    } else {
+        let grid = zarr_pixel_grid(ifd_w, ifd_h)?;
+        let project = |mask: PolygonMask| -> Result<_, ZarrError> {
+            let split = split_at_uneven_edges(geo, mask).map_err(zonal_err)?;
+            Ok(split.project_with(&grid, to_cell))
+        };
+        match x_span {
+            Some(span) => {
+                let replicated = replicate_for_lon_span(mask, span, false).map_err(zonal_err)?;
+                let projected = project(replicated)?;
+                let total = if mask.polygons().is_empty() {
+                    None
+                } else {
+                    let first = replicate_for_lon_span(mask, span, true).map_err(zonal_err)?;
+                    Some(project(first)?.area_px())
+                };
+                (projected, total)
+            }
+            None => (project(mask.clone())?, None),
+        }
     };
     let Some(window) = projected.window() else {
         return Ok(None);
     };
     reserve(window)?;
     let ground = |px: f64, py: f64| zarr_pixel_to_lonlat(geo, px, py);
+    let grid_ground = |x: f64, y: f64| ground(x / col_deg, y);
     let geom = ZonalGeom::new(
         projected,
-        GroundMapping::Mapped(&ground),
+        GroundMapping::Mapped(&grid_ground),
         Coverage::DEFAULT_MAX_CELLS,
     )
     .map_err(zonal_err)?;
+    let projected = geom.projected().clone();
     let mut parts = geom.into_parts();
+    use_exact_full_cell_areas(geo, &projected, &ground, &mut parts).map_err(zonal_err)?;
     if total_area_px.is_some() {
         parts.total_area_px = total_area_px;
     }
@@ -747,6 +975,52 @@ fn mask_native_bbox(geo: &ZarrGeo, mask: &PolygonMask) -> [f64; 4] {
     mask.bbox_in_crs(&geo.crs.model).unwrap_or(geo.bounds)
 }
 
+/// Size in cells of the native window under `mask`, with no output limit.
+///
+/// The cells of an uneven axis follow no average resolution, so on rectilinear grids this counts
+/// those that the mask's bounding box touches.
+fn mask_native_window(geo: &ZarrGeo, mask: &PolygonMask) -> (u32, u32) {
+    let bbox = mask_native_bbox(geo, mask);
+    let average = || crate::plan::dims::native_window_size(bbox, geo.bounds, geo.width, geo.height);
+    let ZarrGrid::Rectilinear1D(rect) = &geo.grid else {
+        return average();
+    };
+    let cells = |axis: &RectilinearAxis, lo: f64, hi: f64| {
+        let (a, b) = (axis.coord_to_cell(lo), axis.coord_to_cell(hi));
+        (
+            snap_near_int(a.min(b)).floor(),
+            snap_near_int(a.max(b)).ceil(),
+        )
+    };
+    let [west, south, east, north] = bbox;
+    let (x, y) = (&rect.x, &rect.y);
+    let columns = if x.is_periodic() {
+        let (lo, hi) = cells(x, west, east);
+        hi - lo
+    } else {
+        // A regional axis may be written in another longitude convention than the mask.
+        let turns: &[f64] = if geo.native_x_span().is_some() {
+            &[-360.0, 0.0, 360.0]
+        } else {
+            &[0.0]
+        };
+        let (lo, hi) = turns
+            .iter()
+            .map(|turn| (west + turn, east + turn))
+            .filter(|&(w, e)| w < x.max_val && e > x.min_val)
+            .map(|(w, e)| cells(x, w.max(x.min_val), e.min(x.max_val)))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (a, b)| {
+                (lo.min(a), hi.max(b))
+            });
+        hi - lo
+    };
+    let (top, bottom) = cells(y, south.max(y.min_val), north.min(y.max_val));
+    (
+        columns.clamp(1.0, x.cell_count() as f64) as u32,
+        (bottom - top).clamp(1.0, y.cell_count() as f64) as u32,
+    )
+}
+
 /// Apply the polygon preview cap only when the native window needs downsampling.
 /// Leaving dimensions unset preserves native coverage for small windows.
 pub fn apply_mask_max_size(
@@ -762,12 +1036,7 @@ pub fn apply_mask_max_size(
         return;
     }
     let cap = cap.min(4096);
-    let (w, h) = crate::plan::dims::native_window_size(
-        mask_native_bbox(geo, mask),
-        geo.bounds,
-        geo.width,
-        geo.height,
-    );
+    let (w, h) = mask_native_window(geo, mask);
     if w.max(h) <= cap {
         return;
     }
@@ -808,12 +1077,8 @@ async fn sampled_mask_stats<Z: ZarrStore>(
         .ok_or_else(|| ZarrError::InvalidSelection {
             detail: "cannot project statistics geometry".into(),
         })?;
-    let (nw, nh) = crate::plan::dims::native_window_dims(
-        mask_native_bbox(geo, mask),
-        geo.bounds,
-        geo.width,
-        geo.height,
-    );
+    let (nw, nh) = mask_native_window(geo, mask);
+    let (nw, nh) = crate::plan::dims::max_size_dims(nw, nh, 4096);
 
     for axis in 0..2 {
         if bbox[axis] == bbox[axis + 2] {
@@ -1159,7 +1424,7 @@ pub fn zarr_ring_lon_shifts(ring: &[(f64, f64)], geo: &ZarrGeo) -> Vec<f64> {
     ring_lon_shifts(ring, x_span)
 }
 
-/// Densify and project a WGS84 `(lon, lat)` ring into native pixel coordinates for any
+/// Densify and project a WGS84 `(lon, lat)` ring into native cell coordinates for any
 /// [`ZarrGeo`] grid (`Regular`, `Rectilinear1D`, or `Curvilinear2D`). Vertices that do not map
 /// become `(NaN, NaN)`; near-integer coordinates snap onto the grid line.
 pub fn densify_ring_lonlat_to_pixel_for_zarr(
@@ -1183,8 +1448,8 @@ pub fn densify_ring_lonlat_to_pixel_for_zarr(
             lonlat_to_dataset_crs(crs, is_geo_dataset, is_wgs84_geo, lon_shift_deg, lon, lat);
         let px = match &c2p {
             Some(inv) => Some(inv.forward(sx, sy)),
-            None if use_unwrapped => geo.crs_to_pixel_unwrapped(sx, sy),
-            None => geo.crs_to_pixel_unwrapped(geo.lon_domain().wrap(sx), sy),
+            None if use_unwrapped => geo.crs_to_cell_unwrapped(sx, sy),
+            None => geo.crs_to_cell_unwrapped(geo.lon_domain().wrap(sx), sy),
         };
         let (c, r) = px.unwrap_or((f64::NAN, f64::NAN));
         out.push((snap_near_int(c), snap_near_int(r)));

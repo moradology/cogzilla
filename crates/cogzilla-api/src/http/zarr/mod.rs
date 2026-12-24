@@ -29,6 +29,8 @@ mod tests_icechunk_crs;
 #[cfg(test)]
 mod tests_kerchunk;
 #[cfg(test)]
+mod tests_uneven_axes;
+#[cfg(test)]
 mod tests_vector;
 
 pub(crate) use self::bridge::{build_zarr_asset_info_value, zarr_zoom_range};
