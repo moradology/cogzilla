@@ -19,7 +19,7 @@ use crate::error::TilerError;
 use crate::geo::tile_box_intersects_cog;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc, tile_box_intersects_rpc};
 use crate::plan::RenderStyle;
-use crate::point_batch::sample_single_cog_point;
+use crate::point_batch::{PointBands, sample_single_cog_point};
 use crate::stac::item::EpochFootprintMode;
 use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_with_ortho};
 use crate::stac::native_assets::NativeStacAsset;
@@ -40,18 +40,21 @@ use crate::zonal_ext::native::compute_native_exact_multi_cog_expr_stats;
 
 pub(crate) use crate::band_stats::is_single_band_fast_stats;
 
-/// Query a single WGS84 point against a COG, returning `{coordinates, values, band_names, band_descriptions}`.
+/// Query `bands` of a COG at a single WGS84 point, returning `{coordinates, values, band_names, band_descriptions}`.
+#[allow(clippy::too_many_arguments)]
 pub async fn query_cog_point_json<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cog: &OpenedCog,
     lon: f64,
     lat: f64,
+    bands: PointBands,
     unscale: bool,
     nodata_override: Option<f64>,
     ortho: &OrthoOptions,
 ) -> Result<Value, TilerError> {
     let sampled =
-        sample_single_cog_point(ctx, cog, (lon, lat), unscale, nodata_override, ortho).await?;
+        sample_single_cog_point(ctx, cog, (lon, lat), bands, unscale, nodata_override, ortho)
+            .await?;
     Ok(json!({
         "coordinates": [lon, lat],
         "values": sampled.json_values(),
@@ -61,6 +64,8 @@ pub async fn query_cog_point_json<S: CogBlockStore>(
 }
 
 /// Concurrent point query fanout across format-polymorphic STAC assets.
+///
+/// Each result holds every source band, alpha included, so band numbers index it directly.
 #[allow(clippy::too_many_arguments)]
 pub async fn fanout_stac_point_queries<S: CogBlockStore>(
     ctx: &Arc<TilerContext<S>>,
@@ -73,7 +78,10 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
     tolerate_not_found: Option<EpochFootprintMode>,
 ) -> Result<Vec<Option<Value>>, TilerError> {
     let n = assets.len();
-    let counts: Vec<_> = assets.iter().map(|a| a.band_count() as usize).collect();
+    let counts: Vec<_> = assets
+        .iter()
+        .map(|a| usize::from(a.default_bands().source_count()))
+        .collect();
     let mut set = tokio::task::JoinSet::new();
     for (idx, asset) in assets.into_iter().enumerate() {
         let ctx_c = Arc::clone(ctx);
@@ -81,7 +89,17 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
         set.spawn(async move {
             let res = match asset {
                 NativeStacAsset::Cog(cog) => {
-                    query_cog_point_json(&ctx_c, &cog, lon, lat, unscale, nodata, &ortho_i).await
+                    query_cog_point_json(
+                        &ctx_c,
+                        &cog,
+                        lon,
+                        lat,
+                        PointBands::Source,
+                        unscale,
+                        nodata,
+                        &ortho_i,
+                    )
+                    .await
                 }
                 #[cfg(feature = "zarr")]
                 NativeStacAsset::Zarr(zarr) => {

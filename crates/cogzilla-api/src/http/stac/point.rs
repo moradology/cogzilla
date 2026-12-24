@@ -9,9 +9,10 @@ use crate::http::stac::helpers::{resolve_stac_epochs_raw, stac_reader_from_asset
 use crate::stac::StacSource;
 use bytes::Bytes;
 use cogzilla_tiler::TilerError;
+use cogzilla_tiler::point_batch::PointBands;
 use cogzilla_tiler::stac::route_ops::ResolvedStacRaw;
 use cogzilla_tiler::stac::server_helpers::{
-    assemble_multi_epoch_stac_point, assemble_single_epoch_stac_point,
+    assemble_multi_epoch_stac_point, assemble_single_epoch_stac_point, stac_point_bands,
 };
 use cogzilla_tiler::stac::server_ops::fanout_stac_point_queries;
 use std::sync::Arc;
@@ -43,7 +44,7 @@ pub(super) async fn handle_point(
     {
         ResolvedStacRaw::Multi(multi) => {
             let assets = multi.resolved.as_polymorphic();
-            let band_counts: Vec<usize> = assets.iter().map(|a| a.band_count() as usize).collect();
+            let default_bands: Vec<_> = assets.iter().map(|a| a.default_bands()).collect();
             let ordered = fanout_stac_point_queries(
                 &engine.tiler,
                 assets.clone(),
@@ -75,7 +76,7 @@ pub(super) async fn handle_point(
             };
             let pt_json = assemble_multi_epoch_stac_point(
                 &explicit_bidxs,
-                &band_counts,
+                &default_bands,
                 ordered,
                 &slot_descriptions,
                 rewritten_expr.as_deref(),
@@ -91,11 +92,13 @@ pub(super) async fn handle_point(
             resolved,
             rewritten_expr,
         } => {
+            let assets = resolved.as_polymorphic();
+            let default_bands: Vec<_> = assets.iter().map(|a| a.default_bands()).collect();
             let reader = stac_reader_from_assets(
                 engine,
                 &item,
                 names.clone(),
-                &resolved.as_polymorphic(),
+                &assets,
                 None,
                 rewritten_expr.clone(),
             );
@@ -104,8 +107,22 @@ pub(super) async fn handle_point(
                 nodata_override: pq.nodata,
                 ortho,
             };
+            let entry_opts = stac_entry_options(pq, &names);
+            let bands = stac_point_bands(
+                &names,
+                &entry_opts,
+                stac_prefix,
+                pq.expr_raw.as_deref(),
+                rewritten_expr.is_some(),
+                pq.asset_as_band,
+                &pq.bidx,
+            )?;
+            let bands = |slot: usize| match point_inputs.get(slot) {
+                Some(Some(_)) => PointBands::Source,
+                _ => bands[slot],
+            };
             let ordered: Vec<Option<serde_json::Value>> = reader
-                .point_per_asset(lon, lat, &opts)
+                .point_per_asset_bands(lon, lat, bands, &opts)
                 .await?
                 .into_iter()
                 .enumerate()
@@ -132,7 +149,6 @@ pub(super) async fn handle_point(
                     )))
                 })
                 .collect::<Result<_, TilerError>>()?;
-            let entry_opts = stac_entry_options(pq, &names);
             let pt_json = assemble_single_epoch_stac_point(
                 names,
                 ordered,
@@ -142,6 +158,7 @@ pub(super) async fn handle_point(
                 rewritten_expr,
                 pq.asset_as_band,
                 &pq.bidx,
+                &default_bands,
                 (x, y),
             )?;
             Ok((Bytes::from(pt_json.to_string()), "application/json"))

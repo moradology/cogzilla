@@ -160,7 +160,7 @@ fn keep_algorithm_bands_covers_all_branches() {
         has_expr: false,
         is_shown: false,
         has_asset_exprs: false,
-        default_bands: 4,
+        default_bands: 4.into(),
     };
 
     // 1. Default bands preserved for cast/ceil/floor into Npy or GeoTIFF.
@@ -191,7 +191,7 @@ fn keep_algorithm_bands_covers_all_branches() {
     // 2. Explicit bidx is preserved verbatim for 2 or 4+ bands.
     let explicit = AlgorithmBandHints {
         bidx: &[3, 1],
-        default_bands: 3,
+        default_bands: 3.into(),
         ..base
     };
     let got = keep_algorithm_bands(
@@ -228,7 +228,7 @@ fn keep_algorithm_bands_covers_all_branches() {
             ..base
         },
         AlgorithmBandHints {
-            default_bands: 3,
+            default_bands: 3.into(),
             ..base
         },
         AlgorithmBandHints {
@@ -252,7 +252,8 @@ fn keep_algorithm_bands_covers_all_branches() {
 #[test]
 fn bivariate_implicit_bands_validate_ranges_per_channel() {
     let mut inputs = StyleInputs::default();
-    let resolve = |inputs: &StyleInputs, n| build_bivariate_style(inputs, n, SampleType::Uint8);
+    let resolve =
+        |inputs: &StyleInputs, n: u16| build_bivariate_style(inputs, n.into(), SampleType::Uint8);
     for count in 0..=3 {
         assert_eq!(resolve(&inputs, 2).is_ok(), count <= 2);
         assert!(resolve(&inputs, 1).is_err());

@@ -59,7 +59,7 @@ fn compile_stats_parts_and_options_reject_excess_parts_spatial_ops_and_bad_algor
     let too_many: Vec<(String, String)> = (0..17)
         .map(|i| (format!("e{i}"), "b1".to_string()))
         .collect();
-    let err = compile_stats_parts(&q, too_many, Some(SampleType::Float32)).unwrap_err();
+    let err = compile_stats_parts(&q, too_many, Some(SampleType::Float32), 1.into()).unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
 
     // Valid band math expression compiles

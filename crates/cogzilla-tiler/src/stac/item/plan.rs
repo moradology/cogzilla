@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::error::TilerError;
+use crate::output::select::DefaultBands;
 
 use super::expr::{
     EpochFootprintMode, EpochToken, classify_footprint_mode_and_validate, parse_epoch_prefix,
@@ -292,19 +293,21 @@ pub fn plan_multi_epoch_stac(
 pub(crate) fn bind_multi_epoch_slots(
     items: &[Arc<StacItem>],
     plan: &MultiEpochPlan,
-    band_counts: &[u16],
+    default_bands: &[impl Into<DefaultBands> + Copy],
     expr_raw: Option<&str>,
     asset_as_band: bool,
 ) -> Result<BoundMultiEpochPlan, TilerError> {
-    if band_counts.len() != plan.selections.len() {
+    if default_bands.len() != plan.selections.len() {
         return Err(TilerError::BadRequest(
             "multi-epoch asset count mismatch".into(),
         ));
     }
-    let mut picked: Vec<Vec<u16>> = Vec::with_capacity(band_counts.len());
-    for (sel, &nb) in plan.selections.iter().zip(band_counts) {
+    let mut picked: Vec<Vec<u16>> = Vec::with_capacity(default_bands.len());
+    for (sel, &default) in plan.selections.iter().zip(default_bands) {
+        let default: DefaultBands = default.into();
         let bands = match &sel.explicit_bidx {
             Some(b) => {
+                let nb = default.source_count();
                 if let Some(&bad_b) = b.iter().find(|&&v| v == 0 || v > nb) {
                     return Err(TilerError::BadRequest(format!(
                         "band {bad_b} out of range for 't{}:{}' (dataset has {nb} bands)",
@@ -314,6 +317,7 @@ pub(crate) fn bind_multi_epoch_slots(
                 b.clone()
             }
             None if asset_as_band => {
+                let nb = default.count();
                 if nb != 1 {
                     return Err(TilerError::BadRequest(format!(
                         "Can't use `asset_as_band` for multibands asset ('t{}:{}' gives {nb} bands)",
@@ -322,7 +326,7 @@ pub(crate) fn bind_multi_epoch_slots(
                 }
                 vec![1]
             }
-            None => (1..=nb).collect(),
+            None => default.iter().collect(),
         };
         picked.push(bands);
     }

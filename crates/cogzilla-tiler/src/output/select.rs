@@ -50,12 +50,97 @@ pub fn supports_exact_f64_resample(mode: ResampleMode) -> bool {
     )
 }
 
-/// Number of non-alpha data bands in a TIFF IFD.
+/// The bands read when a request names none: every source band except alpha.
+///
+/// Alpha can sit anywhere among the extra samples (`ExtraSamples = [2, 0, 0]`), so the band count
+/// alone does not say which bands these are. Convert from a plain count for sources without an
+/// alpha band, such as a stack of one-band assets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultBands {
+    count: u16,
+    /// 1-based alpha band to skip.
+    alpha: Option<u16>,
+}
+
+impl DefaultBands {
+    /// Default bands of a TIFF IFD.
+    pub fn of(ifd: &cogzilla_tiff::IfdMeta) -> Self {
+        let spp = ifd.samples_per_pixel.max(1);
+        // A TIFF alpha band always follows at least one color sample.
+        let alpha = cogzilla_codec::alpha_channel_index(usize::from(spp), &ifd.extra_samples)
+            .map(|index| index as u16 + 1);
+        Self {
+            count: spp - u16::from(alpha.is_some()),
+            alpha,
+        }
+    }
+
+    /// Number of data bands.
+    pub const fn count(self) -> u16 {
+        self.count
+    }
+
+    /// Number of bands in the source, which is also the highest band a request may name.
+    pub const fn source_count(self) -> u16 {
+        self.count + self.alpha.is_some() as u16
+    }
+
+    /// 1-based source band of the data band at 0-based position `index`.
+    pub fn nth(self, index: u16) -> Option<u16> {
+        if index >= self.count {
+            return None;
+        }
+        let band = index.checked_add(1)?;
+        match self.alpha {
+            Some(alpha) if band >= alpha => band.checked_add(1),
+            _ => Some(band),
+        }
+    }
+
+    /// 1-based source bands, in file order.
+    pub fn iter(self) -> impl Iterator<Item = u16> {
+        (0..self.count).map_while(move |index| self.nth(index))
+    }
+
+    /// 1-based source bands of the first `N` data bands, `None` when there are fewer.
+    pub fn first<const N: usize>(self) -> Option<[u16; N]> {
+        let mut bands = [0; N];
+        for (index, band) in bands.iter_mut().enumerate() {
+            *band = self.nth(u16::try_from(index).ok()?)?;
+        }
+        Some(bands)
+    }
+
+    /// `band` of a source laid out as `self`, as the band at the same data position in `scene`.
+    ///
+    /// A band `scene` lacks becomes a number past its last band, so that reading it fails as any
+    /// missing band does rather than returning alpha.
+    #[cfg(feature = "mosaic")]
+    pub(crate) fn band_in(self, scene: Self, band: u16) -> u16 {
+        match (self == scene, self.iter().position(|b| b == band)) {
+            (false, Some(place)) => {
+                let place = place as u16;
+                scene.nth(place).unwrap_or_else(|| {
+                    scene
+                        .source_count()
+                        .saturating_add(place - scene.count)
+                        .saturating_add(1)
+                })
+            }
+            _ => band,
+        }
+    }
+}
+
+impl From<u16> for DefaultBands {
+    fn from(count: u16) -> Self {
+        Self { count, alpha: None }
+    }
+}
+
+/// Number of non-alpha data bands in a TIFF IFD. [`DefaultBands`] also says which they are.
 pub fn data_band_count(ifd: &cogzilla_tiff::IfdMeta) -> u16 {
-    let spp = ifd.samples_per_pixel.max(1);
-    let alpha = cogzilla_codec::alpha_channel_index(spp as usize, &ifd.extra_samples)
-        .map_or(0u16, |_| 1u16);
-    spp.saturating_sub(alpha).max(1)
+    DefaultBands::of(ifd).count()
 }
 
 /// Return the COG whose resolution, CRS, and bounds anchor the output target grid.
@@ -81,16 +166,15 @@ pub fn target_grid_cog<'a>(
     &cogs[0]
 }
 
-/// Build per-band labels for a multi-asset stack from asset `names`, per-asset band `bands`
-/// counts, and per-asset `(expression, selected_bands)` `options`.
+/// Build per-band labels for a multi-asset stack from asset `names`, per-asset default `bands`, and per-asset `(expression, selected_bands)` `options`.
 pub fn item_stack_names(
     names: &[String],
-    bands: &[u16],
+    bands: &[impl Into<DefaultBands> + Copy],
     options: &[(Option<String>, Option<Vec<u16>>)],
     as_band: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for ((name, &count), (own, chosen)) in names.iter().zip(bands).zip(options) {
+    for ((name, &default), (own, chosen)) in names.iter().zip(bands).zip(options) {
         if as_band {
             out.push(name.clone());
             continue;
@@ -98,7 +182,9 @@ pub fn item_stack_names(
         match own {
             Some(own) => out.extend(expression_parts(own).map(|part| format!("{name}_{part}"))),
             None => {
-                let read: Vec<u16> = chosen.clone().unwrap_or_else(|| (1..=count).collect());
+                let read: Vec<u16> = chosen
+                    .clone()
+                    .unwrap_or_else(|| default.into().iter().collect());
                 out.extend(read.iter().map(|k| format!("{name}_b{k}")));
             }
         }
@@ -275,8 +361,7 @@ pub fn parse_ext_format_with_quality(
         "npy" => OutputFormat::Npy,
         "" => {
             return Err(TilerError::BadRequest(
-                "format must not be empty (use png, webp, jpg, avif, jxl, f32, npy, or tif)"
-                    .into(),
+                "format must not be empty (use png, webp, jpg, avif, jxl, f32, npy, or tif)".into(),
             ));
         }
         other => {
@@ -304,6 +389,10 @@ pub fn reads_type<A: StacAssetLike>(assets: &[A]) -> SampleType {
 #[doc(hidden)]
 pub trait StacAssetLike: Clone {
     fn asset_band_count(&self) -> u16;
+    /// The bands read by default. Sources with an alpha band must override this.
+    fn asset_default_bands(&self) -> DefaultBands {
+        self.asset_band_count().into()
+    }
     fn asset_sample_type(&self) -> SampleType;
     fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32);
     fn asset_scale_offset_f64(&self, band: usize) -> (f64, f64) {
@@ -317,6 +406,9 @@ pub trait StacAssetLike: Clone {
 impl StacAssetLike for Arc<cogzilla_io::OpenedCog> {
     fn asset_band_count(&self) -> u16 {
         data_band_count(self.index.full_res())
+    }
+    fn asset_default_bands(&self) -> DefaultBands {
+        DefaultBands::of(self.index.full_res())
     }
     fn asset_sample_type(&self) -> SampleType {
         self.index.full_res().sample_type
@@ -346,6 +438,9 @@ impl<S: cogzilla_io::ByteStore> StacAssetLike for crate::stac::StacRasterAsset<S
     fn asset_band_count(&self) -> u16 {
         self.band_count()
     }
+    fn asset_default_bands(&self) -> DefaultBands {
+        self.default_bands()
+    }
     fn asset_sample_type(&self) -> SampleType {
         self.sample_type()
     }
@@ -357,7 +452,9 @@ impl<S: cogzilla_io::ByteStore> StacAssetLike for crate::stac::StacRasterAsset<S
         match self {
             crate::stac::StacRasterAsset::Cog(cog) => cog.asset_scale_offset_f64(band_0based),
             #[cfg(feature = "zarr")]
-            crate::stac::StacRasterAsset::Zarr(z) => z.meta.scale_offset_f64().unwrap_or((1.0, 0.0)),
+            crate::stac::StacRasterAsset::Zarr(z) => {
+                z.meta.scale_offset_f64().unwrap_or((1.0, 0.0))
+            }
             #[cfg(not(feature = "zarr"))]
             crate::stac::StacRasterAsset::_Phantom(_, never) => match *never {},
         }
@@ -376,13 +473,13 @@ impl<S: cogzilla_io::ByteStore> StacAssetLike for crate::stac::StacRasterAsset<S
     }
 }
 
-/// Use a lone asset's band count, one band per stacked asset, or one for an empty selection.
+/// Use a lone asset's data bands, one band per stacked asset, or one for an empty selection.
 #[doc(hidden)]
-pub fn default_band_count<A: StacAssetLike>(assets: &[A]) -> u16 {
+pub fn default_bands<A: StacAssetLike>(assets: &[A]) -> DefaultBands {
     match assets {
-        [] => 1,
-        [asset] => asset.asset_band_count(),
-        stack => stack.len() as u16,
+        [] => 1.into(),
+        [asset] => asset.asset_default_bands(),
+        stack => (stack.len() as u16).into(),
     }
 }
 

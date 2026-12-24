@@ -342,6 +342,29 @@ async fn reader_axis_limit_applies_to_plain_and_derived_exports_only() {
 }
 
 #[tokio::test]
+async fn default_export_bands_skip_a_non_trailing_alpha() {
+    let engine = WasmEngine::default();
+    let extra: Vec<u8> = [2u16, 0, 0]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let tif = cogzilla_tiff::fixture::RawTiffBuilder::new(2, 2)
+        .bands(6)
+        .photometric(2)
+        .extra_tag(338, 3, 3, extra)
+        .geo_4326_bbox([0.0, 0.0, 1.0, 1.0])
+        .pixels_u8(&[10, 20, 30, 255, 50, 60].repeat(4))
+        .build();
+    let url = "local://alpha-then-extra.tif";
+    engine.register_local_cog(url.into(), tif.into());
+    let cog = engine.ctx.open_cog(&engine.resolve_uri(url)).await.unwrap();
+    let mut req = CogExportRequest::default();
+    assert_eq!(resolve_export_bands(&req, &cog), [1, 2, 3, 5, 6]);
+    req.render.bidx = Some(crate::options::BandIndexInput::Multiple(vec![4, 6]));
+    assert_eq!(resolve_export_bands(&req, &cog), [4, 6]);
+}
+
+#[tokio::test]
 async fn repeated_band_budget_fails_before_reading_blocks() {
     let engine = WasmEngine::default();
     let url = "local://repeated.tif";

@@ -280,7 +280,8 @@ fn format_resolved_etag_encodes_single_multi_and_signed_zero_bits() {
 #[test]
 fn build_auto_channels_default_single_two_three_and_four_band_selection() {
     // Default 1-band -> single channel, is_three = false
-    let (ch, is_three) = build_auto_channels(&default_query(), 1, SampleType::Uint16).unwrap();
+    let (ch, is_three) =
+        build_auto_channels(&default_query(), 1.into(), SampleType::Uint16).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].needed_stack_bands(), vec![1]);
@@ -290,13 +291,15 @@ fn build_auto_channels_default_single_two_three_and_four_band_selection() {
     );
 
     // Default 2-band -> single channel (band 1), is_three = false
-    let (ch, is_three) = build_auto_channels(&default_query(), 2, SampleType::Uint8).unwrap();
+    let (ch, is_three) =
+        build_auto_channels(&default_query(), 2.into(), SampleType::Uint8).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].needed_stack_bands(), vec![1]);
 
     // Default 3-band -> 3 channels [1, 2, 3], is_three = true
-    let (ch, is_three) = build_auto_channels(&default_query(), 4, SampleType::Uint16).unwrap();
+    let (ch, is_three) =
+        build_auto_channels(&default_query(), 4.into(), SampleType::Uint16).unwrap();
     assert!(is_three);
     assert_eq!(ch.len(), 3);
     assert_eq!(ch[0].needed_stack_bands(), vec![1]);
@@ -310,7 +313,7 @@ fn build_auto_channels_default_single_two_three_and_four_band_selection() {
     // Explicit single band bidx=[3]
     let mut q = default_query();
     q.bidx = vec![3];
-    let (ch, is_three) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 4.into(), SampleType::Float32).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].needed_stack_bands(), vec![3]);
@@ -321,7 +324,7 @@ fn build_auto_channels_default_single_two_three_and_four_band_selection() {
 
     // Explicit 3 bands bidx=[4, 3, 2]
     q.bidx = vec![4, 3, 2];
-    let (ch, is_three) = build_auto_channels(&q, 4, SampleType::Uint8).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 4.into(), SampleType::Uint8).unwrap();
     assert!(is_three);
     assert_eq!(ch.len(), 3);
     assert_eq!(ch[0].needed_stack_bands(), vec![4]);
@@ -330,7 +333,7 @@ fn build_auto_channels_default_single_two_three_and_four_band_selection() {
 
     // Explicit 2 bands bidx=[2, 5] -> 2 Band channels, is_three = false
     q.bidx = vec![2, 5];
-    let (ch, is_three) = build_auto_channels(&q, 6, SampleType::Uint16).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 6.into(), SampleType::Uint16).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 2);
     assert_eq!(ch[0].needed_stack_bands(), vec![2]);
@@ -342,7 +345,7 @@ fn build_auto_channels_default_single_two_three_and_four_band_selection() {
 
     // Explicit 4 bands bidx=[1, 2, 3, 4] -> 4 Band channels, is_three = false
     q.bidx = vec![1, 2, 3, 4];
-    let (ch, is_three) = build_auto_channels(&q, 4, SampleType::Uint8).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 4.into(), SampleType::Uint8).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 4);
 }
@@ -352,20 +355,20 @@ fn build_auto_channels_spectral_presets() {
     // db: default band 1 and custom bidx=[3]
     let mut q = default_query();
     q.expr_raw = Some("db".into());
-    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Float32).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 2.into(), SampleType::Float32).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].needed_stack_bands(), vec![1]);
     assert_eq!(ch[0].fallback(), (-25.0, 0.0));
 
     q.bidx = vec![3];
-    let (ch, _) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
+    let (ch, _) = build_auto_channels(&q, 4.into(), SampleType::Float32).unwrap();
     assert_eq!(ch[0].needed_stack_bands(), vec![3]);
 
     // sar_rgb: 3 components with distinct fallbacks, default [1, 2] and custom [4, 2]
     let mut q = default_query();
     q.expr_raw = Some("sar_rgb".into());
-    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Float32).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 2.into(), SampleType::Float32).unwrap();
     assert!(is_three);
     assert_eq!(ch.len(), 3);
     assert_eq!(ch[0].needed_stack_bands(), vec![1, 2]);
@@ -374,33 +377,33 @@ fn build_auto_channels_spectral_presets() {
     assert_eq!(ch[2].fallback(), (0.0, 15.0));
 
     q.bidx = vec![4, 2];
-    let (ch, _) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
+    let (ch, _) = build_auto_channels(&q, 4.into(), SampleType::Float32).unwrap();
     assert_eq!(ch[0].needed_stack_bands(), vec![4, 2]);
 
     // evi: 3 bands, fallback (-0.2, 0.8)
     let mut q = default_query();
     q.expr_raw = Some("evi".into());
-    let (ch, is_three) = build_auto_channels(&q, 3, SampleType::Uint16).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 3.into(), SampleType::Uint16).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].needed_stack_bands(), vec![1, 2, 3]);
     assert_eq!(ch[0].fallback(), (-0.2, 0.8));
 
     q.bidx = vec![5, 4, 2];
-    let (ch, _) = build_auto_channels(&q, 6, SampleType::Uint16).unwrap();
+    let (ch, _) = build_auto_channels(&q, 6.into(), SampleType::Uint16).unwrap();
     assert_eq!(ch[0].needed_stack_bands(), vec![5, 4, 2]);
 
     // ndvi: 2-band spectral preset, fallback (-1.0, 1.0)
     let mut q = default_query();
     q.expr_raw = Some("ndvi".into());
-    let (ch, is_three) = build_auto_channels(&q, 4, SampleType::Uint16).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 4.into(), SampleType::Uint16).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].needed_stack_bands(), vec![1, 2]);
     assert_eq!(ch[0].fallback(), (-1.0, 1.0));
 
     q.bidx = vec![4, 3];
-    let (ch, _) = build_auto_channels(&q, 4, SampleType::Uint16).unwrap();
+    let (ch, _) = build_auto_channels(&q, 4.into(), SampleType::Uint16).unwrap();
     assert_eq!(ch[0].needed_stack_bands(), vec![4, 3]);
 }
 
@@ -410,7 +413,7 @@ fn build_auto_channels_custom_expressions_and_error_paths() {
     // Single custom expression -> fallback (-1.0, 1.0), is_three = false
     let mut q = default_query();
     q.expr_raw = Some("b1 * 2.0 + b2".into());
-    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Uint16).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 2.into(), SampleType::Uint16).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].fallback(), (-1.0, 1.0));
@@ -418,14 +421,14 @@ fn build_auto_channels_custom_expressions_and_error_paths() {
 
     // 2-part expression -> fallback (-1.0, 1.0), is_three = false
     q.expr_raw = Some("b1; b2".into());
-    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Uint16).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 2.into(), SampleType::Uint16).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 2);
     assert_eq!(ch[0].fallback(), (-1.0, 1.0));
 
     // 3-part expression -> dtype fallback (is_single_band = false), is_three = true
     q.expr_raw = Some("b3; b2; b1".into());
-    let (ch, is_three) = build_auto_channels(&q, 3, SampleType::Uint16).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 3.into(), SampleType::Uint16).unwrap();
     assert!(is_three);
     assert_eq!(ch.len(), 3);
     assert_eq!(
@@ -435,13 +438,13 @@ fn build_auto_channels_custom_expressions_and_error_paths() {
 
     // Empty / semicolon-only expression -> BadRequest
     q.expr_raw = Some(" ;  ; ".into());
-    let err = build_auto_channels(&q, 1, SampleType::Uint8).unwrap_err();
+    let err = build_auto_channels(&q, 1.into(), SampleType::Uint8).unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(ref msg) if msg.contains("empty expression")));
 
     // Syntax error -> BadRequest
     q.expr_raw = Some("b1 + *".into());
     assert!(matches!(
-        build_auto_channels(&q, 1, SampleType::Uint8),
+        build_auto_channels(&q, 1.into(), SampleType::Uint8),
         Err(TilerError::BadRequest(_))
     ));
 
@@ -450,11 +453,11 @@ fn build_auto_channels_custom_expressions_and_error_paths() {
     q.expr_raw = Some(long_expr);
     q.expr_op_budget = ExprProgram::MAX_OPS;
     assert!(matches!(
-        build_auto_channels(&q, 1, SampleType::Uint8),
+        build_auto_channels(&q, 1.into(), SampleType::Uint8),
         Err(TilerError::BadRequest(_))
     ));
     q.expr_op_budget = 512;
-    assert!(build_auto_channels(&q, 1, SampleType::Uint8).is_ok());
+    assert!(build_auto_channels(&q, 1.into(), SampleType::Uint8).is_ok());
 }
 
 #[cfg(feature = "expr-vm")]
@@ -464,7 +467,7 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     for dem_alg in ["hillshade", "slope", "contours", "terrarium", "terrainrgb"] {
         let mut q = default_query();
         q.algorithm = Some(dem_alg.into());
-        let err = build_auto_channels(&q, 1, SampleType::Float32).unwrap_err();
+        let err = build_auto_channels(&q, 1.into(), SampleType::Float32).unwrap_err();
         assert!(
             matches!(err, TilerError::BadRequest(ref msg) if msg.contains("terrain/DEM")),
             "expected DEM rejection for {dem_alg}, got {err:?}"
@@ -475,10 +478,10 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     let mut q = default_query();
     q.algorithm = Some("normalizedIndex".into());
     assert!(matches!(
-        build_auto_channels(&q, 1, SampleType::Uint16),
+        build_auto_channels(&q, 1.into(), SampleType::Uint16),
         Err(TilerError::BadRequest(_))
     ));
-    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Uint16).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 2.into(), SampleType::Uint16).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].fallback(), (-1.0, 1.0));
@@ -487,7 +490,7 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     let mut q = default_query();
     q.algorithm = Some("bitonal".into());
     q.threshold = 128.0;
-    let (ch, is_three) = build_auto_channels(&q, 1, SampleType::Uint8).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 1.into(), SampleType::Uint8).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].fallback(), (0.0, 255.0));
@@ -497,7 +500,7 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     q.algorithm = Some("sum".into());
     q.bidx = vec![1, 2, 3];
     let src_range = default_rescale_for_dtype(SampleType::Uint8, true);
-    let (ch, is_three) = build_auto_channels(&q, 3, SampleType::Uint8).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 3.into(), SampleType::Uint8).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].fallback(), (src_range.0, src_range.1 * 3.0));
@@ -506,7 +509,7 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     let mut q = default_query();
     q.algorithm = Some("mean".into());
     q.bidx = vec![1, 2];
-    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Uint16).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 2.into(), SampleType::Uint16).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(
@@ -519,7 +522,7 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     q.algorithm = Some("cast".into());
     q.cast_dtype = Some("uint8".into());
     q.bidx = vec![4, 3, 2, 1];
-    let (ch, is_three) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 4.into(), SampleType::Float32).unwrap();
     assert!(is_three);
     assert_eq!(ch.len(), 3);
     assert_eq!(ch[0].fallback(), (0.0, 255.0));
@@ -531,7 +534,7 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     let mut q = default_query();
     q.algorithm = Some("ceil".into());
     q.bidx = vec![2];
-    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Float32).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 2.into(), SampleType::Float32).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].fallback(), (0.0, 255.0));
@@ -540,13 +543,13 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     // Recognized non-expr algorithm -> BadRequest("is not band math")
     let mut q = default_query();
     q.algorithm = Some("lee".into());
-    let err = build_auto_channels(&q, 1, SampleType::Float32).unwrap_err();
+    let err = build_auto_channels(&q, 1.into(), SampleType::Float32).unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(ref msg) if msg.contains("is not band math")));
 
     // Unknown algorithm name falls through to band selection
     let mut q = default_query();
     q.algorithm = Some("nonexistent_alg_xyz".into());
-    let (ch, is_three) = build_auto_channels(&q, 1, SampleType::Uint8).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 1.into(), SampleType::Uint8).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert!(matches!(
@@ -564,7 +567,7 @@ fn build_auto_channels_composes_algorithm_over_expression() {
     let mut q = default_query();
     q.algorithm = Some("ceil".into());
     q.expr_raw = Some("b1 * 1.5".into());
-    let (ch, is_three) = build_auto_channels(&q, 1, SampleType::Float32).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 1.into(), SampleType::Float32).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     match &ch[0] {
@@ -582,7 +585,7 @@ fn build_auto_channels_composes_algorithm_over_expression() {
     q.algorithm = Some("hillshade".into());
     q.expr_raw = Some("b1 * 2.0".into());
     assert!(matches!(
-        build_auto_channels(&q, 1, SampleType::Float32),
+        build_auto_channels(&q, 1.into(), SampleType::Float32),
         Err(TilerError::BadRequest(_))
     ));
 }
@@ -592,7 +595,7 @@ fn build_auto_channels_handles_4band_bsi_and_preset_default_rescale() {
     let mut q = default_query();
     q.expr_raw = Some("bsi".into());
     q.bidx = vec![11, 4, 8, 2];
-    let (ch, is_three) = build_auto_channels(&q, 12, SampleType::Uint16).unwrap();
+    let (ch, is_three) = build_auto_channels(&q, 12.into(), SampleType::Uint16).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert!(matches!(
@@ -611,7 +614,7 @@ fn build_auto_channels_handles_4band_bsi_and_preset_default_rescale() {
     ] {
         let mut q = default_query();
         q.expr_raw = Some(name.into());
-        let (ch, _) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
+        let (ch, _) = build_auto_channels(&q, 4.into(), SampleType::Float32).unwrap();
         assert_eq!(
             ch[0].fallback(),
             expected,
@@ -634,7 +637,7 @@ mod async_tests {
         let tiler = make_tiler(store.clone());
         let q = default_query();
 
-        let r1 = resolve_cog_rescale_core(&tiler, &[], &q, &[], None, 1, SampleType::Uint8)
+        let r1 = resolve_cog_rescale_core(&tiler, &[], &q, &[], None, 1.into(), SampleType::Uint8)
             .await
             .unwrap();
         assert!(r1.is_none());
@@ -645,7 +648,7 @@ mod async_tests {
             &q,
             &[],
             None,
-            1,
+            1.into(),
             SampleType::Uint8,
         )
         .await
@@ -666,7 +669,7 @@ mod async_tests {
             &q,
             &[],
             None,
-            1,
+            1.into(),
             SampleType::Uint8,
         )
         .await
@@ -702,7 +705,7 @@ mod async_tests {
             &q,
             &[cog],
             None,
-            1,
+            1.into(),
             SampleType::Float32,
         )
         .await
@@ -738,7 +741,7 @@ mod async_tests {
             &q,
             &[cog],
             None,
-            3,
+            3.into(),
             SampleType::Uint16,
         )
         .await
@@ -777,7 +780,7 @@ mod async_tests {
             &q,
             &[c1, c2, c3],
             None,
-            3,
+            3.into(),
             SampleType::Float32,
         )
         .await
@@ -811,7 +814,7 @@ mod async_tests {
             &default_query(),
             &[Arc::clone(&cog)],
             None,
-            3,
+            3.into(),
             SampleType::Float32,
         )
         .await
@@ -830,7 +833,7 @@ mod async_tests {
             &default_query(),
             &[Arc::clone(&cog)],
             None,
-            1,
+            1.into(),
             SampleType::Float32,
         )
         .await
@@ -852,7 +855,7 @@ mod async_tests {
             &q2,
             &[Arc::clone(&cog)],
             None,
-            4,
+            4.into(),
             SampleType::Float32,
         )
         .await
@@ -874,7 +877,7 @@ mod async_tests {
             &q4,
             &[cog],
             None,
-            4,
+            4.into(),
             SampleType::Float32,
         )
         .await
@@ -898,7 +901,7 @@ mod async_tests {
                 &default_query(),
                 &[simple_cog(id, 1, dtype)],
                 None,
-                1,
+                1.into(),
                 dtype,
             )
             .await
@@ -958,7 +961,7 @@ mod async_tests {
             &q_raw,
             &[Arc::clone(&cog)],
             None,
-            1,
+            1.into(),
             SampleType::Uint16,
         )
         .await
@@ -976,7 +979,7 @@ mod async_tests {
             &q_unscaled,
             &[Arc::clone(&cog)],
             None,
-            1,
+            1.into(),
             SampleType::Uint16,
         )
         .await
@@ -994,7 +997,7 @@ mod async_tests {
             &q_nd,
             &[cog],
             None,
-            1,
+            1.into(),
             SampleType::Uint16,
         )
         .await
@@ -1026,7 +1029,7 @@ mod async_tests {
             &default_query(),
             &[Arc::clone(&cog)],
             None,
-            3,
+            3.into(),
             SampleType::Uint16,
         )
         .await
@@ -1047,7 +1050,7 @@ mod async_tests {
             &default_query(),
             &[Arc::clone(&cog)],
             None,
-            3,
+            3.into(),
             SampleType::Uint16,
         )
         .await
@@ -1068,7 +1071,7 @@ mod async_tests {
             &default_query(),
             &[cog],
             None,
-            3,
+            3.into(),
             SampleType::Uint16,
         )
         .await
@@ -1114,7 +1117,7 @@ mod async_tests {
             &q,
             &[c1, c2],
             Some(&[2, 1]),
-            2,
+            2.into(),
             SampleType::Float32,
         )
         .await
@@ -1148,7 +1151,7 @@ mod async_tests {
             &q_oob,
             &[Arc::clone(&cog)],
             None,
-            2,
+            2.into(),
             SampleType::Uint8,
         )
         .await
@@ -1163,7 +1166,7 @@ mod async_tests {
             &default_query(),
             &[cog],
             None,
-            1,
+            1.into(),
             SampleType::Uint8,
         )
         .await

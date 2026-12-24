@@ -335,7 +335,12 @@ where
             )
             .await?;
             reader
-                .read(gbox, &build_modality_read_opts(spec, true, false)?)
+                .read(
+                    gbox,
+                    &build_modality_read_opts(spec, true, false, || {
+                        reader.info().band_count.into()
+                    })?,
+                )
                 .await?
         }
         ModalityKind::Stac => {
@@ -367,7 +372,10 @@ where
             )
             .await?;
             reader
-                .read(gbox, &build_modality_read_opts(spec, false, false)?)
+                .read(
+                    gbox,
+                    &build_modality_read_opts(spec, false, false, || reader.default_bands())?,
+                )
                 .await?
         }
         ModalityKind::Mosaic => {
@@ -379,13 +387,21 @@ where
             };
             let reader = MosaicReader::new(ctx, catalog, query);
             reader
-                .read(gbox, &build_modality_read_opts(spec, true, true)?)
+                .read(
+                    gbox,
+                    &build_modality_read_opts(spec, true, true, || u16::MAX.into())?,
+                )
                 .await?
         }
         ModalityKind::Cog => {
             let reader = CogReader::open(ctx, &spec.uri).await?;
             reader
-                .read(gbox, &build_modality_read_opts(spec, true, true)?)
+                .read(
+                    gbox,
+                    &build_modality_read_opts(spec, true, true, || {
+                        cogzilla_tiler::output::DefaultBands::of(reader.cog.index.full_res())
+                    })?,
+                )
                 .await?
         }
     };
@@ -396,6 +412,7 @@ fn build_modality_read_opts(
     spec: &ModalitySpec,
     allow_expr: bool,
     allow_sar_filter: bool,
+    data_bands: impl FnOnce() -> cogzilla_tiler::output::DefaultBands,
 ) -> Result<ReadOpts, MlError> {
     RenderOptions {
         bands: (!spec.bands.is_empty()).then(|| spec.bands.clone()),
@@ -406,7 +423,7 @@ fn build_modality_read_opts(
         nodata: spec.nodata,
         ..Default::default()
     }
-    .into_read_opts()
+    .into_read_opts_for(data_bands)
     .map_err(|e| MlError::InvalidArgument(e.to_string()))
 }
 

@@ -26,6 +26,8 @@ use crate::error::TilerError;
 #[cfg(feature = "mosaic")]
 use crate::mosaic::fold::{FoldStep, OpenFold};
 #[cfg(feature = "mosaic")]
+use crate::output::select::DefaultBands;
+#[cfg(feature = "mosaic")]
 use crate::work::resize_lease_checked;
 use crate::work::{
     Admitted, acquire_lease_checked, exact_zonal_eval_bytes, ifd_decoded_blocks_bytes,
@@ -455,13 +457,27 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
         .expressions
         .as_deref()
         .map(crate::ExprProgram::wrap_all);
-    let mut sel_bands = match &expressions {
-        Some(_) if method.accepts_quality_expr() => {
-            (1..=crate::output::data_band_count(full)).collect()
-        }
-        Some(exprs) => needed_expr_bands(exprs),
-        None => select_default_bands(full, opts.bidx.as_deref()),
+    let operands = expressions.as_deref().map(needed_expr_bands);
+    // `quality_expr` numbers the data bands, which need not be the bands the output names.
+    let score_planes = if operands.is_some() && method.accepts_quality_expr() {
+        usize::from(DefaultBands::of(full).count())
+    } else {
+        0
     };
+    // Bands to read of a scene: those scored, then those of the output not among them.
+    let scene_bands = |ifd: &cogzilla_tiff::IfdMeta| match &operands {
+        Some(operands) => {
+            let mut bands: Vec<u16> = DefaultBands::of(ifd).iter().take(score_planes).collect();
+            for &b in operands {
+                if !bands.contains(&b) {
+                    bands.push(b);
+                }
+            }
+            bands
+        }
+        None => select_default_bands(ifd, opts.bidx.as_deref()),
+    };
+    let mut sel_bands = scene_bands(full);
     for &b1 in &sel_bands {
         if b1 == 0 || b1 > full.samples_per_pixel {
             return Err(TilerError::band_out_of_range(
@@ -473,8 +489,16 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
     if method == Selection::Count && expressions.is_none() {
         sel_bands.truncate(1);
     }
-    let inputs = sel_bands.len();
-    let nb = expressions.as_ref().map_or(inputs, Vec::len);
+    let nb = expressions.as_ref().map_or(sel_bands.len(), Vec::len);
+    // Scenes with alpha in different places may share fewer bands between score and output.
+    let inputs = if score_planes > 0 {
+        cogs.iter()
+            .map(|c| scene_bands(c.index.full_res()).len())
+            .max()
+            .unwrap_or(0)
+    } else {
+        sel_bands.len()
+    };
     if nb == 0 {
         return Ok(None);
     }
@@ -590,8 +614,18 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
         .or_else(|| primary.index.nodata.map(f64::from))
         .unwrap_or(0.0) as f32;
     let mut fold_step = FoldStep::Continue(OpenFold::new(
-        Fold::<f32>::try_new_with_score_bands(method, nb, inputs, win.n_px, quality_expr)?
-            .absent_as(absent),
+        Fold::<f32>::try_new_with_score_bands(
+            method,
+            nb,
+            if expressions.is_some() {
+                score_planes
+            } else {
+                nb
+            },
+            win.n_px,
+            quality_expr,
+        )?
+        .absent_as(absent),
         ifd.sample_type,
         DtypeRule::of(ifd.sample_type),
     ));
@@ -606,7 +640,14 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
         #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         let _ = scene_i;
         let asset_ifd = &asset_cog.index.ifds[ifd_idx];
-        if sel_bands.iter().any(|&b1| b1 > asset_ifd.samples_per_pixel) {
+        let mut planes = scene_bands(asset_ifd);
+        if operands.is_none() {
+            planes.truncate(inputs);
+        }
+        if (operands.is_none() && planes.len() < inputs)
+            || usize::from(DefaultBands::of(asset_ifd).count()) < score_planes
+            || planes.iter().any(|&b1| b1 > asset_ifd.samples_per_pixel)
+        {
             continue;
         }
         let scene_rule = DtypeRule::of(asset_ifd.sample_type);
@@ -650,10 +691,10 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
                 .or_else(|| asset_cog.index.nodata.map(f64::from))
         });
         let (all_tiles, is_planar) = win
-            .fetch_cog_tiles(ctx, asset_cog, ifd_idx, &sel_bands)
+            .fetch_cog_tiles(ctx, asset_cog, ifd_idx, &planes)
             .await?;
         let per_plane = win.blocks_x * win.blocks_y;
-        for (plane_i, &b1) in sel_bands.iter().enumerate() {
+        for (plane_i, &b1) in planes.iter().enumerate() {
             let b0 = (b1 - 1) as usize;
             let (slice, band_in_tile) = if is_planar {
                 (
@@ -686,7 +727,7 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
                 crate::zonal_native::eval_zonal_expr_into(
                     prog,
                     |b| {
-                        let offset = sel_bands.iter().position(|&id| id == b)? * win.n_px;
+                        let offset = planes.iter().position(|&id| id == b)? * win.n_px;
                         Some(&source[offset..offset + win.n_px])
                     },
                     None,
@@ -699,7 +740,7 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
             if method.accepts_quality_expr() {
                 open.push_scene_with_score_planes(
                     output.iter().copied(),
-                    source,
+                    &source[..score_planes * win.n_px],
                     scene_rule,
                     scene_integer,
                 )

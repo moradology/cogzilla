@@ -8,6 +8,7 @@ use crate::algorithm_math;
 use crate::algorithm_math::{compile_expr_or_preset, expression_parts};
 use crate::band_stats::StatsOptions;
 use crate::error::TilerError;
+use crate::output::select::DefaultBands;
 use crate::style::resolve::band_math_output_type;
 
 /// Borrowed inputs needed for [`compile_stats_parts`] and [`build_stats_options_with_bands`].
@@ -43,6 +44,7 @@ pub fn compile_stats_parts(
     q: &StatsInputs<'_>,
     parts: Vec<(String, String)>,
     read: Option<SampleType>,
+    data_bands: DefaultBands,
 ) -> Result<CompiledStatsParts, TilerError> {
     if parts.len() > 16 {
         return Err(TilerError::BadRequest(
@@ -65,7 +67,10 @@ pub fn compile_stats_parts(
     };
     let compiled = parts
         .into_iter()
-        .map(|(desc, text)| Ok((desc, compile_expr_or_preset(&text, max_ops, q.bidx)?)))
+        .map(|(desc, text)| {
+            let prog = compile_expr_or_preset(&text, max_ops, q.bidx, data_bands)?;
+            Ok((desc, prog))
+        })
         .collect::<Result<Vec<_>, TilerError>>()?;
     Ok((compiled, hist))
 }
@@ -73,13 +78,14 @@ pub fn compile_stats_parts(
 pub fn build_stats_options_with_bands(
     q: &StatsInputs<'_>,
     allow_expr: bool,
-    default_bands: u16,
+    default_bands: impl Into<DefaultBands>,
     read: Option<SampleType>,
 ) -> Result<StatsOptions, TilerError> {
     let mut opts = StatsOptions {
         resample: q.resample,
         ..StatsOptions::default()
     };
+    let default_bands = default_bands.into();
     if !q.percentiles.is_empty() {
         opts.percentiles = q.percentiles.to_vec();
     }
@@ -106,7 +112,7 @@ pub fn build_stats_options_with_bands(
         let parts: Vec<(String, String)> = expression_parts(raw)
             .map(|p| (p.to_string(), p.to_string()))
             .collect();
-        let (compiled, hist) = compile_stats_parts(q, parts, read)?;
+        let (compiled, hist) = compile_stats_parts(q, parts, read, default_bands)?;
         for (_, prog) in &compiled {
             if prog.halo_pixels() > 0 {
                 return Err(TilerError::BadRequest(format!(
@@ -125,7 +131,7 @@ pub fn build_stats_options_with_bands(
         let bands: Vec<u16> = if !q.bidx.is_empty() {
             q.bidx.to_vec()
         } else {
-            (1..=default_bands.clamp(1, 16)).collect()
+            default_bands.iter().take(16).collect()
         };
         let alg = alg_raw.to_ascii_lowercase();
         let expr_str = algorithm_math::band_math(&alg, &bands, None, q.cast_dtype, q.threshold)

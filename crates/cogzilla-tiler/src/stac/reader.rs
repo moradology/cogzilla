@@ -23,6 +23,7 @@ use crate::plan::{
 };
 #[cfg(feature = "zonal")]
 use crate::plan::{DatasetStatistics, DatasetStatsOpts};
+use crate::point_batch::PointBands;
 use crate::reader::{DatasetReader, render_via_read};
 use crate::stac::assets::{
     ResolvedAssets, StacRasterAsset, finalize_multi_epoch_expr, multi_epoch_slot_epochs,
@@ -260,7 +261,7 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
             match asset {
                 StacRasterAsset::Cog(cog) => {
                     let pr = CogReader::from_opened(ctx, Arc::clone(cog))
-                        .point(lon, lat, &opts)
+                        .point_bands(lon, lat, PointBands::Source, &opts)
                         .await?;
                     Ok::<_, TilerError>(pr.sample_at(usize::from(band_1based - 1)))
                 }
@@ -390,6 +391,19 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
         self.rewritten_expr.as_deref()
     }
 
+    /// The bands a render or read selects when none are named: skips a single-COG asset's alpha
+    /// band (matching the direct `CogReader` delegation in `read` and `render`) and otherwise
+    /// returns the contiguous logical slots after multi-asset slot expansion.
+    pub fn default_bands(&self) -> crate::output::DefaultBands {
+        if self.slot_bands.is_none()
+            && let ResolvedAssets::AllCog(ref cogs) = self.assets
+            && let [cog] = cogs.as_slice()
+        {
+            return crate::output::DefaultBands::of(cog.index.full_res());
+        }
+        self.info().band_count.into()
+    }
+
     // Explicit slots are already expanded. Otherwise stack data bands in asset order,
     // matching the asset_bN keys used by statistics().
     fn band_slots(
@@ -401,9 +415,10 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
                 .slot_bands
                 .as_ref()
                 .map(|bands| bands.get(i).copied().unwrap_or(1));
-            let count = asset.band_count();
-            let bands = selected.map_or(1..=count, |b| b..=b);
-            bands.map(move |b| {
+            let default = asset.default_bands();
+            let count = default.count();
+            let bands: Vec<u16> = selected.map_or_else(|| default.iter().collect(), |b| vec![b]);
+            bands.into_iter().map(move |b| {
                 let name = self
                     .asset_names
                     .get(i)
@@ -448,7 +463,7 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
         )
     }
 
-    /// Sample every asset concurrently at `(lon, lat)`, preserving all bands of each asset
+    /// Sample every asset concurrently at `(lon, lat)`, preserving all data bands of each asset
     /// (useful when assets are multi-band COGs).
     pub async fn point_per_asset(
         &self,
@@ -456,9 +471,22 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
         lat: f64,
         opts: &PointOpts,
     ) -> Result<Vec<PointResult>, TilerError> {
+        self.point_per_asset_bands(lon, lat, |_| PointBands::Data, opts)
+            .await
+    }
+
+    /// [`Self::point_per_asset`], reading `bands(i)` of the asset at position `i`.
+    pub async fn point_per_asset_bands(
+        &self,
+        lon: f64,
+        lat: f64,
+        bands: impl Fn(usize) -> PointBands,
+        opts: &PointOpts,
+    ) -> Result<Vec<PointResult>, TilerError> {
         let poly = self.assets.as_polymorphic();
         let default_nodata = self.default_nodata;
-        let futs = poly.iter().cloned().map(|asset| {
+        let futs = poly.iter().cloned().enumerate().map(|(i, asset)| {
+            let asset_bands = bands(i);
             let ctx = Arc::clone(&self.ctx);
             let mut opts = opts.clone();
             if opts.nodata_override.is_none() {
@@ -468,7 +496,7 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
                 match asset {
                     StacRasterAsset::Cog(cog) => {
                         CogReader::from_opened(ctx, cog)
-                            .point(lon, lat, &opts)
+                            .point_bands(lon, lat, asset_bands, &opts)
                             .await
                     }
                     #[cfg(feature = "zarr")]
@@ -490,12 +518,16 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
             }
         });
         join_asset_samples(futs, |i| {
-            let count = poly[i].band_count() as usize;
+            let default = poly[i].default_bands();
+            let read: Vec<u16> = match bands(i) {
+                PointBands::Data => default.iter().collect(),
+                PointBands::Source => (1..=default.source_count()).collect(),
+            };
             PointResult {
                 exact_values: vec![],
                 coordinates: [lon, lat],
-                values: vec![None; count],
-                band_names: (1..=count).map(|b| format!("b{b}")).collect(),
+                values: vec![None; read.len()],
+                band_names: read.iter().map(|b| format!("b{b}")).collect(),
             }
         })
         .await
@@ -568,16 +600,21 @@ impl<S: CogBlockStore> StacReader<S, S> {
                 super::item::rewrite_stac_expr_to(expr, &asset_names, |asset, name, band| {
                     let i = asset - 1;
                     let band = band.unwrap_or(1);
-                    if band == 0 || band > usize::from(poly[i].band_count()) {
-                        return Err(TilerError::BadRequest(format!(
-                            "band {band} out of range for asset '{name}'"
-                        )));
-                    }
+                    let place = poly[i]
+                        .default_bands()
+                        .iter()
+                        .position(|b| usize::from(b) == band)
+                        .ok_or_else(|| {
+                            TilerError::BadRequest(format!(
+                                "band {band} out of range for asset '{name}'"
+                            ))
+                        })?;
                     Ok(poly[..i]
                         .iter()
                         .map(|a| usize::from(a.band_count()))
                         .sum::<usize>()
-                        + band)
+                        + place
+                        + 1)
                 })
             })
             .transpose()?;
@@ -610,6 +647,10 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         self.info_with_ortho(&crate::ortho::OrthoOptions::default())
+    }
+
+    fn default_bands(&self) -> crate::output::DefaultBands {
+        StacReader::default_bands(self)
     }
 
     #[cfg(feature = "polygon-stats")]
@@ -900,7 +941,9 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
     }
 
     async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
-        let samples = self.point_per_asset(lon, lat, opts).await?;
+        let samples = self
+            .point_per_asset_bands(lon, lat, |_| PointBands::Source, opts)
+            .await?;
         let mut values = Vec::new();
         let mut exact_values = Vec::new();
         let mut band_names = Vec::new();
@@ -914,6 +957,10 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
             band_names.push(name);
         }
         if let Some(expr) = self.rewritten_expr() {
+            // The bands of a lone asset's expression are the file's, not places among its slots.
+            if let ([only], None) = (samples.as_slice(), &self.slot_bands) {
+                values.clone_from(&only.values);
+            }
             (values, band_names) = eval_point_expression(expr, &values)?;
             exact_values.clear();
         }

@@ -17,6 +17,7 @@ use bytes::Bytes;
 use cogzilla_tiler::Selection;
 use cogzilla_tiler::geo::cog_native_epsg_and_bounds;
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
+use cogzilla_tiler::output::DefaultBands;
 use cogzilla_tiler::{
     Affine2D, AlignedF32Slab, BandMeta, BandSelection, CogReader, Compression, CrsModel,
     DatasetReader, GeoBox, GeoTiffBufferMask, MultiCogReader, NativeCrop, OpenedCog, OutputFormat,
@@ -676,14 +677,7 @@ fn resolve_export_bands(req: &CogExportRequest, cog: &OpenedCog) -> Vec<u16> {
     if let Some(ref b) = req.render.bidx {
         return b.clone().into_vec();
     }
-    let full = cog.index.full_res();
-    let alpha_count = full
-        .extra_samples
-        .iter()
-        .filter(|&&es| es == 1 || es == 2)
-        .count() as u16;
-    let data_bands = full.samples_per_pixel.saturating_sub(alpha_count).max(1);
-    (1..=data_bands).collect()
+    DefaultBands::of(cog.index.full_res()).iter().collect()
 }
 
 /// Wrap raw CHW `f32` bytes (produced by `render(..., OutputFormat::RawF32)` for derived
@@ -756,13 +750,13 @@ async fn render_derived_export(
     reader: &impl DatasetReader,
     geobox: GeoBox,
     req: &CogExportRequest,
-    band_count: u16,
+    bands: DefaultBands,
     asset_count: usize,
     gt_opts: GeoTiffWriteOptions,
     on_progress: &mut impl FnMut(&'static str, f32),
 ) -> Result<Bytes, WasmError> {
     let mut plan =
-        build_render_plan(&req.render, band_count, asset_count).map_err(WasmError::bad_request)?;
+        build_render_plan(&req.render, bands, asset_count).map_err(WasmError::bad_request)?;
     check_export_budget(
         geobox.width,
         geobox.height,
@@ -838,7 +832,7 @@ impl WasmEngine {
             on_progress("reading", 0.45);
             let mosaic = self.build_mosaic_reader(&resolved_urls, &opened_cogs, method);
             if is_derived_product(&req.render) {
-                let bands = primary.index.full_res().samples_per_pixel;
+                let bands = DefaultBands::of(primary.index.full_res());
                 return render_derived_export(
                     &mosaic,
                     geobox,
@@ -884,7 +878,7 @@ impl WasmEngine {
             let geobox = resolve_export_geobox(primary, req)?;
 
             on_progress("reading", 0.45);
-            let bands = primary.index.full_res().samples_per_pixel;
+            let bands = DefaultBands::of(primary.index.full_res());
             let asset_count = cogs.len();
             let reader = MultiCogReader::new(Arc::clone(&self.ctx), cogs);
             return render_derived_export(
@@ -908,7 +902,7 @@ impl WasmEngine {
 
         on_progress("reading", 0.45);
         if is_derived_product(&req.render) {
-            let bands = reader.info().band_count;
+            let bands = DefaultBands::of(reader.cog.index.full_res());
             return render_derived_export(
                 &reader,
                 geobox,

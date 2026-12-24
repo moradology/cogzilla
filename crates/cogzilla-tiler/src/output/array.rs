@@ -315,7 +315,7 @@ fn unscaled_nodata(
         nd * scale + offset
     };
     if bidx.is_empty() {
-        (1..=asset.asset_band_count()).map(unscale).collect()
+        asset.asset_default_bands().iter().map(unscale).collect()
     } else {
         bidx.iter().copied().map(unscale).collect()
     }

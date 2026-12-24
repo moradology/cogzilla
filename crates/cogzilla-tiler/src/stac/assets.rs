@@ -11,6 +11,7 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, cog_wgs84_bounds_with_ortho};
+use crate::output::select::DefaultBands;
 use crate::stac::item::{
     AssetFormat, EpochAssetSelection, MultiEpochPlan, StacAssetMeta, StacItem, StacZarrSlotOpts,
     bind_multi_epoch_slots, rewrite_stac_expr, select_stac_asset_names,
@@ -56,11 +57,17 @@ impl<S: ByteStore> std::fmt::Debug for StacRasterAsset<S> {
 }
 
 impl<S: ByteStore> StacRasterAsset<S> {
+    /// Number of data bands, not counting alpha.
     pub fn band_count(&self) -> u16 {
+        self.default_bands().count()
+    }
+
+    /// The data bands, which skip alpha wherever it sits.
+    pub fn default_bands(&self) -> DefaultBands {
         match self {
-            Self::Cog(cog) => crate::output::data_band_count(cog.index.full_res()),
+            Self::Cog(cog) => DefaultBands::of(cog.index.full_res()),
             #[cfg(feature = "zarr")]
-            Self::Zarr(_) => 1,
+            Self::Zarr(_) => 1.into(),
             #[cfg(not(feature = "zarr"))]
             Self::_Phantom(_, never) => match *never {},
         }
@@ -520,8 +527,8 @@ pub fn finalize_multi_epoch_expr<S: ByteStore>(
     expr_raw: Option<&str>,
     asset_as_band: bool,
 ) -> Result<FinalizedMultiEpochExpr<S>, TilerError> {
-    let band_counts: Vec<u16> = assets.iter().map(StacRasterAsset::band_count).collect();
-    let bound = bind_multi_epoch_slots(items, plan, &band_counts, expr_raw, asset_as_band)?;
+    let default_bands: Vec<_> = assets.iter().map(StacRasterAsset::default_bands).collect();
+    let bound = bind_multi_epoch_slots(items, plan, &default_bands, expr_raw, asset_as_band)?;
     if bound.picked.iter().all(|b| b.as_slice() == [1]) {
         return Ok((assets, None, bound.rewritten_expr, bound.slot_descriptions));
     }

@@ -1,7 +1,9 @@
 //! Pure STAC expression stacking, band-token substitution, and bbox rendering helpers.
 
+use crate::algorithm_math::names_preset;
 use crate::array_type::ArrayRule;
 use crate::error::TilerError;
+use crate::output::select::DefaultBands;
 use crate::stac::item::{rewrite_stac_expr_with, stacked_band_offsets};
 use crate::stac::server_helpers::rewrite_named_stac_point_expr;
 pub use crate::stac::server_helpers::{
@@ -73,7 +75,7 @@ pub struct StacAssetExpansionPlan {
 #[allow(clippy::too_many_arguments)]
 pub fn expand_stac_asset_bidx_plan(
     names: &[String],
-    band_counts: &[u16],
+    default_bands: &[impl Into<DefaultBands> + Copy],
     sample_types: &[SampleType],
     options: &[(Option<String>, Option<Vec<u16>>)],
     original_expr: Option<String>,
@@ -89,10 +91,14 @@ pub fn expand_stac_asset_bidx_plan(
             .as_deref()
             .is_some_and(|expr| names_in_expression(expr, names));
     let mut picked: Vec<Vec<u16>> = Vec::with_capacity(names.len());
-    for ((name, &nb), (own, sel)) in names.iter().zip(band_counts).zip(options) {
+    for ((name, &default), (own, sel)) in names.iter().zip(default_bands).zip(options) {
+        let default: DefaultBands = default.into();
         let bands: Vec<u16> = match (own, sel) {
-            (Some(_), _) | (None, None) => (1..=nb).collect(),
+            // The asset's own band math names source bands.
+            (Some(_), _) => (1..=default.source_count()).collect(),
+            (None, None) => default.iter().collect(),
             (None, Some(sel)) => {
+                let nb = default.source_count();
                 if let Some(&b) = sel.iter().find(|&&b| b == 0 || b > nb) {
                     return Err(TilerError::BadRequest(format!(
                         "band {b} out of range for asset '{name}' (dataset has {nb} bands)"
@@ -157,6 +163,10 @@ pub fn expand_stac_asset_bidx_plan(
                             ))),
                         },
                     )?);
+                    // A named preset takes its operands from `bidx`.
+                    if bidx_empty && names_preset(expr) {
+                        query_edit = AssetQueryEdit::ReplaceGlobalBands(sel.clone());
+                    }
                 }
                 _ if bidx_empty => query_edit = AssetQueryEdit::ReplaceGlobalBands(sel.clone()),
                 _ => {}

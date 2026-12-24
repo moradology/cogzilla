@@ -299,6 +299,56 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn single_asset_expressions_read_file_bands_past_alpha() {
+        let bounds = [10., 20., 11., 21.];
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://alpha/six.tif",
+            cogzilla_tiff::fixture::RawTiffBuilder::new(4, 4)
+                .bands(6)
+                .photometric(2)
+                .extra_tag(
+                    338,
+                    3,
+                    3,
+                    [2u16, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                )
+                .geo_4326_bbox(bounds)
+                .pixels_u8(&[10, 20, 30, 255, 50, 60].repeat(16))
+                .build(),
+        );
+        let uri = "mem://alpha/item.json";
+        let item = serde_json::json!({
+            "type": "Feature", "id": "alpha", "bbox": bounds,
+            "assets": {"data": {"href": "./six.tif"}}
+        });
+        store.insert(uri, item.to_string().into_bytes());
+        let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+        let grid = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
+        for (expr, want) in [
+            ("data_b4", 255.),
+            ("data_b5", 50.),
+            ("data_b6", 60.),
+            ("data_b6 - data_b5", 10.),
+            ("data", 10.),
+        ] {
+            let reader = StacReader::open(ctx.clone(), uri, &["data".into()], Some(expr), None)
+                .await
+                .unwrap();
+            let point = reader.point(10.5, 20.5, &PointOpts::default()).await;
+            assert_eq!(point.unwrap().values, [Some(want)], "{expr}");
+            let read = reader.read(&grid, &ReadOpts::default()).await.unwrap();
+            assert_eq!(f64::from(read.band_to_f32(0).unwrap()[0]), want, "{expr}");
+        }
+        // Without an expression the reader gives the data bands.
+        let reader = StacReader::open(ctx, uri, &["data".into()], None, None)
+            .await
+            .unwrap();
+        let point = reader.point(10.5, 20.5, &PointOpts::default()).await;
+        assert_eq!(point.unwrap().values, [10., 20., 30., 50., 60.].map(Some));
+    }
+
+    #[tokio::test]
     async fn stac_multiband_explicit_slot_keeps_source_metadata() {
         let bounds = [10., 20., 11., 21.];
         let store = MemoryByteStore::new();

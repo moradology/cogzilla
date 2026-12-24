@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::{cog_bounds, effective_nodata_override, render_cogs_with_plan};
 use crate::engine::TileEngine;
-use crate::http::format::{data_band_count, widest_sample_type};
+use crate::http::format::{default_bands, widest_sample_type};
 use crate::http::geo::tile_intersects_cog_with_ortho;
 use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms};
 use crate::http::parsing::parse_pq_ext_format;
@@ -132,11 +132,7 @@ async fn render_rgba_tile(
     tile: TileCoord,
     ext: &str,
 ) -> Result<Option<Vec<u8>>, TilerError> {
-    let db = if cogs.len() > 1 {
-        cogs.len() as u16
-    } else {
-        data_band_count(cogs[0].index.full_res())
-    };
+    let db = default_bands(cogs);
     let params = TileRequestParams {
         tile,
         scale_opt: None,

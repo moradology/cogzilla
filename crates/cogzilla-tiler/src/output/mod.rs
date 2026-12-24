@@ -13,6 +13,6 @@ pub(crate) mod scientific_jxl;
 pub mod select;
 
 pub use select::{
-    array_in_its_type, array_in_its_type_rounded, data_band_count, item_stack_names,
+    DefaultBands, array_in_its_type, array_in_its_type_rounded, data_band_count, item_stack_names,
     target_grid_cog,
 };

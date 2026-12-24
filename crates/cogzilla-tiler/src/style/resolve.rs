@@ -14,6 +14,7 @@ use crate::array_type::ArrayRule;
 use crate::array_type::default_rescale_for_dtype;
 use crate::context::BoundedLruMap;
 use crate::error::TilerError;
+use crate::output::select::DefaultBands;
 use crate::plan::RenderStyle;
 
 use crate::algorithm_math;
@@ -82,20 +83,22 @@ pub(crate) fn resolve_expression_preset(raw: &str) -> Option<SpectralExpr> {
 
 /// Lower a single-output [`SpectralExpr`] preset into a compiled [`ExprProgram`].
 /// Returns `None` for multi-output presets (e.g. `SarRgb`).
-pub(crate) fn preset_program(preset: SpectralExpr) -> Option<ExprProgram> {
+pub(crate) fn preset_program(
+    preset: SpectralExpr,
+    bidx: &[u16],
+    data_bands: DefaultBands,
+) -> Result<Option<ExprProgram>, TilerError> {
+    let bands = algorithm_math::preset_bands(preset.as_str(), preset, bidx, data_bands)?;
     #[cfg(feature = "expr-vm")]
     {
-        let ops = preset.to_ops()?;
-        ExprProgram::from_pointwise_ops(
-            ops.to_vec(),
-            (1..=preset.required_bands() as u16).collect(),
-        )
-        .ok()
+        Ok(preset
+            .to_ops()
+            .and_then(|ops| ExprProgram::from_pointwise_ops(ops.to_vec(), bands).ok()))
     }
     #[cfg(not(feature = "expr-vm"))]
     {
-        let _ = preset;
-        None
+        let _ = bands;
+        Ok(None)
     }
 }
 
@@ -547,6 +550,7 @@ pub(crate) fn resolve_dem_style(
 pub(crate) fn bind_speckle_inputs(
     def_name: &str,
     bands: &[u16],
+    data_bands: DefaultBands,
     expr_raw: Option<&str>,
 ) -> Result<(Vec<u16>, Option<SpectralExpr>), TilerError> {
     let post = match expr_raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -561,7 +565,7 @@ pub(crate) fn bind_speckle_inputs(
         Some(preset) => {
             let need = preset.required_bands();
             if bands.is_empty() {
-                (1..=need as u16).collect()
+                algorithm_math::preset_bands(preset.as_str(), preset, bands, data_bands)?
             } else if bands.len() < need {
                 return Err(TilerError::BadRequest(format!(
                     "algorithm '{def_name}' with post-expression '{}' requires at least {need} bands, got {}",
@@ -581,7 +585,7 @@ pub(crate) fn bind_speckle_inputs(
 /// Resolve scene input bands for a reducer whose result has a different layout.
 pub fn build_selection_read_style(
     inputs: &StyleInputs<'_>,
-    default_bands: u16,
+    default_bands: DefaultBands,
     sample_type: SampleType,
     method: cogzilla_kernel::pixel_selection::Selection,
 ) -> Result<RenderStyle, TilerError> {
@@ -594,13 +598,14 @@ pub fn build_selection_read_style(
         && inputs.complex_mode_error.is_none()
     {
         let bands = if inputs.bidx.is_empty() {
-            (1..=default_bands).collect::<Vec<_>>()
+            default_bands.iter().collect::<Vec<_>>()
         } else {
             inputs.bidx.to_vec()
         };
-        if bands.iter().any(|&band| band == 0 || band > default_bands) {
+        let count = default_bands.source_count();
+        if bands.iter().any(|&band| band == 0 || band > count) {
             return Err(TilerError::BadRequest(format!(
-                "bidx references a band outside this scene's {default_bands} data bands"
+                "bidx references a band outside this scene's {count} bands"
             )));
         }
         if method == Selection::Count {
@@ -628,19 +633,19 @@ fn vector_field_style(
     name: &str,
     bidx: &[u16],
     has_expr: bool,
-    default_bands: u16,
+    default_bands: DefaultBands,
 ) -> Result<RenderStyle, TilerError> {
     match bidx {
         [u, v] if !has_expr => Ok(RenderStyle::MultiBand {
             bands_1based: vec![*u, *v],
         }),
-        [] if !has_expr && default_bands == 2 => Ok(RenderStyle::MultiBand {
-            bands_1based: vec![1, 2],
+        [] if !has_expr && default_bands.count() == 2 => Ok(RenderStyle::MultiBand {
+            bands_1based: default_bands.iter().collect(),
         }),
         _ => Err(TilerError::BadRequest(format!(
             "algorithm '{name}' requires exactly 2 (U, V) bands: a 2-band source or bidx=u&bidx=v (got {} band(s))",
             if bidx.is_empty() {
-                default_bands as usize
+                usize::from(default_bands.count())
             } else {
                 bidx.len()
             }
@@ -650,9 +655,10 @@ fn vector_field_style(
 
 pub fn build_render_style(
     pq: &StyleInputs<'_>,
-    default_bands: u16,
+    default_bands: impl Into<DefaultBands>,
     sample_type: SampleType,
 ) -> Result<RenderStyle, TilerError> {
+    let default_bands = default_bands.into();
     if pq.bidx.len() > crate::MAX_BIDX_BANDS {
         return Err(TilerError::BadRequest(format!(
             "bidx count {} exceeds maximum of {} bands",
@@ -744,7 +750,8 @@ pub fn build_render_style(
                         def.name
                     )));
                 };
-                let (bands_1based, post) = bind_speckle_inputs(def.name, pq.bidx, pq.expr_raw)?;
+                let (bands_1based, post) =
+                    bind_speckle_inputs(def.name, pq.bidx, default_bands, pq.expr_raw)?;
                 let (rescale_min, rescale_max) = if matches!(post, Some(SpectralExpr::SarRgb)) {
                     sar_rgb_rescale(rescale_vals)?
                 } else if pq.speckle_to_db {
@@ -775,12 +782,12 @@ pub fn build_render_style(
             }
             AlgorithmId::LuptonRgb => {
                 let bands: [u16; 3] = if pq.bidx.is_empty() {
-                    if default_bands < 3 {
-                        return Err(TilerError::BadRequest(format!(
-                            "lupton_rgb requires 3 bands (dataset provides {default_bands})"
-                        )));
-                    }
-                    [1, 2, 3]
+                    default_bands.first().ok_or_else(|| {
+                        TilerError::BadRequest(format!(
+                            "lupton_rgb requires 3 bands (dataset provides {})",
+                            default_bands.count()
+                        ))
+                    })?
                 } else if pq.bidx.len() < 3 {
                     return Err(TilerError::BadRequest(format!(
                         "lupton_rgb requires 3 bands, got {}",
@@ -798,7 +805,7 @@ pub fn build_render_style(
                 let bands: Vec<u16> = if !pq.bidx.is_empty() {
                     pq.bidx.to_vec()
                 } else {
-                    (1..=default_bands).collect()
+                    default_bands.iter().collect()
                 };
                 if bands.len() != 4 && bands.len() != 5 {
                     return Err(TilerError::BadRequest(format!(
@@ -897,35 +904,22 @@ pub fn build_render_style(
     if let Some(raw_expr) = pq.expr_raw {
         if let Some(preset) = resolve_expression_preset(raw_expr) {
             if preset == SpectralExpr::SarRgb {
-                let bs = if pq.bidx.len() >= 2 {
-                    [pq.bidx[0], pq.bidx[1]]
-                } else {
-                    [1, 2]
-                };
+                let bands = algorithm_math::preset_bands(raw_expr, preset, pq.bidx, default_bands)?;
                 let (rmin, rmax) = sar_rgb_rescale(rescale_vals)?;
                 return Ok(RenderStyle::SarRgb {
-                    bands_1based: bs,
+                    bands_1based: [bands[0], bands[1]],
                     rescale_min: rmin,
                     rescale_max: rmax,
                 });
             }
             let n = preset.required_bands();
-            if (!pq.bidx.is_empty() && pq.bidx.len() < n)
-                || (pq.bidx.is_empty() && (default_bands as usize) < n)
-            {
-                let have = if pq.bidx.is_empty() {
-                    default_bands as usize
-                } else {
-                    pq.bidx.len()
-                };
-                return Err(TilerError::BadRequest(format!(
-                    "spectral expression '{raw_expr}' requires {n} bands, got {have}"
-                )));
-            }
             let mut bs = [1u16; 4];
-            for (i, slot) in bs.iter_mut().take(n).enumerate() {
-                *slot = pq.bidx.get(i).copied().unwrap_or((i + 1) as u16);
-            }
+            bs[..n].copy_from_slice(&algorithm_math::preset_bands(
+                raw_expr,
+                preset,
+                pq.bidx,
+                default_bands,
+            )?);
             let rescale = rescale_vals
                 .first()
                 .copied()
@@ -955,9 +949,9 @@ pub fn build_render_style(
                     parse_trivial_band_ref(parts[1]),
                     parse_trivial_band_ref(parts[2]),
                 )
-                && b0 <= usize::from(default_bands)
-                && b1 <= usize::from(default_bands)
-                && b2 <= usize::from(default_bands)
+                && b0 <= usize::from(default_bands.source_count())
+                && b1 <= usize::from(default_bands.source_count())
+                && b2 <= usize::from(default_bands.source_count())
             {
                 let (rmin, rmax) = rescale()?;
                 return Ok(RenderStyle::Rgb {
@@ -1004,7 +998,7 @@ pub fn build_render_style(
                 || !needs_math);
         if can_direct_single
             && let Some(b) = parse_trivial_band_ref(parts[0])
-            && b <= usize::from(default_bands)
+            && b <= usize::from(default_bands.source_count())
         {
             return Ok(RenderStyle::SingleBand {
                 band_1based: b as u16,
@@ -1025,13 +1019,15 @@ pub fn build_render_style(
         if mode == ComplexMode::Coherence {
             let bs = if pq.bidx.len() == 2 {
                 [pq.bidx[0], pq.bidx[1]]
-            } else if pq.bidx.is_empty() && default_bands >= 2 {
-                [1, 2]
+            } else if pq.bidx.is_empty()
+                && let Some(pair) = default_bands.first()
+            {
+                pair
             } else {
                 return Err(TilerError::BadRequest(format!(
                     "complex_mode=coherence requires exactly 2 complex bands (select 2 bands via 'bidx'; got {} bands)",
                     if pq.bidx.is_empty() {
-                        default_bands as usize
+                        usize::from(default_bands.count())
                     } else {
                         pq.bidx.len()
                     }
@@ -1088,20 +1084,20 @@ pub fn build_render_style(
         });
     }
 
-    if pq.bidx.is_empty() && default_bands == 2 {
+    if pq.bidx.is_empty() && default_bands.count() == 2 {
         reject_colormap(
             pq,
             "colormap cannot be applied to 2-band output without bidx or expression",
         )?;
     }
 
-    if pq.bidx.len() == 3 || (pq.bidx.is_empty() && default_bands >= 3) {
+    let rgb = if pq.bidx.is_empty() {
+        default_bands.first()
+    } else {
+        <[u16; 3]>::try_from(pq.bidx).ok()
+    };
+    if let Some(bs) = rgb {
         reject_colormap(pq, "colormap cannot be applied to 3-band RGB output")?;
-        let bs = if pq.bidx.len() == 3 {
-            [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
-        } else {
-            [1, 2, 3]
-        };
         let (rmin, rmax) = dtype_rgb_rescale(rescale_vals, sample_type, "band count")?;
         Ok(RenderStyle::Rgb {
             require_all_valid: false,

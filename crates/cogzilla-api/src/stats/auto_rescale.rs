@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use cogzilla_tiler::OpenedCog;
 use cogzilla_tiler::SampleType;
+use cogzilla_tiler::output::select::DefaultBands;
 use cogzilla_tiler::{SelectedVariable, ZarrHierarchy};
 
 pub use cogzilla_tiler::auto_rescale::{
@@ -23,7 +24,7 @@ pub(crate) async fn resolve_cog_rescale(
     pq: &mut ParsedQuery,
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,
-    default_bands: u16,
+    default_bands: DefaultBands,
     sample_type: SampleType,
 ) -> Result<Option<String>, TilerError> {
     if !pq.has_percentile_rescale() {

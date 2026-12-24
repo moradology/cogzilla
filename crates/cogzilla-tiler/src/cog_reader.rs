@@ -22,7 +22,7 @@ use crate::plan::{
     BandSelection, DatasetInfo, EncodedOutput, PointOpts, PointResult, ReadOpts, RenderPath,
     RenderPlan, RenderStyle,
 };
-use crate::point_batch::sample_single_cog_point;
+use crate::point_batch::{PointBands, sample_single_cog_point};
 use crate::reader::DatasetReader;
 #[cfg(feature = "zonal")]
 use crate::statistics::compute_statistics_with_options_and_ortho;
@@ -750,6 +750,29 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
     }
 }
 
+impl<S: CogBlockStore> CogReader<S> {
+    /// Sample `bands` at `(lon, lat)`. [`DatasetReader::point`] reads only the data bands.
+    pub async fn point_bands(
+        &self,
+        lon: f64,
+        lat: f64,
+        bands: PointBands,
+        opts: &PointOpts,
+    ) -> Result<PointResult, TilerError> {
+        let cog = self.ctx.with_nodata(&self.cog, opts.nodata_override);
+        sample_single_cog_point(
+            &self.ctx,
+            &cog,
+            (lon, lat),
+            bands,
+            opts.unscale,
+            opts.nodata_override,
+            &opts.ortho,
+        )
+        .await
+    }
+}
+
 impl<S: CogBlockStore> DatasetReader for CogReader<S> {
     fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         Some(&self.ctx.working_mem)
@@ -777,6 +800,10 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         self.info_with_ortho(&OrthoOptions::default())
+    }
+
+    fn default_bands(&self) -> crate::output::DefaultBands {
+        crate::output::DefaultBands::of(self.cog.index.full_res())
     }
 
     #[cfg(feature = "polygon-stats")]
@@ -994,16 +1021,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
     }
 
     async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
-        let cog = self.ctx.with_nodata(&self.cog, opts.nodata_override);
-        sample_single_cog_point(
-            &self.ctx,
-            &cog,
-            (lon, lat),
-            opts.unscale,
-            opts.nodata_override,
-            &opts.ortho,
-        )
-        .await
+        self.point_bands(lon, lat, PointBands::Data, opts).await
     }
 
     #[cfg(feature = "zonal")]
@@ -1030,14 +1048,6 @@ mod tests;
 pub(crate) fn select_default_bands(ifd: &cogzilla_tiff::IfdMeta, bidx: Option<&[u16]>) -> Vec<u16> {
     match bidx {
         Some(b) if !b.is_empty() => b.to_vec(),
-        _ => {
-            let alpha_idx = cogzilla_codec::alpha_channel_index(
-                ifd.samples_per_pixel as usize,
-                &ifd.extra_samples,
-            );
-            (1..=ifd.samples_per_pixel)
-                .filter(|&b| Some((b - 1) as usize) != alpha_idx)
-                .collect()
-        }
+        _ => crate::output::DefaultBands::of(ifd).iter().collect(),
     }
 }

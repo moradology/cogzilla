@@ -76,6 +76,11 @@ pub trait ErasedDatasetReader: MaybeSend + MaybeSync + 'static {
         self.info().band_count
     }
 
+    /// Default data bands read when a request names none (skipping any alpha channel).
+    fn default_bands(&self) -> crate::output::DefaultBands {
+        self.band_count().into()
+    }
+
     /// Read a typed `(C, H, W)` [`RasterBuffer`] aligned to `geobox`.
     fn read<'a>(
         &'a self,
@@ -119,6 +124,10 @@ pub trait ErasedDatasetReader: MaybeSend + MaybeSync + 'static {
 impl<R: DatasetReader + 'static> ErasedDatasetReader for R {
     fn info(&self) -> DatasetInfo {
         DatasetReader::info(self)
+    }
+
+    fn default_bands(&self) -> crate::output::DefaultBands {
+        DatasetReader::default_bands(self)
     }
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
@@ -208,6 +217,10 @@ pub type DynDatasetReader = Arc<dyn ErasedDatasetReader>;
 impl DatasetReader for DynDatasetReader {
     fn info(&self) -> DatasetInfo {
         (**self).info()
+    }
+
+    fn default_bands(&self) -> crate::output::DefaultBands {
+        (**self).default_bands()
     }
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {

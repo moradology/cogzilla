@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 
 use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
 use crate::error::TilerError;
+use crate::output::select::DefaultBands;
+use crate::point_batch::PointBands;
 use crate::stac::item::{
     EpochFootprintMode, StacItem, rewrite_stac_expr_to, rewrite_stac_expr_with,
     stacked_band_offsets,
@@ -267,11 +269,35 @@ fn eval_point_expr_prog(
 }
 
 /// Apply `?expression=` or `?bidx=` filtering to a point JSON object (`values`, `band_names`,
-/// `band_descriptions`).
+/// `band_descriptions`) whose values are all data bands. Named presets read the first of `bidx`,
+/// or of the values when it is empty.
 pub fn apply_point_filters(
     pt: &mut Value,
     expr_raw: Option<&str>,
     bidx: &[u16],
+) -> Result<(), TilerError> {
+    let count = pt["values"].as_array().map_or(0, Vec::len) as u16;
+    apply_source_point_filters(pt, expr_raw, bidx, count.into())
+}
+
+/// [`apply_point_filters`] over the values of every source band, alpha included. A named preset
+/// reads `data_bands` when `bidx` is empty; `bidx` and `bN` read any band.
+pub fn apply_source_point_filters(
+    pt: &mut Value,
+    expr_raw: Option<&str>,
+    bidx: &[u16],
+    data_bands: DefaultBands,
+) -> Result<(), TilerError> {
+    filter_point_bands(pt, expr_raw, bidx, bidx, data_bands)
+}
+
+/// [`apply_source_point_filters`] with separate `bidx` for named presets.
+fn filter_point_bands(
+    pt: &mut Value,
+    expr_raw: Option<&str>,
+    bidx: &[u16],
+    preset_bidx: &[u16],
+    data_bands: DefaultBands,
 ) -> Result<(), TilerError> {
     let Some(vals) = pt.get("values").and_then(|v| v.as_array()).cloned() else {
         return Ok(());
@@ -302,7 +328,7 @@ pub fn apply_point_filters(
         let mut out_names = Vec::with_capacity(parts.len());
         let mut inputs_valid = true;
         for expr in parts {
-            let prog = compile_expr_or_preset(expr, ExprProgram::MAX_OPS, &[])?;
+            let prog = compile_expr_or_preset(expr, ExprProgram::MAX_OPS, preset_bidx, data_bands)?;
             out_vals.push(eval_point_expr_prog(
                 &prog,
                 &vals,
@@ -403,6 +429,20 @@ impl PointStackMode {
         }
     }
 
+    /// Bands chosen for the operands of a named preset: the request's `bidx`, which a pgSTAC item
+    /// route passes over, else the asset's own. Empty leaves it to the default bands.
+    pub(crate) fn preset_bidx<'a>(
+        &'a self,
+        route_mode: StacRouteMode<'_>,
+        bidx: &'a [u16],
+    ) -> &'a [u16] {
+        if bidx.is_empty() || route_mode.is_pgstac_item() {
+            self.pick().unwrap_or(&[])
+        } else {
+            bidx
+        }
+    }
+
     pub(crate) fn prepare(
         names: &[String],
         entry_opts: &[(Option<String>, Option<Vec<u16>>)],
@@ -440,6 +480,41 @@ impl PointStackMode {
         }
         Ok(Self::Positional)
     }
+}
+
+/// Which bands a `/stac/point` or `/stac/points` request reads of each asset.
+///
+/// `|bidx=`, `|expression=`, and the `bidx`/`expression` of a one-asset request name source bands,
+/// and so need all of them. Any other request stacks the data bands and numbers the stack.
+#[allow(clippy::too_many_arguments)]
+pub fn stac_point_bands(
+    names: &[String],
+    entry_opts: &[(Option<String>, Option<Vec<u16>>)],
+    stac_prefix: &str,
+    expr_raw: Option<&str>,
+    has_rewritten_expr: bool,
+    asset_as_band: bool,
+    bidx: &[u16],
+) -> Result<Vec<PointBands>, TilerError> {
+    let mode = PointStackMode::prepare(
+        names,
+        entry_opts,
+        StacRouteMode::from_prefix(stac_prefix),
+        expr_raw,
+        has_rewritten_expr,
+    )?;
+    let whole_request =
+        names.len() == 1 && !asset_as_band && (mode.is_single_asset() || !bidx.is_empty());
+    Ok(entry_opts
+        .iter()
+        .map(|(own, sel)| PointBands::for_request(own.is_some() || sel.is_some() || whole_request))
+        .collect())
+}
+
+/// The source band number in a sampled `bN` name, or the 1-based `position` for other names.
+pub(crate) fn sampled_band_number(name: Option<&str>, position: usize) -> u16 {
+    name.and_then(|n| n.strip_prefix('b')?.parse().ok())
+        .unwrap_or(position as u16)
 }
 
 /// Validate that an asset produces at most one band when `asset_as_band` is set.
@@ -485,8 +560,43 @@ pub(crate) fn rewrite_named_stac_point_expr(
     })
 }
 
+/// Rewrite an expression over a lone asset read with `|bidx=` to the file's own bands: `bN` is the
+/// `N`th of `sel`, `<asset>_bN` is the file's band `N`, and the bare asset name is the first of
+/// `sel`. A pgSTAC item route has no asset names in expressions.
+pub(crate) fn rewrite_picked_point_expr(
+    expr: &str,
+    asset_names: &[String],
+    sel: &[u16],
+    route_mode: StacRouteMode<'_>,
+) -> Result<String, TilerError> {
+    let read = if route_mode.is_pgstac_item() {
+        &[]
+    } else {
+        asset_names
+    };
+    rewrite_stac_expr_with(
+        expr,
+        read,
+        |_, name, band| match band {
+            Some(k) if sel.iter().any(|&b| usize::from(b) == k) => Ok(k),
+            Some(k) => Err(TilerError::BadRequest(format!(
+                "band {k} of asset '{name}' is not read"
+            ))),
+            None => Ok(sel.first().map_or(1, |&b| usize::from(b))),
+        },
+        |k| match sel.get(k.wrapping_sub(1)) {
+            Some(&b) => Ok(Some(usize::from(b))),
+            None => Err(TilerError::BadRequest(format!(
+                "band {k} out of range for asset '{}' ({} bands chosen)",
+                asset_names[0],
+                sel.len()
+            ))),
+        },
+    )
+}
+
 /// Assemble and evaluate a single-item STAC `/stac/point/{lon},{lat}` response from sampled
-/// per-asset point JSON values.
+/// per-asset point JSON values, each read with the bands [`stac_point_bands`] gives.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_single_epoch_stac_point(
     names: Vec<String>,
@@ -497,6 +607,7 @@ pub fn assemble_single_epoch_stac_point(
     rewritten_expr: Option<String>,
     asset_as_band: bool,
     bidx: &[u16],
+    default_bands: &[DefaultBands],
     (x, y): (f64, f64),
 ) -> Result<Value, TilerError> {
     let mut all_vals = Vec::new();
@@ -509,6 +620,11 @@ pub fn assemble_single_epoch_stac_point(
         expr_raw,
         rewritten_expr.is_some(),
     )?;
+    // A lone asset is read whole; anything else is a stack of the bands chosen.
+    let source = match default_bands {
+        [only] if mode.is_single_asset() => Some(*only),
+        _ => None,
+    };
     let mut used_asset_bidx = false;
     let asset_names = names.clone();
     let mut stacked: Vec<Vec<u16>> = Vec::with_capacity(names.len());
@@ -569,14 +685,16 @@ pub fn assemble_single_epoch_stac_point(
                     on_stack.push(1);
                 }
             } else {
+                let read = pt.as_ref().map(|p| &p["band_names"]);
                 for (i, v) in vs.iter().enumerate() {
+                    let b = sampled_band_number(read.and_then(|r| r[i].as_str()), i + 1);
                     all_vals.push(v.clone());
                     all_names.push(if asset_as_band {
                         name.clone()
                     } else {
-                        format!("{name}_b{}", i + 1)
+                        format!("{name}_b{b}")
                     });
-                    on_stack.push((i + 1) as u16);
+                    on_stack.push(b);
                 }
             }
         }
@@ -587,29 +705,13 @@ pub fn assemble_single_epoch_stac_point(
         (Some(expr), PointStackMode::Named) => {
             Some(rewrite_named_stac_point_expr(expr, &asset_names, &stacked)?)
         }
-        (Some(expr), PointStackMode::SingleAsset { pick: Some(sel) }) => {
-            let read: &[String] = if !route_mode.is_pgstac_item() {
-                &asset_names
-            } else {
-                &[]
-            };
-            Some(rewrite_stac_expr_with(
-                expr,
-                read,
-                |_, _, band| Ok(band.unwrap_or_else(|| sel.first().map_or(1, |&b| usize::from(b)))),
-                |k| match sel.get(k.wrapping_sub(1)) {
-                    Some(&b) => Ok(Some(usize::from(b))),
-                    None => Err(TilerError::BadRequest(format!(
-                        "band {k} out of range for asset '{}' ({} bands chosen)",
-                        asset_names[0],
-                        sel.len()
-                    ))),
-                },
-            )?)
-        }
+        (Some(expr), PointStackMode::SingleAsset { pick: Some(sel) }) => Some(
+            rewrite_picked_point_expr(expr, &asset_names, sel, route_mode)?,
+        ),
         _ => rewritten_expr,
     };
-    let band_names: Vec<String> = (1..=all_vals.len()).map(|i| format!("b{i}")).collect();
+    let all_vals_len = all_vals.len();
+    let band_names: Vec<String> = (1..=all_vals_len).map(|i| format!("b{i}")).collect();
     let mut pt_json = json!({
         "coordinates": [x, y],
         "values": all_vals,
@@ -621,7 +723,14 @@ pub fn assemble_single_epoch_stac_point(
     } else {
         bidx
     };
-    apply_point_filters(&mut pt_json, rewritten_expr.as_deref(), point_bidx)?;
+    let stack = (all_vals_len as u16).into();
+    filter_point_bands(
+        &mut pt_json,
+        rewritten_expr.as_deref(),
+        point_bidx,
+        mode.preset_bidx(route_mode, bidx),
+        source.unwrap_or(stack),
+    )?;
     if let Some(request) = if mode.pick().is_some() {
         rewritten_expr.as_deref()
     } else {
@@ -647,10 +756,12 @@ pub fn assemble_single_epoch_stac_point(
 }
 
 /// Assemble and evaluate a multi-epoch STAC `/stac/point/{lon},{lat}` response.
+///
+/// `ordered` holds every source band of each asset, as `fanout_stac_point_queries` returns them.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_multi_epoch_stac_point(
     explicit_bidxs: &[Option<Vec<u16>>],
-    band_counts: &[usize],
+    default_bands: &[impl Into<DefaultBands> + Copy],
     ordered: Vec<Option<Value>>,
     slot_descriptions: &[String],
     rewritten_expr: Option<&str>,
@@ -664,11 +775,10 @@ pub fn assemble_multi_epoch_stac_point(
             .as_ref()
             .and_then(|p| p.get("values"))
             .and_then(|v| v.as_array());
-        let nb = band_counts[idx].max(1);
         let picked: Vec<u16> = match explicit_bidx {
             Some(b) => b.clone(),
             None if asset_as_band => vec![1],
-            None => (1..=nb as u16).collect(),
+            None => default_bands[idx].into().iter().collect(),
         };
         for b in picked {
             all_vals.push(
@@ -686,7 +796,9 @@ pub fn assemble_multi_epoch_stac_point(
         "band_names": band_names,
         "band_descriptions": slot_descriptions,
     });
-    apply_point_filters(&mut pt_json, rewritten_expr, point_bidx)?;
+    // `bidx` chose the slots, so presets read those from the first.
+    let slots = (slot_descriptions.len() as u16).into();
+    filter_point_bands(&mut pt_json, rewritten_expr, point_bidx, &[], slots)?;
     if let Some(rw) = rewritten_expr {
         let described: Vec<Value> = expression_parts(rw)
             .map(|part| {

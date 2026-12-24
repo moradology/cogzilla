@@ -13,6 +13,7 @@ use crate::array_type::default_rescale_for_dtype;
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
+use crate::output::select::DefaultBands;
 use crate::style::resolve::compose_algorithm_over_expression;
 
 use super::{
@@ -62,7 +63,7 @@ fn format_resolved_etag(specs: &[RescaleInput], tag: &str) -> String {
 
 fn build_auto_channels(
     pq: &AutoChannelQuery,
-    default_bands: u16,
+    default_bands: DefaultBands,
     sample_type: SampleType,
 ) -> Result<(Vec<AutoChannel>, bool), TilerError> {
     if let Some(composed) = compose_algorithm_over_expression(
@@ -124,12 +125,9 @@ fn build_auto_channels(
 
     if let Some(raw_expr) = &pq.expr_raw {
         if let Some(preset) = SpectralExpr::from_str_opt(raw_expr) {
+            let bands = algorithm_math::preset_bands(raw_expr, preset, &pq.bidx, default_bands)?;
             if preset == SpectralExpr::SarRgb {
-                let bs = if pq.bidx.len() >= 2 {
-                    [pq.bidx[0], pq.bidx[1]]
-                } else {
-                    [1, 2]
-                };
+                let bs = [bands[0], bands[1]];
                 return Ok((
                     vec![
                         AutoChannel::SarRgb {
@@ -152,7 +150,7 @@ fn build_auto_channels(
                 ));
             }
             let fallback = preset.default_rescale();
-            let band = |i: usize| pq.bidx.get(i).copied().unwrap_or((i + 1) as u16);
+            let band = |i: usize| bands[i];
             let ch = match preset.required_bands() {
                 1 => AutoChannel::Spectral1 {
                     expr: preset,
@@ -219,12 +217,12 @@ fn build_auto_channels(
         return Ok((ch, false));
     }
 
-    if pq.bidx.len() == 3 || (pq.bidx.is_empty() && default_bands >= 3) {
-        let bs = if pq.bidx.len() == 3 {
-            [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
-        } else {
-            [1, 2, 3]
-        };
+    let rgb = if pq.bidx.is_empty() {
+        default_bands.first::<3>()
+    } else {
+        <[u16; 3]>::try_from(pq.bidx.as_slice()).ok()
+    };
+    if let Some(bs) = rgb {
         let fallback = default_rescale_for_dtype(sample_type, false);
         let ch = bs
             .iter()
@@ -258,7 +256,7 @@ pub async fn resolve_cog_rescale_core<S: CogBlockStore>(
     pq: &AutoChannelQuery,
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,
-    default_bands: u16,
+    default_bands: DefaultBands,
     sample_type: SampleType,
 ) -> Result<Option<(Vec<(f32, f32)>, String)>, TilerError> {
     if !rescale.iter().any(RescaleInput::is_percentile) {

@@ -881,7 +881,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
         ];
         for (fmt, check) in formats {
             let plan = build_render_plan(
-                || 3,
+                || 3.into(),
                 RenderGeoboxParams {
                     format: fmt,
                     bands: None,
@@ -901,7 +901,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
 
         // Invalid output format -> BadRequestError
         let bad_fmt = build_render_plan(
-            || 3,
+            || 3.into(),
             RenderGeoboxParams {
                 format: "bmp_unsupported",
                 bands: None,
@@ -920,7 +920,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
 
         // Single-band rescale + colormap + nodata propagation
         let single = build_render_plan(
-            || 1,
+            || 1.into(),
             RenderGeoboxParams {
                 format: "png",
                 bands: Some(vec![1]),
@@ -949,7 +949,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
 
         // 3-band RGB with rescale
         let rgb = build_render_plan(
-            || 4,
+            || 4.into(),
             RenderGeoboxParams {
                 format: "png",
                 bands: Some(vec![4, 3, 2]),
@@ -976,7 +976,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
 
         // Invalid colormap -> BadRequestError
         let bad_cmap = build_render_plan(
-            || 1,
+            || 1.into(),
             RenderGeoboxParams {
                 format: "png",
                 bands: Some(vec![1]),
@@ -996,7 +996,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
         // Invalid or empty resample -> ValueError
         for bad in ["invalid_mode", "", "   "] {
             let bad_res = build_render_plan(
-                || 3,
+                || 3.into(),
                 RenderGeoboxParams {
                     format: "png",
                     bands: None,
@@ -1016,7 +1016,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
 
         // Empty/whitespace format -> BadRequestError
         let empty_fmt = build_render_plan(
-            || 3,
+            || 3.into(),
             RenderGeoboxParams {
                 format: "   ",
                 bands: None,
@@ -1035,7 +1035,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
 
         // Empty/whitespace colormap -> BadRequestError
         let empty_cmap = build_render_plan(
-            || 1,
+            || 1.into(),
             RenderGeoboxParams {
                 format: "png",
                 bands: Some(vec![1]),
@@ -1404,4 +1404,204 @@ fn projected_zarr_native_grid() {
         );
     });
     std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn read_and_zonal_presets_skip_alpha_band() {
+    Python::initialize();
+    // Gray + unassociated alpha + extra data band: bands [10, 255, 30] -> data bands are [1, 3].
+    let gray_alpha_extra = cogzilla_tiff::fixture::RawTiffBuilder::new(8, 8)
+        .bands(3)
+        .photometric(1)
+        .extra_tag(
+            338,
+            3,
+            2,
+            [2u16, 0].into_iter().flat_map(u16::to_le_bytes).collect(),
+        )
+        .geo_4326_bbox([-10.0, -10.0, 10.0, 10.0])
+        .pixels_u8(&[10, 255, 30].repeat(64))
+        .build();
+    // 4-band RGBA: only 3 data bands, so a 4-band preset like `bsi` must fail.
+    let rgba = cogzilla_tiff::fixture::RawTiffBuilder::new(8, 8)
+        .bands(4)
+        .photometric(2)
+        .extra_samples(2)
+        .geo_4326_bbox([-10.0, -10.0, 10.0, 10.0])
+        .pixels_u8(&[10, 20, 30, 255].repeat(64))
+        .build();
+
+    let expected_ndwi = (10.0_f32 - 30.0) / (10.0 + 30.0);
+    Python::attach(|py| {
+        let raw_bytes = PyBytes::new(py, &gray_alpha_extra);
+        let ds = open_cog(py, raw_bytes.as_any(), None).unwrap();
+        let ds = ds.bind(py);
+        let gbox = ds.getattr("geobox").unwrap();
+
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("expression", "ndwi").unwrap();
+        kwargs.set_item("resampling", "nearest").unwrap();
+
+        // ds.read(expression="ndwi")
+        let arr = ds.call_method("read", (), Some(&kwargs)).unwrap();
+        let px = arr
+            .cast::<PyRasterArray>()
+            .unwrap()
+            .borrow()
+            .buf
+            .band_f32_slice(0)
+            .unwrap()[0];
+        assert!(
+            (px - expected_ndwi).abs() < 1e-5,
+            "read(ndwi) expected {expected_ndwi}, got {px}"
+        );
+
+        // ds.read_tile(6, 31, 31, expression="ndwi")
+        let tile = ds
+            .call_method("read_tile", (6u32, 31u32, 31u32), Some(&kwargs))
+            .unwrap();
+        let px = tile
+            .cast::<PyRasterArray>()
+            .unwrap()
+            .borrow()
+            .buf
+            .band_f32_slice(0)
+            .unwrap()[0];
+        assert!(
+            (px - expected_ndwi).abs() < 1e-5,
+            "read_tile(ndwi) expected {expected_ndwi}, got {px}"
+        );
+
+        // ds.read_batch([gbox], expression="ndwi")
+        let batch = ds
+            .call_method("read_batch", (vec![gbox.clone()],), Some(&kwargs))
+            .unwrap();
+        let batch_items = batch.cast::<PyList>().unwrap();
+        let px = batch_items
+            .get_item(0)
+            .unwrap()
+            .cast::<PyRasterArray>()
+            .unwrap()
+            .borrow()
+            .buf
+            .band_f32_slice(0)
+            .unwrap()[0];
+        assert!(
+            (px - expected_ndwi).abs() < 1e-5,
+            "ds.read_batch(ndwi) expected {expected_ndwi}, got {px}"
+        );
+
+        // top-level read_batch([(ds, gbox)], expression="ndwi")
+        let pair = PyTuple::new(py, [ds.as_any(), &gbox]).unwrap();
+        let pairs = PyList::new(py, [pair]).unwrap();
+        let pair_arrays = read_batch(
+            py,
+            pairs.as_any(),
+            None,
+            4,
+            None,
+            Some("ndwi"),
+            Some("nearest"),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let px = pair_arrays[0].buf.band_f32_slice(0).unwrap()[0];
+        assert!(
+            (px - expected_ndwi).abs() < 1e-5,
+            "read_batch(pairs, ndwi) expected {expected_ndwi}, got {px}"
+        );
+
+        // ds.zonal_stats(..., expression="ndwi")
+        let zone = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {"id": 1},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0], [-5.0, -5.0]]]
+                }
+            }]
+        })
+        .to_string();
+        let zonal_kwargs = PyDict::new(py);
+        zonal_kwargs.set_item("expression", "ndwi").unwrap();
+        zonal_kwargs.set_item("resampling", "nearest").unwrap();
+        let tbl = ds
+            .call_method("zonal_stats", (zone,), Some(&zonal_kwargs))
+            .unwrap();
+        let mean = tbl.cast::<PyTable>().unwrap().borrow().rows[0]["mean"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (mean - f64::from(expected_ndwi)).abs() < 1e-5,
+            "zonal_stats(ndwi) expected {expected_ndwi}, got {mean}"
+        );
+
+        // 4-band RGBA has only 3 data bands, so `bsi` (4 bands) must fail rather than binding alpha.
+        let rgba_bytes = PyBytes::new(py, &rgba);
+        let ds_rgba = open_cog(py, rgba_bytes.as_any(), None).unwrap();
+        let ds_rgba = ds_rgba.bind(py);
+        let bsi_kwargs = PyDict::new(py);
+        bsi_kwargs.set_item("expression", "bsi").unwrap();
+        bsi_kwargs.set_item("resampling", "nearest").unwrap();
+        let err = ds_rgba
+            .call_method("read", (), Some(&bsi_kwargs))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires 4 bands, got 3"),
+            "unexpected error for bsi on RGBA: {err}"
+        );
+
+        // Mosaic readers report placeholder band_count=1 before opening scenes, so multiband
+        // presets like `ndwi` on an RGB mosaic must still succeed rather than failing with got 1.
+        let tmp = unique_temp_dir("mosaic_ndwi");
+        let rgb_path = tmp.join("rgb.tif");
+        std::fs::write(
+            &rgb_path,
+            cogzilla_tiff::fixture::RawTiffBuilder::new(8, 8)
+                .bands(3)
+                .photometric(2)
+                .geo_4326_bbox([-10.0, -10.0, 10.0, 10.0])
+                .pixels_u8(&[10, 30, 50].repeat(64))
+                .build(),
+        )
+        .unwrap();
+        let mosaic_path = tmp.join("mosaic.json");
+        std::fs::write(
+            &mosaic_path,
+            serde_json::json!({
+                "mosaicjson": "0.0.3",
+                "minzoom": 0,
+                "maxzoom": 8,
+                "quadkey_zoom": 0,
+                "bounds": [-10.0, -10.0, 10.0, 10.0],
+                "tiles": { "": [rgb_path.to_string_lossy()] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let catalog = open_catalog(py, mosaic_path.to_string_lossy().into_owned(), None).unwrap();
+        let mosaic_init =
+            PyMosaicReader::new(py, &catalog, None, "first", None, None, None, None, None).unwrap();
+        let mosaic = Py::new(py, mosaic_init).unwrap();
+        let mosaic_arr = mosaic
+            .bind(py)
+            .call_method("read", (gbox.clone(),), Some(&kwargs))
+            .unwrap();
+        let mosaic_px = mosaic_arr
+            .cast::<PyRasterArray>()
+            .unwrap()
+            .borrow()
+            .buf
+            .band_f32_slice(0)
+            .unwrap()[0];
+        assert!(
+            (mosaic_px - expected_ndwi).abs() < 1e-5,
+            "mosaic.read(ndwi) expected {expected_ndwi}, got {mosaic_px}"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    });
 }

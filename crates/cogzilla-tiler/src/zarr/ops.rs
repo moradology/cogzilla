@@ -143,11 +143,9 @@ pub fn compile_zarr_pointwise_expressions(
     }
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
-        let prog =
-            crate::algorithm_math::compile_expr_or_preset(part, crate::ExprProgram::MAX_OPS, &[])
-                .map_err(|e| ZarrError::InvalidSelection {
-                detail: e.to_string(),
-            })?;
+        let prog = compile_expr(part).map_err(|e| ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        })?;
         if prog.halo_pixels() > 0 {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
@@ -175,13 +173,21 @@ pub fn compile_zarr_pointwise_expressions(
     Ok(out)
 }
 
+/// Compile one expression part; the caller checks the bands it reads.
+fn compile_expr(part: &str) -> Result<crate::ExprProgram, crate::error::TilerError> {
+    crate::algorithm_math::compile_expr_or_preset(
+        part,
+        crate::ExprProgram::MAX_OPS,
+        &[],
+        u16::MAX.into(),
+    )
+}
+
 /// Return the highest 1-based band index referenced by `raw_expr` (or `1` if none/invalid).
 pub fn zarr_expression_max_band(raw_expr: &str) -> u16 {
     let mut max_b = 1u16;
     for part in crate::algorithm_math::expression_parts(raw_expr) {
-        if let Ok(prog) =
-            crate::algorithm_math::compile_expr_or_preset(part, crate::ExprProgram::MAX_OPS, &[])
-        {
+        if let Ok(prog) = compile_expr(part) {
             for &b in &prog.used_bands {
                 max_b = max_b.max(b);
             }

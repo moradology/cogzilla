@@ -449,6 +449,79 @@ pub enum RenderStyle {
 }
 
 impl RenderStyle {
+    /// This style, built for the default bands `from`, over the same data bands of a scene that
+    /// has them at `to`. `None` when they are in the same places.
+    #[cfg(feature = "mosaic")]
+    pub(crate) fn for_default_bands(
+        &self,
+        from: crate::output::select::DefaultBands,
+        to: crate::output::select::DefaultBands,
+    ) -> Option<Self> {
+        if from == to {
+            return None;
+        }
+        let at = |b: u16| from.band_in(to, b);
+        let mut style = self.clone();
+        match &mut style {
+            Self::SingleBand { band_1based, .. } | Self::Complex { band_1based, .. } => {
+                *band_1based = at(*band_1based);
+            }
+            Self::Rgb { bands_1based, .. } | Self::LuptonRgb { bands_1based, .. } => {
+                *bands_1based = bands_1based.map(at);
+            }
+            Self::SarRgb { bands_1based, .. } | Self::ComplexCoherence { bands_1based, .. } => {
+                *bands_1based = bands_1based.map(at);
+            }
+            Self::Spectral {
+                expr, bands_1based, ..
+            } => {
+                for b in bands_1based.iter_mut().take(expr.required_bands()) {
+                    *b = at(*b);
+                }
+            }
+            Self::MultiBand { bands_1based } | Self::Speckle { bands_1based, .. } => {
+                for b in bands_1based {
+                    *b = at(*b);
+                }
+            }
+            Self::Pansharpen {
+                bands_1based,
+                band_count,
+                ..
+            } => {
+                for b in bands_1based.iter_mut().take(usize::from(*band_count)) {
+                    *b = at(*b);
+                }
+            }
+            Self::ExprVm { prog, .. } => *prog = prog.map_bands(at),
+            Self::ExprRgb { progs, .. } => {
+                for prog in progs {
+                    *prog = prog.map_bands(at);
+                }
+            }
+            Self::ExprMulti { progs } => {
+                for prog in progs {
+                    *prog = prog.map_bands(at);
+                }
+            }
+            Self::Dem {
+                band_1based, math, ..
+            }
+            | Self::Terrain {
+                band_1based, math, ..
+            }
+            | Self::Vector {
+                band_1based, math, ..
+            } => {
+                *band_1based = at(*band_1based);
+                if let Some(prog) = math {
+                    *prog = prog.map_bands(at);
+                }
+            }
+        }
+        Some(style)
+    }
+
     /// Whether this style shows or returns bands as read. An integer band's average is then
     /// rounded to its type, as GDAL does. Every other style computes on the samples, which
     /// keep their fraction (#3337).

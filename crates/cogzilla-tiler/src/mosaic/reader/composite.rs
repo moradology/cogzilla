@@ -1,6 +1,7 @@
 use super::*;
 use cogzilla_io::OpenedCog;
 
+use crate::output::select::DefaultBands;
 use crate::stac::multi_asset::{eval_window_expr, push_checked_slots};
 
 /// Query & compositing configuration for [`MosaicReader`].
@@ -85,6 +86,8 @@ pub struct MosaicAssetPoint {
     pub band_names: Vec<String>,
     /// Band or asset descriptions aligned 1-to-1 with `values`.
     pub band_descriptions: Vec<String>,
+    /// Which bands of the scene hold data rather than alpha.
+    pub data_bands: DefaultBands,
 }
 
 impl MosaicAssetPoint {
@@ -112,6 +115,8 @@ pub struct MosaicReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCa
     pub minzoom: u8,
     /// Maximum WebMercator XYZ tile zoom level reported by [`DatasetReader::info`].
     pub maxzoom: u8,
+    /// Default bands the style of a render was built for, when each scene is to use its own.
+    pub(super) style_bands: Option<DefaultBands>,
 }
 
 /// Whether `LastBandHigh`/`LastBandLow` must score this input at source precision: wide dtypes
@@ -209,7 +214,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             bounds_wgs84: None,
             minzoom,
             maxzoom,
+            style_bands: None,
         }
+    }
+
+    /// Have [`Self::try_render_fast_scenes_with_coverage`] read, of each scene, the bands at the
+    /// data positions the style's bands have in `bands`, the layout the style was built for.
+    /// `None` reads the same source bands of every scene.
+    pub fn with_style_bands(mut self, bands: Option<DefaultBands>) -> Self {
+        self.style_bands = bands;
+        self
     }
 
     /// Override the WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds reported by

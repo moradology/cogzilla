@@ -13,9 +13,9 @@ use crate::http::mosaic_composite::{
     compute_mosaic_scenes_statistics_with_fold, render_mosaic_scenes_bbox_composite,
 };
 use crate::http::mosaic_render::{
-    default_raw_band_count, open_first_mosaic_scene_cogs, prepare_mosaic_pq,
+    default_raw_band_count, implicit_style_bands, open_first_mosaic_scene_cogs, prepare_mosaic_pq,
     prepare_mosaic_tile_format, render_mosaic_scenes_styled_with_coverage,
-    scene_data_bands_and_dtype, validate_mosaic_tile_params,
+    scene_default_bands_and_dtype, validate_mosaic_tile_params,
 };
 use crate::http::mosaicjson::{
     MosaicEndpoint, mosaic_reader, query_scenes_3857, query_scenes_wgs84,
@@ -389,7 +389,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         tile,
                         scale_opt: sc,
                         ext_opt: ext,
-                        default_bands: empty_default_bands(pq),
+                        default_bands: empty_default_bands(pq).into(),
                         sample_type: cogzilla_tiler::SampleType::Uint8,
                     },
                     tms_id,
@@ -434,9 +434,12 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         pq.pixel_selection.by_last_band() || pq.pixel_selection == Selection::Count;
                     let (default_bands, sample_type) = if changes_layout {
                         let first = open_first_mosaic_scene_cogs(engine, &scenes).await?;
-                        scene_data_bands_and_dtype(&first)
+                        scene_default_bands_and_dtype(&first)
                     } else {
-                        (empty_default_bands(pq), cogzilla_tiler::SampleType::Uint8)
+                        (
+                            empty_default_bands(pq).into(),
+                            cogzilla_tiler::SampleType::Uint8,
+                        )
                     };
                     let (mut treq, ct) = build_tile_request_for_tms(
                         Some(engine),
@@ -531,7 +534,8 @@ pub(super) async fn render_mosaic_endpoint_tile(
                     let first_cogs =
                         open_first_mosaic_scene_cogs(engine, &scenes[..scenes.len().min(16)])
                             .await?;
-                    let (db, st) = scene_data_bands_and_dtype(&first_cogs);
+                    let (db, st) = scene_default_bands_and_dtype(&first_cogs);
+                    let style_bands = implicit_style_bands(pq, db);
                     let first_has_colormap =
                         first_cogs.len() == 1 && first_cogs[0].index.color_map.is_some();
                     let first_on_one_grid = first_cogs.len() == 1
@@ -588,7 +592,8 @@ pub(super) async fn render_mosaic_endpoint_tile(
                             && pq.registered_algorithm.is_none()
                             && pq.buffer == 0.0
                         {
-                            let reader = mosaic_reader(engine, &mosaic, pq);
+                            let reader =
+                                mosaic_reader(engine, &mosaic, pq).with_style_bands(style_bands);
                             let plan = RenderPlan {
                                 style: treq.style.clone(),
                                 format: TilerOutputFormat::Raster(treq.format),
@@ -633,6 +638,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                                     .then_some(&common),
                                 headers.as_ref(),
                                 native_dtype.filter(|_| native_array),
+                                style_bands,
                             ))
                             .await?;
                             (rendered.bytes, rendered.has_unfilled_pixels)

@@ -122,12 +122,15 @@ pub(in crate::http) fn expand_stac_asset_bidx<A: StacAssetLike>(
     read_names: bool,
 ) -> Result<(Vec<A>, Option<Vec<u16>>), TilerError> {
     let options = stac_entry_options(pq, names);
-    let band_counts: Vec<u16> = cogs.iter().map(StacAssetLike::asset_band_count).collect();
+    let default_bands: Vec<_> = cogs
+        .iter()
+        .map(StacAssetLike::asset_default_bands)
+        .collect();
     let sample_types: Vec<cogzilla_tiler::SampleType> =
         cogs.iter().map(StacAssetLike::asset_sample_type).collect();
     let plan = tile_helpers::expand_stac_asset_bidx_plan(
         names,
-        &band_counts,
+        &default_bands,
         &sample_types,
         &options,
         pq.expr_raw.clone(),

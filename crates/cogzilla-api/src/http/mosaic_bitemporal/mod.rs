@@ -378,7 +378,7 @@ pub(super) async fn render_temporal_mosaic_tile(
                         tile: TileCoord::new(z, x, y),
                         scale_opt: sc,
                         ext_opt: ext,
-                        default_bands: 1,
+                        default_bands: 1.into(),
                         sample_type: SampleType::Float32,
                     },
                     false,

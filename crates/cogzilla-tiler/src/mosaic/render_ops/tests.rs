@@ -23,6 +23,7 @@ fn tile_opts<'a>(pixel_selection: Selection, look: MosaicLook<'a>) -> MosaicTile
         has_algorithm: false,
         look,
         quality_expr: None,
+        style_bands: None,
     }
 }
 
@@ -74,6 +75,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         .render_mosaic_scenes_style_with_report(
             &bad_req_scenes,
             band3_req.dispatch(&band3_req.bands),
+            None,
         )
         .await
         .unwrap_err();
@@ -223,6 +225,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         .render_mosaic_scenes_style_with_report(
             &skippable_scenes,
             band1_req.dispatch(&band1_req.bands),
+            None,
         )
         .await
         .unwrap();

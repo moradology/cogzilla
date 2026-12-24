@@ -12,32 +12,69 @@ use cogzilla_raster::SampleType;
 
 use crate::array_type::cast_type;
 use crate::error::TilerError;
+use crate::output::select::DefaultBands;
 
+/// Source bands a named preset reads: the first of `bidx`, or of the data bands when `bidx` is
+/// empty. Too few of either is an error.
+pub(crate) fn preset_bands(
+    name: &str,
+    preset: cogzilla_kernel::SpectralExpr,
+    bidx: &[u16],
+    data_bands: DefaultBands,
+) -> Result<Vec<u16>, TilerError> {
+    let need = preset.required_bands();
+    let bands: Vec<u16> = if bidx.is_empty() {
+        data_bands.iter().take(need).collect()
+    } else {
+        bidx.iter().copied().take(need).collect()
+    };
+    if bands.len() < need {
+        return Err(TilerError::BadRequest(format!(
+            "spectral expression '{name}' requires {need} bands, got {}",
+            bands.len()
+        )));
+    }
+    Ok(bands)
+}
+
+/// Compile band math, whose `bN` are source bands, or a named preset over `preset_bands`.
 pub fn compile_expr_or_preset(
     text: &str,
     max_ops: usize,
     bidx: &[u16],
+    data_bands: DefaultBands,
 ) -> Result<ExprProgram, TilerError> {
     #[cfg(feature = "expr-vm")]
     if let Some(preset) = cogzilla_kernel::SpectralExpr::from_str_opt(text.trim())
         && let Some(ops) = preset.to_ops()
     {
-        let n = preset.required_bands();
-        let used_bands = if bidx.len() >= n {
-            bidx[..n].to_vec()
-        } else {
-            (1..=n as u16).collect()
-        };
+        let used_bands = preset_bands(text.trim(), preset, bidx, data_bands)?;
         return ExprProgram::from_pointwise_ops(ops.to_vec(), used_bands)
             .map_err(TilerError::BadRequest);
     }
     #[cfg(not(feature = "expr-vm"))]
-    let _ = bidx;
+    let _ = (bidx, data_bands);
     ExprProgram::compile_with_limit(text, max_ops).map_err(TilerError::BadRequest)
 }
 
 pub fn expression_parts(expr: &str) -> impl Iterator<Item = &str> {
     expr.split(';').map(str::trim).filter(|p| !p.is_empty())
+}
+
+/// Whether a request leaves the choice of bands to each raster: it has no `bidx`, and no
+/// expression but named presets.
+pub fn reads_default_bands(bidx: &[u16], expr_raw: Option<&str>) -> bool {
+    bidx.is_empty()
+        && expr_raw.is_none_or(|expr| {
+            expression_parts(expr)
+                .all(|part| cogzilla_kernel::SpectralExpr::from_str_opt(part).is_some())
+        })
+}
+
+/// Whether a part of `expr` is a named preset, which reads bands the request does not number.
+#[cfg(any(feature = "stac", feature = "mosaic"))]
+pub(crate) fn names_preset(expr: &str) -> bool {
+    expression_parts(expr).any(|part| cogzilla_kernel::SpectralExpr::from_str_opt(part).is_some())
 }
 
 pub fn substitute_band_tokens(expr: &str, mut to: impl FnMut(usize) -> Option<String>) -> String {
@@ -318,7 +355,7 @@ pub(crate) enum AlgorithmExprChannels {
 pub(crate) fn algorithm_expr_channels(
     def: &crate::algorithms::AlgorithmDef,
     bidx: &[u16],
-    default_bands: u16,
+    default_bands: DefaultBands,
     sample_type: SampleType,
     unscale: bool,
     cast_dtype: Option<&str>,
@@ -331,7 +368,7 @@ pub(crate) fn algorithm_expr_channels(
     let bands: Vec<u16> = if !bidx.is_empty() {
         bidx.to_vec()
     } else {
-        (1..=default_bands.clamp(1, 16)).collect()
+        default_bands.iter().take(16).collect()
     };
     let whole = whole_numbers(sample_type, unscale);
     let source_range = crate::array_type::default_rescale_for_dtype(sample_type, true);

@@ -2,13 +2,14 @@
 
 use crate::engine::TileEngine;
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, output_inputs};
-use cogzilla_tiler::output::select as core_format;
 use crate::http::query::ParsedQuery;
 use cogzilla_tiler::ColorFormula;
 use cogzilla_tiler::OpenedCog;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::mosaic::render_ops::{self, MosaicHeaders, MosaicLook, MosaicTileRenderOpts};
+use cogzilla_tiler::output::select as core_format;
+use cogzilla_tiler::output::select::DefaultBands;
 use cogzilla_tiler::output::select::masked_f32_render_format;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use cogzilla_tiler::stac::tile_helpers::names_in_expression;
@@ -73,7 +74,7 @@ pub(super) fn resolve_output_dtype(
 }
 
 pub(super) use cogzilla_tiler::mosaic::render_ops::{
-    MAX_MEDIAN_BUFFER_BYTES, default_raw_band_count, scene_data_bands_and_dtype,
+    MAX_MEDIAN_BUFFER_BYTES, default_raw_band_count, scene_default_bands_and_dtype,
 };
 
 pub(super) fn filter_params_from_pq(
@@ -280,6 +281,13 @@ pub(super) async fn prepare_mosaic_tile_format(
     headers
 }
 
+/// The default bands a style built for `first` was given, when the request leaves the bands of each
+/// scene to its own layout.
+pub(super) fn implicit_style_bands(pq: &ParsedQuery, first: DefaultBands) -> Option<DefaultBands> {
+    cogzilla_tiler::algorithm_math::reads_default_bands(&pq.bidx, pq.expr_raw.as_deref())
+        .then_some(first)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_mosaic_scenes_styled_with_coverage(
     engine: &TileEngine,
@@ -293,6 +301,7 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
     common_nodata: Option<&render_ops::CommonNodata>,
     headers: Option<&MosaicHeaders>,
     output_dtype: Option<SampleType>,
+    style_bands: Option<DefaultBands>,
 ) -> Result<render_ops::MosaicStyledTile, TilerError> {
     let cf = pq.parse_color_formula()?;
     let opts = MosaicTileRenderOpts {
@@ -309,6 +318,7 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
         has_algorithm: pq.algorithm.is_some(),
         look: mosaic_look(pq, cf.as_ref()),
         quality_expr: pq.quality_expr.as_deref(),
+        style_bands,
     };
     render_ops::render_mosaic_scenes_styled_with_coverage(
         &engine.tiler,

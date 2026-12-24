@@ -22,7 +22,7 @@ use cogzilla_tiler::TilerError;
 use crate::http::band_request::{
     BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho,
 };
-use crate::http::format::{data_band_count, widest_sample_type};
+use crate::http::format::{default_bands, widest_sample_type};
 use crate::http::ogc::build_style_for_output;
 use crate::http::parsing::resolve_input_bbox;
 use crate::http::query::ParsedQuery;
@@ -127,11 +127,7 @@ pub(in crate::http) fn scalar_band_request_for_contours(
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,
 ) -> Result<RenderStyle, TilerError> {
-    let db = if cogs.len() > 1 {
-        cogs.len() as u16
-    } else {
-        data_band_count(cogs[0].index.full_res())
-    };
+    let db = default_bands(cogs);
     let mut pq_scalar = pq.clone();
     pq_scalar.algorithm = None;
     let mut style = build_style_for_output(

@@ -883,3 +883,41 @@ async fn native_crop_of_a_file_keeps_nan_that_its_mask_shows_3340() {
         assert_eq!(valid != 0, shown(i), "pixel {i}");
     }
 }
+
+#[tokio::test]
+async fn dataset_reader_tile_skips_non_trailing_alpha_band_3332() {
+    // 4-band MinIsBlack with ExtraSamples=[2, 0, 0] -> [Gray=10, Alpha=255, Extra1=20, Extra2=30].
+    // Default RGB bands must be [1, 3, 4], not [1, 2, 3].
+    let tif = cogzilla_tiff::fixture::RawTiffBuilder::new(8, 8)
+        .bands(4)
+        .photometric(1)
+        .extra_tag(
+            338,
+            3,
+            3,
+            [2u16, 0, 0]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        )
+        .geo_4326_bbox([-10.0, -10.0, 10.0, 10.0])
+        .pixels_u8(&[10, 255, 20, 30].repeat(64))
+        .build();
+    let store = cogzilla_io::MemoryByteStore::new();
+    store.insert("mem://gray_alpha_extra2.tif", tif);
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let reader = CogReader::open(ctx, "mem://gray_alpha_extra2.tif")
+        .await
+        .unwrap();
+    let auto = reader.tile(31, 31, 6).await.unwrap();
+    let expected = reader
+        .tile_with(31, 31, 6, &RenderPlan::rgb([1, 3, 4]))
+        .await
+        .unwrap();
+    let wrong = reader
+        .tile_with(31, 31, 6, &RenderPlan::rgb([1, 2, 3]))
+        .await
+        .unwrap();
+    assert_eq!(auto.bytes, expected.bytes);
+    assert_ne!(auto.bytes, wrong.bytes);
+}
