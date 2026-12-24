@@ -415,6 +415,7 @@ pub struct CatalogQuery {
 }
 
 pub use crate::datetime::{DatetimeRange, epoch_int_to_ns, parse_iso_datetime_bounds_ns};
+use cogzilla_raster::geojson::geojson_geometry_bbox;
 
 /// The boxed future a [`SceneCatalog`] query method returns.
 pub type CatalogFuture<'a, T> = std::pin::Pin<
@@ -1794,49 +1795,6 @@ fn format_feature_label(i: usize, feat: &serde_json::Value) -> String {
         Some(serde_json::Value::Number(n)) => format!("catalog feature {i} (id {n})"),
         _ => format!("catalog feature {i}"),
     }
-}
-
-/// Derive a WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounding box from a GeoJSON geometry.
-fn geojson_geometry_bbox(geom: &serde_json::Value) -> Option<[f64; 4]> {
-    use cogzilla_raster::geojson::{
-        GeoJsonError, GeoJsonLimits, GeoJsonMode, GeoJsonVisitor, walk_geojson_geometry,
-    };
-
-    struct BboxAcc {
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-        count: usize,
-    }
-
-    impl GeoJsonVisitor for BboxAcc {
-        type Error = GeoJsonError;
-
-        fn on_xy(&mut self, [x, y]: [f64; 2]) -> Result<(), GeoJsonError> {
-            self.min_x = self.min_x.min(x);
-            self.min_y = self.min_y.min(y);
-            self.max_x = self.max_x.max(x);
-            self.max_y = self.max_y.max(y);
-            self.count += 1;
-            Ok(())
-        }
-    }
-
-    let mut acc = BboxAcc {
-        min_x: f64::INFINITY,
-        min_y: f64::INFINITY,
-        max_x: f64::NEG_INFINITY,
-        max_y: f64::NEG_INFINITY,
-        count: 0,
-    };
-    let limits = GeoJsonLimits {
-        max_node_depth: 32,
-        max_collection_levels: None,
-        max_leaves: None,
-    };
-    walk_geojson_geometry(geom, GeoJsonMode::Strict, limits, &mut acc).ok()?;
-    (acc.count > 0).then_some([acc.min_x, acc.min_y, acc.max_x, acc.max_y])
 }
 
 /// Primary EPSG:3857 footprint plus the western part of an antimeridian-split WGS84 bbox.

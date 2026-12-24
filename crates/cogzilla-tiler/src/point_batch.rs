@@ -37,6 +37,40 @@ pub const fn morton2d(x: u32, y: u32) -> u64 {
     part1by1(x) | (part1by1(y) << 1)
 }
 
+/// The GDAL description of source band `band_1based`, `None` when absent or empty.
+fn gdal_band_description(cog: &OpenedCog, band_1based: u16) -> Option<&str> {
+    let i = usize::from(band_1based).checked_sub(1)?;
+    let description = cog.index.band_descriptions.get(i)?;
+    (!description.is_empty()).then_some(description.as_str())
+}
+
+/// The GDAL description of source band `band_1based`, else `b{band_1based}`.
+pub fn cog_band_description(cog: &OpenedCog, band_1based: u16) -> String {
+    gdal_band_description(cog, band_1based).map_or_else(|| format!("b{band_1based}"), str::to_owned)
+}
+
+/// [`cog_band_description`] for each sampled `bN` name; other names are kept.
+pub fn cog_band_descriptions_for_names(cog: &OpenedCog, names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .map(|name| {
+            name.strip_prefix('b')
+                .and_then(|n| n.parse().ok())
+                .map_or_else(|| name.clone(), |b| cog_band_description(cog, b))
+        })
+        .collect()
+}
+
+/// Descriptions of a stack of each COG's first band: its GDAL description, else its stack place.
+pub fn stacked_band_descriptions(cogs: &[std::sync::Arc<OpenedCog>]) -> Vec<String> {
+    cogs.iter()
+        .enumerate()
+        .map(|(i, cog)| {
+            gdal_band_description(cog, 1).map_or_else(|| format!("b{}", i + 1), str::to_owned)
+        })
+        .collect()
+}
+
 /// Multi-point sampling result aligned 1:1 with input coordinates.
 /// Out-of-bounds or nodata values are represented as `f64::NAN`.
 #[derive(Debug, Clone)]
@@ -594,8 +628,9 @@ pub(crate) async fn sample_cog_inner<S: CogBlockStore>(
         0
     };
     let (data_bands, band_names) = select_cog_bands(ifd, selected_bands_1based)?;
+    let band_descriptions = cog_band_descriptions_for_names(cog, &band_names);
     if lonlat_pts.is_empty() {
-        return Ok(SampledPointMatrix::empty(band_names.clone(), band_names, 0));
+        return Ok(SampledPointMatrix::empty(band_names, band_descriptions, 0));
     }
 
     let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
@@ -660,8 +695,8 @@ pub(crate) async fn sample_cog_inner<S: CogBlockStore>(
 
     if touched_tiles.is_empty() {
         return Ok(SampledPointMatrix::empty(
-            band_names.clone(),
             band_names,
+            band_descriptions,
             lonlat_pts.len(),
         ));
     }
@@ -772,8 +807,8 @@ pub(crate) async fn sample_cog_inner<S: CogBlockStore>(
 
     Ok(SampledPointMatrix {
         exact_values,
-        band_names: band_names.clone(),
-        band_descriptions: band_names,
+        band_names,
+        band_descriptions,
         rows,
         blocks_fetched,
         in_bounds_points,

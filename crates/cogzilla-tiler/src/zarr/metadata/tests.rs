@@ -17,6 +17,7 @@ fn build_zarr_info_geojson_wraps_bounds_and_properties() {
         ]])
     );
     assert_eq!(feature["properties"], info);
+    assert_eq!(feature["bbox"], serde_json::json!([10.0, 20.0, 30.0, 40.0]));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

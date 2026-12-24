@@ -322,3 +322,33 @@ async fn raw_point_integers_3179() {
         assert!(doc.get("exact_values").is_none());
     }
 }
+
+#[tokio::test]
+async fn sampled_matrix_reports_gdal_band_descriptions_3291() {
+    let tif = cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 4)
+        .bounds([-10.0, -10.0, 10.0, 10.0])
+        .gdal_metadata(
+            r#"<GDALMetadata><Item name="DESCRIPTION" sample="0" role="description">red</Item><Item name="DESCRIPTION" sample="2" role="description">blue</Item></GDALMetadata>"#,
+        )
+        .build_raw_ifd(3, 8, 1, &[1, 2, 3].repeat(16));
+    let (ctx, cog) = open_mem_cog("desc.tif", tif).await;
+
+    // In-bounds, empty-batch, and all-out-of-bounds (`touched_tiles.is_empty()`) paths alike.
+    for points in [&[(0.0, 0.0)][..], &[], &[(90.0, 45.0)]] {
+        let mat = sample_cog_points_at_ifd(
+            &ctx,
+            &cog,
+            0,
+            points,
+            Some(&[3, 2, 1]),
+            ResampleMode::Nearest,
+            false,
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mat.band_names, ["b3", "b2", "b1"]);
+        assert_eq!(mat.band_descriptions, ["blue", "b2", "red"]);
+    }
+}

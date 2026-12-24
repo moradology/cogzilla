@@ -100,3 +100,44 @@ fn resolve_query_dims_matches_plan_dims() {
         );
     }
 }
+
+#[test]
+fn single_epoch_stac_point_names_bands_by_description_3291() {
+    use serde_json::json;
+    let assemble = |point: serde_json::Value, expr: Option<&str>| {
+        super::assemble_single_epoch_stac_point(
+            vec!["img".into()],
+            vec![Some(point)],
+            vec![(None, None)],
+            "stac",
+            expr,
+            None,
+            false,
+            &[],
+            &[3u16.into()],
+            (0.0, 0.0),
+        )
+        .unwrap()["band_descriptions"]
+            .clone()
+    };
+    let point = |descriptions: serde_json::Value| {
+        json!({
+            "values": [1, 2, 3],
+            "band_names": ["b1", "b2", "b3"],
+            "band_descriptions": descriptions,
+        })
+    };
+    assert_eq!(
+        assemble(point(json!(["red", "", "blue"])), None),
+        json!(["img_red", "img_b2", "img_blue"])
+    );
+    assert_eq!(
+        assemble(point(json!([])), None),
+        json!(["img_b1", "img_b2", "img_b3"])
+    );
+    // Expressions keep naming bands by number.
+    assert_eq!(
+        assemble(point(json!(["red", "green", "blue"])), Some("b1+b3")),
+        json!(["img_b1+img_b3"])
+    );
+}

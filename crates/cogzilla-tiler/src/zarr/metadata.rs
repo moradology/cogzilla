@@ -354,6 +354,7 @@ pub fn build_zarr_info_geojson(info: Value, wgs84: [f64; 4]) -> Value {
     let [minx, miny, maxx, maxy] = wgs84;
     json!({
         "type": "Feature",
+        "bbox": wgs84,
         "geometry": {
             "type": "Polygon",
             "coordinates": [[

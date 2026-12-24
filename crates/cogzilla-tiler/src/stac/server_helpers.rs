@@ -611,7 +611,9 @@ pub fn assemble_single_epoch_stac_point(
     (x, y): (f64, f64),
 ) -> Result<Value, TilerError> {
     let mut all_vals = Vec::new();
+    // `all_names` numbers each band for expressions; `all_descs` is what a plain stack reports.
     let mut all_names = Vec::new();
+    let mut all_descs = Vec::new();
     let route_mode = StacRouteMode::from_prefix(stac_prefix);
     let mode = PointStackMode::prepare(
         &names,
@@ -630,6 +632,13 @@ pub fn assemble_single_epoch_stac_point(
     let mut stacked: Vec<Vec<u16>> = Vec::with_capacity(names.len());
     for ((name, pt), (own, sel)) in names.into_iter().zip(ordered).zip(entry_opts) {
         let mut on_stack: Vec<u16> = Vec::new();
+        // Band `b`, described by entry `i` of the asset's point response.
+        let described = |i: usize, b: u16| {
+            pt.as_ref()
+                .and_then(|p| p["band_descriptions"][i].as_str())
+                .filter(|d| !d.is_empty())
+                .map_or_else(|| format!("{name}_b{b}"), |d| format!("{name}_{d}"))
+        };
         if let Some(vs) = pt.as_ref().and_then(|p| p["values"].as_array()) {
             if asset_as_band {
                 validate_asset_as_band_single(&name, own.as_deref(), sel.as_deref(), vs.len())?;
@@ -649,6 +658,7 @@ pub fn assemble_single_epoch_stac_point(
                     })?;
                     all_vals.push(val);
                     all_names.push(format!("{name}_{expr}"));
+                    all_descs.push(format!("{name}_{expr}"));
                     on_stack.push(0);
                 }
                 if all_vals.len() - start > 1 && !inputs_valid {
@@ -671,17 +681,20 @@ pub fn assemble_single_epoch_stac_point(
                         )));
                     }
                     all_vals.push(vs[(b as usize) - 1].clone());
-                    all_names.push(if asset_as_band {
-                        name.clone()
+                    if asset_as_band {
+                        all_names.push(name.clone());
+                        all_descs.push(name.clone());
                     } else {
-                        format!("{name}_b{b}")
-                    });
+                        all_names.push(format!("{name}_b{b}"));
+                        all_descs.push(described(usize::from(b) - 1, b));
+                    }
                     on_stack.push(b);
                 }
             } else if asset_as_band && mode.pick().is_none() {
                 if let Some(v) = vs.first() {
                     all_vals.push(v.clone());
                     all_names.push(name.clone());
+                    all_descs.push(name.clone());
                     on_stack.push(1);
                 }
             } else {
@@ -689,11 +702,13 @@ pub fn assemble_single_epoch_stac_point(
                 for (i, v) in vs.iter().enumerate() {
                     let b = sampled_band_number(read.and_then(|r| r[i].as_str()), i + 1);
                     all_vals.push(v.clone());
-                    all_names.push(if asset_as_band {
-                        name.clone()
+                    if asset_as_band {
+                        all_names.push(name.clone());
+                        all_descs.push(name.clone());
                     } else {
-                        format!("{name}_b{b}")
-                    });
+                        all_names.push(format!("{name}_b{b}"));
+                        all_descs.push(described(i, b));
+                    }
                     on_stack.push(b);
                 }
             }
@@ -716,7 +731,7 @@ pub fn assemble_single_epoch_stac_point(
         "coordinates": [x, y],
         "values": all_vals,
         "band_names": band_names,
-        "band_descriptions": all_names,
+        "band_descriptions": all_descs,
     });
     let point_bidx: &[u16] = if used_asset_bidx && rewritten_expr.is_none() {
         &[]
@@ -753,6 +768,32 @@ pub fn assemble_single_epoch_stac_point(
         pt_json["band_descriptions"] = Value::Array(described);
     }
     Ok(pt_json)
+}
+
+/// Name multi-epoch `t{n}:{asset}_b{b}` slots by the GDAL description of their band. `assets` and
+/// `slot_bands` are those of `finalize_multi_epoch_expr`, one per slot.
+pub fn describe_multi_epoch_slots<S: cogzilla_io::ByteStore>(
+    assets: &[crate::stac::StacRasterAsset<S>],
+    slot_bands: Option<&[u16]>,
+    slot_descriptions: Vec<String>,
+) -> Vec<String> {
+    slot_descriptions
+        .into_iter()
+        .zip(assets)
+        .enumerate()
+        .map(|(i, (slot, asset))| {
+            let b = slot_bands.map_or(1, |bands| bands[i]);
+            match (asset, slot.strip_suffix(&format!("_b{b}"))) {
+                (crate::stac::StacRasterAsset::Cog(cog), Some(stem)) => {
+                    format!(
+                        "{stem}_{}",
+                        crate::point_batch::cog_band_description(cog, b)
+                    )
+                }
+                _ => slot,
+            }
+        })
+        .collect()
 }
 
 /// Assemble and evaluate a multi-epoch STAC `/stac/point/{lon},{lat}` response.

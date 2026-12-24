@@ -1000,16 +1000,25 @@ fn build_stac_info_geojson_single_and_multi_epoch_fallbacks() {
     let gj1 = build_stac_info_geojson(&[item_geom], props.clone(), None);
     assert_eq!(gj1["type"], "Feature");
     assert_eq!(gj1["geometry"], custom_geom);
+    assert_eq!(gj1["bbox"], json!([0.0, 0.0, 1.0, 1.0]));
     assert_eq!(gj1["properties"]["id"], "test");
 
     // Single item without geometry falls back to item.bbox polygon.
     let gj2 = build_stac_info_geojson(std::slice::from_ref(&item_bbox), props.clone(), None);
     assert_eq!(gj2["geometry"]["type"], "Polygon");
     assert_eq!(gj2["geometry"]["coordinates"][0][0], json!([10.0, 20.0]));
+    assert_eq!(gj2["bbox"], json!([10.0, 20.0, 30.0, 40.0]));
 
     // Single item without geometry or bbox falls back to world bounds.
     let gj3 = build_stac_info_geojson(std::slice::from_ref(&item_none), props.clone(), None);
     assert_eq!(gj3["geometry"]["coordinates"][0][0], json!([-180.0, -90.0]));
+    assert_eq!(gj3["bbox"], json!([-180.0, -90.0, 180.0, 90.0]));
+
+    // Without item.bbox the geometry is measured.
+    let line = json!({"type": "LineString", "coordinates": [[3.0, -2.0], [-1.0, 4.0]]});
+    let item_line = make_stac_item("l", None, Some(line), &[]);
+    let gj_line = build_stac_info_geojson(&[item_line], props.clone(), None);
+    assert_eq!(gj_line["bbox"], json!([-1.0, -2.0, 3.0, 4.0]));
 
     // Multi-epoch uses multi_epoch_bounds when provided, else world bounds.
     let gj_multi = build_stac_info_geojson(
@@ -1018,12 +1027,14 @@ fn build_stac_info_geojson_single_and_multi_epoch_fallbacks() {
         Some([1.0, 2.0, 3.0, 4.0]),
     );
     assert_eq!(gj_multi["geometry"]["coordinates"][0][0], json!([1.0, 2.0]));
+    assert_eq!(gj_multi["bbox"], json!([1.0, 2.0, 3.0, 4.0]));
 
     let gj_multi_world = build_stac_info_geojson(&[item_bbox, item_none], props, None);
     assert_eq!(
         gj_multi_world["geometry"]["coordinates"][0][0],
         json!([-180.0, -90.0])
     );
+    assert_eq!(gj_multi_world["bbox"], json!([-180.0, -90.0, 180.0, 90.0]));
 }
 
 #[tokio::test]

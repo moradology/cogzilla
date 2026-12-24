@@ -19,7 +19,7 @@ use crate::error::TilerError;
 use crate::geo::tile_box_intersects_cog;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc, tile_box_intersects_rpc};
 use crate::plan::RenderStyle;
-use crate::point_batch::{PointBands, sample_single_cog_point};
+use crate::point_batch::{PointBands, cog_band_descriptions_for_names, sample_single_cog_point};
 use crate::stac::item::EpochFootprintMode;
 use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_with_ortho};
 use crate::stac::native_assets::NativeStacAsset;
@@ -59,7 +59,7 @@ pub async fn query_cog_point_json<S: CogBlockStore>(
         "coordinates": [lon, lat],
         "values": sampled.json_values(),
         "band_names": sampled.band_names,
-        "band_descriptions": sampled.band_names,
+        "band_descriptions": cog_band_descriptions_for_names(cog, &sampled.band_names),
     }))
 }
 
@@ -81,6 +81,17 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
     let counts: Vec<_> = assets
         .iter()
         .map(|a| usize::from(a.default_bands().source_count()))
+        .collect();
+    let descriptions: Vec<Vec<String>> = assets
+        .iter()
+        .zip(&counts)
+        .map(|(asset, &count)| {
+            let names: Vec<String> = (1..=count).map(|b| format!("b{b}")).collect();
+            match asset {
+                NativeStacAsset::Cog(cog) => cog_band_descriptions_for_names(cog, &names),
+                _ => names,
+            }
+        })
         .collect();
     let mut set = tokio::task::JoinSet::new();
     for (idx, asset) in assets.into_iter().enumerate() {
@@ -132,14 +143,14 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
         ));
     }
     if tolerate_not_found.is_none() {
-        for (entry, count) in ordered.iter_mut().zip(counts) {
+        for ((entry, count), descriptions) in ordered.iter_mut().zip(counts).zip(descriptions) {
             entry.get_or_insert_with(|| {
                 let names: Vec<_> = (1..=count).map(|b| format!("b{b}")).collect();
                 json!({
                     "coordinates": [lon, lat],
                     "values": vec![Value::Null; count],
                     "band_names": names,
-                    "band_descriptions": names,
+                    "band_descriptions": descriptions,
                 })
             });
         }

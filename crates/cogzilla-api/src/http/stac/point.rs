@@ -9,10 +9,14 @@ use crate::http::stac::helpers::{resolve_stac_epochs_raw, stac_reader_from_asset
 use crate::stac::StacSource;
 use bytes::Bytes;
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::point_batch::PointBands;
+use cogzilla_tiler::point_batch::{
+    PointBands, cog_band_description, cog_band_descriptions_for_names,
+};
+use cogzilla_tiler::stac::native_assets::NativeStacAsset;
 use cogzilla_tiler::stac::route_ops::ResolvedStacRaw;
 use cogzilla_tiler::stac::server_helpers::{
-    assemble_multi_epoch_stac_point, assemble_single_epoch_stac_point, stac_point_bands,
+    assemble_multi_epoch_stac_point, assemble_single_epoch_stac_point, describe_multi_epoch_slots,
+    stac_point_bands,
 };
 use cogzilla_tiler::stac::server_ops::fanout_stac_point_queries;
 use std::sync::Arc;
@@ -24,6 +28,7 @@ pub(super) async fn handle_point(
     pq: &ParsedQuery,
     coord: &str,
     point_inputs: &[Option<Vec<u16>>],
+    gdal_names: bool,
 ) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let Some((x, y)) = parse_point_coord(coord) else {
@@ -56,13 +61,18 @@ pub(super) async fn handle_point(
                 Some(multi.plan.footprint_mode),
             )
             .await?;
-            let (_, _, rewritten_expr, slot_descriptions) = crate::stac::finalize_multi_epoch_expr(
-                &multi.items,
-                &multi.plan,
-                assets,
-                pq.expr_raw.as_deref(),
-                pq.asset_as_band,
-            )?;
+            let (assets, slot_bands, rewritten_expr, mut slot_descriptions) =
+                crate::stac::finalize_multi_epoch_expr(
+                    &multi.items,
+                    &multi.plan,
+                    assets,
+                    pq.expr_raw.as_deref(),
+                    pq.asset_as_band,
+                )?;
+            if rewritten_expr.is_none() && !pq.asset_as_band {
+                slot_descriptions =
+                    describe_multi_epoch_slots(&assets, slot_bands.as_deref(), slot_descriptions);
+            }
             let explicit_bidxs: Vec<_> = multi
                 .plan
                 .selections
@@ -128,7 +138,8 @@ pub(super) async fn handle_point(
                 .enumerate()
                 .map(|(slot, pt)| {
                     let mut values = pt.json_values();
-                    if let Some(Some(indexes)) = point_inputs.get(slot) {
+                    let sliced_indexes = point_inputs.get(slot).and_then(Option::as_deref);
+                    if let Some(indexes) = sliced_indexes {
                         values = indexes
                             .iter()
                             .map(|&b| {
@@ -141,11 +152,23 @@ pub(super) async fn handle_point(
                             })
                             .collect::<Result<_, _>>()?;
                     }
+                    // Without GDAL names the assembler numbers the bands `{asset}_b{n}`
+                    // positionally (which pgSTAC per-asset math requires).
+                    let descriptions = match &assets[slot] {
+                        NativeStacAsset::Cog(cog) if gdal_names => match sliced_indexes {
+                            Some(indexes) => indexes
+                                .iter()
+                                .map(|&b| cog_band_description(cog, b))
+                                .collect(),
+                            None => cog_band_descriptions_for_names(cog, &pt.band_names),
+                        },
+                        _ => Vec::new(),
+                    };
                     Ok(Some(crate::http::request_helpers::point_result_json(
                         [x, y],
                         values,
                         &pt.band_names,
-                        &pt.band_names,
+                        descriptions,
                     )))
                 })
                 .collect::<Result<_, TilerError>>()?;

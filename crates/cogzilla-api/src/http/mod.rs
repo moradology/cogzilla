@@ -40,6 +40,8 @@ mod parsing;
 #[cfg(feature = "pgstac")]
 mod pgstac;
 mod pmtiles;
+#[cfg(test)]
+mod point_band_description_tests;
 pub(crate) mod query;
 mod request_helpers;
 mod responses;
