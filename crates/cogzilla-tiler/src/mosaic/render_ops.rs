@@ -19,6 +19,7 @@ use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
 use crate::encode::{encode_mosaic_rgba_output, encode_raw_f32_or_npy, encode_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
+use crate::mosaic::count::{CountAlgorithm, CountGrid, CountPart};
 use crate::mosaic::engine::{MAX_MOSAIC_SCENES_PER_TILE, is_skippable_scene_error, on_one_grid};
 use crate::mosaic::fold::{
     FirstCanvas, FoldStep, MosaicFoldState, OpenFold, SceneErrorTracker,
@@ -678,6 +679,57 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     })
 }
 
+/// Render a scene to be counted, one of the `parts` of its grid at a time.
+pub(super) async fn render_count_scene<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    base: &BboxRenderRequest<'_>,
+    parts: &[CountPart],
+    credit: u64,
+) -> Result<RenderedFoldScene, TilerError> {
+    let wide = base.format == OutputFormat::RawF64;
+    let sample = if wide { 8 } else { 4 };
+    let pixels = base.width as usize * base.height as usize;
+    let mut raw = Vec::new();
+    let mut absent = None;
+    for part in parts {
+        let req = BboxRenderRequest {
+            bbox: part.grid.bbox,
+            width: part.grid.width,
+            height: part.grid.height,
+            ..*base
+        };
+        let render = render_scene_crs_bbox(tiler, cogs, &req);
+        let bytes = match crate::bbox::core::with_scene_scratch(credit, render).await {
+            Ok(bytes) => bytes,
+            // The scene is elsewhere on the grid, if anywhere.
+            Err(err @ (TilerError::NotFound(_) | TilerError::OutOfBounds(_))) => {
+                absent = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if raw.is_empty() {
+            let values = bytes.len() / sample / part.grid.pixels() * pixels;
+            raw = if wide {
+                f64::NAN.to_le_bytes().repeat(values)
+            } else {
+                f32::NAN.to_le_bytes().repeat(values)
+            };
+        }
+        part.copy(&bytes, &mut raw, (base.width, base.height), sample);
+    }
+    match absent {
+        Some(err) if raw.is_empty() => Err(err),
+        _ => Ok(RenderedFoldScene {
+            alpha: None,
+            raw: raw.into(),
+            score_raw: None,
+            last_band_scores: None,
+        }),
+    }
+}
+
 /// Complete single-scene payload for `Selection::First` compositing, fetched atomically so
 /// [`SceneErrorTracker::observe_render`] can skip a failed companion alpha read cleanly.
 pub(crate) enum FirstScenePayload {
@@ -830,6 +882,9 @@ pub struct MosaicTileRenderOpts<'a> {
     pub quality_expr: Option<&'a str>,
     /// Default bands the style was built for, when the request leaves each scene to its own.
     pub style_bands: Option<DefaultBands>,
+    /// The request's algorithm when `pixel_selection` is [`Selection::Count`]. It works on the
+    /// count, and the style is then what is read of each scene.
+    pub count_algorithm: Option<CountAlgorithm>,
 }
 
 impl MosaicTileRenderOpts<'_> {
@@ -937,6 +992,17 @@ impl MosaicLook<'_> {
         } else {
             style
         };
+        self.paint_styled(selected, pixels, style, lut)
+    }
+
+    /// Paint `selected` as RGBA with `style`, whatever selected it.
+    pub fn paint_styled(
+        &self,
+        selected: Selected,
+        pixels: usize,
+        style: &RenderStyle,
+        lut: Option<&CustomColormapLookup>,
+    ) -> Result<Vec<u8>, TilerError> {
         let rescales = paint_rescales(self.rescale, style, selected.bands)?;
         Ok(paint_selected(
             selected,
@@ -985,10 +1051,28 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
         opts.buffer,
         treq.tile_size,
     );
-    let n_px = (out_dim as usize) * (out_dim as usize);
+    let method = opts.pixel_selection;
+    let count_algorithm = opts
+        .count_algorithm
+        .as_ref()
+        .filter(|_| method == Selection::Count);
+    let out_grid = CountGrid {
+        bbox: bbox_3857,
+        width: out_dim,
+        height: out_dim,
+    };
+    let out_px = out_grid.pixels();
+    // Scenes are folded on `read_grid`: the output, with the halo an algorithm on the count needs.
+    let read_grid = count_algorithm.map_or(out_grid, |algorithm| {
+        algorithm.read_grid(out_grid, &CrsModel::WEB_MERCATOR)
+    });
+    let parts = count_algorithm
+        .map(|_| read_grid.parts(&CrsModel::WEB_MERCATOR))
+        .unwrap_or_default();
+    let fold_limit = read_grid.fold_limit(out_grid, size_of::<f32>());
+    let n_px = read_grid.pixels();
     let mut first_lut: Option<CustomColormapLookup> = None;
 
-    let method = opts.pixel_selection;
     let visual_rgb = visual_rgb_fold(method, treq.format, &treq.style, opts.has_expr);
     let mut opacity = OpacityFold::default();
     let wide_f64 = method != Selection::Count
@@ -1016,6 +1100,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
     let make_scene_fut = |scene_idx: usize| {
         let scene = &scenes[scene_idx];
         let treq_style = &treq.style;
+        let parts = parts.as_slice();
         async move {
             let mut local_tracker = SceneErrorTracker::default();
             let Some(cogs) = try_open_scene_cogs(
@@ -1060,24 +1145,34 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                 OutputFormat::RawF32
             };
             let web_mercator = CrsModel::WEB_MERCATOR;
-            let base_req = BboxRenderRequest::new(bbox_3857, out_dim, out_dim, &scene_bands, fmt)
-                .dst_crs(&web_mercator)
-                .resample(resample)
-                .return_mask(opts.return_mask || scenes.len() > 1)
-                .unscale(opts.unscale);
+            let base_req = BboxRenderRequest::new(
+                read_grid.bbox,
+                read_grid.width,
+                read_grid.height,
+                &scene_bands,
+                fmt,
+            )
+            .dst_crs(&web_mercator)
+            .resample(resample)
+            .return_mask(opts.return_mask || scenes.len() > 1)
+            .unscale(opts.unscale);
             let rendered = local_tracker.observe_render(
-                render_scene_with_prepaid_score_raw(
-                    tiler,
-                    opts.has_expr,
-                    method,
-                    data_bands,
-                    &cogs,
-                    &base_req,
-                    opts.nodata,
-                    visual_rgb,
-                    (0, 0),
-                )
-                .await,
+                if parts.len() <= 1 {
+                    render_scene_with_prepaid_score_raw(
+                        tiler,
+                        opts.has_expr,
+                        method,
+                        data_bands,
+                        &cogs,
+                        &base_req,
+                        opts.nodata,
+                        visual_rgb,
+                        (0, 0),
+                    )
+                    .await
+                } else {
+                    render_count_scene(tiler, &cogs, &base_req, parts, 0).await
+                },
                 scene,
                 true,
             );
@@ -1145,7 +1240,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                 && fold_state.push_raw(
                     default_raw_band_count(&scene_bands, Selection::First),
                     &RawSceneFoldParams {
-                        working_limit: MAX_MEDIAN_BUFFER_BYTES,
+                        working_limit: fold_limit,
                         raw: &raw,
                         score_raw: score_raw.as_deref(),
                         last_band_scores: last_band_scores.as_ref(),
@@ -1174,9 +1269,13 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
         return Err(err);
     }
     let default_nb = default_raw_band_count(&treq.style, method);
-    let encode_f64_tile = |vals: &[f64], bands: usize| {
+    let encode_f64_tile = |vals: &[f64], bands: usize, alpha: Option<&[f32]>| {
         let kind = opts.output_dtype.unwrap_or_else(|| {
-            resolve_f64_npy_sample_type(method, scenes.len(), opts.unscale, widest_sample_type)
+            if count_algorithm.is_some() {
+                SampleType::Float32
+            } else {
+                resolve_f64_npy_sample_type(method, scenes.len(), opts.unscale, widest_sample_type)
+            }
         });
         encode_f64_raw_or_npy_with_alpha(
             vals,
@@ -1186,7 +1285,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
             treq.format,
             kind,
             crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
-            None,
+            alpha,
             opts.return_mask,
         )
     };
@@ -1196,7 +1295,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
             && (method.holds_scenes() || n_px >= 512 * 512);
         return block_in_place_if_multithread(offload_cpu, || {
             let selected = fold_state.finish_f64(default_nb, n_px, f64::NAN);
-            Ok(encode_f64_tile(&selected.values, selected.bands))
+            Ok(encode_f64_tile(&selected.values, selected.bands, None))
         });
     }
     let offload_cpu = widest_sample_type.is_some()
@@ -1209,28 +1308,47 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
     };
     let (mut selected, gpu_used) = fold_state.finish_f32(
         tiler,
-        out_dim,
-        out_dim,
+        read_grid.width,
+        read_grid.height,
         offload_cpu,
         default_nb,
         n_px,
         empty_fill,
     );
-    block_in_place_if_multithread(offload_cpu && !gpu_used, || {
-        if let RenderStyle::Terrain { algorithm, .. } = treq.style
+    let offload_cpu =
+        (offload_cpu && !gpu_used) || (count_algorithm.is_some() && n_px >= 256 * 256);
+    let numeric = matches!(
+        treq.format,
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+    );
+    block_in_place_if_multithread(offload_cpu, || {
+        let mut count_alpha = None;
+        if let Some(algorithm) = count_algorithm {
+            let result = algorithm.apply(
+                selected.values,
+                out_grid,
+                &CrsModel::WEB_MERCATOR,
+                first_lut.as_ref(),
+                None,
+                numeric,
+            )?;
+            selected = result.selected;
+            count_alpha = result.alpha;
+        } else if let RenderStyle::Terrain { algorithm, .. } = treq.style
             && method != Selection::Count
             && selected.bands == 1
         {
             selected = crate::style::paint::encode_selected_terrain_f32(selected, n_px, algorithm);
         }
 
-        if matches!(
-            treq.format,
-            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-        ) {
+        if numeric {
             if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
                 let vals_f64: Vec<f64> = selected.values.iter().map(|&v| f64::from(v)).collect();
-                return Ok(encode_f64_tile(&vals_f64, selected.bands));
+                return Ok(encode_f64_tile(
+                    &vals_f64,
+                    selected.bands,
+                    count_alpha.as_deref(),
+                ));
             }
             return Ok(encode_raw_f32_or_npy(
                 &selected.values,
@@ -1238,16 +1356,25 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                 out_dim,
                 out_dim,
                 treq.format == OutputFormat::Npy,
-                None,
+                count_alpha.as_deref(),
                 opts.return_mask,
             ));
         }
 
-        let mut rgba = opts
-            .look
-            .paint(method, selected, n_px, &treq.style, first_lut.as_ref())?;
+        let count_style = count_algorithm.and_then(CountAlgorithm::paint_style);
+        let mut rgba = match count_style {
+            Some(style) => opts
+                .look
+                .paint_styled(selected, out_px, style, first_lut.as_ref())?,
+            None => opts
+                .look
+                .paint(method, selected, out_px, &treq.style, first_lut.as_ref())?,
+        };
         opacity.apply(&mut rgba);
-        if let Some(fill) = treq.style.terrain_nodata_fill() {
+        if let Some(alpha) = &count_alpha {
+            cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, alpha);
+        }
+        if let Some(fill) = count_style.unwrap_or(&treq.style).terrain_nodata_fill() {
             crate::encode::fill_clear_pixels(&mut rgba, fill);
         }
         Ok(encode_rgba_with_gpu_fallback(

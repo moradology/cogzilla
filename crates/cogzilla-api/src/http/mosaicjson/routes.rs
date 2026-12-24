@@ -11,13 +11,15 @@ use crate::http::geo::{bbox_to_wgs84, coord_to_lonlat};
 use crate::http::mosaic_composite::{MosaicCompositeTarget, render_mosaic_scenes_bbox_composite};
 use crate::http::mosaic_render::filter_params_from_pq;
 use crate::http::mosaic_render::{
-    implicit_style_bands, prepare_mosaic_pq, prepare_mosaic_tile_format,
+    build_mosaic_tile_request, implicit_style_bands, prepare_mosaic_pq, prepare_mosaic_tile_format,
     render_mosaic_scenes_styled_with_coverage, validate_mosaic_tile_params,
 };
-use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_wgs84, tiles};
+use crate::http::mosaicjson::{
+    MosaicEndpoint, add_count_halo_scenes, mosaic_reader, query_scenes_wgs84, tiles,
+};
 use crate::http::ogc::{
-    TileRequestParams, apply_source_point_filters, build_tile_request, build_wmts_params,
-    lookup_tms_or_404, ogc_tileset_resp, ogc_tilesets_list_resp, strip_null_object_fields,
+    TileRequestParams, apply_source_point_filters, build_wmts_params, lookup_tms_or_404,
+    ogc_tileset_resp, ogc_tilesets_list_resp, strip_null_object_fields,
 };
 use crate::http::parsing::{
     apply_info_bounds_crs, apply_tilejson_overrides, parse_bbox4, parse_point_coord,
@@ -322,8 +324,8 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
                 DefaultBands::of(first_cog.index.full_res()),
                 first_cog.index.full_res().sample_type,
             );
-            let (mut treq, ct) = build_tile_request(
-                Some(engine),
+            let (mut treq, ct, count_read) = build_mosaic_tile_request(
+                engine,
                 pq,
                 &TileRequestParams {
                     tile: TileCoord::new(z, x, y),
@@ -332,8 +334,9 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
                     default_bands: db,
                     sample_type: st,
                 },
-                false,
+                "WebMercatorQuad",
                 Some(&first_cog),
+                false,
             )?;
             validate_mosaic_tile_params(pq, treq.tile_size)?;
             let auto_fmt = crate::http::format::FormatRequest::is_auto_request(ext, pq);
@@ -377,6 +380,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
                 engine,
                 &scenes,
                 treq,
+                count_read,
                 pq,
                 first_cog.index.color_map.is_some(),
                 true,
@@ -520,7 +524,7 @@ where
     let (explicit_dims, ext_opt) = parse_dims_and_ext(path.dims_ext_opt, path.feat_ext_opt)?;
     let mosaic = endpoint.resolve(engine).await?;
     let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
-    let (_, scenes) = query_scenes_wgs84(&mosaic, bbox, pq, None).await?;
+    let (_, mut scenes) = query_scenes_wgs84(&mosaic, bbox, pq, None).await?;
     let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_feature_grid(
         &mask,
         bbox,
@@ -531,6 +535,7 @@ where
         pq.width,
         pq.height,
     )?;
+    add_count_halo_scenes(&mosaic, pq, &mut scenes, out_bbox, &dst_crs, (out_w, out_h)).await?;
     composite_and_attach(
         engine,
         &scenes,
@@ -575,7 +580,7 @@ async fn handle_mosaic_bbox(
         endpoint.resolve(engine).await?,
         bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?,
     );
-    let (_, scenes) = query_scenes_wgs84(&mosaic, wgs_bbox, pq, None).await?;
+    let (_, mut scenes) = query_scenes_wgs84(&mosaic, wgs_bbox, pq, None).await?;
     let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_bbox_grid(
         bbox,
         wgs_bbox,
@@ -587,6 +592,7 @@ async fn handle_mosaic_bbox(
         pq.width,
         pq.height,
     )?;
+    add_count_halo_scenes(&mosaic, pq, &mut scenes, out_bbox, &dst_crs, (out_w, out_h)).await?;
     composite_and_attach(
         engine,
         &scenes,

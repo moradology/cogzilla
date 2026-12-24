@@ -26,6 +26,10 @@ pub mod catalog_ops;
 #[doc(hidden)]
 pub mod composite_ops;
 
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub mod count;
+
 pub mod engine;
 pub(crate) mod fold;
 pub mod gpu;

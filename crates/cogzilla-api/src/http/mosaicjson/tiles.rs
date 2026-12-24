@@ -13,16 +13,15 @@ use crate::http::mosaic_composite::{
     compute_mosaic_scenes_statistics_with_fold, render_mosaic_scenes_bbox_composite,
 };
 use crate::http::mosaic_render::{
-    default_raw_band_count, implicit_style_bands, open_first_mosaic_scene_cogs, prepare_mosaic_pq,
-    prepare_mosaic_tile_format, render_mosaic_scenes_styled_with_coverage,
-    scene_default_bands_and_dtype, validate_mosaic_tile_params,
+    build_mosaic_tile_request, default_raw_band_count, implicit_style_bands,
+    open_first_mosaic_scene_cogs, prepare_mosaic_pq, prepare_mosaic_tile_format,
+    render_mosaic_scenes_styled_with_coverage, scene_default_bands_and_dtype,
+    validate_mosaic_tile_params,
 };
 use crate::http::mosaicjson::{
-    MosaicEndpoint, mosaic_reader, query_scenes_3857, query_scenes_wgs84,
+    MosaicEndpoint, add_count_halo_scenes, mosaic_reader, query_scenes_3857, query_scenes_wgs84,
 };
-use crate::http::ogc::{
-    TileRequestParams, build_stats_options, build_tile_request, build_tile_request_for_tms,
-};
+use crate::http::ogc::{TileRequestParams, build_stats_options};
 use crate::http::parsing::parse_tile_path;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{
@@ -115,11 +114,23 @@ fn handle_empty_mosaic_tile(
     }
     let geotiff = ct == crate::http::format::GEOTIFF_CONTENT_TYPE;
     let numeric = (geotiff || fmt == OutputFormat::Npy) && !crate::http::array_type::shown(pq);
-    let selection_dtype =
-        cogzilla_tiler::output::array::mosaic_selection_dtype(pq.pixel_selection, geotiff);
+    let selection_dtype = cogzilla_tiler::output::array::mosaic_output_dtype(
+        pq.pixel_selection,
+        cogzilla_tiler::array_type::ArrayRule::of(pq).as_ref(),
+        geotiff,
+    );
+    // An algorithm on the count has its own bands. Any other count is one band.
+    let on_count = pq.pixel_selection == Selection::Count
+        && pq.algorithm.is_some()
+        && pq.registered_algorithm.is_none();
+    let raw_bands = if on_count {
+        bands.output_bands()
+    } else {
+        default_raw_band_count(bands, pq.pixel_selection)
+    };
     if let Some(kind) = output_dtype.or(selection_dtype.filter(|_| numeric)) {
         let dim = out_dim as usize;
-        let bands = default_raw_band_count(bands, pq.pixel_selection);
+        let bands = raw_bands;
         let npy = cogzilla_tiler::encode_npy_typed_f64(
             &vec![f64::NAN; bands * dim * dim],
             bands,
@@ -168,12 +179,7 @@ fn handle_empty_mosaic_tile(
     let b = if let Some(fill) = bands.terrain_nodata_fill() {
         cogzilla_tiler::empty_terrain_tile_bytes(out_dim, fill, fmt)
     } else {
-        empty_mosaic_tile_bytes(
-            fmt,
-            out_dim,
-            default_raw_band_count(bands, pq.pixel_selection),
-            pq.return_mask,
-        )
+        empty_mosaic_tile_bytes(fmt, out_dim, raw_bands, pq.return_mask)
     };
     let empty_jxl_kind = (ct == "image/jxl"
         && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32))
@@ -312,10 +318,16 @@ pub(super) async fn render_mosaic_endpoint_tile(
             Ok(w) => w,
             Err(e) => return to_http_response(engine, Err(e), if_none_match),
         };
-        let (_, scenes) = match query_scenes_wgs84(&mosaic, wgs, pq, None).await {
+        let (_, mut scenes) = match query_scenes_wgs84(&mosaic, wgs, pq, None).await {
             Ok(res) => res,
             Err(e) => return to_http_response(engine, Err(e), if_none_match),
         };
+        let dims = (grid.out_dim, grid.out_dim);
+        if let Err(e) =
+            add_count_halo_scenes(&mosaic, pq, &mut scenes, grid.out_bbox, &dst_crs, dims).await
+        {
+            return to_http_response(engine, Err(e), if_none_match);
+        }
         MosaicTilePlan::OtherTms {
             epsg: u16::try_from(tms_def.epsg).unwrap_or(0),
             dst_crs: Box::new(dst_crs),
@@ -334,6 +346,18 @@ pub(super) async fn render_mosaic_endpoint_tile(
             Ok(res) => res,
             Err(e) => return to_http_response(engine, Err(e), if_none_match),
         };
+        if let Err(e) = add_count_halo_scenes(
+            &mosaic,
+            pq,
+            &mut scenes,
+            grid.out_bbox,
+            &cogzilla_tiler::CrsModel::WEB_MERCATOR,
+            (grid.out_dim, grid.out_dim),
+        )
+        .await
+        {
+            return to_http_response(engine, Err(e), if_none_match);
+        }
         let allow_fast = scenes.len() <= MAX_MOSAIC_SCENES_PER_TILE;
         scenes.truncate(MAX_MOSAIC_SCENES_PER_TILE);
         MosaicTilePlan::WebMercator { scenes, allow_fast }
@@ -382,8 +406,8 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 ..
             } = grid;
             let empty_tile = |tms_id: &str, tile_wgs: [f64; 4], epsg: u16| {
-                let (mut treq, ct) = build_tile_request_for_tms(
-                    Some(engine),
+                let (mut treq, ct, _) = build_mosaic_tile_request(
+                    engine,
                     pq,
                     &TileRequestParams {
                         tile,
@@ -441,8 +465,8 @@ pub(super) async fn render_mosaic_endpoint_tile(
                             cogzilla_tiler::SampleType::Uint8,
                         )
                     };
-                    let (mut treq, ct) = build_tile_request_for_tms(
-                        Some(engine),
+                    let (mut treq, ct, _) = build_mosaic_tile_request(
+                        engine,
                         pq,
                         &TileRequestParams {
                             tile,
@@ -540,8 +564,8 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         first_cogs.len() == 1 && first_cogs[0].index.color_map.is_some();
                     let first_on_one_grid = first_cogs.len() == 1
                         || cogzilla_tiler::mosaic::engine::on_one_grid(&first_cogs);
-                    let (mut treq, ct) = build_tile_request(
-                        Some(engine),
+                    let (mut treq, ct, count_read) = build_mosaic_tile_request(
+                        engine,
                         pq,
                         &TileRequestParams {
                             tile,
@@ -550,8 +574,9 @@ pub(super) async fn render_mosaic_endpoint_tile(
                             default_bands: db,
                             sample_type: st,
                         },
-                        false,
+                        "WebMercatorQuad",
                         Some(&first_cogs[0]),
+                        false,
                     )?;
                     validate_mosaic_tile_params(pq, treq.tile_size)?;
                     let may_composite =
@@ -628,6 +653,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                                 engine,
                                 &cur_scenes,
                                 treq.clone(),
+                                count_read.clone(),
                                 pq,
                                 first_has_colormap,
                                 first_on_one_grid,

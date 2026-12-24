@@ -6,8 +6,10 @@ use crate::http::band_request::{
     BboxDimsQuery, resolve_bbox_query_dims_with_ortho, to_style_inputs,
 };
 use crate::http::format::output_inputs;
-use cogzilla_tiler::output::select::{self as core_format, ScientificJxlKind};
-use crate::http::mosaic_render::{mosaic_look, mosaic_render_format, prepare_mosaic_pq};
+use crate::http::mosaic_render::{
+    count_algorithm, count_alpha_format, count_read_style, mosaic_look, mosaic_render_format,
+    prepare_mosaic_pq,
+};
 use crate::http::ogc::{build_style_for_output, resolve_mosaic_nodata};
 use crate::http::query::ParsedQuery;
 use crate::stats::PolygonMask;
@@ -15,6 +17,8 @@ use bytes::Bytes;
 use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::mosaic::composite_ops::{self, MosaicBboxCompositeOpts, MosaicStatsOpts};
+use cogzilla_tiler::mosaic::count::CountAlgorithm;
+use cogzilla_tiler::output::select::{self as core_format, ScientificJxlKind};
 
 pub(super) struct MosaicCompositeTarget<'a> {
     pub(super) bbox: [f64; 4],
@@ -63,6 +67,11 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
         colormap: pq.colormap,
         color_formula: cf.as_ref(),
         quality_expr: pq.quality_expr.as_deref(),
+        count_algorithm: count_algorithm(pq)?,
+    };
+    let count_style = match &opts.count_algorithm {
+        Some(CountAlgorithm::Style(style)) => Some(style),
+        _ => None,
     };
     let typed = matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..)));
     let primary_jxl_kind: std::sync::OnceLock<Option<ScientificJxlKind>> =
@@ -79,7 +88,9 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
         fmt,
         ct,
         |db, st| {
-            let style = if pq.pixel_selection.by_last_band()
+            let style = if count_style.is_some() {
+                count_read_style(pq, db, st)?
+            } else if pq.pixel_selection.by_last_band()
                 || pq.pixel_selection == cogzilla_tiler::Selection::Count
             {
                 cogzilla_tiler::style::resolve::build_selection_read_style(
@@ -91,12 +102,13 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
             } else {
                 build_style_for_output(pq, db, st, fmt, ct)?
             };
+            let shown = count_style.unwrap_or(&style);
             core_format::wants_scientific_jxl(
                 fmt,
                 ct,
-                &output_inputs(pq, None, &style),
+                &output_inputs(pq, None, shown),
                 None,
-                &style,
+                shown,
                 st,
             )?;
             Ok(style)
@@ -112,18 +124,22 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
                     bands,
                     st,
                 )
-                    .ok()
-                    .flatten(),
+                .ok()
+                .flatten(),
             );
             if fmt == OutputFormat::NpyF64 {
                 fmt
             } else {
-                mosaic_render_format(fmt, ct, pq, Some(cog), bands, st)
+                let fmt = mosaic_render_format(fmt, ct, pq, Some(cog), bands, st);
+                count_alpha_format(pq, fmt, ct)
             }
         },
         |cog, bands| look.custom_lut(cog, bands),
         |cog| look.resample_for(engine.tiler.as_ref(), cog, epsg),
-        |sel, px, bands, lut| look.paint(pq.pixel_selection, sel, px, bands, lut),
+        |sel, px, bands, lut| match count_style {
+            Some(style) => look.paint_styled(sel, px, style, lut),
+            None => look.paint(pq.pixel_selection, sel, px, bands, lut),
+        },
         |data, f, staged| {
             let gt_opts = if staged {
                 geotiff_stage_options(pq, f, ct, typed)
