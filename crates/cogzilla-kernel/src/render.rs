@@ -1484,7 +1484,9 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
                     }
                 }
             }
-            if wsum >= half {
+            // The six weights of an axis sum to slightly less or more than 1 (#3279).
+            let sum6 = |w: &[T; 6]| w.iter().fold(T::ZERO, |acc, &w| acc + w);
+            if wsum >= T::MIN_SIGNED_SHARE * (sum6(&wx) * sum6(&wy)) {
                 sum / wsum
             } else {
                 T::sample_bilinear_point(src, u, v)
@@ -1565,6 +1567,10 @@ trait ResampleFloat:
     const NEG_INFINITY: Self;
     const GAUSS_NEG_COEFF: Self;
     const POINT_WEIGHT_EPS: Self;
+    /// Rounding allowance on a valid-weight share at the half-weight boundary.
+    const SHARE_TOL: Self;
+    /// Least share of the full kernel weight that must be valid for kernels with negative lobes.
+    const MIN_SIGNED_SHARE: Self;
 
     fn origin(src: &BandSource<'_>) -> cogzilla_proj::PlanOrigin;
     fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self;
@@ -1604,6 +1610,9 @@ impl ResampleFloat for f32 {
     const NEG_INFINITY: Self = f32::NEG_INFINITY;
     const GAUSS_NEG_COEFF: Self = -0.888_888_9;
     const POINT_WEIGHT_EPS: Self = 1e-6;
+    // Allows for f32 summation order and LUT vs analytic weights. Same as `common_math.wgsl`.
+    const SHARE_TOL: Self = 1e-6;
+    const MIN_SIGNED_SHARE: Self = 0.5 - Self::SHARE_TOL;
 
     #[inline(always)]
     fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self {
@@ -1716,6 +1725,8 @@ impl ResampleFloat for f64 {
     const NEG_INFINITY: Self = f64::NEG_INFINITY;
     const GAUSS_NEG_COEFF: Self = -(8.0 / 9.0);
     const POINT_WEIGHT_EPS: Self = 1e-12;
+    const SHARE_TOL: Self = 1e-12;
+    const MIN_SIGNED_SHARE: Self = 0.5 - Self::SHARE_TOL;
 
     #[inline(always)]
     fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self {

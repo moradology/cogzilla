@@ -1259,8 +1259,24 @@ pub fn sample_single_band_into<const N: usize>(
         (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
             let (sx, sy) = coord_plan_scale(plan);
             if let CoordPlan::Separable1D { u, v, .. } = plan {
-                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w(), src.origin().col);
-                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h(), src.origin().row);
+                let fixed_cubic =
+                    mode == ResampleMode::Cubic && !super::kernel_widens(mode, sx, sy);
+                let cols = AxisTapTable::build(
+                    mode,
+                    &u[..],
+                    sx,
+                    src.ifd_w(),
+                    src.origin().col,
+                    fixed_cubic,
+                );
+                let rows = AxisTapTable::build(
+                    mode,
+                    &v[..],
+                    sy,
+                    src.ifd_h(),
+                    src.origin().row,
+                    fixed_cubic,
+                );
                 widened_plane_separable_into_with_tables(
                     &u[..],
                     &v[..],
@@ -1562,8 +1578,24 @@ pub fn render_single_band<const N: usize>(
         (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
             let (sx, sy) = coord_plan_scale(plan);
             if let CoordPlan::Separable1D { u, v, .. } = plan {
-                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w(), src.origin().col);
-                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h(), src.origin().row);
+                let fixed_cubic =
+                    mode == ResampleMode::Cubic && !super::kernel_widens(mode, sx, sy);
+                let cols = AxisTapTable::build(
+                    mode,
+                    &u[..],
+                    sx,
+                    src.ifd_w(),
+                    src.origin().col,
+                    fixed_cubic,
+                );
+                let rows = AxisTapTable::build(
+                    mode,
+                    &v[..],
+                    sy,
+                    src.ifd_h(),
+                    src.origin().row,
+                    fixed_cubic,
+                );
                 SINGLE_PLANE_SCRATCH.with(|cell| {
                     let mut plane = cell.borrow_mut();
                     let len = N * N;

@@ -14,7 +14,7 @@ use crate::source::BandSource;
 use super::{
     ResampleFloat, ResampleMode, SingleBandStyle, coord_plan_scale, cubic_weights,
     empty_tile_bytes, for_each_pixel_in_row, kernel_widens, nearest_index_f64, render_plane_single,
-    widened::{WIDE_MAX_TAPS, widened_axis_taps, widened_scale},
+    widened::{WIDE_MAX_TAPS, positive_share_valid, widened_axis_taps, widened_scale},
 };
 
 /// Project a single interpolated `(re, im)` pair to the requested scalar [`ComplexMode`].
@@ -290,9 +290,10 @@ fn pair_unwidened(src: &BandSource<'_>, u: f64, v: f64, mode: ResampleMode) -> (
                     }
                 }
             }
-            // Lanczos weights sum to ~1, so like the scalar sampler this needs half the full
-            // kernel weight on valid pixels and otherwise falls back to bilinear.
-            if acc.wsum >= 0.5 {
+            // Like the scalar sampler, this needs half the full kernel weight on valid pixels and
+            // otherwise falls back to bilinear.
+            let wtot = wx.iter().sum::<f64>() * wy.iter().sum::<f64>();
+            if acc.wsum >= f64::MIN_SIGNED_SHARE * wtot {
                 acc.normalized()
             } else {
                 pair_bilinear(src, u, v)
@@ -362,8 +363,16 @@ fn pair_widened(
         }
     }
     let positive = matches!(mode, ResampleMode::Bilinear | ResampleMode::CubicSpline);
-    let need = if positive { in_wtot } else { wtot };
-    if acc.wsum >= 0.5 * need && acc.wsum > 1e-6 {
+    let valid = if positive {
+        positive_share_valid(acc.wsum, in_wtot, || {
+            let (re, im) =
+                src.sample_complex_f64_checked(nearest_index_f64(u), nearest_index_f64(v));
+            re.is_finite() && im.is_finite()
+        })
+    } else {
+        acc.wsum >= f64::MIN_SIGNED_SHARE * wtot
+    };
+    if valid && acc.wsum > 1e-6 {
         acc.normalized()
     } else if positive {
         (f64::NAN, f64::NAN)

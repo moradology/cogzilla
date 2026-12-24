@@ -6,7 +6,10 @@ use std::sync::LazyLock;
 use cogzilla_proj::CoordPlan;
 use cogzilla_raster::sanitize_inactive_tap;
 
-use super::{ResampleFloat, ResampleMode, coord_plan_scale, for_each_pixel_in_row};
+use super::{
+    ResampleFloat, ResampleMode, coord_plan_scale, for_each_pixel_in_row,
+    sample_general_unwidened_impl,
+};
 use crate::source::BandSource;
 
 const LANCZOS3_LUT_STEPS: usize = 2048;
@@ -116,7 +119,6 @@ fn conv_kernel_weight<T: ResampleFloat>(mode: ResampleMode, x: T) -> T {
 /// Sealed float specialization (`f32` / `f64`) for widened convolution resampling.
 pub(super) trait WidenedFloat: ResampleFloat {
     const ROW_GROUPED_ACCUM: bool;
-    const MIN_SIGNED_SHARE: Self;
 
     fn fill_axis_weights(mode: ResampleMode, c: Self, s: Self, start: i32, w: &mut [Self]);
     fn accumulate_fast_block(
@@ -131,16 +133,13 @@ pub(super) trait WidenedFloat: ResampleFloat {
 
 impl WidenedFloat for f32 {
     const ROW_GROUPED_ACCUM: bool = true;
-    // At the edge, allow for f32 summation order and LUT vs analytic weights.
-    const MIN_SIGNED_SHARE: Self = 0.5 - 1e-6;
 
     #[inline(always)]
     fn fill_axis_weights(mode: ResampleMode, c: Self, s: Self, start: i32, w: &mut [Self]) {
         let inv = 1.0 / s;
-        let mut d = (start as f32 - c) * inv;
-        for wk in w.iter_mut() {
-            *wk = conv_kernel_weight(mode, d);
-            d += inv;
+        for (i, wk) in w.iter_mut().enumerate() {
+            let j = start + i as i32;
+            *wk = conv_kernel_weight(mode, (j as f32 - c) * inv);
         }
     }
 
@@ -238,7 +237,6 @@ impl WidenedFloat for f32 {
 
 impl WidenedFloat for f64 {
     const ROW_GROUPED_ACCUM: bool = false;
-    const MIN_SIGNED_SHARE: Self = 0.5;
 
     #[inline(always)]
     fn fill_axis_weights(mode: ResampleMode, c: Self, s: Self, start: i32, w: &mut [Self]) {
@@ -408,11 +406,27 @@ fn widened_accumulate<T: WidenedFloat>(
     (sum, wsum, wtot, in_wx * in_wy)
 }
 
+/// Half-weight test of a positive kernel: `valid` of `total` weight lies on valid pixels.
+#[inline(always)]
+pub(super) fn positive_share_valid<T: ResampleFloat>(
+    valid: T,
+    total: T,
+    centre_valid: impl FnOnce() -> bool,
+) -> bool {
+    let excess = valid - T::from_f64(0.5) * total;
+    let tol = T::SHARE_TOL * total;
+    excess > tol || (excess >= -tol && centre_valid())
+}
+
 /// Normalise a widened-kernel accumulation. Kernels with negative lobes (cubic, lanczos) fall back
 /// to the widened tent when less than half the full kernel weight lands on valid pixels (raster
 /// edges, nodata); positive kernels (bilinear, cubic_spline) require at least half of the
 /// in-raster kernel weight (`in_wtot`) to be valid so raster corners stay intact while interior
 /// nodata collars do not bloat.
+///
+/// Symmetric footprints often split into exact halves, which rounding must not decide (#3279). There
+/// a positive kernel takes the validity of the source pixel under the sample point
+/// (`centre_valid`), the pixel whose validity GDAL's warper requires.
 #[inline(always)]
 fn widened_finish<T: WidenedFloat>(
     mode: ResampleMode,
@@ -420,12 +434,12 @@ fn widened_finish<T: WidenedFloat>(
     wsum: T,
     wtot: T,
     in_wtot: T,
+    centre_valid: impl FnOnce() -> bool,
 ) -> Option<T> {
     let positive = matches!(mode, ResampleMode::Bilinear | ResampleMode::CubicSpline);
-    let half = T::from_f64(0.5);
     let eps = T::from_f64(1e-6);
     if positive {
-        if wsum >= half * in_wtot && wsum > eps {
+        if positive_share_valid(wsum, in_wtot, centre_valid) && wsum > eps {
             Some(sum / wsum)
         } else {
             Some(T::NAN)
@@ -439,7 +453,8 @@ fn widened_finish<T: WidenedFloat>(
 
 /// GDAL-style widened convolution sample at `(u, v)` for `Bilinear` / `Cubic` / `CubicSpline` /
 /// `Lanczos` with source-pixel footprint `(scale_x, scale_y)` (see the section comment). An axis
-/// whose scale is `<= 1` keeps the fixed kernel on that axis.
+/// whose scale is `<= 1` keeps the fixed kernel on that axis; when neither axis widens this is the
+/// fixed point sampler, with its own edge and nodata rules.
 pub fn sample_kernel_widened(
     src: &BandSource<'_>,
     u: f32,
@@ -451,6 +466,18 @@ pub fn sample_kernel_widened(
     sample_kernel_widened_impl(src, u, v, scale_x, scale_y, mode)
 }
 
+#[inline(never)]
+fn sample_unwidened<T: ResampleFloat>(
+    src: &BandSource<'_>,
+    u: T,
+    v: T,
+    scale_x: f32,
+    scale_y: f32,
+    mode: ResampleMode,
+) -> T {
+    sample_general_unwidened_impl(src, u, v, scale_x.into(), scale_y.into(), mode)
+}
+
 #[inline(always)]
 fn sample_kernel_widened_impl<T: WidenedFloat>(
     src: &BandSource<'_>,
@@ -460,6 +487,9 @@ fn sample_kernel_widened_impl<T: WidenedFloat>(
     scale_y: f32,
     mode: ResampleMode,
 ) -> T {
+    if !kernel_widens(mode, scale_x, scale_y) {
+        return sample_unwidened(src, u, v, scale_x, scale_y, mode);
+    }
     if !T::contains_sample(src, u, v) {
         return T::NAN;
     }
@@ -496,7 +526,9 @@ fn sample_kernel_widened_taps<T: WidenedFloat, const M: usize>(
     let x0 = x0.saturating_add(T::origin(src).col);
     let y0 = y0.saturating_add(T::origin(src).row);
     let (sum, wsum, wtot, in_wtot) = widened_accumulate(src, x0, &wx[..nx], y0, &wy[..ny]);
-    widened_finish(mode, sum, wsum, wtot, in_wtot)
+    widened_finish(mode, sum, wsum, wtot, in_wtot, || {
+        !T::sample_nearest_point(src, u, v).is_nan()
+    })
 }
 
 /// Most taps per axis [`WidenedSampler`] caches; wider kernels go straight to
@@ -550,7 +582,7 @@ pub struct WidenedSampler {
     scale_y: f32,
     sx: f32,
     sy: f32,
-    /// Padded column width (4, 8 or 16), or 0 when the kernel is too wide to cache.
+    /// Padded column width (4, 8 or 16), or 0 when the kernel is too wide to cache or not widened.
     width: usize,
     row: std::cell::UnsafeCell<CachedTaps>,
     cols: std::cell::UnsafeCell<Vec<CachedTaps>>,
@@ -663,6 +695,8 @@ impl WidenedSampler {
         let sy = widened_scale(mode, scale_y);
         let need = (2.0 * conv_kernel_radius(mode) * sx.max(sy)).ceil() as usize + 1;
         let width = match need {
+            // `sample_kernel_widened` hands these to the fixed point sampler.
+            _ if !kernel_widens(mode, scale_x, scale_y) => 0,
             0..=4 => 4,
             5..=8 => 8,
             9..=WIDE_CACHE_TAPS => WIDE_CACHE_TAPS,
@@ -744,7 +778,17 @@ impl WidenedSampler {
             }
             None => widened_accumulate(src, x0, &col.w[..col.count as usize], y0, wy),
         };
-        match widened_finish(self.mode, sum, wsum, wtot, in_wtot) {
+        // Pre-normalized cached weights can differ from raw `wsum / in_wtot` by ~1 ULP; near
+        // the half-weight boundary delegate to the canonical per-pixel sampler so CPU and GPU agree.
+        if matches!(
+            self.mode,
+            ResampleMode::Bilinear | ResampleMode::CubicSpline
+        ) && (wsum - 0.5 * in_wtot).abs() <= 4.0 * f32::SHARE_TOL * in_wtot
+        {
+            return sample_kernel_widened(src, u, v, self.scale_x, self.scale_y, self.mode);
+        }
+        let centre_valid = || !f32::sample_nearest_point(src, u, v).is_nan();
+        match widened_finish(self.mode, sum, wsum, wtot, in_wtot, centre_valid) {
             Some(val) => val,
             None => sample_kernel_widened(
                 src,
@@ -878,6 +922,7 @@ impl AxisTapTable {
         scale: f32,
         lim: i32,
         org: i32,
+        fixed_cubic: bool,
     ) -> Self {
         let s = widened_scale(mode, scale);
         let bound = ((2.0 * conv_kernel_radius(mode) * s).ceil() as usize + 1).min(WIDE_MAX_TAPS);
@@ -889,7 +934,14 @@ impl AxisTapTable {
         for (k, &c) in coords.iter().enumerate() {
             let (st, n) =
                 if BandSource::axis_contains_sample_f64(f64::from(c) + f64::from(org), lim) {
-                    widened_axis_taps(mode, c, s, &mut tmp[..bound])
+                    if fixed_cubic {
+                        let base = c.floor();
+                        let w4 = super::cubic_weights(c - base);
+                        tmp[..4].copy_from_slice(&w4);
+                        ((base as i32).saturating_sub(1), 4)
+                    } else {
+                        widened_axis_taps(mode, c, s, &mut tmp[..bound])
+                    }
                 } else {
                     (0, 0)
                 };
@@ -1355,9 +1407,9 @@ fn v_pass_clean(hs: &[f32], w: usize, ring: usize, st: i32, wy: &[f32], row_out:
 /// [`sample_kernel_widened`] at `(us[px], vs[py])`. Runs as two passes over precomputed
 /// per-column / per-row taps: each source row is filtered horizontally once (into a small ring,
 /// as consecutive output rows share source rows), then each output row is a vertical blend of
-/// those. On clean data the passes skip validity bookkeeping and the few columns / rows whose
-/// footprint leaves the raster are sampled per pixel; with nodata (or `NaN`) the passes carry the
-/// valid weight and renormalise like the per-pixel sampler.
+/// those. On clean data (and for the fixed cubic) the passes skip validity bookkeeping and the few
+/// columns / rows whose footprint leaves the raster are sampled per pixel; with nodata (or `NaN`)
+/// the passes carry the valid weight and renormalise like the per-pixel sampler.
 pub fn widened_plane_separable(
     us: &[f32],
     vs: &[f32],
@@ -1366,8 +1418,23 @@ pub fn widened_plane_separable(
     scale_x: f32,
     scale_y: f32,
 ) -> Vec<f32> {
-    let cols = AxisTapTable::build(mode, us, scale_x, src.ifd_w(), src.origin().col);
-    let rows = AxisTapTable::build(mode, vs, scale_y, src.ifd_h(), src.origin().row);
+    let fixed_cubic = mode == ResampleMode::Cubic && !kernel_widens(mode, scale_x, scale_y);
+    let cols = AxisTapTable::build(
+        mode,
+        us,
+        scale_x,
+        src.ifd_w(),
+        src.origin().col,
+        fixed_cubic,
+    );
+    let rows = AxisTapTable::build(
+        mode,
+        vs,
+        scale_y,
+        src.ifd_h(),
+        src.origin().row,
+        fixed_cubic,
+    );
     widened_plane_separable_with_tables(us, vs, src, mode, scale_x, scale_y, &cols, &rows)
 }
 
@@ -1430,7 +1497,11 @@ pub(super) fn widened_plane_separable_into_with_tables(
         out.fill(f32::NAN);
         return;
     };
-    let clean = src.clean_interpolation();
+    // The fixed cubic falls back to bilinear when any contributing tap is missing, however little it
+    // weighs (#3279). So nodata also takes the clean pass: a missing tap makes the pixel NaN, and
+    // NaN pixels and edge footprints are sampled again with the point sampler.
+    let fixed_cubic = mode == ResampleMode::Cubic && !kernel_widens(mode, scale_x, scale_y);
+    let clean = src.clean_interpolation() || fixed_cubic;
     let (gc0, gc1) = if clean {
         (c_lo.max(0), c_hi.min(src.ifd_w() - 1))
     } else {
@@ -1591,7 +1662,11 @@ pub(super) fn widened_plane_separable_into_with_tables(
                         // Normalised weights: the valid weight is the share of the kernel on valid pixels.
                         let ws = wrow[px];
                         row_out[px] = if positive {
-                            if ws >= 0.5 {
+                            if (ws - 0.5).abs() <= 4.0 * f32::SHARE_TOL {
+                                // Near the half-weight boundary delegate to the per-pixel sampler
+                                // so pre-normalized separable weights never drift across SHARE_TOL.
+                                sample_kernel_widened(src, us[px], vs[py], scale_x, scale_y, mode)
+                            } else if ws >= 0.5 {
                                 row_out[px] / ws
                             } else {
                                 f32::NAN

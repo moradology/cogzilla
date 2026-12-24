@@ -1661,10 +1661,24 @@ pub fn render_rgb_bands<const N: usize>(
                 && srcs[2].ifd_w() == srcs[0].ifd_w()
                 && srcs[2].ifd_h() == srcs[0].ifd_h();
             if let (true, CoordPlan::Separable1D { u, v, .. }) = (same_dims, plan) {
-                let cols =
-                    AxisTapTable::build(mode, &u[..], sx, srcs[0].ifd_w(), srcs[0].origin().col);
-                let rows =
-                    AxisTapTable::build(mode, &v[..], sy, srcs[0].ifd_h(), srcs[0].origin().row);
+                let fixed_cubic =
+                    mode == ResampleMode::Cubic && !super::kernel_widens(mode, sx, sy);
+                let cols = AxisTapTable::build(
+                    mode,
+                    &u[..],
+                    sx,
+                    srcs[0].ifd_w(),
+                    srcs[0].origin().col,
+                    fixed_cubic,
+                );
+                let rows = AxisTapTable::build(
+                    mode,
+                    &v[..],
+                    sy,
+                    srcs[0].ifd_h(),
+                    srcs[0].origin().row,
+                    fixed_cubic,
+                );
                 // Clean RGB JPEG/WebP/PNG hot path: stream row-by-row from L1-resident ring
                 // buffers straight into `sc.img_buf`, avoiding 3 MiB of intermediate planes.
                 if all_finite

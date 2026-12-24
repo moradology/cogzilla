@@ -14,9 +14,20 @@ fn is_finite_f32(v: f32) -> bool {
     return (bits & 0x7f800000u) != 0x7f800000u;
 }
 
-// Same inclusive half-kernel tie as render/widened.rs::MIN_SIGNED_SHARE.
+// Rounding allowance on a valid-weight share. Same as ResampleFloat::SHARE_TOL for f32.
+const SHARE_TOL: f32 = 1e-6;
+
+// Same inclusive half-kernel tie as ResampleFloat::MIN_SIGNED_SHARE.
 fn signed_kernel_valid(weight: f32, total: f32) -> bool {
-    return weight >= (0.5 - 1e-6) * total && weight > 1e-6;
+    return weight >= (0.5 - SHARE_TOL) * total && weight > 1e-6;
+}
+
+// Same as render/widened.rs::positive_share_valid. At an exact half, where rounding must not
+// decide, the source pixel under the sample point does, as in GDAL.
+fn positive_kernel_valid(weight: f32, total: f32, centre: f32) -> bool {
+    let excess = weight - 0.5 * total;
+    let tol = SHARE_TOL * total;
+    return weight > 1e-6 && (excess > tol || (excess >= -tol && !is_nan_f32(centre)));
 }
 
 // Scale before subtraction/squaring, using a power of two so adjacent

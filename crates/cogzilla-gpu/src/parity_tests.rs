@@ -720,3 +720,93 @@ fn contour_rescale_keeps_exact_integer_boundaries() {
         }
     }
 }
+
+#[test]
+fn resampling_edge_and_half_weight_ties_match_gdal_3279() {
+    let Some(ctx) =
+        context::test_gpu_context("resampling_edge_and_half_weight_ties_match_gdal_3279")
+    else {
+        return;
+    };
+    let gpu = GpuCoalescer::new(&ctx, 1, 0);
+    let x = f32::NAN;
+    let render = |row: &[f32], size: u32, u: &[f32], v: &[f32], mode| {
+        let single = gpu
+            .submit(CoalescedJob::MultiBandF32 {
+                slab: Arc::new(
+                    GpuMultiBandSlab::upload_bands(&ctx.device, &[row], size, size, size).unwrap(),
+                ),
+                plan: plan(u, v),
+                mode,
+            })
+            .unwrap();
+        let slab = GpuMultiBandSlab::upload_bands(&ctx.device, &[row; 3], size, size, size);
+        // The fused RGB sampler has its own accumulation loop. Its bytes show validity.
+        let rgba = gpu
+            .submit(CoalescedJob::Rgb {
+                slab: Arc::new(slab.unwrap()),
+                plan: plan(u, v),
+                mode,
+                rescale_min: [0.; 3],
+                rescale_max: [255.; 3],
+                nodata_fill: [0.; 3],
+                formula: GpuColorFormula::from_gamma_sigmoidal_sat(None, None, None),
+                lupton: None,
+                output: CoalescedOutput::Rgba8,
+            })
+            .unwrap();
+        let out: Vec<f32> = (0..u.len() * v.len()).map(|i| sample(&single, i)).collect();
+        for (i, value) in out.iter().enumerate() {
+            assert_eq!(rgba[i * 4 + 3] == 0, value.is_nan(), "{mode:?} pixel {i}");
+        }
+        out
+    };
+    let near = |got: f32, want: f32| assert!((got - want).abs() < 1e-3, "{got} vs {want}");
+
+    let edge = render(
+        &[10., 210.].repeat(2),
+        2,
+        &[0.25, 0.75],
+        &[0., 1.],
+        GpuColormapMode::Cubic,
+    );
+    near(edge[0], 60.);
+
+    let half = render(
+        &[x, x, x, 50., 150., 50.].repeat(6),
+        6,
+        &[2.5, 3.5],
+        &[2., 3.],
+        GpuColormapMode::Lanczos3,
+    );
+    near(half[0], 22.826_087);
+
+    let axis = [0.5, 1.7];
+    let ties = |mask: [f32; 9], mode| render(&mask, 3, &axis, &axis, mode);
+    let o = 100.;
+    near(
+        ties([x, o, o, x, o, o, x, o, o], GpuColormapMode::Bilinear)[2],
+        100.,
+    );
+    assert!(ties([o, o, x, o, x, o, o, x, o], GpuColormapMode::Cubic)[2].is_nan());
+    near(
+        ties([o, o, x, o, x, o, x, x, o], GpuColormapMode::Lanczos3)[1],
+        100.,
+    );
+
+    // Near-tolerance widened bilinear boundary (u = 4.4999876, sx = 2.5, invalid centre col 4):
+    // GPU single-band and fused RGB must match CPU by rejecting via the centre-pixel tie rule.
+    let near_tol = [x, x, o, o, x, o, x, x].repeat(8);
+    let near_out = render(
+        &near_tol,
+        8,
+        &[4.499_987_6, 6.999_987_6],
+        &[1.0, 2.0],
+        GpuColormapMode::Bilinear,
+    );
+    assert!(
+        near_out[0].is_nan(),
+        "expected nodata at tie boundary, got {}",
+        near_out[0]
+    );
+}
