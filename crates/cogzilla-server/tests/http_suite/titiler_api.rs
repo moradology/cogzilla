@@ -7232,7 +7232,7 @@ async fn geographic_dem_slope_bbox_and_tms_1823() {
             (
                 "WorldCRS84Quad",
                 format!(
-                    "/cog/tiles/WorldCRS84Quad/8/270/42.npy?url={u}&algorithm=slope&resampling=bilinear&return_mask=false"
+                    "/cog/tiles/WorldCRS84Quad/8/270/42.npy?url={u}&algorithm=slope&reproject=bilinear&return_mask=false"
                 ),
                 256usize,
             ),
