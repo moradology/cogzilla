@@ -1,18 +1,22 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
 use crate::engine::TileEngine;
+use crate::http::band_request::to_style_inputs;
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, output_inputs};
+use crate::http::ogc::{TileRequestParams, build_tile_request_for_tms};
 use crate::http::query::ParsedQuery;
 use cogzilla_tiler::ColorFormula;
 use cogzilla_tiler::OpenedCog;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiler::TilerError;
+use cogzilla_tiler::mosaic::count::CountAlgorithm;
 use cogzilla_tiler::mosaic::render_ops::{self, MosaicHeaders, MosaicLook, MosaicTileRenderOpts};
 use cogzilla_tiler::output::select as core_format;
 use cogzilla_tiler::output::select::DefaultBands;
 use cogzilla_tiler::output::select::masked_f32_render_format;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use cogzilla_tiler::stac::tile_helpers::names_in_expression;
+use cogzilla_tiler::style::resolve::{build_render_style, build_selection_read_style};
 use cogzilla_tiler::{OutputFormat, RenderStyle, Selection};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -144,6 +148,80 @@ pub(super) fn prepare_mosaic_pq(pq: &ParsedQuery) -> Result<Cow<'_, ParsedQuery>
     Ok(Cow::Borrowed(pq))
 }
 
+/// The request a built-in `algorithm` of a `pixel_selection=count` mosaic is on its own: one
+/// over a one-band raster, the count. What picks or computes a scene's bands is not in it.
+fn count_algorithm_query(pq: &ParsedQuery) -> Option<ParsedQuery> {
+    (pq.pixel_selection == Selection::Count
+        && pq.algorithm.is_some()
+        && pq.registered_algorithm.is_none())
+    .then(|| ParsedQuery {
+        pixel_selection: Selection::First,
+        bidx: Default::default(),
+        expr_raw: None,
+        asset_exprs: Vec::new(),
+        asset_math_stages: None,
+        band_math_type: None,
+        complex_mode: None,
+        complex_mode_error: None,
+        unscale: false,
+        ..pq.clone()
+    })
+}
+
+/// The `algorithm` of a `pixel_selection=count` mosaic, which works on the count (#3334).
+pub(super) fn count_algorithm(pq: &ParsedQuery) -> Result<Option<CountAlgorithm>, TilerError> {
+    if let Some(count_pq) = count_algorithm_query(pq) {
+        let style = build_render_style(&to_style_inputs(&count_pq), 1, SampleType::Uint8)?;
+        return Ok(Some(CountAlgorithm::Style(style)));
+    }
+    Ok(pq
+        .custom_algorithm_invocation()
+        .filter(|_| pq.pixel_selection == Selection::Count)
+        .map(CountAlgorithm::Custom))
+}
+
+/// What a `pixel_selection=count` mosaic reads of each scene, without the algorithm that
+/// follows the count.
+pub(super) fn count_read_style(
+    pq: &ParsedQuery,
+    default_bands: DefaultBands,
+    sample_type: SampleType,
+) -> Result<RenderStyle, TilerError> {
+    let mut inputs = to_style_inputs(pq);
+    inputs.algorithm = None;
+    build_selection_read_style(&inputs, default_bands, sample_type, Selection::Count)
+}
+
+/// Build a mosaic tile request. When an algorithm works on the scene count, the request's style
+/// is that algorithm's, and the style each scene is read with comes back beside it.
+pub(super) fn build_mosaic_tile_request(
+    engine: &TileEngine,
+    pq: &ParsedQuery,
+    params: &TileRequestParams<'_>,
+    tms_id: &str,
+    source_cog: Option<&OpenedCog>,
+    typed_arrays: bool,
+) -> Result<(ResolvedTileRequest, &'static str, Option<RenderStyle>), TilerError> {
+    let build = |pq: &ParsedQuery, params: &TileRequestParams<'_>| {
+        build_tile_request_for_tms(Some(engine), pq, params, tms_id, source_cog, typed_arrays)
+    };
+    let Some(count_pq) = count_algorithm_query(pq) else {
+        let (treq, ct) = build(pq, params)?;
+        return Ok((treq, ct, None));
+    };
+    let read = count_read_style(pq, params.default_bands, params.sample_type)?;
+    let (mut treq, ct) = build(
+        &count_pq,
+        &TileRequestParams {
+            default_bands: 1.into(),
+            sample_type: SampleType::Uint8,
+            ..*params
+        },
+    )?;
+    treq.unscale = pq.unscale;
+    Ok((treq, ct, Some(read)))
+}
+
 pub(super) async fn open_first_mosaic_scene_cogs(
     engine: &TileEngine,
     scenes: &[Vec<String>],
@@ -204,6 +282,24 @@ pub(super) fn mosaic_render_format(
         cogzilla_tiler::output::select::masked_f32_render_format(cog, pq.return_mask)
     } else {
         fmt
+    }
+}
+
+/// `fmt`, or its form with a mask plane when a registered algorithm on the scene count may answer
+/// with translucent pixels, which bare values cannot carry into a GeoTIFF, PNG or JPEG XL.
+pub(super) fn count_alpha_format(pq: &ParsedQuery, fmt: OutputFormat, ct: &str) -> OutputFormat {
+    let staged = matches!(ct, GEOTIFF_CONTENT_TYPE | "image/png" | "image/jxl");
+    if !staged
+        || !pq.return_mask
+        || pq.pixel_selection != Selection::Count
+        || pq.registered_algorithm.is_none()
+    {
+        return fmt;
+    }
+    match fmt {
+        OutputFormat::RawF32 => OutputFormat::Npy,
+        OutputFormat::RawF64 => OutputFormat::NpyF64,
+        other => other,
     }
 }
 
@@ -278,6 +374,7 @@ pub(super) async fn prepare_mosaic_tile_format(
             masked_f32_render_format(first_cog, pq.return_mask)
         };
     }
+    treq.format = count_alpha_format(pq, treq.format, content_type);
     headers
 }
 
@@ -292,7 +389,8 @@ pub(super) fn implicit_style_bands(pq: &ParsedQuery, first: DefaultBands) -> Opt
 pub(super) async fn render_mosaic_scenes_styled_with_coverage(
     engine: &TileEngine,
     scenes: &[Vec<String>],
-    treq: ResolvedTileRequest,
+    mut treq: ResolvedTileRequest,
+    count_read: Option<RenderStyle>,
     pq: &ParsedQuery,
     first_has_colormap: bool,
     first_on_one_grid: bool,
@@ -304,6 +402,9 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
     style_bands: Option<DefaultBands>,
 ) -> Result<render_ops::MosaicStyledTile, TilerError> {
     let cf = pq.parse_color_formula()?;
+    if let Some(read) = count_read {
+        treq.style = read;
+    }
     let opts = MosaicTileRenderOpts {
         common_nodata,
         headers,
@@ -319,6 +420,7 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
         look: mosaic_look(pq, cf.as_ref()),
         quality_expr: pq.quality_expr.as_deref(),
         style_bands,
+        count_algorithm: count_algorithm(pq)?,
     };
     render_ops::render_mosaic_scenes_styled_with_coverage(
         &engine.tiler,

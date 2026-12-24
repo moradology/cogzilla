@@ -98,6 +98,7 @@ fn default_bbox_opts(selection: Selection) -> MosaicBboxCompositeOpts<'static> {
         colormap: ColormapName::Grayscale,
         color_formula: None,
         quality_expr: None,
+        count_algorithm: None,
     }
 }
 
@@ -1962,5 +1963,151 @@ async fn mosaic_first_typed_canvas_widens_only_for_reached_scenes() {
             &bytes[h.data_offset..],
             expected.map(f64::to_le_bytes).as_flattened()
         );
+    }
+}
+
+/// Two scenes over the right half and one over the left: the slope is that of the count, for
+/// every numeric format, and a polygon does not add an edge of its own (#3334).
+#[tokio::test]
+async fn count_algorithm_works_on_the_folded_count_3334() {
+    use cogzilla_kernel::DemAlgorithm;
+
+    let store = MemoryByteStore::new();
+    let bbox = [0., 0., 8., 8.];
+    // A row of heights in every scene, whose slope must not show.
+    let heights = vec![(1..=8).map(|v| v * 20).collect::<Vec<u8>>().repeat(8)];
+    store.insert(
+        "mem://all.tif",
+        make_u8_cog(&heights, 8, 8, [-8., -8., 16., 16.], None),
+    );
+    store.insert(
+        "mem://right.tif",
+        make_u8_cog(&heights, 8, 8, [4., -8., 16., 16.], None),
+    );
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let scenes = ["mem://all.tif", "mem://right.tif"].map(|u| vec![u.to_string()]);
+    let algorithm = DemAlgorithm::Slope { z_factor: 100_000. };
+    let opts = MosaicBboxCompositeOpts {
+        count_algorithm: Some(CountAlgorithm::Style(RenderStyle::Dem {
+            band_1based: 1,
+            algorithm,
+            rescale: (0., 90.),
+            colormap: ColormapName::Grayscale,
+            math: None,
+        })),
+        ..default_bbox_opts(Selection::Count)
+    };
+    let row = [1., 1., 1., 1., 1., 2., 2., 2., 2., 2.];
+    let grid =
+        crate::algorithms::ResolvedDemGrid::from_bbox(algorithm, bbox, &CrsModel::WGS84, 8, 8);
+    let want = cogzilla_kernel::eval_dem_scalar_plane(
+        &row.repeat(10),
+        cogzilla_kernel::DemPlaneGrid {
+            w: 8,
+            h: 8,
+            halo: 1,
+            dx_m: grid.dx_m,
+            dy_m: grid.dy_m,
+        },
+        algorithm,
+    );
+    assert!(want[0] == 0. && want[3] > 10. && want[4] > 10.);
+    let mask = rect_polygon_mask([0., 0., 8., 3.9]);
+    for poly in [None, Some(&mask)] {
+        for fmt in [OutputFormat::RawF32, OutputFormat::RawF64] {
+            let (raw, used, _) = run_composite(&tiler, &scenes, bbox, 8, 8, poly, &opts, fmt)
+                .await
+                .unwrap();
+            assert_eq!(used.len(), 2);
+            let got: Vec<f32> = if fmt == OutputFormat::RawF64 {
+                decode_f64_le(&raw).iter().map(|&v| v as f32).collect()
+            } else {
+                decode_f32_le(&raw)
+            };
+            assert_eq!(got.len(), 64);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                if poly.is_some() && i < 32 {
+                    assert!(g.is_nan(), "{fmt:?} {i}");
+                } else {
+                    assert!((g - w).abs() < 1e-3, "{fmt:?} {i}: {g} != {w}");
+                }
+            }
+        }
+    }
+}
+
+/// A side of 4096 pixels leaves the renderer no room for a halo in one read. Scenes that start
+/// right outside the box must still shape the slope at its edges, on both axes (#3334).
+#[tokio::test]
+async fn count_algorithm_sees_scenes_around_the_largest_box_3334() {
+    use cogzilla_kernel::DemAlgorithm;
+
+    let (long, short) = (40.96, 0.04);
+    let algorithm = DemAlgorithm::Slope { z_factor: 1_000. };
+    for (w, h) in [(4096_usize, 4_usize), (4, 4096)] {
+        let (x1, y1) = if w > h { (long, short) } else { (short, long) };
+        let bbox = [0., 0., x1, y1];
+        let store = MemoryByteStore::new();
+        for (name, bounds) in [
+            ("mem://all.tif", [-1., -1., 42., 42.]),
+            ("mem://right.tif", [x1, -1., 42., 42.]),
+            ("mem://top.tif", [-1., y1, 42., 42.]),
+        ] {
+            store.insert(name, make_u8_cog(&[vec![1; 64]], 8, 8, bounds, None));
+        }
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = ["mem://all.tif", "mem://right.tif", "mem://top.tif"];
+        let scenes = scenes.map(|u| vec![u.to_string()]);
+        let opts = MosaicBboxCompositeOpts {
+            count_algorithm: Some(CountAlgorithm::Style(RenderStyle::Dem {
+                band_1based: 1,
+                algorithm,
+                rescale: (0., 90.),
+                colormap: ColormapName::Grayscale,
+                math: None,
+            })),
+            ..default_bbox_opts(Selection::Count)
+        };
+        let count: Vec<f32> = (0..h + 2)
+            .flat_map(|y| {
+                (0..w + 2).map(move |x| {
+                    1. + f32::from(u8::from(x == w + 1)) + f32::from(u8::from(y == 0))
+                })
+            })
+            .collect();
+        let grid =
+            crate::algorithms::ResolvedDemGrid::from_bbox(algorithm, bbox, &CrsModel::WGS84, w, h);
+        let want = cogzilla_kernel::eval_dem_scalar_plane(
+            &count,
+            cogzilla_kernel::DemPlaneGrid {
+                w,
+                h,
+                halo: 1,
+                dx_m: grid.dx_m,
+                dy_m: grid.dy_m,
+            },
+            algorithm,
+        );
+        // Steep along the right and the top edge, flat elsewhere.
+        let (middle, bottom) = (w / 2, (h - 1) * w);
+        assert!(want[middle] > 10. && want[bottom + w - 1] > 10. && want[bottom] == 0.);
+        let (raw, used, _) = run_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            w as u32,
+            h as u32,
+            None,
+            &opts,
+            OutputFormat::RawF32,
+        )
+        .await
+        .unwrap();
+        assert_eq!(used.len(), 3, "{w}x{h}");
+        let got = decode_f32_le(&raw);
+        assert_eq!(got.len(), want.len());
+        for (i, (g, w_)) in got.iter().zip(&want).enumerate() {
+            assert!((g - w_).abs() < 1e-3, "{w}x{h} at {i}: {g} != {w_}");
+        }
     }
 }

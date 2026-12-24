@@ -24,6 +24,7 @@ fn tile_opts<'a>(pixel_selection: Selection, look: MosaicLook<'a>) -> MosaicTile
         look,
         quality_expr: None,
         style_bands: None,
+        count_algorithm: None,
     }
 }
 
@@ -182,6 +183,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         colormap: ColormapName::Grayscale,
         color_formula: None,
         quality_expr: None,
+        count_algorithm: None,
     };
     let err_bbox = render_mosaic_scenes_bbox_composite(
         &tiler,
@@ -1191,6 +1193,7 @@ async fn visual_rgb_folds_preserve_straight_alpha_3216() {
                                 colormap: ColormapName::Grayscale,
                                 color_formula: None,
                                 quality_expr: None,
+                                count_algorithm: None,
                             };
                             let (body, _, _) = render_mosaic_scenes_bbox_composite(
                                 &tiler,

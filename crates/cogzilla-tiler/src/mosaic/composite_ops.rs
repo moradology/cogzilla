@@ -23,15 +23,16 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::encode::{GEOTIFF_CONTENT_TYPE, f32_slice_to_le_bytes};
 use crate::error::TilerError;
+use crate::mosaic::count::{CountAlgorithm, CountGrid};
 use crate::mosaic::fold::{
     FirstCanvas, MosaicFoldState, SceneErrorTracker, encode_f64_raw_or_npy_with_alpha,
     encode_rgba_with_gpu_fallback, promote_by_last_band_style, resolve_f64_npy_sample_type,
 };
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, MosaicHeaders, OpacityFold, RawSceneFoldParams, RenderedFoldScene,
-    SceneFoldMeta, default_raw_band_count, reads_whole_numbers, render_first_scene_payload,
-    render_scene_crs_bbox, render_scene_with_prepaid_score_raw, scene_default_bands_and_dtype,
-    try_open_scene_cogs, visual_rgb_fold,
+    SceneFoldMeta, default_raw_band_count, reads_whole_numbers, render_count_scene,
+    render_first_scene_payload, render_scene_crs_bbox, render_scene_with_prepaid_score_raw,
+    scene_default_bands_and_dtype, try_open_scene_cogs, visual_rgb_fold,
 };
 use crate::output::select::DefaultBands;
 use crate::plan::RenderStyle;
@@ -54,6 +55,9 @@ pub struct MosaicBboxCompositeOpts<'a> {
     pub colormap: ColormapName,
     pub color_formula: Option<&'a ColorFormula>,
     pub quality_expr: Option<&'a str>,
+    /// The request's algorithm when `pixel_selection` is [`Selection::Count`]. It works on the
+    /// count, and `build_bands` then gives what is read of each scene.
+    pub count_algorithm: Option<CountAlgorithm>,
 }
 
 /// Request options for [`compute_mosaic_scenes_statistics_with_fold`].
@@ -179,7 +183,26 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         && !opts.return_mask
         && !opts.unscale)
         .then_some(opts.common_nodata.unwrap_or(&local_nodata));
-    let total_px = (out_w as usize).saturating_mul(out_h as usize);
+    let count_algorithm = opts
+        .count_algorithm
+        .as_ref()
+        .filter(|_| method == Selection::Count);
+    let count_style = count_algorithm.and_then(CountAlgorithm::paint_style);
+    let out_grid = CountGrid {
+        bbox,
+        width: out_w,
+        height: out_h,
+    };
+    // Scenes are folded on `read_grid`: the output, with the halo an algorithm on the count needs.
+    let read_grid =
+        count_algorithm.map_or(out_grid, |algorithm| algorithm.read_grid(out_grid, dst_crs));
+    // The polygon cuts the algorithm's result. Cutting the count would put an edge in it.
+    let scene_mask = poly_mask.filter(|_| count_algorithm.is_none());
+    let parts = count_algorithm
+        .map(|_| read_grid.parts(dst_crs))
+        .unwrap_or_default();
+    let total_px = read_grid.pixels();
+    let out_px = out_grid.pixels();
     let mut lease = tiler.working_mem.try_acquire(0)?;
     let configured = tiler.working_mem_configured;
     let mut eff_fmt: Option<OutputFormat> = None;
@@ -246,7 +269,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         let scene_fmt = match eff_fmt {
             Some(f) => f,
             None => {
-                let f = resolve_scene_fmt(&cogs[0], &bands, format_st);
+                let f = resolve_scene_fmt(&cogs[0], count_style.unwrap_or(&bands), format_st);
                 if matches!(f, OutputFormat::RawF64 | OutputFormat::NpyF64) {
                     fold_state = MosaicFoldState::new_f64();
                 }
@@ -262,7 +285,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             crate::plan::tile::reject_multiband_visual(&bands)?;
         }
         if first_bands.is_none() {
-            first_bands = Some(bands.clone());
+            first_bands = Some(count_style.unwrap_or(&bands).clone());
         }
         // Only a fold needs missing pixels to stay transparent for later scenes.
         let direct_scene =
@@ -297,16 +320,22 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         }
         let resample = resolve_resample(&cogs[0]);
         let scene_req = |fmt, styled: bool, return_mask: bool| {
-            BboxRenderRequest::new(bbox, out_w, out_h, &bands, fmt)
-                .dst_crs(dst_crs)
-                .poly_mask(poly_mask)
-                .resample(resample)
-                .styling(
-                    styled.then_some(custom_lut.as_ref()).flatten(),
-                    styled.then_some(opts.color_formula).flatten(),
-                )
-                .return_mask(return_mask)
-                .unscale(opts.unscale)
+            BboxRenderRequest::new(
+                read_grid.bbox,
+                read_grid.width,
+                read_grid.height,
+                &bands,
+                fmt,
+            )
+            .dst_crs(dst_crs)
+            .poly_mask(scene_mask)
+            .resample(resample)
+            .styling(
+                styled.then_some(custom_lut.as_ref()).flatten(),
+                styled.then_some(opts.color_formula).flatten(),
+            )
+            .return_mask(return_mask)
+            .unscale(opts.unscale)
         };
         if direct_scene {
             let Some(d) = tracker.observe_render(
@@ -360,6 +389,10 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     .saturating_mul(total_px)
                     .saturating_mul(if use_f64 { 8 } else { 4 }),
             );
+        }
+        if parts.len() > 1 {
+            // The parts are drawn one by one and put together.
+            scratch = scratch.saturating_add(scene_bytes);
         }
         if configured {
             let accumulator = if method == Selection::First && use_f64 {
@@ -446,17 +479,18 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         }
         if use_f64 || is_float_out || method != Selection::First {
             let planned_nb = default_raw_band_count(&bands, method).max(1);
+            let working_limit = if configured {
+                usize::MAX
+            } else {
+                read_grid.fold_limit(out_grid, if use_f64 { 8 } else { 4 })
+            };
             preflight_mosaic_scene_working_budget(
                 method,
                 planned_nb + usize::from(carry_opacity),
                 total_px,
                 use_f64,
                 false,
-                if configured {
-                    usize::MAX
-                } else {
-                    MAX_MEDIAN_BUFFER_BYTES
-                },
+                working_limit,
                 "width, height, or band count",
             )?;
             let raw_fmt = if use_f64 {
@@ -471,25 +505,29 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 score_raw,
                 last_band_scores,
             }) = tracker.observe_render(
-                render_scene_with_prepaid_score_raw(
-                    tiler,
-                    opts.has_expr,
-                    method,
-                    data_bands,
-                    &cogs,
-                    &raw_req,
-                    opts.nodata,
-                    visual_rgb,
-                    (
-                        credit,
-                        if configured {
-                            (scratch - scene_bytes) as u64
-                        } else {
-                            0
-                        },
-                    ),
-                )
-                .await,
+                if parts.len() <= 1 {
+                    render_scene_with_prepaid_score_raw(
+                        tiler,
+                        opts.has_expr,
+                        method,
+                        data_bands,
+                        &cogs,
+                        &raw_req,
+                        opts.nodata,
+                        visual_rgb,
+                        (
+                            credit,
+                            if configured {
+                                (scratch - scene_bytes) as u64
+                            } else {
+                                0
+                            },
+                        ),
+                    )
+                    .await
+                } else {
+                    render_count_scene(tiler, &cogs, &raw_req, &parts, credit).await
+                },
                 scene,
                 true,
             )?
@@ -507,11 +545,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             if !fold_state.push_raw(
                 bands.output_bands().max(1),
                 &RawSceneFoldParams {
-                    working_limit: if configured {
-                        usize::MAX
-                    } else {
-                        MAX_MEDIAN_BUFFER_BYTES
-                    },
+                    working_limit,
                     raw: &raw,
                     score_raw: score_raw.as_deref(),
                     last_band_scores: last_band_scores.as_ref(),
@@ -571,6 +605,20 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         .as_ref()
         .map(|b| default_raw_band_count(b, method))
         .unwrap_or(1);
+    // A count is a value at every pixel, so the polygon is cut out of it here.
+    let kept = poly_mask
+        .filter(|_| method == Selection::Count)
+        .map(|mask| {
+            mask.rasterize_all_touched_in_crs(out_w as usize, out_h as usize, bbox, dst_crs)
+        });
+    if configured && count_algorithm.is_some() {
+        // The count, a copy with a full halo, and up to three bands of output with opacity.
+        let floats = total_px
+            .saturating_mul(3)
+            .saturating_add(out_px.saturating_mul(4));
+        lease.try_grow_to(floats.saturating_mul(4) as u64)?;
+    }
+    let mut count_alpha = None;
     if matches!(final_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64) {
         let (out_nb, mut vals_f64, kind) = if method == Selection::First {
             let (nb, vals, _, _, out_kind) = match first_acc {
@@ -596,14 +644,27 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 values: vals,
             } = fold_state.finish_f64(default_nb, total_px, fill);
             let kind = resolve_f64_npy_sample_type(method, scenes.len(), false, widest);
-            (nb, vals, kind)
+            if let Some(algorithm) = count_algorithm {
+                let result = algorithm.apply(
+                    vals.into_iter().map(|v| v as f32).collect(),
+                    out_grid,
+                    dst_crs,
+                    first_lut.as_ref(),
+                    kept.as_deref(),
+                    true,
+                )?;
+                count_alpha = result.alpha;
+                let Selected { bands, values } = result.selected;
+                let vals = values.into_iter().map(f64::from).collect();
+                (bands, vals, SampleType::Float32)
+            } else {
+                (nb, vals, kind)
+            }
         };
-        if method == Selection::Count
-            && let Some(mask) = poly_mask
+        if count_algorithm.is_none()
+            && let Some(kept) = &kept
         {
-            let kept =
-                mask.rasterize_all_touched_in_crs(out_w as usize, out_h as usize, bbox, dst_crs);
-            for (v, &inside) in vals_f64.iter_mut().zip(&kept) {
+            for (v, &inside) in vals_f64.iter_mut().zip(kept) {
                 if !inside {
                     *v = f64::NAN;
                 }
@@ -623,7 +684,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             ),
             first_alpha_out
                 .as_deref()
-                .filter(|_| first_used_continuous_alpha),
+                .filter(|_| first_used_continuous_alpha)
+                .or(count_alpha.as_deref()),
             opts.return_mask,
         );
         let body = if matches!(final_fmt, OutputFormat::NpyF64) && ct != GEOTIFF_CONTENT_TYPE {
@@ -645,20 +707,41 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 values: mut combined,
             },
             _,
-        ) = fold_state.finish_f32(tiler, out_w, out_h, false, default_nb, total_px, fill);
-        if method == Selection::Count
-            && let Some(mask) = poly_mask
+        ) = fold_state.finish_f32(
+            tiler,
+            read_grid.width,
+            read_grid.height,
+            false,
+            default_nb,
+            total_px,
+            fill,
+        );
+        if count_algorithm.is_none()
+            && let Some(kept) = &kept
         {
-            let kept =
-                mask.rasterize_all_touched_in_crs(out_w as usize, out_h as usize, bbox, dst_crs);
-            for (v, &inside) in combined.iter_mut().zip(&kept) {
+            for (v, &inside) in combined.iter_mut().zip(kept) {
                 if !inside {
                     *v = f32::NAN;
                 }
             }
         }
         let (mut out_nb, mut combined) = (out_nb, combined);
-        if let Some(RenderStyle::Terrain { algorithm, .. }) = first_bands.as_ref()
+        let numeric = matches!(final_fmt, OutputFormat::RawF32 | OutputFormat::Npy);
+        if let Some(algorithm) = count_algorithm {
+            let result = algorithm.apply(
+                combined,
+                out_grid,
+                dst_crs,
+                first_lut.as_ref(),
+                kept.as_deref(),
+                numeric,
+            )?;
+            count_alpha = result.alpha;
+            Selected {
+                bands: out_nb,
+                values: combined,
+            } = result.selected;
+        } else if let Some(RenderStyle::Terrain { algorithm, .. }) = first_bands.as_ref()
             && method != Selection::First
             && method != Selection::Count
             && out_nb == 1
@@ -674,27 +757,29 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             out_nb = encoded.bands;
             combined = encoded.values;
         }
-        if matches!(final_fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
+        if numeric {
             let raw = f32_slice_to_le_bytes(&combined);
             if matches!(final_fmt, OutputFormat::Npy)
-                && ct != GEOTIFF_CONTENT_TYPE
-                && ct != "image/png"
+                && (count_alpha.is_some() || (ct != GEOTIFF_CONTENT_TYPE && ct != "image/png"))
             {
-                let npy = cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                let npy = cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
                     raw,
                     out_nb,
                     out_h,
                     out_w,
+                    count_alpha.as_deref(),
                     opts.return_mask,
                 );
-                let out = if ct == "image/jxl" {
+                let out = if matches!(ct, "image/jxl" | "image/png" | GEOTIFF_CONTENT_TYPE) {
                     wrap_output(npy, OutputFormat::Npy, true)?
                 } else {
                     npy
                 };
                 return Ok((out, used_assets, failed_assets));
             }
-            let wrap_fmt = if ct == "image/png" && matches!(final_fmt, OutputFormat::Npy) {
+            let wrap_fmt = if matches!(ct, "image/png" | GEOTIFF_CONTENT_TYPE)
+                && matches!(final_fmt, OutputFormat::Npy)
+            {
                 OutputFormat::RawF32
             } else {
                 final_fmt
@@ -716,11 +801,14 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 bands: out_nb,
                 values: combined,
             },
-            total_px,
+            out_px,
             paint_bands,
             first_lut.as_ref(),
         )?;
         opacity.apply(&mut rgba);
+        if let Some(alpha) = &count_alpha {
+            cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, alpha);
+        }
         let data = crate::encode::encode_mosaic_rgba_output(
             paint_bands,
             out_w as usize,

@@ -463,6 +463,24 @@ pub fn mosaic_selection_dtype(selection: Selection, geotiff: bool) -> Option<Sam
     }
 }
 
+/// [`mosaic_selection_dtype`] of a request whose array follows `rule`. An algorithm works on the
+/// count, so its output has the algorithm's own type for a count.
+pub fn mosaic_output_dtype(
+    selection: Selection,
+    rule: Option<&ArrayRule>,
+    geotiff: bool,
+) -> Option<SampleType> {
+    let kind = mosaic_selection_dtype(selection, geotiff);
+    match rule {
+        Some(ArrayRule::Algorithm { name, cast, .. }) if selection == Selection::Count => {
+            crate::algorithms::lookup_algorithm(name)?
+                .out_dtype
+                .resolve(*cast, kind?)
+        }
+        _ => kind,
+    }
+}
+
 /// Apply mosaic array retyping, short-circuiting on selection-driven fixed dtypes before opening
 /// any scene COGs.
 pub async fn apply_mosaic_array_asked<Q, A, F, Fut>(
@@ -487,8 +505,8 @@ where
     let Some(asked) = asked else {
         return Ok(data);
     };
-    if let ArrayAsked::Typed(_, _, _, mask, _, _, pq) = &asked
-        && let Some(kind) = mosaic_selection_dtype(selection, is_geotiff(&data))
+    if let ArrayAsked::Typed(rule, _, _, mask, _, _, pq) = &asked
+        && let Some(kind) = mosaic_output_dtype(selection, Some(rule), is_geotiff(&data))
     {
         return Ok(array_in_its_type(data, Some(kind), *mask, geotiff_opts(pq)));
     }

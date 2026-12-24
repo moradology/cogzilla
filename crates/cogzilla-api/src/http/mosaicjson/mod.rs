@@ -159,6 +159,39 @@ async fn query_scenes_3857(
     tiler_query_3857(mosaic, bbox_3857, &filter_params_from_pq(pq), grid).await
 }
 
+/// Add the scenes that a `pixel_selection=count` algorithm's halo reaches beside `bbox`, so that
+/// pictures of neighbouring areas meet without a seam. `scenes` found under `bbox` come first,
+/// and an area without any stays empty.
+async fn add_count_halo_scenes(
+    mosaic: &ResolvedMosaic,
+    pq: &ParsedQuery,
+    scenes: &mut Vec<Vec<String>>,
+    bbox: [f64; 4],
+    crs: &cogzilla_tiler::CrsModel,
+    (width, height): (u32, u32),
+) -> Result<(), TilerError> {
+    if scenes.is_empty() {
+        return Ok(());
+    }
+    let Some(halo) = super::mosaic_render::count_algorithm(pq)?
+        .and_then(|algorithm| algorithm.halo_bbox(bbox, crs, width, height))
+    else {
+        return Ok(());
+    };
+    // A halo past the edge of the CRS holds no more scenes.
+    let Ok(wgs) = super::geo::bbox_to_wgs84(halo, Some(crs)) else {
+        return Ok(());
+    };
+    // Longitudes may run past 180 degrees: the lookup goes on at the other side.
+    let (_, around) = query_scenes_wgs84(mosaic, wgs, pq, None).await?;
+    for scene in around {
+        if !scenes.contains(&scene) {
+            scenes.push(scene);
+        }
+    }
+    Ok(())
+}
+
 fn is_temporal_mosaic_route(method: &Method, segs: &[&str]) -> bool {
     let sub: &[&str] = match segs {
         ["mosaicjson", rest @ ..] => rest,
@@ -494,3 +527,6 @@ mod tests;
 
 #[cfg(test)]
 mod dtype_tests;
+
+#[cfg(test)]
+mod count_algorithm_tests;

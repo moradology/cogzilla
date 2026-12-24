@@ -504,6 +504,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
             },
             quality_expr: None,
             style_bands: None,
+            count_algorithm: None,
         };
         let treq = crate::plan::tile::ResolvedTileRequest {
             tile,
@@ -822,6 +823,7 @@ async fn unscale_cancellation_cog_tile_expression_and_mosaic_selection() {
             },
             quality_expr: None,
             style_bands: None,
+            count_algorithm: None,
         };
         let treq = crate::plan::tile::ResolvedTileRequest {
             tile,
