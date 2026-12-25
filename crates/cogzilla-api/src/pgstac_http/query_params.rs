@@ -209,7 +209,8 @@ pub fn parse_assets_only_raw(pairs: &[(String, String)]) -> Result<Vec<AssetSpec
                         let parsed: Option<Vec<u16>> = value
                             .split(',')
                             .map(|i| {
-                                i.parse::<u16>()
+                                i.trim()
+                                    .parse::<u16>()
                                     .ok()
                                     .filter(|&b| cogzilla_tiler::BandIndex::new(b.into()).is_some())
                             })
@@ -820,7 +821,7 @@ pub fn parse_list_searches_query(
     for spec in query_value(pairs, "sortby")
         .unwrap_or("")
         .split(',')
-        .map(str::trim_start)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         let (descending, field) = match spec.as_bytes()[0] {
@@ -828,7 +829,14 @@ pub fn parse_list_searches_query(
             b'+' => (false, &spec[1..]),
             _ => (false, spec),
         };
-        let field = match field {
+        let field = match field.trim_start() {
+            "" => {
+                return Err(ParamError::invalid(
+                    "query",
+                    "sortby",
+                    "String should have at least 1 character",
+                ));
+            }
             "lastused" => SearchField::LastUsed,
             "usecount" => SearchField::UseCount,
             other => SearchField::Metadata(other.to_string()),

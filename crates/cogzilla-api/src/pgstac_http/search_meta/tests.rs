@@ -506,3 +506,201 @@ fn mosaic_extent_precedence_and_validation() {
         })
     ));
 }
+
+#[test]
+fn register_bbox_serializes_integers_and_floats_identically_3083() {
+    let wire = |body: Value| serde_json::to_string(&split_register_body(body).unwrap().0).unwrap();
+    for (ints, floats) in [
+        (json!([0, 0, 1, 1]), json!([0.0, 0.0, 1.0, 1.0])),
+        (
+            json!([-1, -2, 0, 1, 2, 5]),
+            json!([-1.0, -2.0, 0.0, 1.0, 2.0, 5.0]),
+        ),
+        (json!(["0", 0, "1", 1]), json!([0.0, 0.0, 1.0, 1.0])),
+    ] {
+        let expected = format!(r#"{{"bbox":{floats},"filter-lang":"cql2-json"}}"#);
+        assert_eq!(wire(json!({ "bbox": ints })), expected);
+        assert_eq!(wire(json!({ "bbox": floats })), expected);
+    }
+}
+
+#[test]
+fn register_rejects_fields_of_the_wrong_type_3083() {
+    for (field, bad) in [
+        ("collections", json!("c")),
+        ("collections", json!(1)),
+        ("collections", json!({})),
+        ("collections", json!(["c", 1])),
+        ("filter", json!([])),
+        ("filter", json!("a = 1")),
+        ("filter", json!(1)),
+        ("datetime", json!(3)),
+        ("datetime", json!(["2024-01-01"])),
+        ("filter-lang", json!(123)),
+        ("filter-lang", json!(["cql2-json"])),
+        ("intersects", json!(123)),
+        ("intersects", json!([])),
+        ("intersects", json!({})),
+        (
+            "intersects",
+            json!({ "type": "Feature", "coordinates": [0, 0] }),
+        ),
+        ("intersects", json!({ "type": "Point" })),
+        (
+            "intersects",
+            json!({ "type": "GeometryCollection", "coordinates": [] }),
+        ),
+        ("query", json!(1)),
+        ("query", json!([])),
+        ("query", json!({ "a": 1 })),
+        ("query", json!({ "a": { "like": 1 } })),
+    ] {
+        let body = json!({ field: bad });
+        match split_register_body(body.clone()) {
+            Err((name, _)) => assert_eq!(name, field, "{body}"),
+            Ok(parts) => panic!("{body} was accepted: {parts:?}"),
+        }
+    }
+    let good = json!({
+        "collections": ["c"],
+        "filter": { "op": "=", "args": [1, 1] },
+        "datetime": "2024-01-01T00:00:00Z/P1D",
+        "intersects": { "type": "GeometryCollection", "geometries": [] },
+        "query": { "eo:cloud_cover": { "lt": 20, "gte": 0 }, "platform": { "eq": "a" } },
+    });
+    assert!(split_register_body(good).is_ok());
+}
+
+#[test]
+fn collection_query_rejects_non_dictionary_filter_and_query_3083() {
+    let build = |given: &[(&str, &str)]| {
+        build_collection_search(
+            "c",
+            &json!({}),
+            &pairs(given),
+            |_| true,
+            |_| Ok::<Value, &str>(json!({})),
+            |v| Ok::<Value, &str>(v.clone()),
+        )
+    };
+    for (name, value) in [
+        ("filter", "[]"),
+        ("filter", "1"),
+        ("query", "[]"),
+        ("query", r#"{"a":1}"#),
+        ("query", r#"{"a":{"like":1}}"#),
+    ] {
+        let given = [("filter-lang", "cql2-json"), (name, value)];
+        match build(&given) {
+            Err(ParamError::Invalid { name: got, .. }) => assert_eq!(got, name, "{value}"),
+            other => panic!("{name}={value}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn collection_sortby_trims_before_reading_the_direction_3083() {
+    for (sortby, expected) in [
+        (" id", json!([{ "field": "id", "direction": "asc" }])),
+        (" -id", json!([{ "field": "id", "direction": "desc" }])),
+        (" +id", json!([{ "field": "id", "direction": "asc" }])),
+        (
+            "id , -datetime ",
+            json!([{ "field": "id", "direction": "asc" }, { "field": "datetime", "direction": "desc" }]),
+        ),
+    ] {
+        let (search, _) = build_collection_search(
+            "c",
+            &json!({}),
+            &pairs(&[("sortby", sortby)]),
+            |_| true,
+            |_| Ok::<Value, &str>(json!({})),
+            |v| Ok::<Value, &str>(v.clone()),
+        )
+        .unwrap();
+        assert_eq!(search["sortby"], expected, "{sortby:?}");
+    }
+}
+
+#[test]
+fn list_sortby_trims_around_the_field_3083() {
+    use crate::pgstac_http::query_params::parse_list_searches_query;
+    for sortby in [" -name ", "- name", "-name\t,"] {
+        let (_, _, order, _) = parse_list_searches_query(&pairs(&[("sortby", sortby)])).unwrap();
+        assert_eq!(order.len(), 1, "{sortby:?}");
+        assert!(order[0].descending, "{sortby:?}");
+        assert_eq!(
+            order[0].field,
+            cogzilla_pgstac::SearchField::Metadata("name".into()),
+            "{sortby:?}"
+        );
+    }
+}
+
+#[test]
+fn inline_bidx_allows_surrounding_whitespace_3083() {
+    use crate::pgstac_http::query_params::{parse_asset_bidx_entries, parse_assets_only_raw};
+    for (entry, expected) in [
+        ("A|bidx= 1", vec![1]),
+        ("A|bidx=\t1", vec![1]),
+        ("A|bidx= 1, 2 ", vec![1, 2]),
+        ("A|indexes=1 ,2", vec![1, 2]),
+    ] {
+        let specs = parse_assets_only_raw(&pairs(&[("assets", entry)])).unwrap();
+        assert_eq!(specs[0].indexes, Some(expected), "{entry:?}");
+    }
+    for bad in ["1,,2", " ", "0", " -1", "1 2", "1.0", "a"] {
+        let entry = format!("A|bidx={bad}");
+        assert!(
+            parse_assets_only_raw(&pairs(&[("assets", &entry)])).is_err(),
+            "{entry:?}"
+        );
+    }
+    let by_name = parse_asset_bidx_entries(&pairs(&[("asset_bidx", "A| 1, 2 ")])).unwrap();
+    assert_eq!(by_name, vec![("A".to_string(), vec![1, 2])]);
+}
+
+#[test]
+fn stac_query_extension_operators_and_geojson_geometry_validation_3083() {
+    // All STAC Query Extension operators (including in, contains, startsWith, endsWith) pass.
+    for op_val in [
+        json!({"platform": {"in": ["landsat-8", "landsat-9"]}}),
+        json!({"platform": {"contains": "landsat"}}),
+        json!({"platform": {"startsWith": "S2"}}),
+        json!({"platform": {"endsWith": "A"}}),
+    ] {
+        let (search, _) = split_register_body(json!({"query": op_val})).unwrap();
+        assert!(search["query"].is_object());
+    }
+
+    // Malformed GeoJSON coordinates and GeometryCollection members are rejected.
+    for bad in [
+        json!({"type": "Point", "coordinates": [1]}),
+        json!({"type": "Point", "coordinates": ["x", "y"]}),
+        json!({"type": "LineString", "coordinates": [[0, 0]]}),
+        json!({"type": "Polygon", "coordinates": [1, 2]}),
+        json!({"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1]]]}),
+        json!({"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1]]]}),
+        json!({"type": "GeometryCollection", "geometries": [42]}),
+    ] {
+        assert_eq!(
+            split_register_body(json!({"intersects": bad}))
+                .unwrap_err()
+                .0,
+            "intersects",
+            "expected intersects rejection for {bad}"
+        );
+    }
+
+    // Valid GeoJSON geometries (including 3D Point and GeometryCollection) pass.
+    for good in [
+        json!({"type": "Point", "coordinates": [10.0, 20.0, 5.0]}),
+        json!({"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}),
+        json!({"type": "GeometryCollection", "geometries": [{"type": "Point", "coordinates": [0, 0]}]}),
+    ] {
+        assert!(
+            split_register_body(json!({"intersects": good})).is_ok(),
+            "expected valid geometry to pass: {good}"
+        );
+    }
+}
