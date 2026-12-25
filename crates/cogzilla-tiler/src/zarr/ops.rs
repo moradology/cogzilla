@@ -196,6 +196,36 @@ pub fn zarr_expression_max_band(raw_expr: &str) -> u16 {
     max_b
 }
 
+/// Evaluate a pointwise [`crate::ExprProgram`] over one or more `f64` band planes.
+#[cfg(feature = "zonal")]
+pub(super) fn eval_zarr_expr_plane_f64(
+    prog: &crate::ExprProgram,
+    band_planes: &[Vec<f64>],
+    len: usize,
+) -> Vec<f64> {
+    let mut slots = vec![0.0f64; prog.used_bands.len()];
+    (0..len)
+        .map(|i| {
+            for (slot, &b) in slots.iter_mut().zip(&prog.used_bands) {
+                let v = band_planes[usize::from(b - 1)][i];
+                *slot = if v.is_finite() { v } else { f64::NAN };
+            }
+            // A constant expression inherits the validity of the source bands.
+            let present = if slots.is_empty() {
+                band_planes.iter().any(|p| p[i].is_finite())
+            } else {
+                slots.iter().any(|v| v.is_finite())
+            };
+            let r = if present {
+                prog.eval_f64(&slots)
+            } else {
+                f64::NAN
+            };
+            if r.is_finite() { r } else { f64::NAN }
+        })
+        .collect()
+}
+
 /// Evaluate a pointwise [`crate::ExprProgram`] over one or more `f32` band planes.
 pub fn eval_zarr_expr_plane(
     prog: &crate::ExprProgram,

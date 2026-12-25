@@ -27,7 +27,7 @@ use crate::output::select::DefaultBands;
 use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
 use crate::point_batch::{CogPointSampleOptions, SampledPointMatrix, stacked_band_descriptions};
 #[cfg(feature = "zarr")]
-use crate::point_batch::{normalize_batch_coords, sample_zarr_points_bands};
+use crate::point_batch::{normalize_batch_coords, sample_zarr_points_bands_with_complex_mode};
 #[cfg(feature = "zarr")]
 use crate::profile::DiscretizedProfile;
 use crate::profile::profile_ifd;
@@ -783,8 +783,52 @@ pub async fn sample_zarr_points_bands_json(
     max_batch_blocks: usize,
     map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
 ) -> Result<serde_json::Value, TilerError> {
+    sample_zarr_points_bands_json_with_complex_mode(
+        store,
+        array_prefix,
+        meta,
+        x_axis,
+        y_axis,
+        geo,
+        bands,
+        raw_coords,
+        coord_crs,
+        resample,
+        unscale,
+        nodata,
+        expression,
+        max_batch_points,
+        max_batch_blocks,
+        map_zarr_err,
+        None,
+    )
+    .await
+}
+
+/// [`sample_zarr_points_bands_json`] with a projection for complex arrays.
+#[cfg(feature = "zarr")]
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_zarr_points_bands_json_with_complex_mode(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    x_axis: usize,
+    y_axis: usize,
+    geo: &ZarrGeo,
+    bands: &[(String, Option<u64>)],
+    raw_coords: &[[f64; 2]],
+    coord_crs: Option<&CrsModel>,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata: Option<f64>,
+    expression: Option<&str>,
+    max_batch_points: usize,
+    max_batch_blocks: usize,
+    map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+) -> Result<serde_json::Value, TilerError> {
     let lonlat_pts = normalize_batch_coords(raw_coords, coord_crs, max_batch_points)?;
-    let mat = sample_zarr_points_bands(
+    let mat = sample_zarr_points_bands_with_complex_mode(
         store,
         array_prefix,
         meta,
@@ -797,6 +841,7 @@ pub async fn sample_zarr_points_bands_json(
         unscale,
         nodata,
         max_batch_blocks,
+        complex_mode,
     )
     .await
     .map_err(map_zarr_err)?;
@@ -823,7 +868,47 @@ pub async fn finish_zarr_profile_bands_json(
     max_batch_blocks: usize,
     map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
 ) -> Result<serde_json::Value, TilerError> {
-    let mat = sample_zarr_points_bands(
+    finish_zarr_profile_bands_json_with_complex_mode(
+        store,
+        array_prefix,
+        meta,
+        x_axis,
+        y_axis,
+        geo,
+        bands,
+        prof,
+        resample,
+        unscale,
+        nodata,
+        expression,
+        max_batch_blocks,
+        map_zarr_err,
+        None,
+    )
+    .await
+}
+
+/// [`finish_zarr_profile_bands_json`] with a projection for complex arrays.
+#[cfg(feature = "zarr")]
+#[allow(clippy::too_many_arguments)]
+pub async fn finish_zarr_profile_bands_json_with_complex_mode(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    x_axis: usize,
+    y_axis: usize,
+    geo: &ZarrGeo,
+    bands: &[(String, Option<u64>)],
+    prof: &DiscretizedProfile,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata: Option<f64>,
+    expression: Option<&str>,
+    max_batch_blocks: usize,
+    map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+) -> Result<serde_json::Value, TilerError> {
+    let mat = sample_zarr_points_bands_with_complex_mode(
         store,
         array_prefix,
         meta,
@@ -836,6 +921,7 @@ pub async fn finish_zarr_profile_bands_json(
         unscale,
         nodata,
         max_batch_blocks,
+        complex_mode,
     )
     .await
     .map_err(map_zarr_err)?;

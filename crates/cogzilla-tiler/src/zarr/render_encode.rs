@@ -133,7 +133,12 @@ pub fn zarr_wide_f64_dtype(
     }
     if let Some(target) = cast_target {
         Some(target)
-    } else if has_cf_unscale || spec.expr.is_some() || opts.complex_mode.is_some() {
+    } else if has_cf_unscale
+        || spec.expr.is_some()
+        || opts.complex_mode.is_some()
+        || meta.dtype.is_complex()
+    {
+        // Complex input is projected to a real value, amplitude unless the request says otherwise.
         Some(SampleType::Float64)
     } else {
         Some(meta.dtype)
@@ -168,6 +173,16 @@ pub fn encode_zarr_f64_plane(params: &ZarrF64EncodeParams<'_>) -> Bytes {
         tiff_options,
         fmt,
     } = *params;
+    // `±Inf` is missing, as in the reader and `float32` masks.
+    let mut vals = Cow::Borrowed(vals);
+    if vals.iter().any(|v| v.is_infinite()) {
+        for v in vals.to_mut() {
+            if v.is_infinite() {
+                *v = f64::NAN;
+            }
+        }
+    }
+    let vals: &[f64] = &vals;
     match fmt {
         OutputFormat::Npy => {
             let round = out_dtype
@@ -279,9 +294,18 @@ pub fn f32_plane_to_le_bytes(plane: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Float32 `.npy` of a scalar plane. `±Inf` is missing, as in the reader and GeoTIFF masks.
 pub fn encode_zarr_npy(plane: &[f32], out_w: u32, out_h: u32, return_mask: bool) -> Bytes {
+    let mut plane = Cow::Borrowed(plane);
+    if plane.iter().any(|v| v.is_infinite()) {
+        for v in plane.to_mut() {
+            if v.is_infinite() {
+                *v = f32::NAN;
+            }
+        }
+    }
     encode_npy_typed(
-        plane,
+        &plane,
         1,
         out_h as usize,
         out_w as usize,

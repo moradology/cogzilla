@@ -513,6 +513,7 @@ async fn zarr_points_and_profile_helpers_sample_memory_store_end_to_end() {
         y_axis: 0,
         geo: &geo,
         bands: &bands,
+        complex_mode: None,
     };
 
     // Top-left pixel center is (-7.5, 7.5) -> row=0, col=0 -> value = 1.0.

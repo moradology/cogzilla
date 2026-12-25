@@ -485,7 +485,7 @@ impl ZarrRectCoords {
         })
     }
 
-    fn sample_scaled_f64(
+    pub(super) fn sample_scaled_f64(
         &self,
         src: &BandSource<'_>,
         grid_w: usize,

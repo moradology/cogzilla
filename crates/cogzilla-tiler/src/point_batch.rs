@@ -962,6 +962,43 @@ pub async fn sample_zarr_points_bands(
     nodata_override: Option<f64>,
     max_blocks: usize,
 ) -> Result<SampledPointMatrix, cogzilla_zarr::ZarrError> {
+    sample_zarr_points_bands_with_complex_mode(
+        store,
+        array_prefix,
+        meta,
+        x_axis,
+        y_axis,
+        geo,
+        bands,
+        lonlat_pts,
+        resample,
+        unscale,
+        nodata_override,
+        max_blocks,
+        None,
+    )
+    .await
+}
+
+/// [`sample_zarr_points_bands`], projecting complex samples by `complex_mode` after
+/// interpolating their real and imaginary parts. `None` is amplitude; real arrays ignore it.
+#[cfg(feature = "zarr")]
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_zarr_points_bands_with_complex_mode(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &cogzilla_zarr::ArrayMeta,
+    x_axis: usize,
+    y_axis: usize,
+    geo: &ZarrGeo,
+    bands: &[(String, Option<u64>)],
+    lonlat_pts: &[(f64, f64)],
+    resample: ResampleMode,
+    unscale: bool,
+    nodata_override: Option<f64>,
+    max_blocks: usize,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+) -> Result<SampledPointMatrix, cogzilla_zarr::ZarrError> {
     let mode = PointResample::from_mode(resample).map_err(|e| ZarrError::InvalidSelection {
         detail: e.to_string(),
     })?;
@@ -1017,6 +1054,10 @@ pub async fn sample_zarr_points_bands(
     }
 
     let eff_nodata = crate::zarr::effective_zarr_nodata(meta.dtype, nodata_override);
+    let projection = meta
+        .dtype
+        .is_complex()
+        .then(|| complex_mode.unwrap_or(cogzilla_raster::ComplexMode::Amplitude));
     let mut out_rows: Vec<Vec<f64>> = (0..lonlat_pts.len())
         .map(|_| Vec::with_capacity(bands.len()))
         .collect();
@@ -1061,16 +1102,32 @@ pub async fn sample_zarr_points_bands(
                 out_rows[pt_i].push(f64::NAN);
                 continue;
             };
-            let v = proj.eval_stencil_f64(col_f, row_f, mode, |px, py| {
-                let tx = (px / tw) as u32;
-                let ty = (py / th) as u32;
-                let pidx = ((py % th) as usize) * tw_usize + ((px % tw) as usize);
-                chunks
-                    .get(&(tx, ty))
-                    .and_then(|opt| opt.as_ref())
-                    .map(|band| read_band_val(band, pidx))
-                    .unwrap_or(f64::NAN)
-            });
+            let sample = |part: Option<usize>| {
+                proj.eval_stencil_f64(col_f, row_f, mode, |px, py| {
+                    let tx = (px / tw) as u32;
+                    let ty = (py / th) as u32;
+                    let pidx = ((py % th) as usize) * tw_usize + ((px % tw) as usize);
+                    chunks
+                        .get(&(tx, ty))
+                        .and_then(|opt| opt.as_ref())
+                        .map(|band| match part {
+                            None => read_band_val(band, pidx),
+                            Some(part) => {
+                                let (re, im) = band.data.get_complex_f64(pidx);
+                                let (sc, off) =
+                                    scale_offset.filter(|_| unscale).unwrap_or((1.0, 0.0));
+                                [re * sc + off, im * sc][part]
+                            }
+                        })
+                        .unwrap_or(f64::NAN)
+                })
+            };
+            let v = match projection {
+                Some(cm) => {
+                    cogzilla_kernel::project_complex_f64(sample(Some(0)), sample(Some(1)), cm)
+                }
+                None => sample(None),
+            };
             out_rows[pt_i].push(v);
         }
     }

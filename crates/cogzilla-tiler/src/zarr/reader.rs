@@ -55,12 +55,12 @@ use super::selection::{ZarrCoordCacheCtx, resolve_zarr_selection_with_pins_cache
 use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_with_ref;
 #[cfg(feature = "zonal")]
-use super::tile::compute_zarr_whole_stats_bands_with_ctx;
+use super::tile::compute_zarr_whole_stats_bands_projected;
 use super::tile::{
     ZarrPointTarget, ZarrTileTarget, query_zarr_point_bands_with_ctx, render_zarr_tile_with_ctx,
 };
 #[cfg(feature = "zonal")]
-use super::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
+use super::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_projected};
 
 fn finite_alpha_mask<T: Copy>(vals: &[T], is_finite: impl Fn(T) -> bool) -> RasterMask {
     let alpha: Vec<u8> = vals
@@ -1198,8 +1198,35 @@ impl<S: ByteStore> ZarrReader<S> {
         expression: Option<&str>,
         max_size: Option<u32>,
     ) -> Result<Value, ZarrError> {
+        self.whole_statistics_bands_json_with_complex_mode(
+            unscale,
+            nodata.map(cogzilla_raster::ScalarValue::F64),
+            opts,
+            bands,
+            expression,
+            max_size,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::whole_statistics_bands_json_with_max_size`], projecting complex samples by
+    /// `complex_mode` (amplitude when `None`; real arrays ignore it) and keeping 64-bit integer
+    /// nodata exact.
+    #[cfg(feature = "zonal")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn whole_statistics_bands_json_with_complex_mode(
+        &self,
+        unscale: bool,
+        nodata: Option<cogzilla_raster::ScalarValue>,
+        opts: &StatsOptions,
+        bands: &[(String, ZarrBandSelection)],
+        expression: Option<&str>,
+        max_size: Option<u32>,
+        complex_mode: Option<ComplexMode>,
+    ) -> Result<Value, ZarrError> {
         let sel_var = self.asset.selected_variable();
-        compute_zarr_whole_stats_bands_with_ctx(
+        compute_zarr_whole_stats_bands_projected(
             self.exec_ctx(&sel_var),
             unscale,
             nodata,
@@ -1208,6 +1235,7 @@ impl<S: ByteStore> ZarrReader<S> {
             bands,
             expression,
             max_size,
+            complex_mode,
         )
         .await
     }
@@ -1227,9 +1255,39 @@ impl<S: ByteStore> ZarrReader<S> {
         bands: &[(String, ZarrBandSelection)],
         expression: Option<&str>,
     ) -> Result<Value, ZarrError> {
+        self.mask_statistics_bands_json_with_complex_mode(
+            mask,
+            area_weighted,
+            unscale,
+            nodata.map(cogzilla_raster::ScalarValue::F64),
+            opts,
+            empty_if_outside,
+            bands,
+            expression,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::mask_statistics_bands_json`], projecting complex samples by `complex_mode`
+    /// (amplitude when `None`). Real arrays ignore it.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "zonal")]
+    pub async fn mask_statistics_bands_json_with_complex_mode(
+        &self,
+        mask: &PolygonMask,
+        area_weighted: bool,
+        unscale: bool,
+        nodata: Option<cogzilla_raster::ScalarValue>,
+        opts: &StatsOptions,
+        empty_if_outside: bool,
+        bands: &[(String, ZarrBandSelection)],
+        expression: Option<&str>,
+        complex_mode: Option<ComplexMode>,
+    ) -> Result<Value, ZarrError> {
         let sel_var = self.asset.selected_variable();
         let gpu = self.gpu.as_deref();
-        compute_zarr_mask_stats_bands_with_ctx(
+        compute_zarr_mask_stats_bands_projected(
             self.var_ctx(&sel_var),
             &ZarrMaskStatsRequest {
                 gpu_backend: gpu,
@@ -1238,7 +1296,7 @@ impl<S: ByteStore> ZarrReader<S> {
                 mask,
                 area_weighted,
                 unscale,
-                nodata,
+                nodata: None,
                 opts,
                 empty_if_outside,
                 temporal_gpu: gpu.and_then(GpuBackend::temporal_cube_gpu),
@@ -1246,6 +1304,8 @@ impl<S: ByteStore> ZarrReader<S> {
             &self.asset.caps,
             bands,
             expression,
+            complex_mode,
+            nodata,
         )
         .await
     }

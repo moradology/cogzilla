@@ -9,8 +9,9 @@ use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::ResampleMode;
 use cogzilla_tiler::SceneCatalog;
 use cogzilla_tiler::analytics::{
-    MosaicSampleOpts, StacSampleOpts, discretize_cog_profile, finish_zarr_profile_bands_json,
-    sample_cog_matrix, sample_mosaic_matrix, sample_stac_matrix, sample_zarr_points_bands_json,
+    MosaicSampleOpts, StacSampleOpts, discretize_cog_profile,
+    finish_zarr_profile_bands_json_with_complex_mode, sample_cog_matrix, sample_mosaic_matrix,
+    sample_stac_matrix, sample_zarr_points_bands_json_with_complex_mode,
 };
 use cogzilla_tiler::point_batch::{
     SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd,
@@ -582,6 +583,7 @@ pub(super) struct ZarrSampleSource<'a> {
     pub(super) y_axis: usize,
     pub(super) geo: &'a ZarrGeo,
     pub(super) bands: &'a [(String, Option<u64>)],
+    pub(super) complex_mode: Option<cogzilla_tiler::ComplexMode>,
 }
 
 /// Shared Zarr batch point sampler invoked from `zarr::stats` (`POST /zarr/points`).
@@ -597,7 +599,7 @@ pub(super) async fn handle_zarr_points_from_parts(
     let cfg = crate::config::Config::global();
     let (raw_coords, body_crs) = parse_points_body(body_bytes)?;
     let eff_crs = coord_crs.or(body_crs.as_ref());
-    sample_zarr_points_bands_json(
+    sample_zarr_points_bands_json_with_complex_mode(
         src.store,
         src.array_prefix,
         src.meta,
@@ -614,6 +616,7 @@ pub(super) async fn handle_zarr_points_from_parts(
         cfg.max_batch_points,
         cfg.max_batch_blocks,
         TilerError::from,
+        src.complex_mode,
     )
     .await
 }
@@ -665,7 +668,7 @@ pub(super) async fn finish_zarr_profile(
     nodata: Option<f64>,
     expression: Option<&str>,
 ) -> Result<serde_json::Value, TilerError> {
-    finish_zarr_profile_bands_json(
+    finish_zarr_profile_bands_json_with_complex_mode(
         src.store,
         src.array_prefix,
         src.meta,
@@ -680,6 +683,7 @@ pub(super) async fn finish_zarr_profile(
         expression,
         crate::config::Config::global().max_batch_blocks,
         TilerError::from,
+        src.complex_mode,
     )
     .await
 }
