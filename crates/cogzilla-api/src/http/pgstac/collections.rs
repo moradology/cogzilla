@@ -7,7 +7,9 @@ use crate::pgstac_http::mosaic_meta::{
     build_tilejson_doc, build_tileset_doc, build_tilesets_doc, build_wmts_xml,
 };
 use crate::pgstac_http::query_params::query_value;
-use crate::pgstac_http::search_meta::{build_collection_search, pgstac_tile_matrix_set_limits};
+use crate::pgstac_http::search_meta::{
+    build_collection_search, mosaic_bounds, pgstac_tile_matrix_set_limits,
+};
 use crate::pgstac_http::track_pgstac_wait;
 use bytes::Bytes;
 use cogzilla_pgstac::{PgStac, SearchRecord};
@@ -103,15 +105,17 @@ pub(super) async fn collection_mosaic(
 }
 
 pub(super) fn mosaic_extent(
+    search: &Value,
     metadata: &Value,
     pairs: &[(String, String)],
 ) -> Result<(i64, i64, [f64; 4]), Resp> {
-    crate::pgstac_http::search_meta::mosaic_extent(metadata, pairs).map_err(param_error)
+    crate::pgstac_http::search_meta::mosaic_extent(search, metadata, pairs).map_err(param_error)
 }
 
 pub(super) fn tileset(
     ctx: &Ctx<'_>,
     base: &str,
+    search: &Value,
     metadata: &Value,
     tms: &str,
     pairs: &[(String, String)],
@@ -123,7 +127,7 @@ pub(super) fn tileset(
             "Input should be a supported TileMatrixSet",
         );
     };
-    let (minzoom, maxzoom, bounds) = match mosaic_extent(metadata, pairs) {
+    let (minzoom, maxzoom, bounds) = match mosaic_extent(search, metadata, pairs) {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -137,10 +141,11 @@ pub(super) fn tileset(
 pub(super) fn tilesets(
     ctx: &Ctx<'_>,
     base: &str,
+    search: &Value,
     metadata: &Value,
     pairs: &[(String, String)],
 ) -> Resp {
-    let (_, _, bounds) = match mosaic_extent(metadata, &[]) {
+    let (_, _, bounds) = match mosaic_extent(search, metadata, &[]) {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -206,23 +211,20 @@ pub(super) fn tilejson(
     if !pairs.iter().any(|(k, _)| k == "assets") {
         return missing_query_param("assets");
     }
-    let (mut minzoom, mut maxzoom, mut bounds) = match mosaic_extent(&rec.metadata, pairs) {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
+    let (mut minzoom, mut maxzoom, mut bounds) =
+        match mosaic_extent(&rec.search, &rec.metadata, pairs) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
     if tms != "WebMercatorQuad"
         && let Some(tms_def) = cogzilla_tiler::lookup_tms(tms)
     {
-        let has_meta_bounds = rec
-            .metadata
-            .get("bounds")
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.len() == 4 && a.iter().all(|v| v.as_f64().is_some()));
+        let has_own_bounds = mosaic_bounds(&rec.search, &rec.metadata).is_some();
         (minzoom, maxzoom, bounds) = tms_tilejson_extent(
             tms_def,
             minzoom,
             maxzoom,
-            has_meta_bounds,
+            has_own_bounds,
             bounds,
             |b, crs| crate::http::geo::bbox_to_wgs84(b, Some(crs)).ok(),
         );
