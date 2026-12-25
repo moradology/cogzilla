@@ -118,6 +118,25 @@ async fn compute_on_target<S: CogBlockStore>(
     } else {
         req.native_preview()
     };
+    // The level the render below reads, whose mask decides whether nodata applies.
+    let rpc = if grid.is_some() {
+        crate::ortho::resolve_cog_rpc(cog, req.ortho)?
+    } else {
+        None
+    };
+    let (_, ifd_idx, ..) = crate::bbox::select_ifd_for_bbox_with_affine(
+        engine,
+        cog,
+        bbox,
+        None,
+        req.dst_crs,
+        opts.resample,
+        req.native_preview,
+        out_w,
+        out_h,
+        rpc.as_ref(),
+    )?;
+    let level = &cog.index.ifds[ifd_idx];
     let n_px = out_w * out_h;
     let mut work_lease = cogzilla_rt::WorkingMemoryLease::inert();
     let raw = if let Some(grid) = grid
@@ -140,9 +159,7 @@ async fn compute_on_target<S: CogBlockStore>(
     }
     // An integer band's range, as GDAL holds a resampled value to it.
     let whole = crate::array_type::array_type_range(full.sample_type);
-    let nodata = nodata_override
-        .or(cog.index.nodata_f64)
-        .or(cog.index.nodata.map(f64::from));
+    let nodata = nodata_override.or_else(|| cog.ifd_sample_nodata(level));
     let opts = opts.clone();
     let sample_type = full.sample_type;
     let scales: Vec<(f64, f64)> = read_bands

@@ -8,6 +8,7 @@ crates:
   - cogzilla-tiler
   - cogzilla-wasm
 paths:
+  - crates/cogzilla-io/src/store/opened.rs
   - crates/cogzilla-kernel/src/render.rs
   - crates/cogzilla-kernel/src/render/dem.rs
   - crates/cogzilla-kernel/src/render/rgb.rs
@@ -36,6 +37,8 @@ enforced_by:
   - crates/cogzilla-raster/src/scalar.rs::scalar_value_preserves_64bit_integers_beyond_2_pow_53_3304
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::a_float32_geotiff_is_rewritten_in_another_type
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::retype_f32_geotiff_replaces_nan_with_zero_on_valid_masked_pixels
+  - crates/cogzilla-tiff/src/block/tests.rs::tiff_block_internal_mask_replaces_gdal_nodata_3109
+  - crates/cogzilla-tiler/src/cog_reader/tests.rs::internal_mask_takes_precedence_over_gdal_nodata_3109
   - crates/cogzilla-tiler/src/reader/tests.rs::encode_raster_buffer_writes_masks_that_gdal_reads
   - crates/cogzilla-tiff/src/geotiff/cog_compressed_tests.rs::translucent_overviews_average_opacity_3340
   - crates/cogzilla-wasm/src/export/fidelity_tests.rs::transparency_reads_as_gdal_validity_for_every_band_count
@@ -67,7 +70,7 @@ Narrowing sample values through `f32` or treating non-zero mask sentinels as val
 6. **`BandSource::no_nodata` selects sampling; `BandSource::all_finite` gates opaque images:** Decoders count infinities as valid samples, so `no_nodata` and `clean_interpolation` allow them, and an infinity must not move finite neighborhoods off the clean blend (its f64 intermediates neither round `100.0` nor overflow `f32::MAX`). Single-band images draw `±Inf` transparent: an opaque encoder needs `all_finite` as well as a clean sampler, and masked encoders test finiteness, not `is_nan()` (#3489). The same holds for three-band images: an infinite RGB band takes the nodata fill a NaN band takes, a pixel without a finite band is transparent, and SAR RGB, which needs both polarizations, is transparent if either is infinite, with or without a speckle filter (#3510).
 7. **A tap of zero weight is never read into a blend:** `0 * Inf` is `NaN`, so an infinity would erase the finite pixels beside it at whole-pixel offsets. Checked samplers and the GPU shaders skip such taps. The clean blends of single-band, RGB, SAR and speckle images do not test weights: if the source is not `all_finite` and a clean blend is non-finite, the pixel is sampled again with the checked sampler (#3510).
 8. **An alpha band is validity to GDAL only in `UInt8`/`UInt16` files with one or three data bands:** Full opacity is the type's maximum (`65535`, not `255`). A nodata tag switches it off, so the two are never written together without a mask IFD. Every other mask goes into the internal 1-bit IFD (#3340).
-9. **GDAL ignores nodata beside a mask IFD:** One dataset mask turns a sentinel missing from a single band into data, so bands that miss different pixels rely on the nodata tag alone. If the output type cannot hold the nodata value, or a valid sample equals it, crops pick an unused one, or fail if an integer type has none left. They store a finite nodata value in every missing sample whenever they write its tag (#3340).
+9. **GDAL ignores nodata beside a mask IFD:** One dataset mask turns a sentinel missing from a single band into data, so bands that miss different pixels rely on the nodata tag alone. If the output type cannot hold the nodata value, or a valid sample equals it, crops pick an unused one, or fail if an integer type has none left. They store a finite nodata value in every missing sample whenever they write its tag (#3340). Reads follow the same rule per IFD: `OpenedCog::ifd_tile_nodata` (decode) and `ifd_sample_nodata` (comparisons after decode, always with the level actually read) drop the file's `GDAL_NODATA` beside a usable mask IFD, while a caller's `?nodata=` override still applies, even when it names the file's own value (#3109).
 10. **A plain crop is a copy:** `NativeCrop` reads `Int32`, `UInt32` and `Float64` in `f64`, writes source alpha as stored with its `ExtraSamples` code, and records each selected band's scale and offset unless `unscale` applied them. On the source's own pixel grid it never interpolates. `±Inf`, and `NaN` that a mask IFD shows or that stands beside another nodata value, are valid samples, as in GDAL (#3340).
 11. **Overview alpha is a mask or an opacity, never both:** If the full-resolution alpha is only transparent or opaque, an overview pixel is opaque when any source pixel is. Otherwise alpha is averaged over the whole footprint, straight colors are weighted by it, and premultiplied colors are averaged with the transparent pixels (#3340).
 

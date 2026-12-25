@@ -103,7 +103,7 @@ impl CogStore {
                                     bytes,
                                     ifd,
                                     cog.index.byte_order,
-                                    cog.index.tile_nodata(),
+                                    cog.ifd_tile_nodata(ifd),
                                     Some(tile_idx),
                                     rows,
                                 )?)
@@ -116,7 +116,7 @@ impl CogStore {
                             cog.index.byte_order,
                             tile_idx,
                             rows,
-                            cog.index.tile_nodata(),
+                            cog.ifd_tile_nodata(ifd),
                             &mut decoded_mask_cache,
                         )?;
                         Ok(decoded)
@@ -953,7 +953,7 @@ impl CogStore {
                             }))?;
                     let index = ctx.cog.index.clone();
                     let ifd_idx = ctx.ifd_idx;
-                    let nodata = index.tile_nodata();
+                    let nodata = ctx.nodata;
                     run_heavy_cpu_with_sem(
                         self.heavy_cpu_sem.clone(),
                         "masked block decode failed",
@@ -1790,7 +1790,7 @@ impl<'a> BlockFetchContext<'a> {
         let trivial_block = ifd.compression == cogzilla_tiff::Compression::None
             && ifd.predictor == cogzilla_tiff::Predictor::None
             && expected_bytes <= 256 * 1024;
-        let nodata = cog.index.tile_nodata();
+        let nodata = cog.ifd_tile_nodata(ifd);
         let no_sidecar_mask = matches!(
             ifd.validity_sidecar(APPLY_MASK, nodata),
             ValiditySidecar::None

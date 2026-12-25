@@ -2013,3 +2013,96 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
         "PolicyOverride::Never must decline standalone GPU JPEG"
     );
 }
+
+#[tokio::test]
+async fn gpu_rgb_applies_zero_scale_with_offset_3109() {
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+
+    use crate::bbox::{BboxRenderRequest, render_bbox_with_request_and_path};
+    use crate::context::TilerContext;
+    use crate::plan::RenderPath;
+
+    gpu_or_skip!(
+        gpu = GpuBackend::try_init_always_exclusive_async(64 * 1024 * 1024).await,
+        "zero scale GPU tile test"
+    );
+
+    let tc = cogzilla_proj::TileCoord::new(6, 33, 24);
+    let bbox = cogzilla_proj::tile_bounds_3857(tc).to_array();
+    let tif = RawTiffBuilder::new(256, 256)
+        .bands(3)
+        .photometric(2)
+        .tiled(256, 256)
+        .geo_bbox(3857, bbox)
+        .gdal_metadata(
+            r#"<GDALMetadata>
+            <Item name="SCALE" sample="0" role="scale">2</Item>
+            <Item name="SCALE" sample="1" role="scale">0</Item>
+            <Item name="SCALE" sample="2" role="scale">-1</Item>
+            <Item name="OFFSET" sample="0" role="offset">1</Item>
+            <Item name="OFFSET" sample="1" role="offset">70</Item>
+            <Item name="OFFSET" sample="2" role="offset">100</Item>
+            </GDALMetadata>"#,
+        )
+        // Vary every band so that interpolation has something to blend.
+        .pixels_u8(
+            &(0..256 * 256)
+                .flat_map(|i| {
+                    let (x, y) = (i % 256, i / 256);
+                    [(x % 100) as u8, (y % 200) as u8, ((x + y) % 90) as u8]
+                })
+                .collect::<Vec<_>>(),
+        )
+        .build();
+    let style = crate::test_support::rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]);
+    let merc = cogzilla_proj::CrsModel::WEB_MERCATOR;
+    // The whole tile, then its middle quarter at twice the source resolution.
+    let (dx, dy) = ((bbox[2] - bbox[0]) / 4.0, (bbox[3] - bbox[1]) / 4.0);
+    let inner = [bbox[0] + dx, bbox[1] + dy, bbox[2] - dx, bbox[3] - dy];
+    for (window, resample) in [
+        (bbox, cogzilla_kernel::ResampleMode::Nearest),
+        (inner, cogzilla_kernel::ResampleMode::Bilinear),
+    ] {
+        let req = BboxRenderRequest::new(
+            window,
+            256,
+            256,
+            &style,
+            cogzilla_kernel::OutputFormat::RawRgba,
+        )
+        .dst_crs(&merc)
+        .resample(resample)
+        .unscale(true);
+        let mut tiles = Vec::new();
+        for (slot, expected_path) in [
+            (
+                crate::gpu::GpuSlot::ready(std::sync::Arc::clone(&gpu.gpu)),
+                RenderPath::Gpu,
+            ),
+            (crate::gpu::GpuSlot::none(), RenderPath::FusedCpu),
+        ] {
+            let store = MemoryByteStore::new();
+            store.insert("mem://zero-scale-gpu.tif", tif.clone());
+            let ctx = TilerContext::new_with_gpu(store, 16 * 1024 * 1024, slot);
+            let cogs = [ctx.open_cog("mem://zero-scale-gpu.tif").await.unwrap()];
+            let (out, path) = render_bbox_with_request_and_path(&ctx, &cogs, &req)
+                .await
+                .unwrap();
+            assert_eq!(path, expected_path, "{resample}");
+            assert_eq!(out.len(), 256 * 256 * 4);
+            assert!(
+                out.chunks_exact(4).all(|px| px[1] == 70 && px[3] == 255),
+                "{resample} {expected_path:?}"
+            );
+            tiles.push(out);
+        }
+        assert!(
+            tiles[0]
+                .iter()
+                .zip(tiles[1].iter())
+                .all(|(g, c)| g.abs_diff(*c) <= 1),
+            "{resample}"
+        );
+    }
+}

@@ -309,6 +309,30 @@ impl OpenedCog {
         self.nodata_overridden
     }
 
+    /// Returns `true` when the internal mask of `ifd` decides validity in place of the file's
+    /// `GDAL_NODATA`, as in GDAL. A caller's `?nodata=` override still applies beside a mask.
+    pub fn mask_replaces_nodata(&self, ifd: &cogzilla_tiff::IfdMeta) -> bool {
+        !self.nodata_overridden && ifd.has_usable_mask_ifd()
+    }
+
+    /// The nodata value to decode the tiles of `ifd` with.
+    pub fn ifd_tile_nodata(&self, ifd: &cogzilla_tiff::IfdMeta) -> cogzilla_codec::TileNodata {
+        if self.mask_replaces_nodata(ifd) {
+            Default::default()
+        } else {
+            self.index.tile_nodata()
+        }
+    }
+
+    /// The nodata value that marks samples of `ifd` as missing, for readers that compare
+    /// decoded samples themselves. Pass the level the samples were read from.
+    pub fn ifd_sample_nodata(&self, ifd: &cogzilla_tiff::IfdMeta) -> Option<f64> {
+        if self.mask_replaces_nodata(ifd) {
+            return None;
+        }
+        self.index.nodata_f64.or(self.index.nodata.map(f64::from))
+    }
+
     /// Create a distinct decode view with replacement nodata, or return None for no change.
     /// Supply integer tokens directly when the sentinel cannot round-trip through f64.
     pub fn nodata_view(
@@ -323,7 +347,13 @@ impl OpenedCog {
         let (nd_i64, nd_u64) = resolve_exact_nodata_ints(nd, exact_i64, exact_u64);
         let same = match self.index.nodata_f64.or(self.index.nodata.map(f64::from)) {
             Some(own) => {
-                (own == nd || (own.is_nan() && nd.is_nan()))
+                // Naming the file's own value still has to apply it beside a mask.
+                !self
+                    .index
+                    .ifds
+                    .iter()
+                    .any(|ifd| self.mask_replaces_nodata(ifd))
+                    && (own == nd || (own.is_nan() && nd.is_nan()))
                     && self.index.nodata_i64 == nd_i64
                     && self.index.nodata_u64 == nd_u64
             }
@@ -445,10 +475,11 @@ impl OpenedCog {
     }
 
     /// Construct a view whose only band is the internal mask of this dataset, zero where invalid,
-    /// on the same grid. Leaves out overviews without a mask. `None` without one at full
-    /// resolution.
+    /// on the same grid. Leaves out levels without a mask. `None` without any.
     pub fn mask_view(&self) -> Option<Self> {
-        self.index.ifds.first()?.mask_ifd.as_ref()?;
+        if self.index.ifds.iter().all(|ifd| ifd.mask_ifd.is_none()) {
+            return None;
+        }
         let as_image = |ifd: &cogzilla_tiff::IfdMeta| {
             let mask = ifd.mask_ifd.as_deref()?;
             let sample_type = if mask.bits_per_sample == 1 {

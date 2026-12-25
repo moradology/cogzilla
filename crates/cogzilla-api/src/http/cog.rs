@@ -96,7 +96,11 @@ pub(super) fn effective_nodata_override(
     let all_match = !cogs.is_empty()
         && cogs.iter().all(
             |c| match c.index.nodata_f64.or(c.index.nodata.map(f64::from)) {
-                Some(own) => own == nd || (own.is_nan() && nd.is_nan()),
+                // Beside a mask the file's value only applies when the caller names it.
+                Some(own) => {
+                    !c.index.ifds.iter().any(|ifd| c.mask_replaces_nodata(ifd))
+                        && (own == nd || (own.is_nan() && nd.is_nan()))
+                }
                 None => nd.is_nan(),
             },
         );

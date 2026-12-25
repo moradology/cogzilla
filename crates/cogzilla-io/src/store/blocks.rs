@@ -741,7 +741,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
     let Some(ifd) = cog.index.ifds.get(ifd_idx) else {
         return Err(IoError::Tiff(TiffError::Corrupt("IFD index out of range")));
     };
-    let nodata = cog.index.tile_nodata();
+    let nodata = cog.ifd_tile_nodata(ifd);
     validate_block_request_caps(ifd, nodata, tile_indices.iter().copied())?;
     let mut results: Vec<Option<Arc<DecodedTile>>> = vec![None; tile_indices.len()];
     let mut owned: Vec<(usize, Option<InFlightGuard>, u64, u32)> = Vec::new();
