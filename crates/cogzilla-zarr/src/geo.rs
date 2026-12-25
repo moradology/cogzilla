@@ -1725,12 +1725,15 @@ fn check_regular_axis_with_dtype(
         });
     }
     let max_abs = vals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    let base_tol = step.abs() * 1e-4 + 1e-9;
-    let tol = if matches!(dtype, SampleType::Float32) {
-        base_tol.max((f32::EPSILON as f64) * max_abs.max(1.0) * 4.0)
+    let base_tol = step.abs() * 1e-4;
+    let ulp_tol = if matches!(dtype, SampleType::Float32) {
+        (f32::EPSILON as f64) * max_abs.max(1.0) * 4.0
     } else {
-        base_tol
+        f64::EPSILON * max_abs.max(1.0) * 64.0
     };
+    // Never allow quantization tolerance to exceed 1% of a cell, or genuinely
+    // non-uniform tight-spacing grids get misclassified as affine (#3092).
+    let tol = base_tol.max(ulp_tol).min(step.abs() * 1e-2);
     for i in 0..vals.len() - 1 {
         let d = vals[i + 1] - vals[i];
         if (d - step).abs() > tol {

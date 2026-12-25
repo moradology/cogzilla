@@ -1904,3 +1904,77 @@ async fn zarr_timeseries_over_zones_rejects_bad_histograms_before_reading_chunks
         assert!(err.contains("histogram"), "{err}");
     }
 }
+
+#[tokio::test]
+async fn zarr_v2_float32_tight_nonuniform_point_and_read_3092() {
+    let step_ulp = 2.0_f32.powi(-17);
+    let asc_f32: [f32; 3] = [
+        -100.0_f32,
+        -100.0_f32 + step_ulp,
+        -100.0_f32 + 5.0 * step_ulp,
+    ];
+    let desc_f32: [f32; 3] = [asc_f32[2], asc_f32[1], asc_f32[0]];
+    let target_x = asc_f32[1] as f64;
+    let target_y = 1.0_f64;
+
+    for (name, xs_f32, row0, row1) in [
+        ("asc", asc_f32, [1.0_f32, 2.0, 3.0], [4.0_f32, 5.0, 6.0]),
+        ("desc", desc_f32, [3.0_f32, 2.0, 1.0], [6.0_f32, 5.0, 4.0]),
+    ] {
+        let mem = MemoryByteStore::new();
+        let base = format!("mem://nonuniform_f32_{name}_3092.zarr");
+        let x_bytes: Vec<u8> = xs_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let data_bytes: Vec<u8> = row0
+            .iter()
+            .chain(row1.iter())
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let b = ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .array_meta("x", &[3], &[3], "<f4", &["x"], json!("NaN"), json!({}))
+            .chunk("x", &[0], x_bytes)
+            .coord_f64("y", &[1.0, 0.0], json!({}))
+            .array_meta(
+                "data",
+                &[2, 3],
+                &[2, 3],
+                "<f4",
+                &["y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
+            .chunk("data", &[0, 0], data_bytes);
+        insert_fixture(&mem, &base, b);
+
+        let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
+        let reader = ctx
+            .open_zarr(&base, Some("data"), None, &ZarrOpenOpts::default_pinned())
+            .await
+            .expect("open zarr");
+
+        let pt = reader
+            .point(target_x, target_y, &PointOpts::default())
+            .await
+            .expect("point");
+        assert_eq!(pt.values, vec![Some(2.0)], "{name}: point mismatch");
+
+        let half = (step_ulp as f64) * 0.25;
+        let bbox = [
+            target_x - half,
+            target_y - 0.1,
+            target_x + half,
+            target_y + 0.1,
+        ];
+        let geobox = GeoBox::from_bbox(bbox, CrsModel::WGS84, 1, 1).expect("geobox");
+        let buf = reader
+            .read(&geobox, &ReadOpts::default())
+            .await
+            .expect("read");
+        let vals = buf.band_f32_slice(0).expect("f32 band");
+        assert!(
+            (vals[0] as f64 - 2.0).abs() < 1e-5,
+            "{name}: read mismatch: got {}",
+            vals[0]
+        );
+    }
+}
