@@ -8,6 +8,7 @@ use crate::bbox::mixed_grid::join_asset_samples;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
+use cogzilla_tms::geobox::DEFAULT_MAX_GEOBOX_DIM;
 
 use crate::block_store::CogBlockStore;
 use crate::buffer::RasterBuffer;
@@ -17,6 +18,7 @@ use crate::cog_reader::CogReader;
 use crate::cog_reader::raster_buffer_to_statistics;
 use crate::error::TilerError;
 use crate::multi_cog::MultiCogReader;
+use crate::plan::dims::{ceil_snapped, fit_long_side};
 use crate::plan::{
     BandSelection, DatasetInfo, EncodedOutput, PointOpts, PointResult, ReadOpts, RenderPath,
     RenderPlan, RenderStyle,
@@ -101,6 +103,11 @@ fn compute_assets_info_with_ortho<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
         ));
     }
     let combined = combine_asset_infos(infos, names, fallback_bbox, mode);
+    if mode == EpochFootprintMode::Intersection && combined.bounds_wgs84 == [0.0; 4] {
+        return Err(TilerError::BadRequest(
+            "STAC intersection is empty: the assets have no spatial overlap".into(),
+        ));
+    }
     if !combined.bounds_wgs84.iter().all(|v| v.is_finite())
         || combined.bounds_wgs84[1] >= combined.bounds_wgs84[3]
     {
@@ -111,7 +118,7 @@ fn compute_assets_info_with_ortho<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     Ok(combined)
 }
 
-pub(super) fn combine_bounds(mode: EpochFootprintMode, cur: [f64; 4], ab: [f64; 4]) -> [f64; 4] {
+fn combine_bounds(mode: EpochFootprintMode, cur: [f64; 4], ab: [f64; 4]) -> [f64; 4] {
     match mode {
         EpochFootprintMode::Union => [
             cur[0].min(ab[0]),
@@ -128,6 +135,176 @@ pub(super) fn combine_bounds(mode: EpochFootprintMode, cur: [f64; 4], ab: [f64; 
     }
 }
 
+/// Longitude arc `(west, east)` with `east >= west`, unwrapping `west > east` boxes.
+fn lon_arc(b: [f64; 4]) -> (f64, f64) {
+    if b[2] < b[0] {
+        (b[0], b[2] + 360.0)
+    } else {
+        (b[0], b[2])
+    }
+}
+
+/// Degrees below which longitude differences are rounding noise.
+const LON_EPS: f64 = 1e-9;
+
+/// Append the one or two `[-180, 180]` intervals covered by a box.
+fn push_lon_intervals(b: [f64; 4], out: &mut Vec<(f64, f64)>) {
+    let (west, east) = lon_arc(b);
+    if east - west >= 360.0 - LON_EPS {
+        out.push((-180.0, 180.0));
+        return;
+    }
+    let turn = ((west + 180.0) / 360.0).floor() * 360.0;
+    let (west, east) = (west - turn, east - turn);
+    if east > 180.0 {
+        out.push((west, 180.0));
+        out.push((-180.0, east - 360.0));
+    } else {
+        out.push((west, east));
+    }
+}
+
+/// Smallest arc `(west, east)` holding every arc: the circle minus its widest uncovered gap.
+/// `west` is in `[-180, 180)`; equal gaps go to the smaller `west`, whatever the input order.
+fn covering_arc(arcs: &[(f64, f64)]) -> (f64, f64) {
+    if arcs.iter().any(|a| a.1 - a.0 >= 360.0 - LON_EPS) {
+        return (-180.0, 180.0);
+    }
+    // Two-pass selection: find the maximum uncovered gap first, then pick the smallest
+    // normalized western edge within `LON_EPS` of that maximum so near-ties are transitive
+    // and completely independent of input order.
+    let mut max_gap = 0.0_f64;
+    let mut candidates: Vec<(f64, f64, f64)> = Vec::with_capacity(arcs.len());
+    for &(start, _) in arcs {
+        let mut before = 360.0_f64;
+        let mut end = start;
+        let mut covered = false;
+        for &(w, e) in arcs {
+            let offset = (start - w).rem_euclid(360.0);
+            covered |= offset > 0.0 && offset <= e - w;
+            // A point arc at `start` does not bound the gap before it.
+            if e <= w && offset == 0.0 {
+                continue;
+            }
+            let distance = (start - e).rem_euclid(360.0);
+            if distance < before {
+                (before, end) = (distance, e);
+            }
+        }
+        if !covered && before > LON_EPS {
+            let norm_start = start - ((start + 180.0) / 360.0).floor() * 360.0;
+            let norm_end = end - ((end - norm_start) / 360.0).floor() * 360.0;
+            max_gap = max_gap.max(before);
+            candidates.push((before, norm_start, norm_end));
+        }
+    }
+    if max_gap <= LON_EPS {
+        return (-180.0, 180.0);
+    }
+    let mut best: Option<(f64, f64)> = None;
+    for (before, west, east) in candidates {
+        if before >= max_gap - LON_EPS && best.is_none_or(|(bw, _)| west < bw) {
+            best = Some((west, east));
+        }
+    }
+    best.unwrap_or((-180.0, 180.0))
+}
+
+/// Combine geographic `[west, south, east, north]` boxes, treating longitude as a circle.
+/// A box crosses the antimeridian when `west > east` or it extends past +/-180. A crossing
+/// result has `west > east`, unless an input extended past 180.
+///
+/// Returns `None` for an empty list or an empty intersection. An intersection made of separate
+/// longitude pieces is covered by the smallest arc holding all of them.
+pub(super) fn combine_wgs84_bounds(all: &[[f64; 4]], mode: EpochFootprintMode) -> Option<[f64; 4]> {
+    let (&first, rest) = all.split_first()?;
+    if rest.is_empty() {
+        return Some(first);
+    }
+    let mut out = first;
+    for &b in rest {
+        out = combine_bounds(mode, out, b);
+    }
+    let mut arcs = Vec::new();
+    match mode {
+        EpochFootprintMode::Union => {
+            for &b in all {
+                arcs.push(lon_arc(b));
+            }
+        }
+        EpochFootprintMode::Intersection => {
+            if out[1] >= out[3] {
+                return None;
+            }
+            // Keep every surviving piece: dropping one early could invent or lose overlap.
+            push_lon_intervals(first, &mut arcs);
+            let mut other = Vec::new();
+            for &b in rest {
+                other.clear();
+                push_lon_intervals(b, &mut other);
+                let mut next = Vec::new();
+                for &(a0, a1) in &arcs {
+                    for &(b0, b1) in &other {
+                        let (start, end) = (a0.max(b0), a1.min(b1));
+                        if end - start > LON_EPS {
+                            next.push((start, end));
+                        }
+                    }
+                }
+                arcs = next;
+            }
+            if arcs.is_empty() {
+                return None;
+            }
+        }
+    }
+    let (west, mut east) = covering_arc(&arcs);
+    let width = east - west;
+    // Keep the inputs' own numbers when plain min/max already names the same arc.
+    if !all.iter().any(|b| b[2] < b[0])
+        && (out[2] - out[0] - width).abs() <= LON_EPS
+        && (width >= 360.0 - LON_EPS
+            || ((out[0] - west + 180.0).rem_euclid(360.0) - 180.0).abs() <= LON_EPS)
+    {
+        return Some(out);
+    }
+    if east > 180.0 + LON_EPS && !all.iter().any(|b| b[2] > 180.0 + LON_EPS) {
+        east -= 360.0;
+    }
+    Some([west, out[1], east, out[3]])
+}
+
+/// Default pixel size of a footprint with no common native grid: the finest degrees per
+/// pixel of any asset on each axis, limited to twice the longest asset side.
+fn footprint_dims(infos: &[DatasetInfo], bounds: [f64; 4]) -> (u32, u32) {
+    let (mut dx, mut dy, mut long) = (f64::INFINITY, f64::INFINITY, 0);
+    for info in infos.iter().filter(|i| i.width > 0 && i.height > 0) {
+        let b = info.bounds_wgs84;
+        let (w, e) = lon_arc(b);
+        let x = (e - w) / f64::from(info.width);
+        let y = (b[3] - b[1]) / f64::from(info.height);
+        if x.is_finite() && x > 0.0 && y.is_finite() && y > 0.0 {
+            (dx, dy) = (dx.min(x), dy.min(y));
+            long = long.max(info.width).max(info.height);
+        }
+    }
+    let limit = long.saturating_mul(2).min(DEFAULT_MAX_GEOBOX_DIM);
+    let (w, e) = lon_arc(bounds);
+    let (span_x, span_y) = (e - w, bounds[3] - bounds[1]);
+    if limit == 0 || !(span_x > 0.0 && span_y > 0.0) {
+        return (0, 0);
+    }
+    let (width, height) = (span_x / dx, span_y / dy);
+    if !(width.is_finite() && height.is_finite()) {
+        return fit_long_side((span_y / span_x) * (dx / dy), limit);
+    }
+    let shrink = (width.max(height) / f64::from(limit)).max(1.0);
+    (
+        ceil_snapped(width / shrink, limit),
+        ceil_snapped(height / shrink, limit),
+    )
+}
+
 // Keep the exact footprint and use the finest source spacing on each axis.
 // Identical grids bypass this step to preserve rotation and axis orientation.
 pub(super) fn combined_grid(
@@ -140,7 +317,7 @@ pub(super) fn combined_grid(
         let a = grid.affine;
         (a.a.hypot(a.d), a.b.hypot(a.e))
     };
-    let mut b = first.bounds();
+    let mut boxes = vec![first.bounds()];
     let (mut dx, mut dy) = spacing(&first);
     let crs = first.crs;
     for grid in grids {
@@ -148,16 +325,60 @@ pub(super) fn combined_grid(
         if grid.crs != crs {
             return None;
         }
-        b = combine_bounds(mode, b, grid.bounds());
+        boxes.push(grid.bounds());
         let (x, y) = spacing(&grid);
         dx = dx.min(x);
         dy = dy.min(y);
     }
+    let b = if crs.is_geographic() {
+        let mut b = combine_wgs84_bounds(&boxes, mode)?;
+        if b[2] < b[0] {
+            b[2] += 360.0;
+        }
+        b
+    } else {
+        boxes
+            .into_iter()
+            .reduce(|a, b| combine_bounds(mode, a, b))?
+    };
     if b[0] >= b[2] || b[1] >= b[3] {
         return None;
     }
     let size = GeoBox::from_bbox_resolution_capped(b, crs.clone(), dx, dy, false, u32::MAX).ok()?;
     GeoBox::from_bbox(b, crs, size.width, size.height).ok()
+}
+
+fn info_grid(info: &DatasetInfo) -> Option<GeoBox> {
+    GeoBox::new(
+        info.crs.clone()?,
+        info.native_affine?,
+        info.width,
+        info.height,
+    )
+    .ok()
+}
+
+/// Whether projected assets sharing a CRS are disjoint there. Their WGS84 envelopes can still
+/// overlap, so those alone do not prove an intersection.
+fn projected_grids_disjoint(infos: &[DatasetInfo]) -> bool {
+    let mut common: Option<(GeoBox, [f64; 4])> = None;
+    for info in infos {
+        let Some(grid) = info_grid(info) else {
+            return false;
+        };
+        common = Some(match common {
+            None if grid.crs.is_geographic() => return false,
+            None => {
+                let b = grid.bounds();
+                (grid, b)
+            }
+            Some((first, b)) => {
+                let b = combine_bounds(EpochFootprintMode::Intersection, b, grid.bounds());
+                (first, b)
+            }
+        });
+    }
+    common.is_some_and(|(_, b)| b[0] >= b[2] || b[1] >= b[3])
 }
 
 pub(crate) fn combine_asset_infos(
@@ -166,40 +387,50 @@ pub(crate) fn combine_asset_infos(
     fallback_bbox: Option<[f64; 4]>,
     mode: EpochFootprintMode,
 ) -> DatasetInfo {
-    let combine = |a, b| combine_bounds(mode, a, b);
-    let bounds = infos.iter().map(|i| i.bounds_wgs84).reduce(combine);
-    let mut infos = infos.into_iter();
-    let mut first_info = infos.next();
+    let boxes: Vec<[f64; 4]> = infos.iter().map(|i| i.bounds_wgs84).collect();
+    let bounds = combine_wgs84_bounds(&boxes, mode);
+    let mut empty = bounds.is_none() && !boxes.is_empty();
+    let mut bounds_wgs84 = bounds
+        .or(fallback_bbox)
+        .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+    let mut first_info = infos.first().cloned();
     if let Some(base) = &mut first_info {
-        let others = infos.as_slice();
+        let others = &infos[1..];
+        let mut common_grid = true;
         if others.iter().any(|i| i.crs != base.crs) {
             // The planner uses the combined WGS84 footprint without a common grid.
             base.crs = None;
             base.native_affine = None;
+            common_grid = false;
         } else if others.iter().any(|i| {
             (i.native_affine, i.width, i.height) != (base.native_affine, base.width, base.height)
+                || (i.native_affine.is_none() && i.bounds_wgs84 != base.bounds_wgs84)
         }) {
-            let grids = std::iter::once(&*base).chain(others).map(|info| {
-                GeoBox::new(
-                    info.crs.clone()?,
-                    info.native_affine?,
-                    info.width,
-                    info.height,
-                )
-                .ok()
-            });
-            if let Some(grid) = combined_grid(grids, mode) {
+            if let Some(grid) = combined_grid(infos.iter().map(info_grid), mode) {
                 base.width = grid.width;
                 base.height = grid.height;
                 base.native_affine = Some(grid.affine);
             } else {
                 base.native_affine = None;
+                common_grid = false;
+                empty |=
+                    mode == EpochFootprintMode::Intersection && projected_grids_disjoint(&infos);
+            }
+        }
+        if empty {
+            // A zero-area footprint with no pixels: previews and `try_info` reject it.
+            bounds_wgs84 = [0.0; 4];
+            (base.width, base.height) = (0, 0);
+            base.crs = None;
+            base.native_affine = None;
+        } else if !common_grid {
+            (base.width, base.height) = footprint_dims(&infos, bounds_wgs84);
+            for info in others {
+                base.minzoom = base.minzoom.min(info.minzoom);
+                base.maxzoom = base.maxzoom.max(info.maxzoom);
             }
         }
     }
-    let bounds_wgs84 = bounds
-        .or(fallback_bbox)
-        .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
     match first_info {
         Some(base) => DatasetInfo {
             bounds_wgs84,
@@ -1219,7 +1450,14 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
 
     #[cfg(feature = "zonal")]
     async fn statistics(&self, opts: &DatasetStatsOpts) -> Result<DatasetStatistics, TilerError> {
-        let info = self.info();
+        let info = compute_assets_info_with_ortho(
+            &self.ctx,
+            &self.assets,
+            &self.slot_descriptions,
+            self.items.first().and_then(|i| i.bbox),
+            self.plan.footprint_mode,
+            &opts.ortho,
+        )?;
         let geobox = if let (Some(crs), Some(affine)) = (info.crs, info.native_affine)
             && affine.is_axis_aligned()
             && affine.a > 0.
@@ -1234,21 +1472,14 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
                 opts.stats.height,
             )?
         } else {
-            let (w, h) = if opts.size() == crate::MaxSize::Native
-                && let Some(first) = self.assets.first()
-            {
-                let reference = asset_dataset_info_with_ortho(&self.ctx, first, &opts.ortho)?;
-                let (w, h) = crate::plan::dims::native_window_dims(
-                    info.bounds_wgs84,
-                    reference.bounds_wgs84,
-                    reference.width,
-                    reference.height,
-                );
-                crate::plan::dims::resolve_query_dims(w, h, opts.stats.width, opts.stats.height)
-            } else {
-                let dim = opts.max_size.clamp(16, 1024);
-                (dim, dim)
-            };
+            let (w, h) =
+                if opts.size() == crate::MaxSize::Native && info.width > 0 && info.height > 0 {
+                    let (w, h) = crate::plan::dims::max_size_dims(info.width, info.height, 4096);
+                    crate::plan::dims::resolve_query_dims(w, h, opts.stats.width, opts.stats.height)
+                } else {
+                    let dim = opts.max_size.clamp(16, 1024);
+                    (dim, dim)
+                };
             GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?
         };
         let mut read_opts = ReadOpts {

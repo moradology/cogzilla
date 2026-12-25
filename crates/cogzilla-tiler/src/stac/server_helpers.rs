@@ -52,9 +52,8 @@ pub(crate) fn combine_all_bounds(
     all: impl IntoIterator<Item = [f64; 4]>,
     mode: EpochFootprintMode,
 ) -> Option<[f64; 4]> {
-    all.into_iter()
-        .reduce(|a, b| super::reader::combine_bounds(mode, a, b))
-        .filter(|b| b.iter().all(|v| v.is_finite()))
+    let all: Vec<[f64; 4]> = all.into_iter().collect();
+    super::reader::combine_wgs84_bounds(&all, mode).filter(|b| b.iter().all(|v| v.is_finite()))
 }
 
 pub fn combine_epoch_bboxes(
@@ -62,7 +61,7 @@ pub fn combine_epoch_bboxes(
     mode: EpochFootprintMode,
 ) -> Result<[f64; 4], TilerError> {
     combine_all_bounds(per_epoch.iter().copied(), mode)
-        .filter(|b| b[0] < b[2] && b[1] < b[3])
+        .filter(|b| b[0] != b[2] && b[1] < b[3])
         .ok_or_else(|| {
             TilerError::OutOfBounds("multi-epoch STAC items have no spatial overlap".into())
         })

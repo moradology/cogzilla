@@ -17,6 +17,16 @@ pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
     bbox_aspect_dims(bbox, max_size, None, None)
 }
 
+/// East-west extent of a box. `west > east` within +/-180, with latitude in order, is an
+/// antimeridian crossing.
+fn x_span(b: [f64; 4]) -> f64 {
+    if b[2] < b[0] && b[1] <= b[3] && b[0].abs() <= 180.0 && b[2].abs() <= 180.0 {
+        b[2] + 360.0 - b[0]
+    } else {
+        (b[2] - b[0]).abs()
+    }
+}
+
 /// With no reference raster, use the original spans for a requested axis.
 /// Rounding a max-size grid first can collapse a narrow window to one pixel.
 pub fn bbox_aspect_dims(
@@ -25,7 +35,7 @@ pub fn bbox_aspect_dims(
     width: Option<u32>,
     height: Option<u32>,
 ) -> (u32, u32) {
-    let dx = (bbox[2] - bbox[0]).abs();
+    let dx = x_span(bbox);
     let dy = (bbox[3] - bbox[1]).abs();
     let cap = crate::MaxSize::from_raw(max_size).capped(4096);
     if !dx.is_finite() || !dy.is_finite() || dx <= 0.0 || dy <= 0.0 {
@@ -98,13 +108,19 @@ pub(crate) fn native_window_size(
     width: u32,
     height: u32,
 ) -> (u32, u32) {
-    let side = |axis: usize, pixels: u32| {
-        let span = |b: [f64; 4]| (b[axis + 2] - b[axis]).abs();
-        (span(bounds) / span(source).max(f64::EPSILON) * f64::from(pixels))
+    let side = |span: f64, source_span: f64, pixels: u32| {
+        (span / source_span.max(f64::EPSILON) * f64::from(pixels))
             .round()
             .max(1.) as u32
     };
-    (side(0, width), side(1, height))
+    (
+        side(x_span(bounds), x_span(source), width),
+        side(
+            (bounds[3] - bounds[1]).abs(),
+            (source[3] - source[1]).abs(),
+            height,
+        ),
+    )
 }
 
 /// [`native_window_size`] under the 4096 render limit. Composite grids
