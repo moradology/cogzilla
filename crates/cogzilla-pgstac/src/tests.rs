@@ -1924,3 +1924,25 @@ fn only_missing_readonly_function_allows_registration_after_probe_error() {
         assert!(!missing_readonly_function(code));
     }
 }
+
+#[test]
+fn integer_and_float_bboxes_reach_pgstac_identically() {
+    let wire = |v: serde_json::Value| serde_json::to_string(with_float_bbox(&v).as_ref()).unwrap();
+    for (ints, floats) in [
+        ("[0,0,1,1]", "[0.0,0.0,1.0,1.0]"),
+        ("[-1,-2,0,1,2,5]", "[-1.0,-2.0,0.0,1.0,2.0,5.0]"),
+    ] {
+        let search = |bbox: &str| serde_json::from_str(&format!(r#"{{"bbox":{bbox}}}"#)).unwrap();
+        assert_eq!(wire(search(ints)), format!(r#"{{"bbox":{floats}}}"#));
+        assert_eq!(wire(search(floats)), format!(r#"{{"bbox":{floats}}}"#));
+    }
+    // Anything that is not a list of numbers is pgSTAC's to judge.
+    for untouched in [
+        serde_json::json!({}),
+        serde_json::json!({ "bbox": "0,0,1,1" }),
+        serde_json::json!({ "bbox": [0, "a"] }),
+        serde_json::json!([1]),
+    ] {
+        assert_eq!(*with_float_bbox(&untouched), untouched);
+    }
+}

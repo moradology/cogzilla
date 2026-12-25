@@ -321,8 +321,8 @@ fn validate_bbox_coords(coords: &[f64]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Check a registered search's `bbox` is 4 or 6 valid finite WGS84 coordinates, turning numeric text
-/// into numbers.
+/// Check a registered search's `bbox` is 4 or 6 valid finite WGS84 coordinates, writing each as a
+/// float: titiler-pgstac does, and pgSTAC hashes `0` and `0.0` differently.
 fn check_register_bbox(bbox: &mut Value) -> Result<(), &'static str> {
     let Some(values) = bbox.as_array_mut().filter(|a| matches!(a.len(), 4 | 6)) else {
         return Err("Value error, Bounding box must have 4 or 6 numbers");
@@ -338,12 +338,107 @@ fn check_register_bbox(bbox: &mut Value) -> Result<(), &'static str> {
             return Err("Value error, Bounding box values must be finite numbers");
         };
         coords.push(number);
-        // Numbers stay as sent: rewriting them would change the search's hash.
-        if value.is_string() {
-            *value = json!(number);
-        }
+        *value = json!(number);
     }
     validate_bbox_coords(&coords)
+}
+
+const DICTIONARY: &str = "Input should be a valid dictionary";
+
+/// Whether `v` has the STAC query extension's shape: `{property: {operator: value}}`.
+fn is_stac_query(v: &Value) -> bool {
+    let operators = |ops: &Value| {
+        ops.as_object().is_some_and(|ops| {
+            ops.keys().all(|op| {
+                matches!(
+                    op.as_str(),
+                    "eq" | "neq"
+                        | "lt"
+                        | "lte"
+                        | "gt"
+                        | "gte"
+                        | "startsWith"
+                        | "endsWith"
+                        | "contains"
+                        | "in"
+                )
+            })
+        })
+    };
+    v.as_object().is_some_and(|q| q.values().all(operators))
+}
+
+const BAD_QUERY: &str = "Input should be a dictionary of properties to valid STAC query operators";
+
+fn parse_geojson_position(v: &Value) -> Option<[f64; 3]> {
+    let coords = v.as_array()?;
+    let x = coords.first()?.as_f64().filter(|n| n.is_finite())?;
+    let y = coords.get(1)?.as_f64().filter(|n| n.is_finite())?;
+    let z = match coords.len() {
+        2 => 0.0,
+        3 => coords[2].as_f64().filter(|n| n.is_finite())?,
+        _ => return None,
+    };
+    Some([x, y, z])
+}
+
+fn is_geojson_line(v: &Value) -> bool {
+    v.as_array().is_some_and(|pts| {
+        pts.len() >= 2 && pts.iter().all(|p| parse_geojson_position(p).is_some())
+    })
+}
+
+fn is_geojson_ring(v: &Value) -> bool {
+    v.as_array().is_some_and(|pts| {
+        pts.len() >= 4
+            && pts.iter().all(|p| parse_geojson_position(p).is_some())
+            && parse_geojson_position(&pts[0]) == parse_geojson_position(&pts[pts.len() - 1])
+    })
+}
+
+fn is_geojson_polygon(v: &Value) -> bool {
+    v.as_array()
+        .is_some_and(|rings| rings.iter().all(is_geojson_ring))
+}
+
+fn is_geojson_geometry_depth(v: &Value, remaining: u8) -> bool {
+    let Some(ty) = v.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    match ty {
+        "Point" => v
+            .get("coordinates")
+            .is_some_and(|c| parse_geojson_position(c).is_some()),
+        "MultiPoint" => v
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .is_some_and(|pts| pts.iter().all(|p| parse_geojson_position(p).is_some())),
+        "LineString" => v.get("coordinates").is_some_and(is_geojson_line),
+        "MultiLineString" => v
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .is_some_and(|lines| lines.iter().all(is_geojson_line)),
+        "Polygon" => v.get("coordinates").is_some_and(is_geojson_polygon),
+        "MultiPolygon" => v
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .is_some_and(|polys| polys.iter().all(is_geojson_polygon)),
+        "GeometryCollection" => {
+            remaining > 0
+                && v.get("geometries")
+                    .and_then(Value::as_array)
+                    .is_some_and(|gs| {
+                        gs.iter()
+                            .all(|g| is_geojson_geometry_depth(g, remaining - 1))
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `v` is a structurally valid GeoJSON geometry.
+fn is_geojson_geometry(v: &Value) -> bool {
+    is_geojson_geometry_depth(v, 8)
 }
 
 /// Split a `POST /searches/register` body into `(search, metadata)` or return `(field, message)`.
@@ -378,19 +473,38 @@ pub fn split_register_body(body: Value) -> Result<(Value, Value), (&'static str,
             "Value error, intersects and bbox parameters are mutually exclusive",
         ));
     }
-    match obj.get("filter-lang").and_then(Value::as_str) {
-        None | Some("cql2-json") => {}
-        Some(_) => return Err(("filter-lang", "Input should be 'cql2-json'")),
+    if obj
+        .get("filter-lang")
+        .is_some_and(|v| v.as_str() != Some("cql2-json"))
+    {
+        return Err(("filter-lang", "Input should be 'cql2-json'"));
     }
     if let Some(bbox) = obj.get_mut("bbox") {
         check_register_bbox(bbox).map_err(|msg| ("bbox", msg))?;
     }
-    if let Some(ids) = obj.get("ids")
-        && !ids
-            .as_array()
-            .is_some_and(|a| a.iter().all(Value::is_string))
+    for key in ["ids", "collections"] {
+        if let Some(list) = obj.get(key)
+            && !list
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string))
+        {
+            return Err((key, "Input should be a valid list of strings"));
+        }
+    }
+    if obj.get("datetime").is_some_and(|v| !v.is_string()) {
+        return Err(("datetime", "Input should be a valid string"));
+    }
+    if obj.get("filter").is_some_and(|v| !v.is_object()) {
+        return Err(("filter", DICTIONARY));
+    }
+    if obj.get("query").is_some_and(|v| !is_stac_query(v)) {
+        return Err(("query", BAD_QUERY));
+    }
+    if obj
+        .get("intersects")
+        .is_some_and(|v| !is_geojson_geometry(v))
     {
-        return Err(("ids", "Input should be a valid list of strings"));
+        return Err(("intersects", "Input should be a valid GeoJSON geometry"));
     }
     if let Some(sortby) = obj.get("sortby") {
         let valid_sort = |sort: &Value| {
@@ -697,6 +811,7 @@ pub fn build_collection_search<E: std::fmt::Display>(
     if let Some(v) = query_value(pairs, "sortby").filter(|v| !v.is_empty()) {
         let fields = v
             .split(',')
+            .map(str::trim)
             .map(|f| {
                 let (direction, name) = match f.strip_prefix('-') {
                     Some(name) => ("desc", name),
@@ -718,6 +833,9 @@ pub fn build_collection_search<E: std::fmt::Display>(
     if let Some(v) = query_value(pairs, "query") {
         let parsed: Value = serde_json::from_str(v)
             .map_err(|_| ParamError::invalid("query", "query", "Input should be valid JSON"))?;
+        if !is_stac_query(&parsed) {
+            return Err(ParamError::invalid("query", "query", BAD_QUERY));
+        }
         search.insert("query".into(), parsed);
     }
     let filter_lang = query_value(pairs, "filter-lang").unwrap_or("cql2-text");
@@ -744,6 +862,9 @@ pub fn build_collection_search<E: std::fmt::Display>(
                 ParamError::invalid("query", "filter", format!("invalid CQL2 text filter: {e}"))
             })?
         };
+        if !parsed.is_object() {
+            return Err(ParamError::invalid("query", "filter", DICTIONARY));
+        }
         search.insert("filter".into(), parsed);
     }
     Ok((

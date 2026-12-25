@@ -163,6 +163,7 @@ mod coverage;
 mod lean;
 mod tls;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -950,6 +951,28 @@ pub fn canonical_json(value: &Value) -> String {
     out
 }
 
+/// `search` with its `bbox` numbers as floats. pgSTAC hashes the JSON text, so `0` and `0.0`
+/// would otherwise name two searches, and titiler-pgstac always sends floats.
+fn with_float_bbox(search: &Value) -> Cow<'_, Value> {
+    let is_int = |n: &Value| n.is_i64() || n.is_u64();
+    if !search
+        .get("bbox")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().all(Value::is_number) && a.iter().any(is_int))
+    {
+        return Cow::Borrowed(search);
+    }
+    let mut search = search.clone();
+    if let Some(bbox) = search.get_mut("bbox").and_then(Value::as_array_mut) {
+        for n in bbox {
+            if let Some(float) = n.as_f64() {
+                *n = float.into();
+            }
+        }
+    }
+    Cow::Owned(search)
+}
+
 /// Typed search-cache key separating registered hash lookups from compiled and derived searches
 /// so no string prefix (e.g. `"compile|k"`) can collide across namespaces.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1424,6 +1447,8 @@ impl PgStac {
         search: &Value,
         metadata: &Value,
     ) -> Result<SearchRecord, PgStacError> {
+        let search = with_float_bbox(search);
+        let search = search.as_ref();
         self.with_client(async |client| {
             let readonly = match client.query_one("SELECT readonly()", &[]).await {
                 Ok(row) => row.try_get::<_, bool>(0)?,
@@ -1453,6 +1478,8 @@ impl PgStac {
         search: &Value,
         metadata: &Value,
     ) -> Result<SearchRecord, PgStacError> {
+        let search = with_float_bbox(search);
+        let search = search.as_ref();
         let row = self
             .with_client(async |client| {
                 let tx = client.transaction().await?;
@@ -1491,6 +1518,8 @@ impl PgStac {
         search: &Value,
         metadata: &Value,
     ) -> Result<Arc<SearchRecord>, PgStacError> {
+        let search = with_float_bbox(search);
+        let search = search.as_ref();
         let cache_key = SearchCacheKey::Compiled {
             key: key.to_string(),
             canonical_search: canonical_json(search),
@@ -1514,6 +1543,8 @@ impl PgStac {
         search: &Value,
         metadata: &Value,
     ) -> Result<Arc<SearchRecord>, PgStacError> {
+        let search = with_float_bbox(search);
+        let search = search.as_ref();
         let cache_key = SearchCacheKey::RegisteredDerived {
             key: key.to_string(),
             canonical_search: canonical_json(search),

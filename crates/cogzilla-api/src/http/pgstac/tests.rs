@@ -4139,7 +4139,7 @@ fn empty_sort_fields_and_unbounded_boxes_are_unprocessable() {
         "sortby": [{ "field": "datetime", "direction": "desc" }]
     }))
     .unwrap();
-    assert_eq!(search["bbox"], json!([-10, -10.0, 10.5, 10]));
+    assert_eq!(search["bbox"], json!([-10.0, -10.0, 10.5, 10.0]));
 }
 
 #[test]
