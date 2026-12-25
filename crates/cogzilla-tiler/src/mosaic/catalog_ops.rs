@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 #[cfg(feature = "parquet")]
 use crate::block_store::CogBlockStore;
 use crate::error::TilerError;
+use crate::geo::wgs84_bboxes_overlap_strict;
 
 #[cfg(feature = "parquet")]
 const MAX_CATALOG_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -536,32 +537,6 @@ pub fn is_temporal_mosaic_subroute(
     }
 }
 
-/// Strict positive-area WGS84 bounding-box overlap (excluding edge/corner-only contact),
-/// supporting antimeridian-crossing (`west > east`) and unwrapped (`east > 180`) boxes.
-fn wgs84_bboxes_overlap_strict(a: [f64; 4], b: [f64; 4]) -> bool {
-    if !(a[1] < a[3] && b[1] < b[3] && a[1] < b[3] && a[3] > b[1]) {
-        return false;
-    }
-    let split = |w: f64, e: f64| -> ([f64; 2], Option<[f64; 2]>) {
-        if w > e {
-            ([w, 180.0], Some([-180.0, e]))
-        } else if e > 180.0 && w < 180.0 {
-            ([w, 180.0], Some([-180.0, e - 360.0]))
-        } else if w >= 180.0 {
-            ([w - 360.0, e - 360.0], None)
-        } else {
-            ([w, e], None)
-        }
-    };
-    let (a0, a1) = split(a[0], a[2]);
-    let (b0, b1) = split(b[0], b[2]);
-    let hit = |x: [f64; 2], y: [f64; 2]| x[0] < x[1] && y[0] < y[1] && x[0] < y[1] && x[1] > y[0];
-    hit(a0, b0)
-        || a1.is_some_and(|x| hit(x, b0))
-        || b1.is_some_and(|y| hit(a0, y))
-        || a1.zip(b1).is_some_and(|(x, y)| hit(x, y))
-}
-
 /// The raster a mosaic `/bbox` or `/feature` window takes its native resolution from: the first
 /// asset of the first candidate scene (of 64) whose assets all open and whose first one lies under
 /// `wgs_bbox`. `None` when there is none, which leaves a missing or unreadable scene for
@@ -704,7 +679,7 @@ pub fn empty_mosaic_tile_error(
     tile_wgs: [f64; 4],
 ) -> TilerError {
     let mb = mosaic.effective_bounds_wgs84();
-    if !crate::stac::server_helpers::wgs84_boxes_intersect(tile_wgs, mb) {
+    if !wgs84_bboxes_overlap_strict(tile_wgs, mb) {
         return TilerError::OutOfBounds(format!(
             "Tile {tms}/{z}/{x}/{y} is outside mosaic bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
             mb[0], mb[1], mb[2], mb[3]

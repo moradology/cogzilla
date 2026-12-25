@@ -402,6 +402,85 @@ pub fn wgs84_bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
     a[1] <= b[3] && b[1] <= a[3] && Bounds::from(a).intersects_wgs84(Bounds::from(b))
 }
 
+/// How deep, in source pixels, a tile spanning `span_px` of them must reach into a raster. Edge
+/// or corner contact covers no area and is outside it, as in rio-tiler (#3189). The margin only
+/// absorbs projection roundoff, so it shrinks with a tile much smaller than one pixel.
+pub(crate) fn contact_tolerance_px(span_px: f64) -> f64 {
+    if span_px.is_finite() {
+        (1e-4 * span_px).clamp(1e-12, 1e-6)
+    } else {
+        1e-6
+    }
+}
+
+/// `[x0, y0, x1, y1]` of a `width x height` pixel grid from `origin`, shrunk on each axis by the
+/// contact tolerance for a tile whose corners project to `corners`.
+pub(crate) fn contact_rect(
+    origin: [f64; 2],
+    [width, height]: [f64; 2],
+    corners: &[[f64; 2]; 4],
+) -> [f64; 4] {
+    let [ex, ey] = [0, 1].map(|axis| {
+        // A corner that does not project leaves the span unknown.
+        let (lo, hi) = corners.iter().map(|c| c[axis]).fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(lo, hi), v| {
+                if v.is_finite() {
+                    (lo.min(v), hi.max(v))
+                } else {
+                    (f64::NEG_INFINITY, f64::INFINITY)
+                }
+            },
+        );
+        contact_tolerance_px(hi - lo)
+    });
+    [
+        origin[0] + ex,
+        origin[1] + ey,
+        origin[0] + width - ex,
+        origin[1] + height - ey,
+    ]
+}
+
+/// Whether `(lon, lat)` lies strictly inside `tb` in `dst_crs`, at whichever longitude turn is
+/// nearest the box.
+pub(crate) fn lonlat_strictly_inside(
+    dst_crs: &CrsModel,
+    [tx0, ty0, tx1, ty1]: [f64; 4],
+    lon: f64,
+    lat: f64,
+) -> bool {
+    let (center, _) = dst_crs.to_lonlat_deg_raw(0.5 * (tx0 + tx1), 0.5 * (ty0 + ty1));
+    let lon = if center.is_finite() {
+        center + (lon - center + 180.0).rem_euclid(360.0) - 180.0
+    } else {
+        lon
+    };
+    let (x, y) = dst_crs.from_lonlat_deg_raw(lon, lat);
+    // Strict, so a dataset corner on the boundary does not count. NaN fails every comparison.
+    let (ex, ey) = (1e-7 * (tx1 - tx0), 1e-7 * (ty1 - ty0));
+    x > tx0 + ex && x < tx1 - ex && y > ty0 + ey && y < ty1 - ey
+}
+
+/// [`wgs84_bboxes_intersect`] restricted to positive-area overlap.
+pub(crate) fn wgs84_bboxes_overlap_strict(a: [f64; 4], b: [f64; 4]) -> bool {
+    // Degrees. Up to 1e-9 absorbs the rounding of the two bounds' separate reprojections, less
+    // for a box so small that this would swallow a real overlap.
+    let overlaps = |overlap: f64, a_span: f64, b_span: f64| {
+        let span = a_span.min(b_span);
+        span > 0.0 && overlap > (1e-4 * span).clamp(1e-13, 1e-9)
+    };
+    let Some((x, y)) = LonSpan::from_west_east(a[0], a[2]).zip(LonSpan::from_west_east(b[0], b[2]))
+    else {
+        return false;
+    };
+    overlaps(a[3].min(b[3]) - a[1].max(b[1]), a[3] - a[1], b[3] - b[1])
+        && x.parts().any(|(w, e)| {
+            y.parts()
+                .any(|(bw, be)| overlaps(e.min(be) - w.max(bw), x.width(), y.width()))
+        })
+}
+
 /// Range of `t` in `[0, 1]` over which the segment `p -> q` lies inside `[x0, y0, x1, y1]`.
 fn clip_segment(p: [f64; 2], q: [f64; 2], rect: [f64; 4]) -> Option<(f64, f64)> {
     let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
@@ -446,9 +525,9 @@ type EdgeInterval = ((f64, [f64; 2]), (f64, [f64; 2]), u32, EdgeSplit);
 /// starve its sibling.
 #[allow(clippy::too_many_arguments)]
 fn edge_enters_rect(
-    project: &impl Fn(f64) -> [f64; 2],
-    is_seam: &impl Fn([f64; 2], [f64; 2]) -> bool,
-    curvature_pad: &impl Fn([f64; 2], [f64; 2], f64) -> Option<[f64; 2]>,
+    project: &dyn Fn(f64) -> [f64; 2],
+    is_seam: &SeamTest<'_>,
+    curvature_pad: &CurvaturePad<'_>,
     rect: [f64; 4],
     a: (f64, [f64; 2]),
     b: (f64, [f64; 2]),
@@ -521,9 +600,90 @@ fn edge_enters_rect(
     false
 }
 
+/// Whether a chord between two pixel points jumps a projection seam.
+type SeamTest<'a> = dyn Fn([f64; 2], [f64; 2]) -> bool + 'a;
+/// Pixel margin `[col, row]` by which an edge may bow off a chord, `None` if it is straight.
+type CurvaturePad<'a> = dyn Fn([f64; 2], [f64; 2], f64) -> Option<[f64; 2]> + 'a;
+
+/// Whether the outline of the tile box `tb` enters `rect`, where `project` maps a tile point to
+/// source pixels. Samples each side, then subdivides between samples, so that a raster narrower
+/// than the sample spacing cannot cross the tile unseen (#3485, #3189).
+pub(crate) fn outline_enters_rect(
+    project: &dyn Fn(f64, f64) -> [f64; 2],
+    [tx0, ty0, tx1, ty1]: [f64; 4],
+    rect: [f64; 4],
+    is_seam: &SeamTest<'_>,
+    curvature_pad: &CurvaturePad<'_>,
+) -> bool {
+    const STEPS: usize = 16;
+    const MAX_SPLITS: u32 = 16;
+    const MAX_INTERVAL_PROJECTIONS: usize = 24;
+    const MAX_TILE_PROJECTIONS: usize = 256;
+    let corners = [(tx0, ty0), (tx1, ty0), (tx0, ty1), (tx1, ty1)];
+    // Corner indices of each side.
+    const SIDES: [(usize, usize); 4] = [(0, 1), (2, 3), (0, 2), (1, 3)];
+    let side_pt = |(a, b): (usize, usize), t: f64| {
+        let ((ax, ay), (bx, by)) = (corners[a], corners[b]);
+        project(ax + t * (bx - ax), ay + t * (by - ay))
+    };
+    let t = |i: usize| (i as f64) / (STEPS as f64);
+    let mut outline = [[[f64::NAN; 2]; STEPS + 1]; 4];
+    for (samples, side) in outline.iter_mut().zip(SIDES) {
+        for (i, sample) in samples.iter_mut().enumerate() {
+            *sample = side_pt(side, t(i));
+            let [col, row] = *sample;
+            if col >= rect[0] && col <= rect[2] && row >= rect[1] && row <= rect[3] {
+                return true;
+            }
+        }
+    }
+    let mut tile_budget = MAX_TILE_PROJECTIONS;
+    let mut queue = std::collections::VecDeque::new();
+    outline.iter().zip(SIDES).any(|(samples, side)| {
+        samples.windows(2).enumerate().any(|(i, pair)| {
+            let mut interval_budget = MAX_INTERVAL_PROJECTIONS.min(tile_budget);
+            let start = interval_budget;
+            let hit = edge_enters_rect(
+                &|t| side_pt(side, t),
+                is_seam,
+                curvature_pad,
+                rect,
+                (t(i), pair[0]),
+                (t(i + 1), pair[1]),
+                MAX_SPLITS,
+                &mut interval_budget,
+                &mut queue,
+            );
+            tile_budget -= start - interval_budget;
+            hit
+        })
+    })
+}
+
+/// Whether the chord between source CRS points `p` and `q` jumps a seam of `crs`.
+pub(crate) fn chord_crosses_seam(
+    crs: &CrsModel,
+    (px, py): (f64, f64),
+    (qx, qy): (f64, f64),
+) -> bool {
+    if crs.is_geographic() {
+        (px - qx).abs() > 180.0
+    } else if crs.is_web_mercator() || matches!(crs.projection(), Projection::WorldMercator) {
+        (px - qx).abs() > cogzilla_proj::ORIGIN_SHIFT
+    } else if matches!(
+        crs.projection(),
+        Projection::CylindricalEqualArea(_) | Projection::EqualEarth(_)
+    ) {
+        (px - qx).abs() > 1_000_000.0
+            && (crs.to_lonlat_deg_raw(px, py).0 - crs.to_lonlat_deg_raw(qx, qy).0).abs() > 180.0
+    } else {
+        false
+    }
+}
+
 /// Geometric intersection test: returns `true` when a sampled point of the tile box `tb` in
-/// `dst_crs` maps onto `[0..full.width, 0..full.height]` in `src_crs`, a corner/center of the
-/// dataset maps inside `tb`, or bounded outline subdivision finds a tile edge point inside the
+/// `dst_crs` maps inside `(0..full.width, 0..full.height)` in `src_crs`, a corner/center of the
+/// dataset maps strictly inside `tb`, or bounded outline subdivision finds a tile edge point inside the
 /// dataset between samples (#3485). Failed / non-finite reprojections are treated as outside.
 pub fn tile_box_intersects_cog(
     src_crs: &CrsModel,
@@ -536,7 +696,6 @@ pub fn tile_box_intersects_cog(
     let hf = full.height as f64;
     let lon_domain = src_crs.lon_domain(&full.pixel_to_crs, full.width);
 
-    let rect = [-0.5, -0.5, wf + 0.5, hf + 0.5];
     let project = |dx: f64, dy: f64| -> [f64; 2] {
         let (sx, sy) = dst_to_src_crs(dst_crs, src_crs, lon_domain, dx, dy);
         if !sx.is_finite() || !sy.is_finite() {
@@ -544,6 +703,10 @@ pub fn tile_box_intersects_cog(
         }
         full.crs_to_pixel_pt(sx, sy).into()
     };
+    let corners = [(tx0, ty0), (tx1, ty0), (tx0, ty1), (tx1, ty1)];
+    let corner_px = corners.map(|(dx, dy)| project(dx, dy));
+    // Pixel-edge coordinates: the raster covers `[0, width] x [0, height]`.
+    let rect = contact_rect([0.0, 0.0], [wf, hf], &corner_px);
     // NaN and infinity fail these comparisons.
     let inside =
         |[col, row]: [f64; 2]| col >= rect[0] && col <= rect[2] && row >= rect[1] && row <= rect[3];
@@ -552,37 +715,10 @@ pub fn tile_box_intersects_cog(
     if dst_pt_in_src(0.5 * (tx0 + tx1), 0.5 * (ty0 + ty1)) {
         return true;
     }
-    let corners = [(tx0, ty0), (tx1, ty0), (tx0, ty1), (tx1, ty1)];
-    let mut corner_px = [[f64::NAN; 2]; 4];
-    for (px, (dx, dy)) in corner_px.iter_mut().zip(corners) {
-        *px = project(dx, dy);
-        if inside(*px) {
-            return true;
-        }
+    if corner_px.into_iter().any(inside) {
+        return true;
     }
 
-    const STEPS: usize = 16;
-    // Corner indices of each side, and the side's samples kept for the outline test below.
-    const SIDES: [(usize, usize); 4] = [(0, 1), (2, 3), (0, 2), (1, 3)];
-    let side_pt = |(a, b): (usize, usize), t: f64| {
-        let ((ax, ay), (bx, by)) = (corners[a], corners[b]);
-        project(ax + t * (bx - ax), ay + t * (by - ay))
-    };
-    let mut outline = SIDES.map(|(a, b)| {
-        let mut side = [[f64::NAN; 2]; STEPS + 1];
-        side[0] = corner_px[a];
-        side[STEPS] = corner_px[b];
-        side
-    });
-    for i in 1..STEPS {
-        let t = (i as f64) / (STEPS as f64);
-        for (samples, side) in outline.iter_mut().zip(SIDES) {
-            samples[i] = side_pt(side, t);
-            if inside(samples[i]) {
-                return true;
-            }
-        }
-    }
     for iy in 1..=3 {
         let y = ty0 + (iy as f64 / 4.0) * (ty1 - ty0);
         for ix in 1..=3 {
@@ -607,19 +743,12 @@ pub fn tile_box_intersects_cog(
     for (col, row) in anchors {
         let (sx, sy) = full.pixel_to_crs_pt(col, row);
         let (lon, lat) = src_crs.to_lonlat_deg_raw(sx, sy);
-        if !lon.is_finite() || !lat.is_finite() {
-            continue;
-        }
-        let (dx, dy) = dst_crs.from_lonlat_deg_raw(lon, lat);
-        if dx.is_finite() && dy.is_finite() && dx >= tx0 && dx <= tx1 && dy >= ty0 && dy <= ty1 {
+        if lonlat_strictly_inside(dst_crs, tb, lon, lat) {
             return true;
         }
     }
 
     // A thin raster can pass between all of the points above (#3485).
-    const MAX_SPLITS: u32 = 16;
-    const MAX_INTERVAL_PROJECTIONS: usize = 24;
-    const MAX_TILE_PROJECTIONS: usize = 256;
     let curved = src_crs != dst_crs;
     let inv_col_scale = full.crs_to_pixel.a.hypot(full.crs_to_pixel.b);
     let inv_row_scale = full.crs_to_pixel.d.hypot(full.crs_to_pixel.e);
@@ -640,49 +769,10 @@ pub fn tile_box_intersects_cog(
         }
     };
     let is_seam = |p: [f64; 2], q: [f64; 2]| {
-        if src_crs.is_geographic() {
-            let x = |[col, row]: [f64; 2]| full.pixel_to_crs_pt(col, row).0;
-            (x(p) - x(q)).abs() > 180.0
-        } else if src_crs.is_web_mercator()
-            || matches!(src_crs.projection(), Projection::WorldMercator)
-        {
-            let x = |[col, row]: [f64; 2]| full.pixel_to_crs_pt(col, row).0;
-            (x(p) - x(q)).abs() > cogzilla_proj::ORIGIN_SHIFT
-        } else if matches!(
-            src_crs.projection(),
-            Projection::CylindricalEqualArea(_) | Projection::EqualEarth(_)
-        ) {
-            let (px, py) = full.pixel_to_crs_pt(p[0], p[1]);
-            let (qx, qy) = full.pixel_to_crs_pt(q[0], q[1]);
-            (px - qx).abs() > 1_000_000.0
-                && (src_crs.to_lonlat_deg_raw(px, py).0 - src_crs.to_lonlat_deg_raw(qx, qy).0).abs()
-                    > 180.0
-        } else {
-            false
-        }
+        let pt = |[col, row]: [f64; 2]| full.pixel_to_crs_pt(col, row);
+        chord_crosses_seam(src_crs, pt(p), pt(q))
     };
-    let mut tile_budget = MAX_TILE_PROJECTIONS;
-    let mut queue = std::collections::VecDeque::new();
-    outline.iter().zip(SIDES).any(|(samples, side)| {
-        samples.windows(2).enumerate().any(|(i, pair)| {
-            let t = |i: usize| (i as f64) / (STEPS as f64);
-            let mut interval_budget = MAX_INTERVAL_PROJECTIONS.min(tile_budget);
-            let start = interval_budget;
-            let hit = edge_enters_rect(
-                &|t| side_pt(side, t),
-                &is_seam,
-                &curvature_pad,
-                rect,
-                (t(i), pair[0]),
-                (t(i + 1), pair[1]),
-                MAX_SPLITS,
-                &mut interval_budget,
-                &mut queue,
-            );
-            tile_budget -= start - interval_budget;
-            hit
-        })
-    })
+    outline_enters_rect(&project, tb, rect, &is_seam, &curvature_pad)
 }
 
 /// Check whether a requested tile intersects the dataset's footprint across all TileMatrixSets.
@@ -744,24 +834,19 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
                     (cn + 2.0).min(90.0),
                 ]
             };
-            match dst_crs {
-                CrsModel::WEB_MERCATOR => {
-                    if !wgs84_bboxes_intersect(mercator_bbox_to_wgs84(tb), prefilter_box) {
-                        return Ok(false);
-                    }
-                    if is_cylindrical {
-                        return Ok(true);
-                    }
+            let tb_wgs84 = match dst_crs {
+                CrsModel::WEB_MERCATOR => Some(mercator_bbox_to_wgs84(tb)),
+                CrsModel::WGS84 => Some(tb),
+                _ => None,
+            };
+            if let Some(tb_wgs84) = tb_wgs84 {
+                if !wgs84_bboxes_intersect(tb_wgs84, prefilter_box) {
+                    return Ok(false);
                 }
-                CrsModel::WGS84 => {
-                    if !wgs84_bboxes_intersect(tb, prefilter_box) {
-                        return Ok(false);
-                    }
-                    if is_cylindrical {
-                        return Ok(true);
-                    }
+                // These boxes are the footprints themselves, so their overlap decides.
+                if is_cylindrical {
+                    return Ok(wgs84_bboxes_overlap_strict(tb_wgs84, prefilter_box));
                 }
-                _ => {}
             }
         }
         return Ok(tile_box_intersects_cog(&crs, full, &dst_crs, tb));

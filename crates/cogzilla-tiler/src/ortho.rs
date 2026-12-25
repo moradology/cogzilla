@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::geo::{contact_rect, lonlat_strictly_inside, outline_enters_rect};
 use cogzilla_codec::DecodedTile;
 use cogzilla_io::OpenedCog;
 use cogzilla_proj::{CrsModel, CrsZoomExt, ElevationSampler, LonDomain, RpcModel, RpcZoomExt};
@@ -565,7 +566,8 @@ pub fn dst_xy_to_lonlat_deg(dst_crs: &CrsModel, x: f64, y: f64) -> (f64, f64) {
 pub use crate::geo::wgs84_bboxes_intersect as wgs84_boxes_intersect;
 
 /// Geometric intersection test between a destination CRS bounding box `tb` and an RPC00B image
-/// `[0..full_w, 0..full_h]` at nominal height `base_height`.
+/// `[0..full_w, 0..full_h]` at nominal height `base_height`. Without one (a DEM decides heights)
+/// every box is accepted; with one, edge or corner contact is outside.
 pub fn tile_box_intersects_rpc(
     model: &RpcModel,
     full_w: u32,
@@ -589,44 +591,41 @@ pub fn tile_box_intersects_rpc(
     let wf = full_w as f64;
     let hf = full_h as f64;
     let [tx0, ty0, tx1, ty1] = tb;
+    let project = |x: f64, y: f64| -> [f64; 2] {
+        let (lon, lat) = dst_xy_to_lonlat_deg(dst_crs, x, y);
+        model.forward_lonlat_h(lon, lat, base_height).into()
+    };
+    let corners = [(tx0, ty0), (tx1, ty0), (tx0, ty1), (tx1, ty1)].map(|(x, y)| project(x, y));
+    // The image's outer pixel edges, in the model's own (samp, line) convention.
+    let origin = model.corner_to_rpc_samp_line(0.0, 0.0).into();
+    let rect = contact_rect(origin, [wf, hf], &corners);
     let pts_per_side = 8usize;
     for iy in 0..=pts_per_side {
         let y = ty0 + (ty1 - ty0) * (iy as f64 / pts_per_side as f64);
         for ix in 0..=pts_per_side {
             let x = tx0 + (tx1 - tx0) * (ix as f64 / pts_per_side as f64);
-            let (lon, lat) = dst_xy_to_lonlat_deg(dst_crs, x, y);
-            if lon.is_finite() && lat.is_finite() {
-                let (samp, line) = model.forward_lonlat_h(lon, lat, base_height);
-                if samp.is_finite()
-                    && line.is_finite()
-                    && samp >= -1.0
-                    && samp <= wf + 1.0
-                    && line >= -1.0
-                    && line <= hf + 1.0
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    // Also check if image corners/center project inside tb (small RPC scene inside large coarse tile).
-    for &(sx, sy) in &[
-        (0.5 * wf, 0.5 * hf),
-        (0.0, 0.0),
-        (wf, 0.0),
-        (0.0, hf),
-        (wf, hf),
-    ] {
-        let (lon, lat) = model.inverse_pixel_h(sx, sy, base_height);
-        if lon.is_finite() && lat.is_finite() {
-            let (dx, dy) = dst_crs.from_lonlat_deg_raw(lon, lat);
-            if dx.is_finite() && dy.is_finite() && dx >= tx0 && dx <= tx1 && dy >= ty0 && dy <= ty1
-            {
+            let [samp, line] = project(x, y);
+            if samp >= rect[0] && samp <= rect[2] && line >= rect[1] && line <= rect[3] {
                 return true;
             }
         }
     }
-    false
+    // Also check if image corners, edge midpoints or center project inside tb (small RPC scene
+    // inside a large coarse tile).
+    let anchored = [0.0, 0.5, 1.0].into_iter().any(|fx| {
+        [0.0, 0.5, 1.0].into_iter().any(|fy| {
+            let (samp, line) = model.corner_to_rpc_samp_line(fx * wf, fy * hf);
+            let (lon, lat) = model.inverse_pixel_h(samp, line, base_height);
+            lonlat_strictly_inside(dst_crs, tb, lon, lat)
+        })
+    });
+    // A narrow image can cross the box between all of those points. The RPC polynomial has no
+    // seam near its own footprint, but it does bow.
+    let curvature_pad = |p: [f64; 2], q: [f64; 2], ratio: f64| {
+        let pad = ratio * (q[0] - p[0]).hypot(q[1] - p[1]);
+        Some([pad, pad])
+    };
+    anchored || outline_enters_rect(&project, tb, rect, &|_, _| false, &curvature_pad)
 }
 
 #[cfg(test)]

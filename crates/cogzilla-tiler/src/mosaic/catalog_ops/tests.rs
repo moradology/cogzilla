@@ -593,3 +593,30 @@ fn geoparquet_cache_key_distinguishes_comma_containing_entries_3400() {
         geoparquet_cache_key("https://example.com/cat.parquet", &split),
     );
 }
+
+/// #3189: a tile that only touches the mosaic bounds is outside them, not empty within them.
+#[test]
+fn empty_mosaic_tile_touching_bounds_is_out_of_bounds_3189() {
+    let catalog = MosaicJsonCatalog::from_json_str(
+        r#"{"mosaicjson":"0.0.3","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[0,0,10,10],"tiles":{}}"#,
+    )
+    .unwrap();
+    let mosaic = ResolvedMosaic::MosaicJson(Arc::new(catalog));
+    let classify =
+        |tile_wgs| empty_mosaic_tile_error(&mosaic, "WebMercatorQuad", 5, 0, 0, tile_wgs);
+    for touching in [
+        [-11.25, 0.0, 0.0, 10.0],
+        [10.0, 0.0, 21.25, 10.0],
+        [0.0, 10.0, 10.0, 20.0],
+        [-11.25, -11.25, 0.0, 0.0],
+    ] {
+        assert!(
+            matches!(classify(touching), TilerError::OutOfBounds(_)),
+            "{touching:?}"
+        );
+    }
+    assert!(matches!(
+        classify([-11.25, 0.0, 0.001, 10.0]),
+        TilerError::Empty
+    ));
+}
