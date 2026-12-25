@@ -22,8 +22,8 @@ use cogzilla_tiler::TilerError;
 
 use super::ServerZarrReader;
 use super::query::{
-    ZarrQuery, open_zarr_reader, parse_output_format, resolve_zarr_band_selections,
-    zarr_render_spec_from_query,
+    ZarrQuery, check_complex_mode, open_zarr_reader, parse_output_format,
+    resolve_zarr_band_selections, zarr_render_spec_from_query,
 };
 use super::render::{ZarrRenderGrid, render_zarr_via_reader, resolve_zarr_auto_rescale};
 use crate::http::responses::json_ok;
@@ -56,15 +56,16 @@ impl ZarrMaskRunner {
         );
         Ok(self
             .reader
-            .mask_statistics_bands_json(
+            .mask_statistics_bands_json_with_complex_mode(
                 &mask,
                 self.q.area_weighted,
                 self.q.common.unscale,
-                self.q.common.nodata,
+                self.q.common.nodata_scalar(),
                 &self.opts,
                 true,
                 &self.bands,
                 self.q.common.expr_raw.as_deref(),
+                self.q.common.complex_mode,
             )
             .await?)
     }
@@ -82,6 +83,7 @@ pub(super) async fn handle_statistics(
             "algorithm '{alg}' is not supported on /zarr/statistics"
         )));
     }
+    check_complex_mode(q, "/zarr/statistics")?;
     if let Some(raw_expr) = q.common.expr_raw.as_deref() {
         let _ = compile_zarr_pointwise_expressions(raw_expr, usize::MAX)?;
     }
@@ -101,13 +103,14 @@ pub(super) async fn handle_statistics(
 
     if q.common.zones_url.is_none() && (*method == Method::GET || body_bytes.is_empty()) {
         let body = reader
-            .whole_statistics_bands_json_with_max_size(
+            .whole_statistics_bands_json_with_complex_mode(
                 q.common.unscale,
-                q.common.nodata,
+                q.common.nodata_scalar(),
                 &opts,
                 &bands,
                 q.common.expr_raw.as_deref(),
                 q.max_size(),
+                q.common.complex_mode,
             )
             .await?;
         return Ok(crate::http::request_helpers::plain_resp(
@@ -160,6 +163,7 @@ pub(super) async fn handle_post_points(
             "algorithm '{alg}' is not supported on POST /zarr/points"
         )));
     }
+    check_complex_mode(q, "POST /zarr/points")?;
     let reader = open_zarr_reader(engine, q, true, true).await?;
     if matches!(reader.selection, ZarrBandSelection::Temporal(_)) {
         return Err(ZarrError::InvalidSelection {
@@ -182,6 +186,7 @@ pub(super) async fn handle_post_points(
             y_axis: reader.asset.dims.y_axis,
             geo: &reader.asset.geo,
             bands: &bands,
+            complex_mode: q.common.complex_mode,
         },
         coord_crs_model.as_ref(),
         q.zp.resample,
@@ -204,6 +209,7 @@ pub(super) async fn handle_post_profile(
             "algorithm '{alg}' is not supported on POST /zarr/profile"
         )));
     }
+    check_complex_mode(q, "POST /zarr/profile")?;
     let reader = open_zarr_reader(engine, q, true, true).await?;
     let band_idx = match &reader.selection {
         sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
@@ -268,6 +274,7 @@ pub(super) async fn handle_post_profile(
             y_axis: target.y_axis,
             geo: &target.geo,
             bands: &bands,
+            complex_mode: q.common.complex_mode,
         },
         &prof,
         resample,

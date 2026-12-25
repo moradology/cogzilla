@@ -23,6 +23,8 @@ mod timeseries;
 mod vector_field;
 
 #[cfg(test)]
+mod issue_3163_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_icechunk_crs;

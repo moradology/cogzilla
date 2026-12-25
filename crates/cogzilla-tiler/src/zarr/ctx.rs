@@ -269,7 +269,7 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
 
     /// Read a 2-D spatial window `(x0, y0, x1, y1)` for a single or temporal band selection and
     /// record decoded/cached chunk metrics in [`ZarrCaches`].
-    #[cfg(any(feature = "zonal", test))]
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn read_window(
         self,

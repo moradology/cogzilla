@@ -916,6 +916,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         // Packed source nodata was applied on read and may collide with valid derived values
         // (e.g. `b1 - 7 == 0` when source nodata was `0`; #3393).
         let is_derived = has_cf_unscale
+            || meta.dtype.is_complex()
             || spec.expr.is_some()
             || opts.complex_mode.is_some()
             || cast_target.is_some();

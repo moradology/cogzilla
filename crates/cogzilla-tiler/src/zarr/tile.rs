@@ -382,9 +382,9 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
 
         let val = if sel_var.meta.dtype.is_complex() && !selection.is_temporal() {
             let cm = complex_mode.unwrap_or(ComplexMode::Amplitude);
-            let (re, im) = src.sample_complex_checked(col, row);
-            let v = cogzilla_kernel::project_complex(re, im, cm);
-            v.is_finite().then_some(f64::from(v))
+            let (re, im) = src.sample_complex_f64_checked(col, row);
+            let v = cogzilla_kernel::project_complex_f64(re, im, cm);
+            v.is_finite().then_some(v)
         } else if sel_var.meta.dtype.needs_f64()
             || selection.is_temporal()
             || (unscale && sel_var.meta.scale_offset_f64().is_some())
@@ -404,7 +404,22 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
         let mut out_vals = Vec::with_capacity(exprs.len());
         let mut out_names = Vec::with_capacity(exprs.len());
         for (i, (_, prog)) in exprs.iter().enumerate() {
-            let val = if prog.used_bands.is_empty() {
+            // Projected complex values need not fit `f32`.
+            let val = if sel_var.meta.dtype.is_complex() {
+                let slots: Vec<f64> = prog
+                    .used_bands
+                    .iter()
+                    .map(|&b| values[usize::from(b - 1)].unwrap_or(f64::NAN))
+                    .collect();
+                let present = if slots.is_empty() {
+                    values.iter().any(Option::is_some)
+                } else {
+                    slots.iter().any(|v| v.is_finite())
+                };
+                present
+                    .then(|| prog.eval_f64(&slots))
+                    .filter(|r| r.is_finite())
+            } else if prog.used_bands.is_empty() {
                 if !values.iter().flatten().any(|v| v.is_finite()) {
                     None
                 } else {
@@ -520,7 +535,7 @@ pub fn compute_contour_grid_dims(
     Ok(dims)
 }
 
-#[cfg(feature = "zonal")]
+#[cfg(all(test, feature = "zonal"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     ctx: ZarrExecCtx<'_, Z>,
@@ -531,6 +546,35 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     bands: &[(String, ZarrBandSelection)],
     expression: Option<&str>,
     max_size: Option<u32>,
+) -> Result<Value, ZarrError> {
+    compute_zarr_whole_stats_bands_projected(
+        ctx,
+        unscale,
+        nodata.map(cogzilla_raster::ScalarValue::F64),
+        opts,
+        caps,
+        bands,
+        expression,
+        max_size,
+        None,
+    )
+    .await
+}
+
+/// [`compute_zarr_whole_stats_bands_with_ctx`], projecting complex samples in `f64` by
+/// `complex_mode` before expressions and statistics.
+#[cfg(feature = "zonal")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn compute_zarr_whole_stats_bands_projected<Z: ZarrStore>(
+    ctx: ZarrExecCtx<'_, Z>,
+    unscale: bool,
+    nodata: Option<cogzilla_raster::ScalarValue>,
+    opts: &StatsOptions,
+    caps: &ZarrCaps,
+    bands: &[(String, ZarrBandSelection)],
+    expression: Option<&str>,
+    max_size: Option<u32>,
+    complex_mode: Option<ComplexMode>,
 ) -> Result<Value, ZarrError> {
     let sel_var = ctx.var.sel_var;
     let compiled_exprs = match expression {
@@ -565,15 +609,44 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     let (w, h) = (w as usize, h as usize);
     let mut out = serde_json::Map::with_capacity(bands.len());
     let mut band_planes = Vec::new();
-    let is_wide_f64 = compiled_exprs.is_none() && zarr_meta_needs_f64(sel_var.meta, unscale);
+    // Projected complex values need not fit `f32`, nor do expressions over them.
+    let mut wide_planes = Vec::new();
+    let needs_f64 = zarr_meta_needs_f64(sel_var.meta, unscale);
     let dtype = sel_var.meta.dtype;
     let integer_range = dtype
         .storable_range()
         .filter(|_| !native && opts.resample != cogzilla_kernel::ResampleMode::Nearest);
     for (label, selection) in bands {
+        if compiled_exprs.is_none()
+            && (native || opts.resample == cogzilla_kernel::ResampleMode::Nearest)
+            && let Some(pinned) = exact_int64_slices(sel_var.meta, unscale, selection)
+        {
+            let data = read_exact_int64_band(
+                ctx.var,
+                pinned,
+                &coords,
+                (0, 0, ifd_w, ifd_h),
+                (w, h),
+                caps,
+                nodata,
+            )
+            .await?;
+            out.insert(
+                label.clone(),
+                exact_int64_stats(dtype, &data, (w, h), &sel_var.name, opts)?,
+            );
+            continue;
+        }
+        let projection = (dtype.is_complex() && !selection.is_temporal())
+            .then(|| complex_mode.unwrap_or(ComplexMode::Amplitude));
+        let is_wide_f64 = if compiled_exprs.is_some() {
+            dtype.is_complex()
+        } else {
+            needs_f64 || projection.is_some()
+        };
         let wb = ctx
             .var
-            .read_window(
+            .read_window_scalar(
                 selection,
                 (0, 0, ifd_w, ifd_h),
                 16,
@@ -592,13 +665,13 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
             &refs,
             dtype,
             unscale && range.is_none(),
-            nodata,
+            nodata.map(cogzilla_raster::ScalarValue::as_f64),
             selection,
         );
         let finish = |value: f64| {
             let Some((lo, hi)) = range else { return value };
             let raw = value.round().clamp(lo, hi);
-            if nodata == Some(raw) {
+            if nodata.map(cogzilla_raster::ScalarValue::as_f64) == Some(raw) {
                 return f64::NAN;
             }
             if unscale && let Some((factor, offset)) = wb.scale_offset {
@@ -619,8 +692,27 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
                 )
             })
         };
+        let projected = projection.map(|cm| {
+            if native {
+                sample_window((0, 0), (w, h), |c, r| project_complex_at(&src, c, r, cm))
+            } else {
+                coords.sample_scaled_f64(&src, w, h, scale, |u, v, sx, sy| {
+                    cogzilla_kernel::sample_complex_f64_general_scaled(
+                        &src,
+                        u,
+                        v,
+                        sx,
+                        sy,
+                        opts.resample,
+                        cm,
+                    )
+                })
+            }
+        });
         let band_stat = if is_wide_f64 {
-            let mut pixels = if native {
+            let mut pixels = if let Some(pixels) = projected {
+                pixels
+            } else if native {
                 sample_window((0, 0), (w, h), |c, r| src.sample_f64_checked(c, r))
             } else if opts.resample.is_footprint() {
                 footprint().collect()
@@ -629,6 +721,10 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
             };
             if range.is_some() {
                 pixels.iter_mut().for_each(|v| *v = finish(*v));
+            }
+            if compiled_exprs.is_some() {
+                wide_planes.push(pixels);
+                continue;
             }
             let mut f64_opts = opts.clone();
             if f64_opts.hist_dtype.is_none() {
@@ -664,15 +760,187 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     }
     if let Some(exprs) = compiled_exprs {
         let mut expr_opts = opts.clone();
-        expr_opts.hist_dtype = Some(HistDtype::Float32);
+        expr_opts.hist_dtype = Some(if dtype.is_complex() {
+            HistDtype::Float64
+        } else {
+            HistDtype::Float32
+        });
         for (idx, (expr_name, prog)) in exprs.iter().enumerate() {
-            let eval_pixels = crate::zarr::ops::eval_zarr_expr_plane(prog, &band_planes, w * h);
-            let stat =
-                compute_f32_band_stats_with_gpu(ctx.gpu, &eval_pixels, expr_name, &expr_opts);
+            let stat = if dtype.is_complex() {
+                let pixels = crate::zarr::ops::eval_zarr_expr_plane_f64(prog, &wide_planes, w * h);
+                compute_f64_band_stats(&pixels, expr_name, &expr_opts)
+            } else {
+                let pixels = crate::zarr::ops::eval_zarr_expr_plane(prog, &band_planes, w * h);
+                compute_f32_band_stats_with_gpu(ctx.gpu, &pixels, expr_name, &expr_opts)
+            };
             out.insert(format!("b{}", idx + 1), stat);
         }
     }
     Ok(Value::Object(out))
+}
+
+/// The pinned slices of a band whose statistics must read `int64`/`uint64` samples exactly:
+/// values above `2^53` collapse in `f64`. CF scaling and temporal reducers produce floats.
+#[cfg(feature = "zonal")]
+pub(super) fn exact_int64_slices<'a>(
+    meta: &cogzilla_zarr::ArrayMeta,
+    unscale: bool,
+    selection: &'a ZarrBandSelection,
+) -> Option<&'a [(usize, u64)]> {
+    let exact = matches!(
+        meta.dtype,
+        crate::SampleType::Int64 | crate::SampleType::Uint64
+    ) && !(unscale && meta.scale_offset_f64().is_some());
+    match selection {
+        ZarrBandSelection::Single(pinned) if exact => Some(pinned),
+        _ => None,
+    }
+}
+
+/// Read `rect` and sample it at `coords` (nearest) into an exact 64-bit integer band.
+#[cfg(feature = "zonal")]
+pub(super) async fn read_exact_int64_band<Z: ZarrStore>(
+    ctx: ZarrVarCtx<'_, Z>,
+    pinned: &[(usize, u64)],
+    coords: &super::ZarrRectCoords,
+    (x0, y0, x1, y1): (u32, u32, u32, u32),
+    (w, h): (usize, usize),
+    caps: &ZarrCaps,
+    nodata: Option<cogzilla_raster::ScalarValue>,
+) -> Result<cogzilla_codec::BandData, ZarrError> {
+    use super::grid_coords::ZarrExactInt64Plane;
+    let var = ctx.sel_var;
+    cogzilla_zarr::ChunkWindow::from_pixel_window_dims(var.meta, &var.dims, x0, y0, x1, y1)?
+        .check_caps(var.meta, caps)?;
+    let budget = &ctx.caches.working_mem;
+    // The decoded window, the sampled plane and its validity.
+    let bytes = cogzilla_rt::checked_working_bytes(&[(x1 - x0) as usize, (y1 - y0) as usize, 8])
+        .and_then(|b| b.checked_add(cogzilla_rt::checked_working_bytes(&[w, h, 10])?))
+        .ok_or_else(|| budget.reject_too_large(u64::MAX))?;
+    let _lease = budget.try_acquire(bytes)?;
+    let win = cogzilla_zarr::ChunkWindowRequest::new(&var.store_prefix, var.meta, x0, y0, x1, y1)
+        .with_slices(&var.dims, pinned)
+        .with_concurrency(16)
+        .with_caps(*caps)
+        .with_nodata_scalar(nodata)
+        .read_chunk_window_exact_int64_with_probe(
+            ctx.store,
+            None,
+            &crate::work::current_cancel_probe(),
+        )
+        .await?;
+    ctx.caches.record_exact_int64_window_metrics(&win);
+    let bits = |valid: Vec<bool>| Some(valid.into_iter().map(u8::from).collect());
+    Ok(match coords.sample_plane_cpu_exact_int64(&win, w, h) {
+        ZarrExactInt64Plane::I64 { vals, valid } => cogzilla_codec::BandData::I64 {
+            data: vals.into_boxed_slice(),
+            nodata: None,
+            valid: bits(valid),
+        },
+        ZarrExactInt64Plane::U64 { vals, valid } => cogzilla_codec::BandData::U64 {
+            data: vals.into_boxed_slice(),
+            nodata: None,
+            valid: bits(valid),
+        },
+    })
+}
+
+/// Dense statistics of an exact 64-bit integer band, as COG statistics accumulate them.
+#[cfg(feature = "zonal")]
+pub(super) fn exact_int64_stats(
+    dtype: crate::SampleType,
+    data: &cogzilla_codec::BandData,
+    (w, h): (usize, usize),
+    description: &str,
+    opts: &StatsOptions,
+) -> Result<Value, ZarrError> {
+    let mut acc = cogzilla_zonal::band_stats_acc_for(dtype, w * h);
+    acc.push_tile_unmasked(
+        &cogzilla_zonal::band_data(data),
+        w,
+        w,
+        h,
+        cogzilla_zonal::TileTransformParams {
+            unscale: false,
+            scale: 1.0,
+            offset: 0.0,
+            nodata_override: None,
+        },
+    )
+    .map_err(super::zonal::zonal_err)?;
+    let mut stats = acc.finalize(&cogzilla_zonal::BandStatsFinalize {
+        denom_pixels: w * h,
+        description,
+        opts,
+        dtype: opts.hist_dtype.or(Some(HistDtype::Float64)),
+        unscale: false,
+        scale: 1.0,
+        offset: 0.0,
+        nodata_override: None,
+    });
+    exact_int64_moments(&mut stats, data, &|_| (1.0, 1.0));
+    Ok(stats)
+}
+
+/// Replace the engine's `f64` moments of an exact integer band, over the covered and valid
+/// samples only. `cover(i)` is `(coverage, weight)` of sample `i`.
+///
+/// The engine takes deviations from an `f64` mean, which loses a spread of a few units above
+/// `2^53`, so `std` is taken on offsets from the covered minimum. At unit coverage `sum` (and, at
+/// unit weight, `mean`) come from the exact integer sum.
+#[cfg(feature = "zonal")]
+pub(super) fn exact_int64_moments(
+    stats: &mut Value,
+    data: &cogzilla_codec::BandData,
+    cover: &dyn Fn(usize) -> (f64, f64),
+) {
+    let samples = || {
+        (0..data.len()).filter_map(|i| {
+            let v = data
+                .get_i64(i)
+                .map(i128::from)
+                .or_else(|| data.get_u64(i).map(i128::from))?;
+            let (coverage, weight) = cover(i);
+            (coverage > cogzilla_zonal::COV_EPS).then_some((v, coverage, weight))
+        })
+    };
+    let Some(base) = samples().map(|s| s.0).min() else {
+        return;
+    };
+    let (mut total, mut offsets, mut sum) = (0.0f64, 0.0f64, 0i128);
+    let (mut unit_coverage, mut unit_weight) = (true, true);
+    for (v, coverage, weight) in samples() {
+        total += weight;
+        offsets += weight * (v - base) as f64;
+        sum += v;
+        unit_coverage &= coverage == 1.0;
+        unit_weight &= weight == 1.0;
+    }
+    if total <= 0.0 {
+        return;
+    }
+    let mean = offsets / total;
+    let squares: f64 = samples()
+        .map(|(v, _, weight)| weight * ((v - base) as f64 - mean).powi(2))
+        .sum();
+    stats["std"] = (squares / total).sqrt().into();
+    if unit_coverage {
+        stats["sum"] = (sum as f64).into();
+        if unit_weight {
+            stats["mean"] = (sum as f64 / total).into();
+        }
+    }
+}
+
+#[cfg(feature = "zonal")]
+pub(super) fn project_complex_at(
+    src: &cogzilla_kernel::BandSource<'_>,
+    col: i32,
+    row: i32,
+    mode: ComplexMode,
+) -> f64 {
+    let (re, im) = src.sample_complex_f64_checked(col, row);
+    cogzilla_kernel::project_complex_f64(re, im, mode)
 }
 
 /// Parse a `"{W}x{H}[.{ext}]"` path segment into `((width, height), ext)` within `1..=4096`.

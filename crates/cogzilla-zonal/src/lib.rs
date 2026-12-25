@@ -111,7 +111,7 @@ pub use exactcover::histogram::{HistDtype, bin_edges, bin_of, unsorted_weighted_
 pub use exactcover::{
     AreaWeights, CellAreas, CellAreasView, CellWeight, Coverage, CoveredAreas, GeomKind,
     GeomMeasure, Grid, GridKind, Histogram, HistogramSpec, ProjectedMask, Sample,
-    StreamingZonalAcc, Weighting, Window, ZonalWeights, weighted_stats,
+    StreamingZonalAcc, Weighting, Window, ZonalWeights, weighted_stats, weighted_stats_typed,
 };
 
 /// Maximum total vertices of one zone geometry.

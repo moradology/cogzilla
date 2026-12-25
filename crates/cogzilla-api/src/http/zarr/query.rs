@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use cogzilla_tiler::ComplexMode;
 use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::ResampleMode;
@@ -10,13 +11,30 @@ use cogzilla_tiler::zarr::{
     ResolvedTemporalAxis, ZarrBandSelection, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec,
     ZarrRenderSpecParams, build_zarr_render_spec, zarr_expression_max_band,
 };
-use cogzilla_tiler::{IcechunkRef, SelectedVariable, ZarrError, ZarrHierarchy};
+use cogzilla_tiler::{IcechunkRef, SelectedVariable, TilerError, ZarrError, ZarrHierarchy};
 
 use crate::engine::TileEngine;
 
 use super::super::query::{RequestParams, RescaleSpec, ZarrParams};
 use super::vector_field::invalid;
 use super::{ServerZarrReader, ServerZarrStore};
+
+/// Reject an unparsable `complex_mode`, and `coherence`, which needs two bands, where a route
+/// samples one band at a time.
+pub(super) fn check_complex_mode(q: &ZarrQuery, route: &str) -> Result<(), TilerError> {
+    if let Some(msg) = &q.common.complex_mode_error {
+        return Err(ZarrError::InvalidSelection {
+            detail: msg.clone(),
+        }
+        .into());
+    }
+    if q.common.complex_mode == Some(ComplexMode::Coherence) {
+        return Err(TilerError::BadRequest(format!(
+            "complex_mode=coherence is not supported on {route}"
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub(super) struct ZarrQuery {

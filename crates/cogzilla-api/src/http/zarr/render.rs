@@ -33,8 +33,9 @@ use cogzilla_tiler::TilerError;
 use super::ServerZarrReader;
 use super::metadata::require_tms;
 use super::query::{
-    ZarrQuery, open_zarr_reader, open_zarr_reader_for_tile, parse_output_format,
-    resolve_zarr_band_selections, zarr_contour_spec, zarr_render_spec_from_query,
+    ZarrQuery, check_complex_mode, open_zarr_reader, open_zarr_reader_for_tile,
+    parse_output_format, resolve_zarr_band_selections, zarr_contour_spec,
+    zarr_render_spec_from_query,
 };
 use super::vector_field::invalid;
 use crate::http::parsing::parse_tile_path;
@@ -673,9 +674,7 @@ pub(super) async fn handle_point(
     if let Some(ref alg) = q.common.algorithm {
         return Err(invalid(format!("algorithm '{alg}' is not supported on /zarr/point")).into());
     }
-    if let Some(ref msg) = q.common.complex_mode_error {
-        return Err(invalid(msg.clone()).into());
-    }
+    check_complex_mode(q, "/zarr/point")?;
     if let Some(raw_expr) = q.common.expr_raw.as_deref() {
         // Validate syntax and reject spatial operators before opening the store.
         let _ = compile_zarr_pointwise_expressions(raw_expr, usize::MAX)?;

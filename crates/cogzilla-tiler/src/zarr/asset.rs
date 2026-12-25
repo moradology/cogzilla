@@ -43,6 +43,8 @@ use super::render_encode::sample_window;
 use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_url;
 #[cfg(feature = "zonal")]
+use super::tile::{exact_int64_slices, exact_int64_stats, read_exact_int64_band};
+#[cfg(feature = "zonal")]
 use super::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
 
 /// Options controlling [`crate::TilerContext::open_zarr`] and [`crate::ZarrReader::open`].
@@ -602,6 +604,68 @@ pub(crate) async fn compute_zarr_grid_stats<S: ByteStore>(
 ) -> Result<Value, TilerError> {
     let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
     let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
+    let selection = ZarrBandSelection::Single(z.pinned.clone());
+    if let Some(pinned) = exact_int64_slices(&z.meta, unscale, &selection) {
+        let sel_var = z.selected_variable();
+        let ctx = ZarrVarCtx::new(&z.store, &z.caches, &sel_var);
+        let (data, size) = if let Some(grid) = grid {
+            let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
+                dst_crs: &grid.crs,
+                dst_bounds: grid.bounds(),
+                geo: &z.geo,
+                out_w: grid.width,
+                out_h: grid.height,
+                halo: 0,
+                poly_mask: None,
+                resample: cogzilla_kernel::ResampleMode::Nearest,
+            })
+            .map_err(zarr_err_to_tiler_err)?
+            else {
+                let st = compute_f64_band_stats(&[], &z.variable, opts);
+                return Ok(json!({ "b1": st }));
+            };
+            let rect = (built.wx0, built.wy0, built.wx1, built.wy1);
+            let size = (built.grid_w, built.grid_h);
+            let data = read_exact_int64_band(
+                ctx,
+                pinned,
+                &built.coords,
+                rect,
+                size,
+                &z.caps,
+                nodata_override.map(cogzilla_raster::ScalarValue::F64),
+            )
+            .await
+            .map_err(zarr_err_to_tiler_err)?;
+            (data, size)
+        } else {
+            let axis = |len: u32| {
+                (0..len)
+                    .map(|i| super::grid::compact_center(f64::from(i) + 0.5))
+                    .collect()
+            };
+            let coords = super::ZarrRectCoords::Separable {
+                u_cols: axis(ifd_w),
+                v_rows: axis(ifd_h),
+            };
+            let size = (ifd_w as usize, ifd_h as usize);
+            let data = read_exact_int64_band(
+                ctx,
+                pinned,
+                &coords,
+                (0, 0, ifd_w, ifd_h),
+                size,
+                &z.caps,
+                nodata_override.map(cogzilla_raster::ScalarValue::F64),
+            )
+            .await
+            .map_err(zarr_err_to_tiler_err)?;
+            (data, size)
+        };
+        let st = exact_int64_stats(z.dtype, &data, size, &z.variable, opts)
+            .map_err(zarr_err_to_tiler_err)?;
+        return Ok(json!({ "b1": st }));
+    }
     if z.needs_f64_sampling(unscale) {
         let pixels = if let Some(grid) = grid {
             let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
