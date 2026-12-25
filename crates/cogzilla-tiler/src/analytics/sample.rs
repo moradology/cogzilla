@@ -267,10 +267,13 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
                 expr, &names, &stacked,
             )?)
         }
-        Some(expr) if let Some(sel) = mode.pick() => Some(
-            crate::stac::server_helpers::rewrite_picked_point_expr(expr, &names, sel, route_mode)?,
-        ),
-        _ => rewritten_expr,
+        Some(expr) => match mode.pick() {
+            Some(sel) => Some(crate::stac::server_helpers::rewrite_picked_point_expr(
+                expr, &names, sel, route_mode,
+            )?),
+            None => rewritten_expr,
+        },
+        None => rewritten_expr,
     };
     let stack_len: usize = assets.iter().map(|(_, _, stacked)| stacked.len()).sum();
     let expr = effective_expr
