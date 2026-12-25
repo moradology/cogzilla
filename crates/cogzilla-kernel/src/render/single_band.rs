@@ -447,16 +447,21 @@ fn blend_quad<const CLEAN: bool>(v00: f32, v10: f32, v01: f32, v11: f32, fx: f32
         let w11 = fx * fy;
         let mut sum = 0.0f32;
         let mut wsum = 0.0f32;
+        let mut tap = 0.0f32;
+        let mut equal = true;
         // An infinite tap of zero weight must not make the sum NaN.
         for (v, w) in [(v00, w00), (v10, w10), (v01, w01), (v11, w11)] {
             if w != 0.0 && !v.is_nan() {
+                equal &= wsum == 0.0 || v == tap;
+                tap = v;
                 sum += v * w;
                 wsum += w;
             }
         }
         let wtot = w00 + w10 + w01 + w11;
         if wsum >= 0.5 * wtot && wsum > 1e-6 {
-            sum / wsum
+            // As in `BandStencil::bilinear`, a flat quad is exact.
+            if equal { tap } else { sum / wsum }
         } else {
             f32::NAN
         }

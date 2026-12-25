@@ -184,14 +184,243 @@ struct PixelRect {
     y1: usize,
 }
 
+/// The pixels of `rect` on one side of a line: those with `a * x + b * y <= c`.
+#[derive(Debug, Clone, Copy)]
+struct Region {
+    rect: PixelRect,
+    line: [isize; 3],
+}
+
+impl From<PixelRect> for Region {
+    #[inline(always)]
+    fn from(rect: PixelRect) -> Self {
+        Self { rect, line: [0; 3] }
+    }
+}
+
+/// A filter input of either width, so the cold window passes compile once.
+#[derive(Debug, Clone, Copy)]
+enum Samples<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
+impl Samples<'_> {
+    #[inline(always)]
+    fn get(self, i: usize) -> f64 {
+        match self {
+            Self::F32(v) => f64::from(v[i]),
+            Self::F64(v) => v[i],
+        }
+    }
+}
+
+trait Sample: Copy + Into<f64> {
+    fn samples(plane: &[Self]) -> Samples<'_>;
+}
+
+impl Sample for f32 {
+    fn samples(plane: &[Self]) -> Samples<'_> {
+        Samples::F32(plane)
+    }
+}
+
+impl Sample for f64 {
+    fn samples(plane: &[Self]) -> Samples<'_> {
+        Samples::F64(plane)
+    }
+}
+
+/// The filter input, and the moments `sat` of its samples less `mu0`.
+struct SpecklePlane<'a> {
+    padded: Samples<'a>,
+    pad_w: usize,
+    mu0: f64,
+    alg: SpeckleAlgorithm,
+    sat: Moments<'a>,
+}
+
+impl SpecklePlane<'_> {
+    #[inline(always)]
+    fn sample(&self, x: usize, y: usize) -> f64 {
+        self.padded.get(y * self.pad_w + x)
+    }
+
+    /// Filter `z` with the moments `(s, q, n)` of `region`. `sq_prefix` bounds the squared terms
+    /// of the prefix sums they were differenced from.
+    ///
+    /// Rounding in those sums depends on pixels outside the window. Where it could decide the
+    /// result, the moments are summed again over the window alone: a variance small next to the
+    /// prefix, or a mean that cancels against `mu0`, whose sign selects the filter branch.
+    #[inline]
+    fn eval(&self, z: f64, moments: (f64, f64, u32), sq_prefix: f64, region: Region) -> f64 {
+        let (s, q, n) = moments;
+        let mean_shift = s / f64::from(n);
+        let mu = self.mu0 + mean_shift;
+        if n > 1 && z.is_finite() && sq_prefix > 0.0 {
+            let cancels = mu * mu <= 1e-16 * sq_prefix;
+            let var_num = q - s * mean_shift;
+            let gamma_boundary =
+                if matches!(self.alg, SpeckleAlgorithm::GammaMap { .. }) && mu > 0.0 {
+                    let denom = f64::from(n) * mu * mu;
+                    let cu2 = 1.0 / f64::from(self.alg.looks());
+                    let cmax2 = 2.0 * cu2 * (1.0 - 4.0 * f64::from(f32::EPSILON));
+                    let tol = 1e-10 * (sq_prefix + denom);
+                    (var_num - cmax2 * denom).abs() <= tol || (var_num - cu2 * denom).abs() <= tol
+                } else {
+                    false
+                };
+            if cancels || var_num <= 1e-8 * sq_prefix || gamma_boundary {
+                return self.eval_window(z, n, region, cancels);
+            }
+        }
+        eval_speckle_pixel(z, s, q, n, self.mu0, self.alg)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eval_window(&self, z: f64, n: u32, region: Region, mean_cancels: bool) -> f64 {
+        // Where the mean may be zero it comes from the plain sum, so that opposite samples cancel
+        // exactly. Elsewhere deviations from `z` are smaller.
+        let mut anchor = if mean_cancels { 0.0 } else { z };
+        let (mut s, mut q) = self.window_moments(region, anchor);
+        let mean = s / f64::from(n);
+        if mean_cancels && mean != 0.0 && q - s * mean <= 1e-8 * q {
+            // Only near zero next to the prefix, so square deviations from the mean instead.
+            anchor = mean;
+            (s, q) = self.window_moments(region, anchor);
+        }
+        eval_speckle_pixel(z, s, q, n, anchor, self.alg)
+    }
+
+    /// Sum and squared sum of the finite samples of `region`, less `anchor`.
+    /// Uses Neumaier compensated summation for `s` to reduce cancellation error on mixed-sign
+    /// windows.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn window_moments(&self, region: Region, anchor: f64) -> (f64, f64) {
+        let PixelRect { x0, y0, x1, y1 } = region.rect;
+        let [a, b, c] = region.line;
+        let (mut s, mut comp, mut q) = (0.0f64, 0.0f64, 0.0f64);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let v = self.sample(x, y);
+                if v.is_finite() && a * x as isize + b * y as isize <= c {
+                    let delta = v - anchor;
+                    let t = s + delta;
+                    comp += if s.abs() >= delta.abs() {
+                        (s - t) + delta
+                    } else {
+                        (delta - t) + s
+                    };
+                    s = t;
+                    q += delta * delta;
+                }
+            }
+        }
+        (s + comp, q)
+    }
+
+    /// Mean of the finite samples of `rect`.
+    fn mean(&self, rect: PixelRect) -> Option<f64> {
+        let (mut sum, mut n) = (0.0f64, 0u32);
+        for y in rect.y0..=rect.y1 {
+            for x in rect.x0..=rect.x1 {
+                let v = self.sample(x, y);
+                if v.is_finite() {
+                    sum += v;
+                    n += 1;
+                }
+            }
+        }
+        (n > 0).then(|| sum / f64::from(n))
+    }
+
+    /// Edge selection from the samples of the window `full` alone. Empty sub-windows take its mean.
+    #[cold]
+    #[inline(never)]
+    fn window_edge(&self, full: PixelRect, blocks: &SubBlocks) -> Option<(usize, bool)> {
+        let first = self.sample(full.x0, full.y0);
+        let flat =
+            (full.y0..=full.y1).all(|y| (full.x0..=full.x1).all(|x| self.sample(x, y) == first));
+        if flat {
+            return None;
+        }
+        let means = blocks.map(|b| self.mean(b).or_else(|| self.mean(full)).unwrap_or_default());
+        select_edge(&means, 0.0).0
+    }
+}
+
+/// Means of the 3x3 grid of sub-windows used to select an edge direction.
+type SubMeans = [[f64; 3]; 3];
+
+/// Columns and rows, inclusive, of that grid.
+#[derive(Debug, Clone, Copy)]
+struct SubBlocks {
+    x: [(usize, usize); 3],
+    y: [(usize, usize); 3],
+}
+
+impl SubBlocks {
+    #[inline(always)]
+    fn map(self, f: impl Fn(PixelRect) -> f64) -> SubMeans {
+        self.y
+            .map(|(y0, y1)| self.x.map(|(x0, x1)| f(PixelRect { x0, y0, x1, y1 })))
+    }
+}
+
+/// Edge direction and side of the center pixel for sub-window means less `mu0`, `None` without
+/// directional contrast, and the smallest difference that decided it.
+///
+/// Directions: 0: W vs E (vertical edge), 1: SW vs NE (45°), 2: N vs S (horizontal edge),
+/// 3: NW vs SE (135°). The side is `true` for the first half-window of each pair.
+#[inline(always)]
+fn select_edge(m: &SubMeans, mu0: f64) -> (Option<(usize, bool)>, f64) {
+    let mean3 = |a: f64, b: f64, c: f64| (a + b + c) / 3.0;
+    let g = [
+        mean3(m[0][2], m[1][2], m[2][2]) - mean3(m[0][0], m[1][0], m[2][0]),
+        mean3(m[0][1], m[0][2], m[1][2]) - mean3(m[1][0], m[2][0], m[2][1]),
+        mean3(m[2][0], m[2][1], m[2][2]) - mean3(m[0][0], m[0][1], m[0][2]),
+        mean3(m[1][2], m[2][1], m[2][2]) - mean3(m[0][0], m[0][1], m[1][0]),
+    ]
+    .map(f64::abs);
+    let mut dir = 0;
+    let mut second = f64::NEG_INFINITY;
+    for i in 1..4 {
+        if g[i] > g[dir] {
+            second = g[dir];
+            dir = i;
+        } else {
+            second = second.max(g[i]);
+        }
+    }
+
+    // With no directional contrast, selecting an arbitrary half-window
+    // biases the local moments (e.g. an isolated point on a flat background).
+    let scale = m
+        .iter()
+        .flatten()
+        .fold(1.0_f64, |acc, &v| acc.max((v + mu0).abs()));
+    let contrast = g[dir] - 1e-12 * scale;
+    if contrast <= 0.0 {
+        return (None, -contrast);
+    }
+    let (first, last) = [
+        (m[1][0], m[1][2]),
+        (m[2][0], m[0][2]),
+        (m[0][1], m[2][1]),
+        (m[0][0], m[2][2]),
+    ][dir];
+    let center = m[1][1];
+    let nearer = (center - last).abs() - (center - first).abs();
+    let margin = contrast.min(g[dir] - second).min(nearer.abs());
+    (Some((dir, nearer >= 0.0)), margin)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RefinedLeeCtx<'a> {
     h: usize,
     max_sx: usize,
     max_sy: usize,
-    mu0: f64,
-    alg: SpeckleAlgorithm,
-    sat: Moments<'a>,
     diag_sw: Moments<'a>,
     diag_nw: Moments<'a>,
 }
@@ -271,18 +500,22 @@ fn nw_tri_stats(
     acc
 }
 
-#[inline(always)]
-fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>) -> f64 {
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn eval_refined_lee_pixel(
+    z: f64,
+    sx: usize,
+    sy: usize,
+    plane: &SpecklePlane<'_>,
+    ctx: &RefinedLeeCtx<'_>,
+) -> f64 {
     let RefinedLeeCtx {
         h,
         max_sx,
         max_sy,
-        mu0,
-        alg,
-        sat,
         diag_sw,
         diag_nw,
     } = *ctx;
+    let sat = plane.sat;
     if !z.is_finite() {
         return f64::NAN;
     }
@@ -304,115 +537,107 @@ fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>)
     let max_xi = max_sx as isize;
     let max_yi = max_sy as isize;
 
+    let rect = PixelRect { x0, y0, x1, y1 };
+    // Diagonal sums reach right of the window, so bound them by whole rows.
+    let prefix_end = (y1 + 2) * sat.stride - 1;
+    let sq_prefix = sat.sq[prefix_end];
     let (full_s, full_q, full_n) = rect_stats(sat, x0, y0, x1, y1);
-    let fallback_mean = if full_n > 0 {
-        full_s / (full_n as f64)
+    let spans = |c: isize, max: isize| {
+        [-sub_s, 0, sub_s].map(|d| {
+            let c = c + d;
+            let clamp = |v: isize| v.clamp(0, max) as usize;
+            (clamp(c - sub_k), clamp(c + sub_k))
+        })
+    };
+    let blocks = SubBlocks {
+        x: spans(sxi, max_xi),
+        y: spans(syi, max_yi),
+    };
+    let edge = if sub_k == 0 {
+        // Each sub-window is one sample.
+        let means = blocks.map(|b| plane.sample(b.x0, b.y0));
+        if means.as_flattened().iter().all(|v| v.is_finite()) {
+            select_edge(&means, 0.0).0
+        } else {
+            plane.window_edge(rect, &blocks)
+        }
     } else {
-        z - mu0
+        let means = blocks.map(|b| {
+            let (bs, _, bn) = rect_stats(sat, b.x0, b.y0, b.x1, b.y1);
+            if bn > 0 {
+                bs / f64::from(bn)
+            } else {
+                full_s / f64::from(full_n)
+            }
+        });
+        let (edge, margin) = select_edge(&means, plane.mu0);
+        // Rounding in the prefix sums depends on pixels outside the window, so it must not decide
+        // the edge. A prefix of `k` samples is at most `sqrt(k * sq_prefix)`, and each of its
+        // additions along one row and one column rounds by an epsilon of that.
+        let samples = f64::from(sat.cnt[prefix_end]);
+        let steps = (sat.stride + y1 + 2) as f64;
+        if margin <= 4.0 * f64::EPSILON * steps * (samples * sq_prefix).sqrt() {
+            plane.window_edge(rect, &blocks)
+        } else {
+            edge
+        }
+    };
+    let Some((dir, first_side)) = edge else {
+        return plane.eval(z, (full_s, full_q, full_n), sq_prefix, rect.into());
     };
 
-    let mut m = [[fallback_mean; 3]; 3];
-    for (ri, dr) in (-1isize..=1).enumerate() {
-        let cy = syi + dr * sub_s;
-        let by0 = (cy - sub_k).clamp(0, max_yi) as usize;
-        let by1 = (cy + sub_k).clamp(0, max_yi) as usize;
-        for (ci, dc) in (-1isize..=1).enumerate() {
-            let cx = sxi + dc * sub_s;
-            let bx0 = (cx - sub_k).clamp(0, max_xi) as usize;
-            let bx1 = (cx + sub_k).clamp(0, max_xi) as usize;
-            let (bs, _, bn) = rect_stats(sat, bx0, by0, bx1, by1);
-            if bn > 0 {
-                m[ri][ci] = bs / (bn as f64);
-            }
-        }
-    }
-
-    // 4 directional 3x3 gradient templates across the center sub-window m[1][1]:
-    // 0: W vs E (vertical edge), 1: SW vs NE (45°), 2: N vs S (horizontal edge), 3: NW vs SE (135°).
-    let a0 = (m[0][0] + m[1][0] + m[2][0]) / 3.0;
-    let b0 = (m[0][2] + m[1][2] + m[2][2]) / 3.0;
-    let g0 = (b0 - a0).abs();
-
-    let a1 = (m[1][0] + m[2][0] + m[2][1]) / 3.0;
-    let b1 = (m[0][1] + m[0][2] + m[1][2]) / 3.0;
-    let g1 = (b1 - a1).abs();
-
-    let a2 = (m[0][0] + m[0][1] + m[0][2]) / 3.0;
-    let b2 = (m[2][0] + m[2][1] + m[2][2]) / 3.0;
-    let g2 = (b2 - a2).abs();
-
-    let a3 = (m[0][0] + m[0][1] + m[1][0]) / 3.0;
-    let b3 = (m[1][2] + m[2][1] + m[2][2]) / 3.0;
-    let g3 = (b3 - a3).abs();
-
-    // With no directional contrast, selecting an arbitrary half-window
-    // biases the local moments (e.g. an isolated point on a flat background).
-    let scale = m.iter().flatten().fold(1.0_f64, |acc, &v| acc.max(v.abs()));
-    if g0.max(g1).max(g2).max(g3) <= 1e-12 * scale {
-        return eval_speckle_pixel(z, full_s, full_q, full_n, mu0, alg);
-    }
-    let mut best_dir = 0u8;
-    let mut best_g = g0;
-    if g1 > best_g {
-        best_g = g1;
-        best_dir = 1;
-    }
-    if g2 > best_g {
-        best_g = g2;
-        best_dir = 2;
-    }
-    if g3 > best_g {
-        best_dir = 3;
-    }
-
-    let center_m = m[1][1];
-    let (hs, hq, hn) = match best_dir {
+    let sub_rect = |r: PixelRect| (rect_stats(sat, r.x0, r.y0, r.x1, r.y1), Region::from(r));
+    let (half, region) = match dir {
         0 => {
-            if (center_m - m[1][0]).abs() <= (center_m - m[1][2]).abs() {
-                rect_stats(sat, x0, y0, sx, y1)
+            if first_side {
+                sub_rect(PixelRect { x1: sx, ..rect })
             } else {
-                rect_stats(sat, sx, y0, x1, y1)
+                sub_rect(PixelRect { x0: sx, ..rect })
             }
         }
         1 => {
             let c = sxi - syi;
-            let rect = PixelRect { x0, y0, x1, y1 };
-            if (center_m - m[2][0]).abs() <= (center_m - m[0][2]).abs() {
-                sw_tri_stats(sat, diag_sw, rect, c)
+            if first_side {
+                let line = [1, -1, c];
+                (sw_tri_stats(sat, diag_sw, rect, c), Region { rect, line })
             } else {
                 let (sws, swq, swn) = sw_tri_stats(sat, diag_sw, rect, c - 1);
-                (full_s - sws, full_q - swq, full_n - swn)
+                let line = [-1, 1, -c];
+                let ne = (full_s - sws, full_q - swq, full_n - swn);
+                (ne, Region { rect, line })
             }
         }
         2 => {
-            if (center_m - m[0][1]).abs() <= (center_m - m[2][1]).abs() {
-                rect_stats(sat, x0, y0, x1, sy)
+            if first_side {
+                sub_rect(PixelRect { y1: sy, ..rect })
             } else {
-                rect_stats(sat, x0, sy, x1, y1)
+                sub_rect(PixelRect { y0: sy, ..rect })
             }
         }
         _ => {
             let c2 = sxi + syi;
-            let rect = PixelRect { x0, y0, x1, y1 };
-            if (center_m - m[0][0]).abs() <= (center_m - m[2][2]).abs() {
-                nw_tri_stats(sat, diag_nw, rect, c2)
+            if first_side {
+                let line = [1, 1, c2];
+                (nw_tri_stats(sat, diag_nw, rect, c2), Region { rect, line })
             } else {
                 let (nws, nwq, nwn) = nw_tri_stats(sat, diag_nw, rect, c2 - 1);
-                (full_s - nws, full_q - nwq, full_n - nwn)
+                let line = [-1, -1, -c2];
+                let se = (full_s - nws, full_q - nwq, full_n - nwn);
+                (se, Region { rect, line })
             }
         }
     };
 
-    if hn >= 2 {
-        eval_speckle_pixel(z, hs, hq, hn, mu0, alg)
+    if half.2 >= 2 {
+        plane.eval(z, half, sq_prefix, region)
     } else {
-        eval_speckle_pixel(z, full_s, full_q, full_n, mu0, alg)
+        plane.eval(z, (full_s, full_q, full_n), sq_prefix, rect.into())
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn filter_sat_into<T: Copy>(
-    padded: &[T],
+fn filter_sat_into(
+    padded: Samples<'_>,
     pad_w: usize,
     pad_h: usize,
     offset_x: usize,
@@ -420,8 +645,7 @@ fn filter_sat_into<T: Copy>(
     out_w: usize,
     out_h: usize,
     alg: SpeckleAlgorithm,
-    to_f64: impl Fn(T) -> f64,
-    mut write_out: impl FnMut(usize, f64),
+    write_out: &mut dyn FnMut(usize, f64),
 ) {
     if out_w == 0 || out_h == 0 || pad_w == 0 || pad_h == 0 {
         return;
@@ -436,8 +660,8 @@ fn filter_sat_into<T: Copy>(
         let sc = &mut *guard;
         let mut sum0 = 0.0f64;
         let mut cnt0 = 0usize;
-        for &px in &padded[..pad_w * pad_h] {
-            let v = to_f64(px);
+        for idx in 0..pad_w * pad_h {
+            let v = padded.get(idx);
             if v.is_finite() {
                 sum0 += v;
                 cnt0 += 1;
@@ -465,7 +689,7 @@ fn filter_sat_into<T: Copy>(
                 nw.zero(cur_row);
             }
             for sx in 0..pad_w {
-                let v = to_f64(padded[src_row + sx]);
+                let v = padded.get(src_row + sx);
                 if v.is_finite() {
                     let d = v - mu0;
                     add_moments(&mut row, (d, d * d, 1));
@@ -478,7 +702,13 @@ fn filter_sat_into<T: Copy>(
                 }
             }
         }
-        let sat = sat.finish();
+        let plane = SpecklePlane {
+            padded,
+            pad_w,
+            mu0,
+            alg,
+            sat: sat.finish(),
+        };
 
         let max_sx = pad_w - 1;
         let max_sy = pad_h - 1;
@@ -487,20 +717,16 @@ fn filter_sat_into<T: Copy>(
                 h,
                 max_sx,
                 max_sy,
-                mu0,
-                alg,
-                sat,
                 diag_sw: sw.finish(),
                 diag_nw: nw.finish(),
             };
             for py in 0..out_h {
                 let sy = (offset_y + py).min(max_sy);
                 let out_row = py * out_w;
-                let src_row = sy * pad_w;
                 for px in 0..out_w {
                     let sx = (offset_x + px).min(max_sx);
-                    let z = to_f64(padded[src_row + sx]);
-                    let val = eval_refined_lee_pixel(z, sx, sy, &lee_ctx);
+                    let z = plane.sample(sx, sy);
+                    let val = eval_refined_lee_pixel(z, sx, sy, &plane, &lee_ctx);
                     write_out(out_row + px, val);
                 }
             }
@@ -510,36 +736,15 @@ fn filter_sat_into<T: Copy>(
                 let y0 = sy.saturating_sub(h);
                 let y1 = (sy + h).min(max_sy);
                 let out_row = py * out_w;
-                let src_row = sy * pad_w;
                 for px in 0..out_w {
                     let sx = (offset_x + px).min(max_sx);
                     let x0 = sx.saturating_sub(h);
                     let x1 = (sx + h).min(max_sx);
-                    let (mut s, mut q, n) = rect_stats(sat, x0, y0, x1, y1);
-                    let z = to_f64(padded[src_row + sx]);
-                    let mut anchor = mu0;
-                    // Bound cancellation in both SAT differencing and the centered second moment.
-                    let sq_prefix = sat.sq[(y1 + 1) * stride + x1 + 1];
-                    if n > 1
-                        && z.is_finite()
-                        && sq_prefix > 0.0
-                        && q - s * (s / f64::from(n)) <= 1e-8 * sq_prefix
-                    {
-                        anchor = z;
-                        s = 0.0;
-                        q = 0.0;
-                        for row in y0..=y1 {
-                            for &sample in &padded[row * pad_w + x0..=row * pad_w + x1] {
-                                let v = to_f64(sample);
-                                if v.is_finite() {
-                                    let delta = v - anchor;
-                                    s += delta;
-                                    q += delta * delta;
-                                }
-                            }
-                        }
-                    }
-                    write_out(out_row + px, eval_speckle_pixel(z, s, q, n, anchor, alg));
+                    let rect = PixelRect { x0, y0, x1, y1 };
+                    let moments = rect_stats(plane.sat, x0, y0, x1, y1);
+                    let z = plane.sample(sx, sy);
+                    let sq_prefix = plane.sat.sq[(y1 + 1) * stride + x1 + 1];
+                    write_out(out_row + px, plane.eval(z, moments, sq_prefix, rect.into()));
                 }
             }
         }
@@ -577,7 +782,7 @@ pub fn speckle_filter_plane_into(
         return;
     }
     filter_sat_into(
-        padded,
+        Samples::F32(padded),
         pw,
         ph,
         h,
@@ -585,8 +790,7 @@ pub fn speckle_filter_plane_into(
         out_w,
         out_h,
         alg,
-        |v| v as f64,
-        |idx, v| out[idx] = v as f32,
+        &mut |idx, v| out[idx] = v as f32,
     );
 }
 
@@ -616,7 +820,7 @@ pub fn speckle_filter_unpadded(
     h: usize,
     alg: SpeckleAlgorithm,
 ) -> Vec<f32> {
-    filter_cropped(plane, w, h, 0, alg, f32::NAN, f64::from, |v| v as f32)
+    filter_cropped(plane, w, h, 0, alg, f32::NAN, |v| v as f32)
 }
 
 /// Apply O(1)/px speckle filtering on a `pad_w x pad_h` `f64` plane, cropping `buffer` pixels
@@ -628,18 +832,17 @@ pub fn speckle_filter_plane_f64_cropped(
     buffer: usize,
     alg: SpeckleAlgorithm,
 ) -> Vec<f64> {
-    filter_cropped(padded, pad_w, pad_h, buffer, alg, f64::NAN, |v| v, |v| v)
+    filter_cropped(padded, pad_w, pad_h, buffer, alg, f64::NAN, |v| v)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn filter_cropped<T: Copy>(
+fn filter_cropped<T: Sample>(
     padded: &[T],
     pad_w: usize,
     pad_h: usize,
     buffer: usize,
     alg: SpeckleAlgorithm,
     nan: T,
-    to_f64: impl Fn(T) -> f64,
     from_f64: impl Fn(f64) -> T,
 ) -> Vec<T> {
     let b2 = buffer.saturating_mul(2);
@@ -654,7 +857,7 @@ fn filter_cropped<T: Copy>(
         .is_some_and(|npad| padded.len() >= npad)
     {
         filter_sat_into(
-            padded,
+            T::samples(padded),
             pad_w,
             pad_h,
             buffer,
@@ -662,8 +865,7 @@ fn filter_cropped<T: Copy>(
             out_w,
             out_h,
             alg,
-            to_f64,
-            |idx, v| out[idx] = from_f64(v),
+            &mut |idx, v| out[idx] = from_f64(v),
         );
     }
     out

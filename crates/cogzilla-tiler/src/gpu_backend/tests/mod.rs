@@ -1,4 +1,5 @@
 mod advanced_parity;
+mod bbox_receipts_and_validity;
 mod conformance;
 mod core;
 mod diff_fuzz;
