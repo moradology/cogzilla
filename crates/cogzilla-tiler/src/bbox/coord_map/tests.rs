@@ -71,7 +71,10 @@ fn grid2d_and_masked_bilinear_interpolation_and_exact2d() {
             grid_v[gy * 17 + gx] = (gy as f64) * 4.0;
         }
     }
-    let g = BboxCoordMap::Grid2D { grid_u, grid_v };
+    let g = BboxCoordMap::Grid2D {
+        grid_u: Box::new(grid_u),
+        grid_v: Box::new(grid_v),
+    };
     // At (w=32, h=16), px=16 => gx_f = 8.0 => u = 16.0; py=4 => gy_f = 4.0 => v = 16.0
     assert_uv_eq(g.uv(16, 4, 32, 16), (16.0, 16.0));
     let mut seen = Vec::new();
@@ -85,8 +88,8 @@ fn grid2d_and_masked_bilinear_interpolation_and_exact2d() {
 
     // Grid2DMasked masks out cleared bits
     let gm = BboxCoordMap::Grid2DMasked {
-        grid_u,
-        grid_v,
+        grid_u: Box::new(grid_u),
+        grid_v: Box::new(grid_v),
         mask_bits: vec![1u32 << 5],
     };
     let mut seen_m = Vec::new();

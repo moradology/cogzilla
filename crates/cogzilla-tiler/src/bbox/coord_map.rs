@@ -16,8 +16,8 @@ pub enum BboxCoordMap {
         v_rows: Vec<f32>,
     },
     Grid2D {
-        grid_u: Knots,
-        grid_v: Knots,
+        grid_u: Box<Knots>,
+        grid_v: Box<Knots>,
     },
     SeparableMasked {
         u_cols: Vec<f32>,
@@ -25,8 +25,8 @@ pub enum BboxCoordMap {
         mask_bits: Vec<u32>,
     },
     Grid2DMasked {
-        grid_u: Knots,
-        grid_v: Knots,
+        grid_u: Box<Knots>,
+        grid_v: Box<Knots>,
         mask_bits: Vec<u32>,
     },
     Exact2D {
@@ -53,7 +53,7 @@ impl BboxCoordMap {
         let (sx, sy) = match self {
             Self::Separable { .. } | Self::SeparableMasked { .. } => return false,
             Self::Grid2D { grid_u, grid_v } | Self::Grid2DMasked { grid_u, grid_v, .. } => {
-                cogzilla_kernel::grid_coord_scale(grid_u, grid_v, w, h)
+                cogzilla_kernel::grid_coord_scale(&grid_u[..], &grid_v[..], w, h)
             }
             Self::Exact2D { u_map, v_map } => {
                 cogzilla_kernel::exact_coord_scale(u_map, v_map, w, h)
