@@ -451,6 +451,28 @@ fn widened_finish<T: WidenedFloat>(
     }
 }
 
+/// The value that every valid tap of a footprint shares, `None` when two differ. Normalised weights
+/// can miss it by an ULP, which would tilt flat terrain (#3160).
+#[inline(always)]
+fn flat_value<T: WidenedFloat>(
+    src: &BandSource<'_>,
+    x0: i32,
+    wx: &[T],
+    y0: i32,
+    wy: &[T],
+) -> Option<T> {
+    let mut flat = None;
+    for (ry, _) in (y0..).zip(wy).filter(|(_, w)| **w != T::ZERO) {
+        for (rx, _) in (x0..).zip(wx).filter(|(_, w)| **w != T::ZERO) {
+            let s = T::sample_checked(src, rx, ry);
+            if !s.is_nan() && *flat.get_or_insert(s) != s {
+                return None;
+            }
+        }
+    }
+    flat
+}
+
 /// GDAL-style widened convolution sample at `(u, v)` for `Bilinear` / `Cubic` / `CubicSpline` /
 /// `Lanczos` with source-pixel footprint `(scale_x, scale_y)` (see the section comment). An axis
 /// whose scale is `<= 1` keeps the fixed kernel on that axis; when neither axis widens this is the
@@ -526,9 +548,16 @@ fn sample_kernel_widened_taps<T: WidenedFloat, const M: usize>(
     let x0 = x0.saturating_add(T::origin(src).col);
     let y0 = y0.saturating_add(T::origin(src).row);
     let (sum, wsum, wtot, in_wtot) = widened_accumulate(src, x0, &wx[..nx], y0, &wy[..ny]);
-    widened_finish(mode, sum, wsum, wtot, in_wtot, || {
+    let val = widened_finish(mode, sum, wsum, wtot, in_wtot, || {
         !T::sample_nearest_point(src, u, v).is_nan()
-    })
+    })?;
+    if mode == ResampleMode::Bilinear
+        && !val.is_nan()
+        && let Some(flat) = flat_value(src, x0, &wx[..nx], y0, &wy[..ny])
+    {
+        return Some(flat);
+    }
+    Some(val)
 }
 
 /// Most taps per axis [`WidenedSampler`] caches; wider kernels go straight to
@@ -751,6 +780,14 @@ impl WidenedSampler {
             row.count as usize,
         );
         let wy = &row.w[..ny];
+        let keep_flat = |val: f32| {
+            if self.mode == ResampleMode::Bilinear && !val.is_nan() {
+                let wx = &col.w[..col.count as usize];
+                flat_value(src, x0, wx, y0, wy).unwrap_or(val)
+            } else {
+                val
+            }
+        };
         let block = if src.nodata_override().is_none() && src.scale_offset().is_none() {
             src.rect_in_block(x0, y0, self.width as u32, ny as u32)
                 .and_then(|(band, base, stride)| Some((band.data.as_f32_slice()?, base, stride)))
@@ -760,11 +797,11 @@ impl WidenedSampler {
         let (sum, wsum, wtot, in_wtot) = match block {
             // Weights are normalised and zero-padded: on clean data the sum is the value.
             Some((sl, base, stride)) if src.no_nodata() => {
-                return match self.width {
+                return keep_flat(match self.width {
                     4 => widened_accumulate_fixed::<4>(sl, base, stride, &col.w[..4], wy),
                     8 => widened_accumulate_fixed::<8>(sl, base, stride, &col.w[..8], wy),
                     _ => widened_accumulate_fixed::<WIDE_CACHE_TAPS>(sl, base, stride, &col.w, wy),
-                };
+                });
             }
             Some((sl, base, stride)) => {
                 let (sum, wsum) = match self.width {
@@ -789,7 +826,7 @@ impl WidenedSampler {
         }
         let centre_valid = || !f32::sample_nearest_point(src, u, v).is_nan();
         match widened_finish(self.mode, sum, wsum, wtot, in_wtot, centre_valid) {
-            Some(val) => val,
+            Some(val) => keep_flat(val),
             None => sample_kernel_widened(
                 src,
                 u,
@@ -821,6 +858,11 @@ struct WideScratch {
     seg: Vec<f32>,
     hs: Vec<f32>,
     hw: Vec<f32>,
+    /// On bilinear data with nodata, a ring of [`tap_ranges_nan`] rows for each bound.
+    hlo: Vec<f32>,
+    hhi: Vec<f32>,
+    /// The range of the output row, as `[lo, hi]` halves.
+    range: Vec<f32>,
     tags: Vec<i32>,
     wrow: Vec<f32>,
     col_ok: Vec<bool>,
@@ -866,6 +908,9 @@ impl WideScratch {
     fn trim_oversized(&mut self) {
         super::trim_tls_vec(&mut self.hs, 64 * 1024);
         super::trim_tls_vec(&mut self.hw, 64 * 1024);
+        super::trim_tls_vec(&mut self.hlo, 64 * 1024);
+        super::trim_tls_vec(&mut self.hhi, 64 * 1024);
+        super::trim_tls_vec(&mut self.range, 16 * 1024);
         super::trim_tls_vec(&mut self.seg, 16 * 1024);
         super::trim_tls_vec(&mut self.tags, 1024);
         super::trim_tls_vec(&mut self.wrow, 16 * 1024);
@@ -875,7 +920,13 @@ impl WideScratch {
 
     #[cfg(test)]
     fn retained_bytes(&self) -> usize {
-        (self.seg.capacity() + self.hs.capacity() + self.hw.capacity() + self.wrow.capacity())
+        (self.seg.capacity()
+            + self.hs.capacity()
+            + self.hw.capacity()
+            + self.wrow.capacity()
+            + self.hlo.capacity()
+            + self.hhi.capacity()
+            + self.range.capacity())
             * std::mem::size_of::<f32>()
             + self.tags.capacity() * std::mem::size_of::<i32>()
             + (self.col_ok.capacity() + self.row_ok.capacity()) * std::mem::size_of::<bool>()
@@ -897,6 +948,9 @@ thread_local! {
             seg: Vec::new(),
             hs: Vec::new(),
             hw: Vec::new(),
+            hlo: Vec::new(),
+            hhi: Vec::new(),
+            range: Vec::new(),
             tags: Vec::new(),
             wrow: Vec::new(),
             col_ok: Vec::new(),
@@ -913,6 +967,9 @@ pub(super) struct AxisTapTable {
     stride: usize,
     /// `len * stride` weights, normalised to sum to 1 per entry.
     weights: Vec<f32>,
+    /// Bilinear entries hold only nonzero weights, and their passes keep the value of equal taps:
+    /// rounded weights would tilt flat terrain (#3160).
+    bilinear: bool,
 }
 
 impl AxisTapTable {
@@ -931,6 +988,7 @@ impl AxisTapTable {
         let mut packed = vec![0.0f32; coords.len() * bound];
         let mut tmp = [0.0f32; WIDE_MAX_TAPS];
         let mut most = 0usize;
+        let bilinear = mode == ResampleMode::Bilinear;
         for (k, &c) in coords.iter().enumerate() {
             let (st, n) =
                 if BandSource::axis_contains_sample_f64(f64::from(c) + f64::from(org), lim) {
@@ -945,10 +1003,24 @@ impl AxisTapTable {
                 } else {
                     (0, 0)
                 };
+            // A tent weight can round to zero at either end.
+            let lead = if bilinear {
+                tmp[..n].iter().take_while(|w| **w == 0.0).count()
+            } else {
+                0
+            };
+            let mut n = n - lead;
+            while bilinear && n > 0 && tmp[lead + n - 1] == 0.0 {
+                n -= 1;
+            }
+            let (st, tmp) = (st + lead as i32, &tmp[lead..]);
             let sum: f32 = tmp[..n].iter().sum();
             let inv = if sum.abs() > 1e-12 { 1.0 / sum } else { 0.0 };
             for i in 0..n {
                 packed[k * bound + i] = tmp[i] * inv;
+            }
+            if bilinear && n == 1 {
+                packed[k * bound] = 1.0;
             }
             start.push(st.saturating_add(org));
             count.push(n as u32);
@@ -967,6 +1039,7 @@ impl AxisTapTable {
             count,
             stride,
             weights,
+            bilinear,
         }
     }
 
@@ -1253,6 +1326,11 @@ fn h_pass_chunks4(
             let off = (cols.start[px] - gc0) as usize;
             let src_sl = &seg[off..off + stride];
             let tap_sl = cols.taps_padded(px);
+            // SAFETY: Both slices hold `stride` elements, a multiple of four.
+            if cols.bilinear && unsafe { taps_are_flat(src_sl.as_ptr(), tap_sl.as_ptr(), stride) } {
+                *out = src_sl[0];
+                continue;
+            }
             #[cfg(any(
                 target_arch = "aarch64",
                 all(target_arch = "wasm32", target_feature = "simd128")
@@ -1319,9 +1397,374 @@ fn h_pass_fixed_nan<const K: usize>(
     }
 }
 
+/// [`h_pass_fixed`] for bilinear weights: columns of equal taps are exact.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn h_pass_bilinear<const K: usize>(
+    seg: &[f32],
+    gc0: i32,
+    cols: &AxisTapTable,
+    col_ok: &[bool],
+    hs_row: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: runtime CPUID check verified AVX2 + FMA support.
+            unsafe { h_pass_bilinear_avx2::<K>(seg, gc0, cols, col_ok, hs_row) };
+            return;
+        }
+    }
+    h_pass_bilinear_each::<K>(seg, gc0, cols, col_ok, 0, hs_row);
+}
+
+/// [`h_pass_bilinear`] one column at a time, for the columns of `hs_row` starting at `first`.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn h_pass_bilinear_each<const K: usize>(
+    seg: &[f32],
+    gc0: i32,
+    cols: &AxisTapTable,
+    col_ok: &[bool],
+    first: usize,
+    hs_row: &mut [f32],
+) {
+    for (px, out) in (first..).zip(hs_row) {
+        if col_ok[px] {
+            let off = (cols.start[px] - gc0) as usize;
+            let (a, b) = (seg[off..off + K].as_ptr(), cols.taps_padded(px).as_ptr());
+            // SAFETY: Both spans hold K elements.
+            *out = unsafe {
+                if taps_are_flat(a, b, K) {
+                    *a
+                } else {
+                    dot_fixed::<K>(a, b)
+                }
+            };
+        }
+    }
+}
+
+/// [`h_pass_bilinear`] eight columns at a time, rounding as [`h_pass_fixed_avx2`] does.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn h_pass_bilinear_avx2<const K: usize>(
+    seg: &[f32],
+    gc0: i32,
+    cols: &AxisTapTable,
+    col_ok: &[bool],
+    hs_row: &mut [f32],
+) {
+    use std::arch::x86_64::{
+        __m256, _CMP_NEQ_UQ, _mm256_add_ps, _mm256_and_ps, _mm256_blendv_ps, _mm256_castps_si256,
+        _mm256_castsi256_ps, _mm256_cmp_ps, _mm256_cmpeq_epi32, _mm256_fmadd_ps, _mm256_hadd_ps,
+        _mm256_loadu2_m128, _mm256_mul_ps, _mm256_or_ps, _mm256_packs_epi16, _mm256_packs_epi32,
+        _mm256_setzero_ps, _mm256_setzero_si256, _mm256_shuffle_ps, _mm256_storeu_ps,
+        _mm256_unpacklo_ps,
+    };
+    let zero = _mm256_setzero_ps();
+    let mut px = 0;
+    while px + 8 <= hs_row.len() {
+        if col_ok[px..px + 8] != [true; 8] {
+            h_pass_bilinear_each::<K>(seg, gc0, cols, col_ok, px, &mut hs_row[px..px + 8]);
+            px += 8;
+            continue;
+        }
+        let mut first = [zero; 4];
+        let mut differs = [zero; 4];
+        let mut sums = [zero; 4];
+        // Vector `i` holds columns `px + i` and `px + i + 4`, and the steps below keep to its halves.
+        for i in 0..4 {
+            let [(a0, b0), (a1, b1)] = [px + i, px + i + 4].map(|px| {
+                let off = (cols.start[px] - gc0) as usize;
+                debug_assert!(off + K <= seg.len());
+                // SAFETY: `col_ok` guarantees K samples from `off`, and each column has K weights.
+                unsafe { (seg.as_ptr().add(off), cols.weights.as_ptr().add(px * K)) }
+            });
+            // SAFETY: The callers below stay within the K values and weights.
+            let load = |k: usize| unsafe {
+                (
+                    _mm256_loadu2_m128(a1.add(k), a0.add(k)),
+                    _mm256_loadu2_m128(b1.add(k), b0.add(k)),
+                )
+            };
+            let start = load(0).0;
+            first[i] = start;
+            let start = _mm256_shuffle_ps::<0>(start, start);
+            // The four taps from `k`, those of zero weight as zero, with their weights.
+            let mut taps = |k: usize| -> (__m256, __m256) {
+                let (v, w) = load(k);
+                let active = _mm256_cmp_ps::<_CMP_NEQ_UQ>(w, zero);
+                let other = _mm256_and_ps(_mm256_cmp_ps::<_CMP_NEQ_UQ>(v, start), active);
+                differs[i] = _mm256_or_ps(differs[i], other);
+                (_mm256_and_ps(v, active), w)
+            };
+            let (v, w) = taps(0);
+            let mut sum = _mm256_mul_ps(v, w);
+            if K > 4 {
+                let (v, w) = taps(4);
+                let mut high = _mm256_mul_ps(v, w);
+                if K == 16 {
+                    let (v, w) = taps(8);
+                    sum = _mm256_fmadd_ps(v, w, sum);
+                    let (v, w) = taps(12);
+                    high = _mm256_fmadd_ps(v, w, high);
+                }
+                sum = _mm256_add_ps(sum, high);
+                if K == 12 {
+                    let (v, w) = taps(8);
+                    sum = _mm256_add_ps(sum, _mm256_mul_ps(v, w));
+                }
+            }
+            sums[i] = sum;
+        }
+        let low = |a, b| _mm256_shuffle_ps::<0b01_00_01_00>(a, b);
+        let halves = |a, b| _mm256_add_ps(low(a, b), _mm256_shuffle_ps::<0b11_10_11_10>(a, b));
+        let sum = _mm256_hadd_ps(halves(sums[0], sums[1]), halves(sums[2], sums[3]));
+        let first = low(
+            _mm256_unpacklo_ps(first[0], first[1]),
+            _mm256_unpacklo_ps(first[2], first[3]),
+        );
+        // One lane per column, zero where none of its taps differs.
+        let differs = differs.map(|d| _mm256_castps_si256(d));
+        let differs = _mm256_packs_epi16(
+            _mm256_packs_epi32(differs[0], differs[1]),
+            _mm256_packs_epi32(differs[2], differs[3]),
+        );
+        let flat = _mm256_castsi256_ps(_mm256_cmpeq_epi32(differs, _mm256_setzero_si256()));
+        let out: &mut [f32] = &mut hs_row[px..px + 8];
+        // SAFETY: `out` holds eight values.
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), _mm256_blendv_ps(sum, first, flat)) };
+        px += 8;
+    }
+    h_pass_bilinear_each::<K>(seg, gc0, cols, col_ok, px, &mut hs_row[px..]);
+}
+
+/// Whether the `n` taps at `a` with a nonzero weight at `b` all equal the first. `n` is a multiple
+/// of four, and data that is not flat stops at the first four.
+// SAFETY: The caller supplies `n` readable values and weights.
+#[inline(always)]
+unsafe fn taps_are_flat(a: *const f32, b: *const f32, n: usize) -> bool {
+    (0..n).step_by(4).all(|k| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{
+                _mm_and_ps, _mm_cmpneq_ps, _mm_loadu_ps, _mm_movemask_ps, _mm_set1_ps,
+                _mm_setzero_ps,
+            };
+            // SAFETY: SSE2 is part of x86_64, and k leaves four values and weights.
+            unsafe {
+                let differs = _mm_cmpneq_ps(_mm_loadu_ps(a.add(k)), _mm_set1_ps(*a));
+                let active = _mm_cmpneq_ps(_mm_loadu_ps(b.add(k)), _mm_setzero_ps());
+                _mm_movemask_ps(_mm_and_ps(differs, active)) == 0
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            // SAFETY: k leaves four values and weights.
+            unsafe {
+                (k..k + 4).fold(true, |flat, i| {
+                    flat & ((*b.add(i) == 0.0) | (*a.add(i) == *a))
+                })
+            }
+        }
+    })
+}
+
+/// Least and greatest valid tap of each column, `+Inf` and `-Inf` where none is valid.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn tap_ranges_nan<const K: usize>(
+    seg: &[f32],
+    gc0: i32,
+    cols: &AxisTapTable,
+    col_ok: &[bool],
+    lo_row: &mut [f32],
+    hi_row: &mut [f32],
+) {
+    let (weights, _) = cols.weights.as_chunks::<K>();
+    for (px, ((lo_out, hi_out), w)) in lo_row.iter_mut().zip(hi_row).zip(weights).enumerate() {
+        if col_ok[px] {
+            let off = (cols.start[px] - gc0) as usize;
+            (*lo_out, *hi_out) = tap_range(&seg[off..off + K], w);
+        }
+    }
+}
+
+/// Range of the valid `taps` with a nonzero weight, in groups of four.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn tap_range(taps: &[f32], weights: &[f32]) -> (f32, f32) {
+    let groups = taps.as_chunks::<4>().0.iter().zip(weights.as_chunks().0);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of x86_64, and both arrays of a group hold four values.
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_and_ps, _mm_andnot_ps, _mm_cmpneq_ps, _mm_cvtss_f32, _mm_loadu_ps, _mm_max_ps,
+            _mm_min_ps, _mm_movehl_ps, _mm_or_ps, _mm_set1_ps, _mm_setzero_ps, _mm_shuffle_ps,
+        };
+        let (inf, neg_inf) = (_mm_set1_ps(f32::INFINITY), _mm_set1_ps(f32::NEG_INFINITY));
+        let (mut lo, mut hi) = (inf, neg_inf);
+        for (v, w) in groups {
+            let w: &[f32; 4] = w;
+            let active = _mm_cmpneq_ps(_mm_loadu_ps(w.as_ptr()), _mm_setzero_ps());
+            let v = _mm_and_ps(active, _mm_loadu_ps(v.as_ptr()));
+            // Both return their second operand when the first is `NaN`.
+            lo = _mm_min_ps(_mm_or_ps(v, _mm_andnot_ps(active, inf)), lo);
+            hi = _mm_max_ps(_mm_or_ps(v, _mm_andnot_ps(active, neg_inf)), hi);
+        }
+        lo = _mm_min_ps(lo, _mm_movehl_ps(lo, lo));
+        hi = _mm_max_ps(hi, _mm_movehl_ps(hi, hi));
+        (
+            _mm_cvtss_f32(_mm_min_ps(lo, _mm_shuffle_ps::<1>(lo, lo))),
+            _mm_cvtss_f32(_mm_max_ps(hi, _mm_shuffle_ps::<1>(hi, hi))),
+        )
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (v, w) in groups {
+            let w: &[f32; 4] = w;
+            for (&v, _) in v.iter().zip(w).filter(|(_, w)| **w != 0.0) {
+                widen_range(&mut lo, &mut hi, v, v);
+            }
+        }
+        (lo, hi)
+    }
+}
+
+/// [`tap_ranges_nan`] for any number of taps.
+fn tap_ranges_wide(
+    seg: &[f32],
+    gc0: i32,
+    cols: &AxisTapTable,
+    col_ok: &[bool],
+    lo_row: &mut [f32],
+    hi_row: &mut [f32],
+) {
+    for (px, (lo, hi)) in lo_row.iter_mut().zip(hi_row).enumerate() {
+        if col_ok[px] {
+            let off = (cols.start[px] - gc0) as usize;
+            (*lo, *hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &v in &seg[off..off + cols.count[px] as usize] {
+                widen_range(lo, hi, v, v);
+            }
+        }
+    }
+}
+
+/// [`widen_range`] for each column.
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn widen_ranges(lo: &mut [f32], hi: &mut [f32], v_lo: &[f32], v_hi: &[f32]) {
+    for (((lo, hi), &v_lo), &v_hi) in lo.iter_mut().zip(hi).zip(v_lo).zip(v_hi) {
+        widen_range(lo, hi, v_lo, v_hi);
+    }
+}
+
+/// Whether a valid share is too close to one half to decide from normalised weights.
+#[inline(always)]
+fn near_half_share(ws: f32) -> bool {
+    (ws - 0.5).abs() <= 4.0 * f32::SHARE_TOL
+}
+
+/// Turn weighted sums into the mean of the valid taps, exact where those are all equal, and `NaN`
+/// where they carry under half the weight. Returns whether any share is [`near_half_share`].
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn finish_bilinear_row(sums: &mut [f32], weights: &[f32], lo: &[f32], hi: &[f32]) -> bool {
+    let mut near = 0u32;
+    for (((sum, &ws), &lo), &hi) in sums.iter_mut().zip(weights).zip(lo).zip(hi) {
+        let mean = *sum / ws;
+        let mean = if lo == hi { lo } else { mean };
+        *sum = if ws >= 0.5 { mean } else { f32::NAN };
+        near |= u32::from(near_half_share(ws));
+    }
+    near != 0
+}
+
+/// `NaN` fails both comparisons and leaves the range alone.
+#[inline(always)]
+fn widen_range(lo: &mut f32, hi: &mut f32, v_lo: f32, v_hi: f32) {
+    *lo = if v_lo < *lo { v_lo } else { *lo };
+    *hi = if v_hi > *hi { v_hi } else { *hi };
+}
+
+/// [`v_pass_clean`] for bilinear weights, none of them zero: columns of equal rows are exact.
+#[cfg(target_arch = "wasm32")]
+fn v_pass_bilinear(hs: &[f32], w: usize, ring: usize, st: i32, wy: &[f32], row_out: &mut [f32]) {
+    v_pass_clean(hs, w, ring, st, wy, row_out);
+    let row = |j: usize| {
+        let start = (st + j as i32).rem_euclid(ring as i32) as usize * w;
+        &hs[start..start + w]
+    };
+    if wy.len() >= 2 {
+        let first = row(0);
+        for (px, out) in row_out.iter_mut().enumerate() {
+            let a = first[px];
+            if (1..wy.len()).all(|j| row(j)[px] == a) {
+                *out = a;
+            }
+        }
+    }
+}
+
+/// [`v_pass_clean`] for bilinear weights, none of them zero: columns of equal rows are exact.
+#[cfg(not(target_arch = "wasm32"))]
+fn v_pass_bilinear(hs: &[f32], w: usize, ring: usize, st: i32, wy: &[f32], row_out: &mut [f32]) {
+    let row = |j: usize| {
+        let start = (st + j as i32).rem_euclid(ring as i32) as usize * w;
+        &hs[start..start + w]
+    };
+    match *wy {
+        [_] => row_out.copy_from_slice(row(0)),
+        [w0, w1] => {
+            for ((out, &a), &b) in row_out.iter_mut().zip(row(0)).zip(row(1)) {
+                let sum = a * w0 + b * w1;
+                *out = if a == b { a } else { sum };
+            }
+        }
+        _ => {
+            v_pass_clean(hs, w, ring, st, wy, row_out);
+            if wy.len() > 2 {
+                keep_flat_rows(w, wy.len(), row, row_out);
+            }
+        }
+    }
+}
+
+/// Give each column of `row_out` whose `n` rows are all equal their exact value. Stretches where
+/// no column has two equal rows, almost all data that is not flat, cost one comparison.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn keep_flat_rows<'a>(w: usize, n: usize, row: impl Fn(usize) -> &'a [f32], row_out: &mut [f32]) {
+    const CHUNK: usize = 64;
+    let first = row(0);
+    for at in (0..w).step_by(CHUNK) {
+        let end = w.min(at + CHUNK);
+        let first = &first[at..end];
+        let mut flat = [1u32; CHUNK];
+        for j in 1..n {
+            let mut any = 0;
+            for ((flat, a), b) in flat.iter_mut().zip(first).zip(&row(j)[at..end]) {
+                *flat &= u32::from(a == b);
+                any |= *flat;
+            }
+            if any == 0 {
+                break;
+            }
+            if j == n - 1 {
+                for ((out, a), flat) in row_out[at..end].iter_mut().zip(first).zip(flat) {
+                    *out = if flat == 1 { *a } else { *out };
+                }
+            }
+        }
+    }
+}
+
 /// Clean vertical pass over `wy` taps from ring buffer `hs`, unrolled for 4-tap (Cubic/CubicSpline)
 /// and 6-tap (1:1/upsampled Lanczos3) so `row_out` is written once per pixel instead of `K` times.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn v_pass_clean(hs: &[f32], w: usize, ring: usize, st: i32, wy: &[f32], row_out: &mut [f32]) {
     let slot_of = |j: usize| (st + j as i32).rem_euclid(ring as i32) as usize * w;
     // Skip inactive rows once per output row, outside the inner pixel loop.
@@ -1511,6 +1954,7 @@ pub(super) fn widened_plane_separable_into_with_tables(
         && gc0 <= gc1
         && src.is_clean_inbounds(gc0, gc1, r_lo.max(0), r_hi.min(src.ifd_h() - 1));
     let positive = matches!(mode, ResampleMode::Bilinear | ResampleMode::CubicSpline);
+    let bilinear = cols.bilinear;
     let ring = rows.stride + 1;
     let mut fallback: Vec<usize> = Vec::new();
     WIDE_SCRATCH.with(|cell| {
@@ -1531,10 +1975,24 @@ pub(super) fn widened_plane_separable_into_with_tables(
         if sc.wrow.len() < w {
             sc.wrow.resize(w, 0.0);
         }
+        if bilinear && !clean {
+            if sc.hlo.len() < ring * w {
+                sc.hlo.resize(ring * w, 0.0);
+            }
+            if sc.hhi.len() < ring * w {
+                sc.hhi.resize(ring * w, 0.0);
+            }
+            if sc.range.len() < 2 * w {
+                sc.range.resize(2 * w, 0.0);
+            }
+        }
         let WideScratch {
             seg,
             hs,
             hw,
+            hlo,
+            hhi,
+            range,
             tags,
             wrow,
             col_ok,
@@ -1544,6 +2002,7 @@ pub(super) fn widened_plane_separable_into_with_tables(
         let wrow = &mut wrow[..w];
         for py in 0..h {
             let row_out = &mut out[py * w..(py + 1) * w];
+            let mut near_half = false;
             if row_ok[py] && seg_w > 0 {
                 let (st, wy) = rows.taps(py);
                 // Horizontal pass for the source rows this output row needs and the ring lacks.
@@ -1558,41 +2017,35 @@ pub(super) fn widened_plane_separable_into_with_tables(
                     if clean {
                         // Zero-copy slice into the decoded F32 block when the full padded span
                         // lies inside one block; falls back to `read_row_segment` at tile seams.
-                        let row_slice: &[f32] =
-                            if let Some(direct) = src.row_segment_f32_ref(r, gc0, seg_w + pad) {
-                                direct
-                            } else {
-                                src.read_row_segment(r, gc0, &mut seg[..seg_w]);
-                                seg
-                            };
-                        match cols.stride {
-                            4 => {
-                                h_pass_fixed::<4>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row)
-                            }
-                            8 => {
-                                h_pass_fixed::<8>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row)
-                            }
-                            12 => h_pass_fixed::<12>(
-                                row_slice,
-                                gc0,
-                                cols,
-                                col_ok,
-                                all_cols_ok,
-                                hs_row,
-                            ),
-                            16 => h_pass_fixed::<16>(
-                                row_slice,
-                                gc0,
-                                cols,
-                                col_ok,
-                                all_cols_ok,
-                                hs_row,
-                            ),
-                            _ => h_pass_chunks4(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row),
-                        }
+                        h_pass_clean_dispatch(
+                            src,
+                            r,
+                            gc0,
+                            seg_w,
+                            pad,
+                            seg,
+                            cols,
+                            col_ok,
+                            all_cols_ok,
+                            hs_row,
+                        );
                     } else {
                         src.read_row_segment(r, gc0, &mut seg[..seg_w]);
                         let hw_row = &mut hw[slot * w..(slot + 1) * w];
+                        if bilinear {
+                            let lo = &mut hlo[slot * w..(slot + 1) * w];
+                            let hi = &mut hhi[slot * w..(slot + 1) * w];
+                            #[cfg(target_arch = "wasm32")]
+                            tap_ranges_wide(seg, gc0, cols, col_ok, lo, hi);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            match cols.stride {
+                                4 => tap_ranges_nan::<4>(seg, gc0, cols, col_ok, lo, hi),
+                                8 => tap_ranges_nan::<8>(seg, gc0, cols, col_ok, lo, hi),
+                                12 => tap_ranges_nan::<12>(seg, gc0, cols, col_ok, lo, hi),
+                                16 => tap_ranges_nan::<16>(seg, gc0, cols, col_ok, lo, hi),
+                                _ => tap_ranges_wide(seg, gc0, cols, col_ok, lo, hi),
+                            }
+                        }
                         match cols.stride {
                             4 => h_pass_fixed_nan::<4>(seg, gc0, cols, col_ok, hs_row, hw_row),
                             8 => h_pass_fixed_nan::<8>(seg, gc0, cols, col_ok, hs_row, hw_row),
@@ -1618,11 +2071,18 @@ pub(super) fn widened_plane_separable_into_with_tables(
                     }
                 }
                 // Vertical pass.
-                if clean {
+                if clean && bilinear {
+                    v_pass_bilinear(hs, w, ring, st, wy, row_out);
+                } else if clean {
                     v_pass_clean(hs, w, ring, st, wy, row_out);
                 } else {
                     row_out.fill(0.0);
                     wrow.fill(0.0);
+                    if bilinear {
+                        let (lo, hi) = range[..2 * w].split_at_mut(w);
+                        lo.fill(f32::INFINITY);
+                        hi.fill(f32::NEG_INFINITY);
+                    }
                     for (j, &wj) in wy.iter().enumerate() {
                         if wj == 0.0 {
                             continue;
@@ -1634,6 +2094,17 @@ pub(super) fn widened_plane_separable_into_with_tables(
                         for (o, &a) in wrow.iter_mut().zip(&hw[slot * w..(slot + 1) * w]) {
                             *o += a * wj;
                         }
+                        if bilinear {
+                            let (lo, hi) = range[..2 * w].split_at_mut(w);
+                            let hlo = &hlo[slot * w..(slot + 1) * w];
+                            let hhi = &hhi[slot * w..(slot + 1) * w];
+                            widen_ranges(lo, hi, hlo, hhi);
+                        }
+                    }
+                    if bilinear {
+                        // The mean of the valid taps, exact where they are all equal.
+                        let (lo, hi) = range[..2 * w].split_at(w);
+                        near_half = finish_bilinear_row(row_out, wrow, lo, hi);
                     }
                 }
             }
@@ -1648,7 +2119,7 @@ pub(super) fn widened_plane_separable_into_with_tables(
                         }
                     }
                 }
-            } else {
+            } else if clean || !bilinear || near_half || !row_ok[py] || !all_cols_ok || seg_w == 0 {
                 for px in 0..w {
                     if !row_ok[py] || !col_ok[px] || seg_w == 0 {
                         row_out[px] =
@@ -1662,12 +2133,16 @@ pub(super) fn widened_plane_separable_into_with_tables(
                         // Normalised weights: the valid weight is the share of the kernel on valid pixels.
                         let ws = wrow[px];
                         row_out[px] = if positive {
-                            if (ws - 0.5).abs() <= 4.0 * f32::SHARE_TOL {
+                            if near_half_share(ws) {
                                 // Near the half-weight boundary delegate to the per-pixel sampler
                                 // so pre-normalized separable weights never drift across SHARE_TOL.
                                 sample_kernel_widened(src, us[px], vs[py], scale_x, scale_y, mode)
                             } else if ws >= 0.5 {
-                                row_out[px] / ws
+                                if bilinear {
+                                    row_out[px]
+                                } else {
+                                    row_out[px] / ws
+                                }
                             } else {
                                 f32::NAN
                             }
@@ -1710,7 +2185,7 @@ pub(super) fn widened_plane_separable_into_with_tables(
 /// [`widened_plane_separable_into_with_tables`] keeps its own copy: calling this there made
 /// downsampling bands with nodata execute 2-4% more instructions.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn h_pass_clean_dispatch(
     src: &BandSource<'_>,
     r: i32,
@@ -1729,7 +2204,20 @@ fn h_pass_clean_dispatch(
         src.read_row_segment(r, gc0, &mut seg[..seg_w]);
         seg
     };
+    #[cfg(target_arch = "wasm32")]
+    if cols.bilinear {
+        h_pass_chunks4(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row);
+        return;
+    }
     match cols.stride {
+        #[cfg(not(target_arch = "wasm32"))]
+        4 if cols.bilinear => h_pass_bilinear::<4>(row_slice, gc0, cols, col_ok, hs_row),
+        #[cfg(not(target_arch = "wasm32"))]
+        8 if cols.bilinear => h_pass_bilinear::<8>(row_slice, gc0, cols, col_ok, hs_row),
+        #[cfg(not(target_arch = "wasm32"))]
+        12 if cols.bilinear => h_pass_bilinear::<12>(row_slice, gc0, cols, col_ok, hs_row),
+        #[cfg(not(target_arch = "wasm32"))]
+        16 if cols.bilinear => h_pass_bilinear::<16>(row_slice, gc0, cols, col_ok, hs_row),
         4 => h_pass_fixed::<4>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row),
         8 => h_pass_fixed::<8>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row),
         12 => h_pass_fixed::<12>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row),
@@ -1829,7 +2317,11 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
                     .into_iter()
                     .zip(hs.chunks_exact(band_ring))
                 {
-                    v_pass_clean(hs, N, ring, st, wy, row);
+                    if cols.bilinear {
+                        v_pass_bilinear(hs, N, ring, st, wy, row);
+                    } else {
+                        v_pass_clean(hs, N, ring, st, wy, row);
+                    }
                 }
             }
             if !(row_ok[py] && all_cols_ok && seg_w > 0 && known_complete) {

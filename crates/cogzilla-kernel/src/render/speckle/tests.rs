@@ -784,3 +784,200 @@ fn filtered_sar_rgb_needs_both_polarizations() {
         }
     }
 }
+
+/// Pixels outside the window must not move its result, here a zero mean that rounding in the
+/// tile-wide sums made positive (#3160).
+#[test]
+fn window_result_ignores_pixels_outside_it() {
+    let (looks, to_db) = (2.0, false);
+    let lee = |window| SpeckleAlgorithm::Lee {
+        window,
+        looks,
+        to_db,
+    };
+    let refined = SpeckleAlgorithm::RefinedLee {
+        window: 3,
+        looks,
+        to_db,
+    };
+    let gamma = SpeckleAlgorithm::GammaMap {
+        window: 3,
+        looks,
+        to_db,
+    };
+    for alg in [lee(3), refined, gamma] {
+        for outside in [8.0, 0.0, -3.0, 0.1, 1e6, -1e12, 1e30, f32::NAN] {
+            #[rustfmt::skip]
+            let plane = [
+                1.0,  1.0, 1.0, outside,
+                1.0, -8.0, 1.0, 0.0,
+                1.0,  1.0, 1.0, 0.0,
+            ];
+            let got = speckle_filter_unpadded(&plane, 4, 3, alg)[5];
+            assert_eq!(got, 0.0, "{alg:?} outside={outside}");
+        }
+        // The same holds for windows far from zero, where the raw second moment would cancel.
+        let offset = |outside: f32| {
+            let mut plane = [1e7f32; 12];
+            plane[5] += 1.0;
+            plane[3] = outside;
+            speckle_filter_unpadded(&plane, 4, 3, alg)[5]
+        };
+        for outside in [1e7, 0.0, -1e7, 1e12] {
+            assert_eq!(offset(outside), 1e7, "{alg:?} outside={outside}");
+        }
+    }
+}
+
+/// Half-windows on every side of all four edge directions, each with a zero mean (#3160).
+#[test]
+fn refined_lee_half_windows_ignore_pixels_outside_them() {
+    let alg = SpeckleAlgorithm::RefinedLee {
+        window: 3,
+        looks: 2.0,
+        to_db: false,
+    };
+    // The center is -5, the other five pixels a side keeps are 1, and the rest are 90.
+    type Keep = fn(i32, i32) -> bool;
+    let sides: [Keep; 8] = [
+        |x, _| x <= 0,
+        |x, _| x >= 0,
+        |_, y| y <= 0,
+        |_, y| y >= 0,
+        |x, y| x <= y,
+        |x, y| x >= y,
+        |x, y| x + y <= 0,
+        |x, y| x + y >= 0,
+    ];
+    for (side, keep) in sides.into_iter().enumerate() {
+        for outside in [0.0f32, 8.0, 0.1, 1e6, -1e9] {
+            let mut plane = [outside; 25];
+            for y in -1..=1 {
+                for x in -1..=1 {
+                    plane[((y + 2) * 5 + x + 2) as usize] = match (x, y) {
+                        (0, 0) => -5.0,
+                        _ if keep(x, y) => 1.0,
+                        _ => 90.0,
+                    };
+                }
+            }
+            let got = speckle_filter_unpadded(&plane, 5, 5, alg)[12];
+            assert_eq!(got, 0.0, "side {side} outside={outside}");
+        }
+    }
+}
+
+const FAR_VALUES: [f32; 7] = [0.0, 1e12, -1e12, 8.0, 0.1, 1e30, f32::NAN];
+
+/// `inner` in the middle of a plane, two pixels of `outside` around it.
+fn surrounded(inner: &[f32], size: usize, outside: f32) -> (Vec<f32>, usize) {
+    let w = size + 4;
+    let mut plane = vec![outside; w * w];
+    for (y, row) in inner.chunks(size).enumerate() {
+        plane[(y + 2) * w + 2..][..size].copy_from_slice(row);
+    }
+    (plane, w)
+}
+
+/// The edge direction and side come from the window alone (#3160).
+#[test]
+fn refined_lee_edge_selection_ignores_pixels_outside_the_window() {
+    let refined = |window| SpeckleAlgorithm::RefinedLee {
+        window,
+        looks: 2.0,
+        to_db: false,
+    };
+    let edge = [1.0, 1.0, 1.5].repeat(3);
+    for outside in FAR_VALUES {
+        // The two-pixel border and its one-pixel subset.
+        let (plane, w) = surrounded(&edge, 3, outside);
+        assert_eq!(speckle_filter_unpadded(&plane, w, w, refined(3))[24], 1.0);
+        let small: Vec<f32> = (0..25)
+            .map(|i| plane[(i / 5 + 1) * w + i % 5 + 1])
+            .collect();
+        assert_eq!(speckle_filter_unpadded(&small, 5, 5, refined(3))[12], 1.0);
+    }
+    // Small integers tie often, so rounding would pick another direction.
+    let mut rng = 0x3160u64;
+    for window in [3u8, 5, 7] {
+        let size = usize::from(window);
+        for _ in 0..400 {
+            let inner: Vec<f32> = (0..size * size)
+                .map(|_| (lcg(&mut rng) * 4.0).floor() as f32)
+                .collect();
+            let filter = |outside| {
+                let (plane, w) = surrounded(&inner, size, outside);
+                speckle_filter_unpadded(&plane, w, w, refined(window))[w * w / 2]
+            };
+            let want = filter(0.0);
+            for outside in FAR_VALUES {
+                let got = filter(outside);
+                assert!(
+                    (got - want).abs() <= 1e-6 * want.abs(),
+                    "{inner:?} outside={outside}: {got} vs {want}"
+                );
+            }
+        }
+    }
+}
+
+/// The recomputed window moments keep samples far smaller than others that cancel, and the
+/// variance of samples far from zero (#3160).
+#[test]
+fn window_moments_survive_cancellation() {
+    let big = 2.0f32.powi(60);
+    let lee = |window, looks| SpeckleAlgorithm::Lee {
+        window,
+        looks,
+        to_db: false,
+    };
+    let cancels = [big, -big, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0];
+    assert_eq!(speckle_filter_plane(&cancels, 1, 1, lee(3, 2.0)), [0.0]);
+
+    // Enough looks that the variance of 1e7 + [0, 1] stands out from the speckle.
+    let far: Vec<f32> = (0..9).map(|i| 1e7 + (i % 2) as f32).collect();
+    let mean = 1e7 + 4.0 / 9.0;
+    let variance = 20.0 / 81.0;
+    let looks = 1e15f32;
+    let w = 1.0 - mean * mean / f64::from(looks) / variance;
+    assert!(w > 0.5 && w < 0.7);
+    let plane: Vec<f64> = far.iter().map(|&v| v.into()).collect();
+    let got = speckle_filter_plane_f64_cropped(&plane, 3, 3, 1, lee(3, looks));
+    assert!((got[0] - (mean + w * (1e7 - mean))).abs() < 1e-7, "{got:?}");
+}
+
+#[test]
+fn gamma_map_threshold_ignores_outside_pixels_3160() {
+    let alg = SpeckleAlgorithm::GammaMap {
+        window: 3,
+        looks: 2.0,
+        to_db: false,
+    };
+    let filter = |outside: f32| {
+        let plane = [
+            1.001, 1.0, 1.0, 0.0, 1.0, 5.923002, 1.0, 0.0, 1.0, 1.0, 1.0, outside,
+        ];
+        speckle_filter_unpadded(&plane, 4, 3, alg)[5]
+    };
+    let expected = filter(0.0);
+    for outside in [160_000.0, -160_000.0, 1e12, -1e12] {
+        assert_eq!(
+            filter(outside),
+            expected,
+            "GammaMap threshold flipped for outside={outside}"
+        );
+    }
+}
+
+#[test]
+fn lee_exact_zero_mean_preserves_order_with_extreme_mixed_signs_3160() {
+    let alg = SpeckleAlgorithm::Lee {
+        window: 3,
+        looks: 2.0,
+        to_db: false,
+    };
+    let big = 2.0_f32.powi(60);
+    let plane = [big, 1.0, -big, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0];
+    let out = speckle_filter_unpadded(&plane, 3, 3, alg);
+    assert_eq!(out[4], 0.0, "expected exact zero mean, got {}", out[4]);
+}

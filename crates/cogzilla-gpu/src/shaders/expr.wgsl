@@ -94,6 +94,9 @@ fn sample_widened_rgb(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec3<f32> 
     var in_wy = 0.0;
     var sum = vec3<f32>(0.0, 0.0, 0.0);
     var wsum = vec3<f32>(0.0, 0.0, 0.0);
+    // As in sample_bilinear_raw, equal taps return their value.
+    var tap = vec3<f32>(nan_f32(), nan_f32(), nan_f32());
+    var equal = vec3<bool>(true, true, true);
     for (var y: i32 = y0; y <= y1; y = y + 1) {
         let wy = conv_kernel_weight(mode, (f32(y) - v) * inv_sy);
         wys += wy;
@@ -113,9 +116,9 @@ fn sample_widened_rgb(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec3<f32> 
             let s0 = bands_slab[idx];
             let s1 = bands_slab[b1 + idx];
             let s2 = bands_slab[b2 + idx];
-            if (!is_nan_f32(s0)) { rs.x += s0 * wx; rw.x += wx; }
-            if (!is_nan_f32(s1)) { rs.y += s1 * wx; rw.y += wx; }
-            if (!is_nan_f32(s2)) { rs.z += s2 * wx; rw.z += wx; }
+            if (!is_nan_f32(s0)) { equal.x = equal.x && (is_nan_f32(tap.x) || s0 == tap.x); tap.x = s0; rs.x += s0 * wx; rw.x += wx; }
+            if (!is_nan_f32(s1)) { equal.y = equal.y && (is_nan_f32(tap.y) || s1 == tap.y); tap.y = s1; rs.y += s1 * wx; rw.y += wx; }
+            if (!is_nan_f32(s2)) { equal.z = equal.z && (is_nan_f32(tap.z) || s2 == tap.z); tap.z = s2; rs.z += s2 * wx; rw.z += wx; }
         }
         sum += rs * wy;
         wsum += rw * wy;
@@ -127,14 +130,14 @@ fn sample_widened_rgb(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec3<f32> 
     if (mode == 0u) {
         let ix = nearest_coord(u);
         let iy = nearest_coord(v);
-        if (positive_kernel_valid(wsum.x, in_wtot, sample_checked(0u, ix, iy))) { out.x = sum.x / wsum.x; }
-        if (positive_kernel_valid(wsum.y, in_wtot, sample_checked(1u, ix, iy))) { out.y = sum.y / wsum.y; }
-        if (positive_kernel_valid(wsum.z, in_wtot, sample_checked(2u, ix, iy))) { out.z = sum.z / wsum.z; }
+        if (positive_kernel_valid(wsum.x, in_wtot, sample_checked(0u, ix, iy))) { out.x = select(sum.x / wsum.x, tap.x, equal.x); }
+        if (positive_kernel_valid(wsum.y, in_wtot, sample_checked(1u, ix, iy))) { out.y = select(sum.y / wsum.y, tap.y, equal.y); }
+        if (positive_kernel_valid(wsum.z, in_wtot, sample_checked(2u, ix, iy))) { out.z = select(sum.z / wsum.z, tap.z, equal.z); }
         return out;
     }
-    if (signed_kernel_valid(wsum.x, wtot)) { out.x = sum.x / wsum.x; } else { out.x = sample_widened_band_pass(0u, 0u, u, v, sx, sy).x; }
-    if (signed_kernel_valid(wsum.y, wtot)) { out.y = sum.y / wsum.y; } else { out.y = sample_widened_band_pass(1u, 0u, u, v, sx, sy).x; }
-    if (signed_kernel_valid(wsum.z, wtot)) { out.z = sum.z / wsum.z; } else { out.z = sample_widened_band_pass(2u, 0u, u, v, sx, sy).x; }
+    if (signed_kernel_valid(wsum.x, wtot)) { out.x = select(sum.x / wsum.x, tap.x, equal.x); } else { out.x = sample_widened_band_pass(0u, 0u, u, v, sx, sy).x; }
+    if (signed_kernel_valid(wsum.y, wtot)) { out.y = select(sum.y / wsum.y, tap.y, equal.y); } else { out.y = sample_widened_band_pass(1u, 0u, u, v, sx, sy).x; }
+    if (signed_kernel_valid(wsum.z, wtot)) { out.z = select(sum.z / wsum.z, tap.z, equal.z); } else { out.z = sample_widened_band_pass(2u, 0u, u, v, sx, sy).x; }
     return out;
 }
 

@@ -4485,3 +4485,120 @@ fn sum_follows_local_row_spacing_in_every_renderer_3210() {
         coord_plan_scale(&plan)
     );
 }
+
+/// Bilinear over equal taps returns their value exactly, also where some taps are missing or
+/// outside the raster, so flat terrain has no slope (#3160).
+#[test]
+fn bilinear_of_equal_taps_is_exact() {
+    const N: usize = 97;
+    // From the raster edge to the opposite one, at fractions that are not binary.
+    let coords: [f32; N] = std::array::from_fn(|i| -0.5 + 3.0 * i as f32 / (N - 1) as f32);
+    let plan = CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
+        u: Box::new(coords),
+        v: Box::new(coords),
+        src_min_col: -1,
+        src_max_col: 3,
+        src_min_row: -1,
+        src_max_row: 3,
+        all_in_bounds: false,
+    };
+    for value in [127.0f32, 0.1, -431.7, 8848.86] {
+        for hole in [None, Some((1, 1)), Some((0, 2))] {
+            let mut band = f32_band(3, 3, value, value, |x, y| {
+                if hole == Some((x, y)) {
+                    f32::NAN
+                } else {
+                    value
+                }
+            });
+            band.stats.no_nodata = hole.is_none();
+            let blocks = [Some(&band)];
+            let src = BandSource::new(3, 3, 3, 3, 0, 0, 1, 1, &blocks);
+            let mut plane = vec![0.0; N * N];
+            sample_single_band_into(&plan, &src, ResampleMode::Bilinear, &mut plane);
+            let grid =
+                widened_plane_separable(&coords, &coords, &src, ResampleMode::Bilinear, 1.0, 1.0);
+            let mut finite = 0;
+            for (i, &got) in plane.iter().enumerate() {
+                let (u, v) = (coords[i % N], coords[i / N]);
+                let point = sample_bilinear::<false>(&src, u, v);
+                let wide = checked_bilinear(u.into(), v.into(), (3, 3), |x, y| {
+                    src.sample_checked(x as i32, y as i32).into()
+                });
+                for got in [got, point, wide as f32, grid[i]] {
+                    assert!(
+                        got.is_nan() || got == value,
+                        "{value} {hole:?} ({u}, {v}): {got}"
+                    );
+                }
+                assert_eq!(got.is_nan(), grid[i].is_nan());
+                finite += usize::from(got.is_finite());
+            }
+            assert!(finite > N * N / 2);
+            assert!(hole.is_some() || finite == N * N);
+        }
+    }
+}
+
+/// Downsampling a flat raster keeps its value in every widened bilinear path (#3160).
+#[test]
+fn widened_bilinear_of_equal_taps_is_exact() {
+    for (n, out) in [(10usize, 7usize), (17, 6), (40, 9), (64, 5)] {
+        let scale = n as f32 / out as f32;
+        let coords: Vec<f32> = (0..out).map(|i| (i as f32 + 0.5) * scale - 0.5).collect();
+        for value in [127.0f32, 0.1, -431.7, 8848.86] {
+            for hole in [false, true] {
+                let mut band = f32_band(n as u32, n as u32, value, value, |x, y| {
+                    if hole && (x, y) == (n as u32 / 2, n as u32 / 2) {
+                        f32::NAN
+                    } else {
+                        value
+                    }
+                });
+                band.stats.no_nodata = !hole;
+                let blocks = [Some(&band)];
+                let size = n as u32;
+                let src = BandSource::new(size, size, size, size, 0, 0, 1, 1, &blocks);
+                let mode = ResampleMode::Bilinear;
+                let plane = widened_plane_separable(&coords, &coords, &src, mode, scale, scale);
+                let sampler = WidenedSampler::new(mode, scale, scale);
+                for (i, &got) in plane.iter().enumerate() {
+                    let (u, v) = (coords[i % out], coords[i / out]);
+                    let point = sample_kernel_widened(&src, u, v, scale, scale, mode);
+                    let cached = sampler.sample(&src, u, v);
+                    for got in [got, point, cached] {
+                        assert_eq!(got, value, "{n} to {out}, hole={hole} ({u}, {v})");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An infinite tap of zero weight adds nothing on the separable grid (#3160).
+#[test]
+fn separable_bilinear_ignores_infinite_taps_of_zero_weight() {
+    for inf in [f32::INFINITY, f32::NEG_INFINITY] {
+        for horizontal in [true, false] {
+            let band = f32_band(2, 2, 7.0, 7.0, |x, y| {
+                if (if horizontal { x } else { y }) == 1 {
+                    inf
+                } else {
+                    7.0
+                }
+            });
+            let blocks = [Some(&band)];
+            let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks);
+            // Across the infinite edge at 0, 0.5 and 1, half way along it.
+            let (across, along) = ([0.0, 0.5, 1.0], [0.5]);
+            let (us, vs) = if horizontal {
+                (&across[..], &along[..])
+            } else {
+                (&along[..], &across[..])
+            };
+            let got = widened_plane_separable(us, vs, &src, ResampleMode::Bilinear, 1.0, 1.0);
+            assert_eq!(got, [7.0, inf, inf], "horizontal={horizontal}");
+        }
+    }
+}

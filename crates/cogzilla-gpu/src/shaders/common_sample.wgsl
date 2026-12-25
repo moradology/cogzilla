@@ -36,15 +36,19 @@ fn sample_bilinear_raw(band: u32, u: f32, v: f32) -> f32 {
     let in1y = y0 + 1 >= 0 && y0 + 1 < h_lim;
 
     // Match BandStencil::bilinear: a zero-weight tap is skipped, as 0 * Inf is NaN.
+    // Equal taps return their value, as sum / wsum can miss it by an ULP and tilt flat terrain.
     var sum = 0.0;
     var wsum = 0.0;
     var wtot = 0.0;
-    if (in0x && in0y) { wtot += w00; if (w00 != 0.0 && !is_nan_f32(v00)) { sum += v00 * w00; wsum += w00; } }
-    if (in1x && in0y) { wtot += w10; if (w10 != 0.0 && !is_nan_f32(v10)) { sum += v10 * w10; wsum += w10; } }
-    if (in0x && in1y) { wtot += w01; if (w01 != 0.0 && !is_nan_f32(v01)) { sum += v01 * w01; wsum += w01; } }
-    if (in1x && in1y) { wtot += w11; if (w11 != 0.0 && !is_nan_f32(v11)) { sum += v11 * w11; wsum += w11; } }
+    var tap = 0.0;
+    var equal = true;
+    if (in0x && in0y) { wtot += w00; if (w00 != 0.0 && !is_nan_f32(v00)) { equal = equal && (wsum == 0.0 || v00 == tap); tap = v00; sum += v00 * w00; wsum += w00; } }
+    if (in1x && in0y) { wtot += w10; if (w10 != 0.0 && !is_nan_f32(v10)) { equal = equal && (wsum == 0.0 || v10 == tap); tap = v10; sum += v10 * w10; wsum += w10; } }
+    if (in0x && in1y) { wtot += w01; if (w01 != 0.0 && !is_nan_f32(v01)) { equal = equal && (wsum == 0.0 || v01 == tap); tap = v01; sum += v01 * w01; wsum += w01; } }
+    if (in1x && in1y) { wtot += w11; if (w11 != 0.0 && !is_nan_f32(v11)) { equal = equal && (wsum == 0.0 || v11 == tap); tap = v11; sum += v11 * w11; wsum += w11; } }
 
     if (wsum >= 0.5 * wtot && wsum > 1e-6) {
+        if (equal) { return tap; }
         return sum / wsum;
     }
     return nan_f32();
@@ -185,6 +189,9 @@ fn sample_widened_band_pass(band: u32, mode: u32, u: f32, v: f32, sx: f32, sy: f
     var in_wy = 0.0;
     var sum = 0.0;
     var wsum = 0.0;
+    // As in sample_bilinear_raw, equal taps return their value.
+    var tap = nan_f32();
+    var equal = true;
     for (var y: i32 = y0; y <= y1; y = y + 1) {
         let wy = conv_kernel_weight(mode, (f32(y) - v) * inv_sy);
         wys += wy;
@@ -202,6 +209,8 @@ fn sample_widened_band_pass(band: u32, mode: u32, u: f32, v: f32, sx: f32, sy: f
             if (wx == 0.0) { continue; }
             let s = sample_load(row_off + u32(x));
             if (!is_nan_f32(s)) {
+                equal = equal && (is_nan_f32(tap) || s == tap);
+                tap = s;
                 rs += s * wx;
                 rw += wx;
             }
@@ -215,11 +224,13 @@ fn sample_widened_band_pass(band: u32, mode: u32, u: f32, v: f32, sx: f32, sy: f
     if (mode == 0u) {
         let centre = sample_checked(band, nearest_coord(u), nearest_coord(v));
         if (positive_kernel_valid(wsum, in_wtot, centre)) {
+            if (equal) { return vec2<f32>(tap, 1.0); }
             return vec2<f32>(sum / wsum, 1.0);
         }
         return vec2<f32>(nan_f32(), 1.0);
     }
     if (signed_kernel_valid(wsum, wtot)) {
+        if (equal) { return vec2<f32>(tap, 1.0); }
         return vec2<f32>(sum / wsum, 1.0);
     }
     return vec2<f32>(nan_f32(), 0.0);

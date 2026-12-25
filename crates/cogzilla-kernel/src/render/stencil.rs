@@ -43,6 +43,9 @@ impl BandStencil {
         let mut sum = 0.0f32;
         let mut valid = 0.0f32;
         let mut total = 0.0f32;
+        // Equal taps return their value, as `sum / valid` can miss it by an ULP and tilt flat terrain.
+        let mut tap = 0.0f32;
+        let mut equal = true;
         for (dy, wy) in [1.0 - self.fy, self.fy].into_iter().enumerate() {
             for (dx, wx) in [1.0 - self.fx, self.fx].into_iter().enumerate() {
                 let x = self.x.wrapping_add(dx as i32);
@@ -52,6 +55,8 @@ impl BandStencil {
                     total += weight;
                     let value = read(x, y);
                     if !value.is_nan() {
+                        equal &= valid == 0.0 || value == tap;
+                        tap = value;
                         sum += value * weight;
                         valid += weight;
                     }
@@ -59,7 +64,7 @@ impl BandStencil {
             }
         }
         if valid >= 0.5 * total && valid > f32::POINT_WEIGHT_EPS {
-            sum / valid
+            if equal { tap } else { sum / valid }
         } else {
             f32::NAN
         }
@@ -146,6 +151,8 @@ impl<T: ResampleFloat> PointStencil<T> {
         let mut sum = T::ZERO;
         let mut valid = T::ZERO;
         let mut total = T::ZERO;
+        let mut tap = T::ZERO;
+        let mut equal = true;
         for (dy, wy) in [one - self.fy, self.fy].into_iter().enumerate() {
             for (dx, wx) in [one - self.fx, self.fx].into_iter().enumerate() {
                 let (x, y) = (
@@ -157,6 +164,8 @@ impl<T: ResampleFloat> PointStencil<T> {
                     total += weight;
                     let value = read(x, y);
                     if !value.is_nan() {
+                        equal &= valid == T::ZERO || value == tap;
+                        tap = value;
                         sum += value * weight;
                         valid += weight;
                     }
@@ -164,7 +173,7 @@ impl<T: ResampleFloat> PointStencil<T> {
             }
         }
         if valid >= T::from_f64(0.5) * total && valid > T::POINT_WEIGHT_EPS {
-            sum / valid
+            if equal { tap } else { sum / valid }
         } else {
             T::NAN
         }
