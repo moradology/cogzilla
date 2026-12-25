@@ -3958,3 +3958,254 @@ fn pgstac_parse_named_bands_per_asset_and_validate_scene_layout() {
         Err(TilerError::BadRequest(_))
     ));
 }
+
+/// The TileJSON a registered search with this `search` and `metadata` is answered with.
+fn registered_tilejson(search: Value, metadata: Value, tms: &str) -> Value {
+    let engine = Arc::new(TileEngine::new(1 << 20));
+    let pairs = query_pairs("assets=visual");
+    let ctx = Ctx {
+        engine: &engine,
+        host: "http://example.test",
+        forwarded_prefix: "",
+        path: "/searches/abc/WebMercatorQuad/tilejson.json",
+        raw_query: "assets=visual",
+        query_pairs: &pairs,
+        if_none_match: None,
+        only: None,
+    };
+    let rec = SearchRecord {
+        hash: "abc".into(),
+        search,
+        where_clause: None,
+        orderby: None,
+        lastused: None,
+        usecount: None,
+        metadata,
+    };
+    let resp = crate::http::pgstac::collections::tilejson(&ctx, "/searches/abc", &rec, tms, &pairs);
+    use http_body_util::BodyExt;
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let std::task::Poll::Ready(bytes) = std::pin::pin!(resp.into_body().collect())
+        .as_mut()
+        .poll(&mut cx)
+    else {
+        panic!("body was not ready")
+    };
+    serde_json::from_slice(&bytes.unwrap().to_bytes()).unwrap()
+}
+
+#[test]
+fn a_registered_search_bbox_bounds_the_mosaic_like_titiler_pgstac() {
+    let wanted = json!([-10.0, -10.0, 10.0, 10.0]);
+    for (search, metadata) in [
+        (json!({ "bbox": [-10, -10, 10, 10] }), json!({})),
+        // The search's bbox wins over the metadata's bounds.
+        (
+            json!({ "bbox": [-10, -10, 10, 10] }),
+            json!({ "bounds": [1, 2, 3, 4] }),
+        ),
+        // A 3D bbox is placed by its horizontal corners.
+        (json!({ "bbox": [-10, -10, -5, 10, 10, 5] }), json!({})),
+        (json!({}), json!({ "bounds": [-10, -10, -5, 10, 10, 5] })),
+        (
+            json!({ "bbox": [1, 2, 3] }),
+            json!({ "bounds": [-10, -10, 10, 10] }),
+        ),
+    ] {
+        let doc = registered_tilejson(search.clone(), metadata.clone(), "WebMercatorQuad");
+        assert_eq!(doc["bounds"], wanted, "{search} {metadata}");
+    }
+    let from_search = registered_tilejson(
+        json!({ "bbox": [-10, -10, 10, 10] }),
+        json!({}),
+        "WorldCRS84Quad",
+    );
+    let from_metadata = registered_tilejson(
+        json!({}),
+        json!({ "bounds": [-10, -10, 10, 10] }),
+        "WorldCRS84Quad",
+    );
+    assert_eq!(from_search["bounds"], from_metadata["bounds"]);
+}
+
+#[test]
+fn metadata_zooms_are_read_as_pydantic_reads_integers() {
+    for (min, max) in [
+        (json!(3.0), json!(9.0)),
+        (json!("3"), json!(" 9 ")),
+        (json!("3.0"), json!("+9")),
+    ] {
+        let doc = registered_tilejson(
+            json!({}),
+            json!({ "minzoom": min, "maxzoom": max }),
+            "WebMercatorQuad",
+        );
+        assert_eq!((&doc["minzoom"], &doc["maxzoom"]), (&json!(3), &json!(9)));
+        let (_, metadata) =
+            split_register_body(json!({ "metadata": { "minzoom": min, "maxzoom": max } })).unwrap();
+        assert_eq!(metadata["minzoom"], json!(3), "{min}");
+        assert_eq!(metadata["maxzoom"], json!(9), "{max}");
+    }
+    for bad in [
+        json!(3.5),
+        json!("3.5"),
+        json!("1e1"),
+        json!(""),
+        json!("nan"),
+        json!(1e30),
+        json!(u64::MAX),
+        json!("99999999999999999999"),
+        json!([3]),
+    ] {
+        let doc = registered_tilejson(json!({}), json!({ "minzoom": bad }), "WebMercatorQuad");
+        assert_eq!(doc["minzoom"], json!(0), "{bad}");
+        for key in ["minzoom", "maxzoom"] {
+            assert_eq!(
+                split_register_body(json!({ "metadata": { key: bad } }))
+                    .unwrap_err()
+                    .status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{key} {bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_ids_does_not_narrow_a_collection() {
+    for query in ["ids=", "ids", "ids=a&ids="] {
+        let (search, _) = collection_search("c", &json!({}), &query_pairs(query)).unwrap();
+        assert!(search.get("ids").is_none(), "{query}: {search}");
+    }
+    // Only an empty value is dropped, and the last one given counts.
+    for (query, ids) in [
+        ("ids=,", json!(["", ""])),
+        ("ids=a,,b", json!(["a", "", "b"])),
+        ("ids=&ids=a", json!(["a"])),
+    ] {
+        let (search, _) = collection_search("c", &json!({}), &query_pairs(query)).unwrap();
+        assert_eq!(search["ids"], ids, "{query}");
+    }
+}
+
+#[test]
+fn empty_sort_fields_and_unbounded_boxes_are_unprocessable() {
+    for bad in [
+        "sortby=-",
+        "sortby=%2B",
+        "sortby=+",
+        "sortby=-,",
+        "sortby=id,",
+        "sortby=,id",
+        "sortby=-%20",
+        "bbox=inf,0,1,1",
+        "bbox=0,-inf,1,1",
+        "bbox=0,0,NaN,1",
+        "bbox=0,0,1,1e999",
+        "bbox=0,0,inf,1,1,1",
+    ] {
+        match collection_search("c", &json!({}), &query_pairs(bad)) {
+            Err(resp) => assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad}"),
+            Ok(built) => panic!("{bad} was accepted: {built:?}"),
+        }
+    }
+    let (search, _) = collection_search("c", &json!({}), &query_pairs("sortby=")).unwrap();
+    assert!(search.get("sortby").is_none(), "{search}");
+    let (search, _) = collection_search("c", &json!({}), &query_pairs("sortby=+id,-%20x")).unwrap();
+    assert_eq!(
+        search["sortby"],
+        json!([{ "field": "id", "direction": "asc" }, { "field": "x", "direction": "desc" }])
+    );
+
+    for bad in [
+        json!({ "sortby": [{ "field": "", "direction": "asc" }] }),
+        json!({ "sortby": [{ "direction": "asc" }] }),
+        json!({ "sortby": [{ "field": 1, "direction": "asc" }] }),
+        json!({ "sortby": ["id"] }),
+        json!({ "sortby": "-" }),
+        json!({ "bbox": ["inf", 0, 1, 1] }),
+        json!({ "bbox": [0, 0, "NaN", 1] }),
+        json!({ "bbox": [0, 0, null, 1] }),
+        json!({ "bbox": [0, 0, 1] }),
+        json!({ "bbox": "0,0,1,1" }),
+    ] {
+        match split_register_body(bad.clone()) {
+            Err(resp) => assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad}"),
+            Ok(parts) => panic!("{bad} was accepted: {parts:?}"),
+        }
+    }
+    let (search, _) = split_register_body(json!({
+        "bbox": [-10, "-10", 10.5, 10],
+        "sortby": [{ "field": "datetime", "direction": "desc" }]
+    }))
+    .unwrap();
+    assert_eq!(search["bbox"], json!([-10, -10.0, 10.5, 10]));
+}
+
+#[test]
+fn pgstac_p2_antimeridian_center_zoom_overflow_and_strict_register_validation_3276() {
+    // 1. Antimeridian-crossing registered search bbox produces center at ±180, not 0.
+    let doc = registered_tilejson(
+        json!({ "bbox": [170, -10, -170, 10] }),
+        json!({}),
+        "WebMercatorQuad",
+    );
+    assert_eq!(doc["bounds"], json!([170.0, -10.0, -170.0, 10.0]));
+    assert_eq!(doc["center"], json!([180.0, 0.0, 0]));
+
+    // 2. Geographically invalid bboxes (inverted lat/elev, out-of-range lon/lat) rejected with 422,
+    // while valid antimeridian-crossing and polar bboxes pass.
+    for bad_q in [
+        "bbox=0,50,10,20",
+        "bbox=-181,0,10,20",
+        "bbox=0,-91,10,20",
+        "bbox=0,0,100,10,20,50",
+    ] {
+        assert_eq!(
+            collection_search("c", &json!({}), &query_pairs(bad_q))
+                .unwrap_err()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad_q}"
+        );
+    }
+    assert!(collection_search("c", &json!({}), &query_pairs("bbox=170,-90,-170,90")).is_ok());
+
+    for bad_body in [
+        json!({ "bbox": [0, 50, 10, 20] }),
+        json!({ "bbox": [-181, 0, 10, 20] }),
+        json!({ "bbox": [0, -91, 10, 20] }),
+        json!({ "bbox": [0, 0, 100, 10, 20, 50] }),
+        json!({ "sortby": [{ "field": "datetime" }] }),
+        json!({ "sortby": [{ "field": "datetime", "direction": "invalid" }] }),
+        json!({ "sortby": [{ "field": "   ", "direction": "asc" }] }),
+        json!({ "ids": "" }),
+        json!({ "ids": "a,b" }),
+        json!({ "ids": [1, null] }),
+    ] {
+        assert_eq!(
+            split_register_body(bad_body.clone()).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad_body}"
+        );
+    }
+    // Valid empty ids list and antimeridian bbox pass register.
+    assert!(split_register_body(json!({ "ids": [], "bbox": [170, -10, -170, 10] })).is_ok());
+
+    // 3. Query zoom overflow returns 422 instead of saturating to i64::MAX, and preserves 64-bit precision.
+    assert!(
+        crate::pgstac_http::search_meta::mosaic_extent(
+            &json!({}),
+            &json!({}),
+            &query_pairs("minzoom=9223372036854775808"),
+        )
+        .is_err()
+    );
+    let (mn, _, _) = crate::pgstac_http::search_meta::mosaic_extent(
+        &json!({}),
+        &json!({}),
+        &query_pairs("minzoom=9007199254740993"),
+    )
+    .unwrap();
+    assert_eq!(mn, 9_007_199_254_740_993);
+}

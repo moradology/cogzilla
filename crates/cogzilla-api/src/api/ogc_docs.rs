@@ -125,11 +125,19 @@ pub fn build_tilejson_3(spec: TileJsonSpec<'_>) -> Value {
     out.insert("bounds".into(), json!(spec.bounds));
     let center = match spec.center {
         Some(center) => json!(center),
-        None => json!([
-            0.5 * (spec.bounds[0] + spec.bounds[2]),
-            0.5 * (spec.bounds[1] + spec.bounds[3]),
-            spec.minzoom,
-        ]),
+        None => {
+            let center_lon = if spec.bounds[0] > spec.bounds[2] {
+                let mid = 0.5 * (spec.bounds[0] + spec.bounds[2] + 360.0);
+                if mid > 180.0 { mid - 360.0 } else { mid }
+            } else {
+                0.5 * (spec.bounds[0] + spec.bounds[2])
+            };
+            json!([
+                center_lon,
+                0.5 * (spec.bounds[1] + spec.bounds[3]),
+                spec.minzoom,
+            ])
+        }
     };
     out.insert("center".into(), center);
     Value::Object(out)

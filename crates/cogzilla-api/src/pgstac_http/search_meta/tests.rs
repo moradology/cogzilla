@@ -472,28 +472,34 @@ fn mosaic_extent_precedence_and_validation() {
         "bounds": [-10.0, 20.0, 30.0, 40.0]
     });
     assert_eq!(
-        mosaic_extent(&meta, &[]).unwrap(),
+        mosaic_extent(&json!({}), &meta, &[]).unwrap(),
         (3, 15, [-10.0, 20.0, 30.0, 40.0])
     );
     assert_eq!(
-        mosaic_extent(&meta, &pairs(&[("minzoom", "1_0"), ("maxzoom", " 18 ")])).unwrap(),
+        mosaic_extent(
+            &json!({}),
+            &meta,
+            &pairs(&[("minzoom", "1_0"), ("maxzoom", " 18 ")])
+        )
+        .unwrap(),
         (10, 18, [-10.0, 20.0, 30.0, 40.0])
     );
 
-    let (minz, maxz, bounds) = mosaic_extent(&json!({"bounds": [1.0, 2.0]}), &[]).unwrap();
+    let (minz, maxz, bounds) =
+        mosaic_extent(&json!({}), &json!({"bounds": [1.0, 2.0]}), &[]).unwrap();
     assert_eq!((minz, maxz), (0, 24));
     assert_eq!(bounds[0], -180.0);
     assert_eq!(bounds[2], 180.0);
 
     assert!(matches!(
-        mosaic_extent(&meta, &pairs(&[("minzoom", "3.5")])),
+        mosaic_extent(&json!({}), &meta, &pairs(&[("minzoom", "3.5")])),
         Err(ParamError::Invalid {
             name: "minzoom",
             ..
         })
     ));
     assert!(matches!(
-        mosaic_extent(&meta, &pairs(&[("maxzoom", "nope")])),
+        mosaic_extent(&json!({}), &meta, &pairs(&[("maxzoom", "nope")])),
         Err(ParamError::Invalid {
             name: "maxzoom",
             ..

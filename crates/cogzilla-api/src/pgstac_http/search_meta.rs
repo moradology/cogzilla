@@ -243,6 +243,109 @@ pub fn list_item_links(host: &str, id: &str) -> Value {
     ])
 }
 
+/// Parse a Pydantic-style whole-number string (`"3"`, `" 3.0 "`, `"1_0"`) as `i64` without
+/// precision loss or saturation.
+fn parse_py_int(s: &str) -> Option<i64> {
+    if !super::query_params::py_whole(s) {
+        return None;
+    }
+    let whole = s.trim().split('.').next()?;
+    whole.replace('_', "").parse().ok()
+}
+
+/// A JSON value as pydantic coerces it to an integer: `3`, `3.0`, `"3"`, `" 3.0 "` or `true`.
+fn coerce_int(v: &Value) -> Option<i64> {
+    // 2^63, the first float past `i64::MAX`.
+    const END: f64 = 9_223_372_036_854_775_808.0;
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.fract() == 0.0 && (-END..END).contains(f))
+                .map(|f| f as i64)
+        }),
+        Value::String(s) => parse_py_int(s),
+        Value::Bool(b) => Some(i64::from(*b)),
+        _ => None,
+    }
+}
+
+/// `[west, south, east, north]` of a 4-element 2D or 6-element 3D bbox of finite numbers.
+fn horizontal_bounds(v: &Value) -> Option<[f64; 4]> {
+    let n = v
+        .as_array()?
+        .iter()
+        .map(|n| n.as_f64().filter(|n| n.is_finite()))
+        .collect::<Option<Vec<f64>>>()?;
+    match n[..] {
+        [w, s, e, n] | [w, s, _, e, n, _] => Some([w, s, e, n]),
+        _ => None,
+    }
+}
+
+/// The mosaic's own bounds as titiler-pgstac picks them: the search's `bbox`, then
+/// `metadata.bounds`.
+pub fn mosaic_bounds(search: &Value, metadata: &Value) -> Option<[f64; 4]> {
+    search
+        .get("bbox")
+        .and_then(horizontal_bounds)
+        .or_else(|| metadata.get("bounds").and_then(horizontal_bounds))
+}
+
+/// Validate a 4-element (2D) or 6-element (3D) WGS84 bounding box.
+/// Antimeridian-crossing bboxes (`west > east`) are permitted per STAC/RFC 7946.
+fn validate_bbox_coords(coords: &[f64]) -> Result<(), &'static str> {
+    if !matches!(coords.len(), 4 | 6) {
+        return Err("Value error, Bounding box must have 4 or 6 numbers");
+    }
+    if coords.iter().any(|n| !n.is_finite()) {
+        return Err("Value error, Bounding box values must be finite numbers");
+    }
+    let (w, s, e, n) = match coords {
+        [w, s, e, n] => (*w, *s, *e, *n),
+        [w, s, min_z, e, n, max_z] => {
+            if min_z > max_z {
+                return Err("Value error, Bounding box min elevation must be <= max elevation");
+            }
+            (*w, *s, *e, *n)
+        }
+        _ => unreachable!(),
+    };
+    if !(-180.0..=180.0).contains(&w) || !(-180.0..=180.0).contains(&e) {
+        return Err("Value error, Bounding box longitudes must be within [-180, 180]");
+    }
+    if !(-90.0..=90.0).contains(&s) || !(-90.0..=90.0).contains(&n) || s > n {
+        return Err(
+            "Value error, Bounding box latitudes must be within [-90, 90] with min_y <= max_y",
+        );
+    }
+    Ok(())
+}
+
+/// Check a registered search's `bbox` is 4 or 6 valid finite WGS84 coordinates, turning numeric text
+/// into numbers.
+fn check_register_bbox(bbox: &mut Value) -> Result<(), &'static str> {
+    let Some(values) = bbox.as_array_mut().filter(|a| matches!(a.len(), 4 | 6)) else {
+        return Err("Value error, Bounding box must have 4 or 6 numbers");
+    };
+    let mut coords = Vec::with_capacity(values.len());
+    for value in values.iter_mut() {
+        let number = match value {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => super::query_params::py_number(s),
+            _ => None,
+        };
+        let Some(number) = number.filter(|n| n.is_finite()) else {
+            return Err("Value error, Bounding box values must be finite numbers");
+        };
+        coords.push(number);
+        // Numbers stay as sent: rewriting them would change the search's hash.
+        if value.is_string() {
+            *value = json!(number);
+        }
+    }
+    validate_bbox_coords(&coords)
+}
+
 /// Split a `POST /searches/register` body into `(search, metadata)` or return `(field, message)`.
 pub fn split_register_body(body: Value) -> Result<(Value, Value), (&'static str, &'static str)> {
     let Value::Object(mut obj) = body else {
@@ -258,6 +361,15 @@ pub fn split_register_body(body: Value) -> Result<(Value, Value), (&'static str,
     metadata
         .entry("type".to_string())
         .or_insert_with(|| json!("mosaic"));
+    for (key, field) in [
+        ("minzoom", "metadata.minzoom"),
+        ("maxzoom", "metadata.maxzoom"),
+    ] {
+        if let Some(value) = metadata.get_mut(key) {
+            let zoom = coerce_int(value).ok_or((field, "Input should be a valid integer"))?;
+            *value = json!(zoom);
+        }
+    }
 
     obj.retain(|_, v| !v.is_null());
     if obj.contains_key("bbox") && obj.contains_key("intersects") {
@@ -269,6 +381,35 @@ pub fn split_register_body(body: Value) -> Result<(Value, Value), (&'static str,
     match obj.get("filter-lang").and_then(Value::as_str) {
         None | Some("cql2-json") => {}
         Some(_) => return Err(("filter-lang", "Input should be 'cql2-json'")),
+    }
+    if let Some(bbox) = obj.get_mut("bbox") {
+        check_register_bbox(bbox).map_err(|msg| ("bbox", msg))?;
+    }
+    if let Some(ids) = obj.get("ids")
+        && !ids
+            .as_array()
+            .is_some_and(|a| a.iter().all(Value::is_string))
+    {
+        return Err(("ids", "Input should be a valid list of strings"));
+    }
+    if let Some(sortby) = obj.get("sortby") {
+        let valid_sort = |sort: &Value| {
+            let field_ok = sort
+                .get("field")
+                .and_then(Value::as_str)
+                .is_some_and(|f| !f.trim().is_empty());
+            let dir_ok = sort
+                .get("direction")
+                .and_then(Value::as_str)
+                .is_some_and(|d| matches!(d, "asc" | "desc"));
+            field_ok && dir_ok
+        };
+        if !sortby.as_array().is_some_and(|a| a.iter().all(valid_sort)) {
+            return Err((
+                "sortby",
+                "Input should be a list of sorts with a non-empty 'field' and 'direction' ('asc' or 'desc')",
+            ));
+        }
     }
     obj.insert("filter-lang".into(), json!("cql2-json"));
     Ok((Value::Object(obj), Value::Object(metadata)))
@@ -504,24 +645,23 @@ pub fn build_collection_search<E: std::fmt::Display>(
     search.insert("collections".into(), json!([id]));
     search.insert("filter-lang".into(), json!("cql2-json"));
     let mut bbox: Option<Vec<f64>> = None;
-    if let Some(v) = query_value(pairs, "ids") {
+    if let Some(v) = query_value(pairs, "ids").filter(|v| !v.is_empty()) {
         search.insert("ids".into(), json!(v.split(',').collect::<Vec<_>>()));
     }
     if let Some(v) = query_value(pairs, "bbox") {
         let nums: Option<Vec<f64>> = v.split(',').map(|n| n.trim().parse::<f64>().ok()).collect();
-        match nums {
-            Some(n) if n.len() == 4 || n.len() == 6 => {
-                search.insert("bbox".into(), json!(n));
-                bbox = Some(n);
-            }
-            _ => {
-                return Err(ParamError::invalid(
-                    "query",
-                    "bbox",
-                    "Value error, Bounding box must have 4 or 6 numbers",
-                ));
-            }
+        let Some(n) = nums else {
+            return Err(ParamError::invalid(
+                "query",
+                "bbox",
+                "Value error, Bounding box must have 4 or 6 numbers",
+            ));
+        };
+        if let Err(msg) = validate_bbox_coords(&n) {
+            return Err(ParamError::invalid("query", "bbox", msg));
         }
+        search.insert("bbox".into(), json!(n));
+        bbox = Some(n);
     }
     if let Some(v) = query_value(pairs, "datetime") {
         let open = |part: &str| matches!(part, "" | "..");
@@ -554,16 +694,25 @@ pub fn build_collection_search<E: std::fmt::Display>(
         }
         search.insert("datetime".into(), json!(v));
     }
-    if let Some(v) = query_value(pairs, "sortby") {
-        let fields: Vec<Value> = v
+    if let Some(v) = query_value(pairs, "sortby").filter(|v| !v.is_empty()) {
+        let fields = v
             .split(',')
-            .filter(|f| !f.is_empty())
-            .map(|f| match f.as_bytes()[0] {
-                b'-' => json!({ "field": &f[1..], "direction": "desc" }),
-                b'+' => json!({ "field": &f[1..], "direction": "asc" }),
-                _ => json!({ "field": f, "direction": "asc" }),
+            .map(|f| {
+                let (direction, name) = match f.strip_prefix('-') {
+                    Some(name) => ("desc", name),
+                    None => ("asc", f.strip_prefix('+').unwrap_or(f)),
+                };
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err(ParamError::invalid(
+                        "query",
+                        "sortby",
+                        "String should have at least 1 character",
+                    ));
+                }
+                Ok(json!({ "field": name, "direction": direction }))
             })
-            .collect();
+            .collect::<Result<Vec<Value>, _>>()?;
         search.insert("sortby".into(), json!(fields));
     }
     if let Some(v) = query_value(pairs, "query") {
@@ -603,48 +752,35 @@ pub fn build_collection_search<E: std::fmt::Display>(
     ))
 }
 
-/// Zoom range and bounds of a mosaic: query string, then search metadata, then WebMercatorQuad defaults.
+/// Zoom range and bounds of a mosaic. Zooms come from the query string, then `metadata`; bounds
+/// from [`mosaic_bounds`]. Both fall back to WebMercatorQuad defaults.
 pub fn mosaic_extent(
+    search: &Value,
     metadata: &Value,
     pairs: &[(String, String)],
 ) -> Result<(i64, i64, [f64; 4]), super::query_params::ParamError> {
-    use super::query_params::{ParamError, py_number, py_whole, query_value};
+    use super::query_params::{ParamError, query_value};
     let zoom = |name: &'static str| -> Result<Option<i64>, ParamError> {
         match query_value(pairs, name) {
             None => Ok(None),
-            Some(v) => py_number(v)
-                .filter(|_| py_whole(v))
-                .map(|n| Some(n as i64))
-                .ok_or_else(|| {
-                    ParamError::invalid("query", name, "Input should be a valid integer")
-                }),
+            Some(v) => parse_py_int(v).map(Some).ok_or_else(|| {
+                ParamError::invalid("query", name, "Input should be a valid integer")
+            }),
         }
     };
-    let meta_i64 = |k: &str| metadata.get(k).and_then(Value::as_i64);
+    let meta_i64 = |k: &str| metadata.get(k).and_then(coerce_int);
     let minzoom = zoom("minzoom")?
         .or_else(|| meta_i64("minzoom"))
         .unwrap_or(0);
     let maxzoom = zoom("maxzoom")?
         .or_else(|| meta_i64("maxzoom"))
         .unwrap_or(24);
-    let bounds: [f64; 4] = metadata
-        .get("bounds")
-        .and_then(Value::as_array)
-        .filter(|a| a.len() == 4)
-        .and_then(|a| {
-            Some([
-                a[0].as_f64()?,
-                a[1].as_f64()?,
-                a[2].as_f64()?,
-                a[3].as_f64()?,
-            ])
-        })
-        .unwrap_or([
-            -180.0,
-            -cogzilla_tiler::WEB_MERCATOR_MAX_LAT,
-            180.0,
-            cogzilla_tiler::WEB_MERCATOR_MAX_LAT,
-        ]);
+    let bounds = mosaic_bounds(search, metadata).unwrap_or([
+        -180.0,
+        -cogzilla_tiler::WEB_MERCATOR_MAX_LAT,
+        180.0,
+        cogzilla_tiler::WEB_MERCATOR_MAX_LAT,
+    ]);
     Ok((minzoom, maxzoom, bounds))
 }
 

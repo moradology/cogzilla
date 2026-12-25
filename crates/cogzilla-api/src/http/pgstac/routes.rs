@@ -354,7 +354,7 @@ pub(super) async fn mosaic_route(
             if let Some(err) = wmts_query_error(pairs) {
                 return err;
             }
-            match mosaic_extent(&rec.metadata, &[]) {
+            match mosaic_extent(&rec.search, &rec.metadata, &[]) {
                 Ok((minzoom, maxzoom, bounds)) => wmts(
                     ctx,
                     base,
@@ -373,8 +373,8 @@ pub(super) async fn mosaic_route(
         ["tiles"] | ["tiles", _] if tileset_format_error(pairs).is_some() => {
             tileset_format_error(pairs).unwrap_or_else(not_found)
         }
-        ["tiles"] => tilesets(ctx, base, &rec.metadata, pairs),
-        ["tiles", tms] => tileset(ctx, base, &rec.metadata, tms, pairs),
+        ["tiles"] => tilesets(ctx, base, &rec.search, &rec.metadata, pairs),
+        ["tiles", tms] => tileset(ctx, base, &rec.search, &rec.metadata, tms, pairs),
         ["tiles", tms, zs, xs, ys, "assets"] => {
             let Some(tms_def) = cogzilla_tiler::lookup_tms(tms) else {
                 return invalid_param(

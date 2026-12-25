@@ -416,8 +416,8 @@ pub(in crate::http) async fn item_route(
             };
             let metadata = json!({ "bounds": extent.wgs84, "minzoom": extent.minzoom, "maxzoom": extent.maxzoom });
             return Done(match rest {
-                ["tiles", tms] => tileset(ctx, &base, &metadata, tms, pairs),
-                _ => tilesets(ctx, &base, &metadata, pairs),
+                ["tiles", tms] => tileset(ctx, &base, &Value::Null, &metadata, tms, pairs),
+                _ => tilesets(ctx, &base, &Value::Null, &metadata, pairs),
             });
         }
         _ => {}
