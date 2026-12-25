@@ -7,7 +7,9 @@ pub use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 /// Placeholder GeoTIFF write options used when `cogzilla-tiler` is built without the `writer` feature.
 #[cfg(not(feature = "writer"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GeoTiffWriteOptions;
+pub struct GeoTiffWriteOptions {
+    _private: (),
+}
 
 #[cfg(feature = "expr-vm")]
 pub use crate::expr_program::ExprProgram;
@@ -219,6 +221,7 @@ pub(crate) fn expr_has_where(prog: &ExprProgram) -> bool {
 }
 
 #[cfg(not(feature = "expr-vm"))]
+#[allow(clippy::type_complexity)]
 pub(crate) fn band_math_blocks(
     _prog: &ExprProgram,
     _inputs: &[(
