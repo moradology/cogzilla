@@ -757,6 +757,12 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             out_nb = encoded.bands;
             combined = encoded.values;
         }
+        if method == Selection::First
+            && out_nb == 3
+            && let Some(style) = &first_bands
+        {
+            crate::style::paint::fill_missing_terrain_planes(&mut combined, None, style);
+        }
         if numeric {
             let raw = f32_slice_to_le_bytes(&combined);
             if matches!(final_fmt, OutputFormat::Npy)

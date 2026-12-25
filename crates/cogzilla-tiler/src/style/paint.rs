@@ -328,6 +328,31 @@ pub(crate) fn encode_selected_terrain_f32(
     }
 }
 
+/// Write `style`'s terrain `nodata_height` into the pixels of composited `[R, G, B]` planes
+/// that no scene filled (NaN in every plane), which makes them valid, in the NPY mask's `alpha`
+/// too. Scenes of a mosaic are drawn without it ([`RenderStyle::drop_terrain_nodata_height`]).
+#[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) fn fill_missing_terrain_planes(
+    planes: &mut [f32],
+    mut alpha: Option<&mut [f32]>,
+    style: &RenderStyle,
+) {
+    let Some([r, g, b, _]) = style.terrain_nodata_fill() else {
+        return;
+    };
+    let n = planes.len() / 3;
+    let (red, rest) = planes.split_at_mut(n);
+    let (green, blue) = rest.split_at_mut(n);
+    for (i, ((pr, pg), pb)) in red.iter_mut().zip(green).zip(blue).enumerate() {
+        if pr.is_nan() && pg.is_nan() && pb.is_nan() {
+            (*pr, *pg, *pb) = (f32::from(r), f32::from(g), f32::from(b));
+            if let Some(a) = alpha.as_deref_mut().and_then(|a| a.get_mut(i)) {
+                *a = 255.0;
+            }
+        }
+    }
+}
+
 /// Paint a composited [`Selected`] raster into an RGBA byte buffer using `bands`, optional
 /// per-band numeric rescales, colormap, custom LUT, and color formula.
 pub fn paint_selected(

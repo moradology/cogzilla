@@ -530,3 +530,5 @@ mod dtype_tests;
 
 #[cfg(test)]
 mod count_algorithm_tests;
+#[cfg(test)]
+mod sizing_nodata_tests;

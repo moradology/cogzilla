@@ -577,16 +577,16 @@ where
                     parse_dims_and_ext(sub.get(2).copied(), bbox_ext)?,
                 );
                 let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
+                let size =
+                    temporal_window_sizer(&engine, catalog.as_ref(), &pq, explicit_dims, wgs_bbox)
+                        .await?;
                 let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_bbox_grid(
                     bbox,
                     wgs_bbox,
                     resolve_bbox_dst_crs(&pq),
                     pq.coord_crs_epsg,
                     pq.coord_crs_3857,
-                    explicit_dims,
-                    pq.image_max_size(),
-                    pq.width,
-                    pq.height,
+                    size,
                 )?;
                 render_temporal_mosaic_bbox(
                     &engine,
@@ -624,6 +624,52 @@ where
     finish_mosaic_response(&engine, res, if_none_match, meta)
 }
 
+/// [`mosaic_window_sizer`] over the scenes of the request's temporal windows, in window order.
+async fn temporal_window_sizer<'a>(
+    engine: &'a TileEngine,
+    catalog: &dyn SceneCatalog,
+    pq: &'a ParsedQuery,
+    explicit_dims: Option<(u32, u32)>,
+    wgs_bbox: [f64; 4],
+) -> Result<impl FnOnce(&cogzilla_tiler::CrsModel, [f64; 4]) -> (u32, u32) + use<'a>, TilerError> {
+    let fixed = explicit_dims.or_else(|| {
+        pq.width
+            .zip(pq.height)
+            .map(|(w, h)| (w.clamp(1, 4096), h.clamp(1, 4096)))
+    });
+    let ortho = pq.ortho_options();
+    let mut reference = None;
+    if fixed.is_none() {
+        // The size is not known yet, so no grid prunes the scenes. Apply the 64-scene cap per
+        // temporal window so an earlier window cannot starve a later window's reference scene.
+        let window_urls = cogzilla_tiler::mosaic::bitemporal::query_catalog_windows_with_assets(
+            catalog,
+            &parse_window_specs(pq)?,
+            wgs84_bbox_to_3857(wgs_bbox),
+            None,
+            &pq.assets,
+        )
+        .await?;
+        for urls in window_urls {
+            let scenes: Vec<Vec<String>> = urls.into_iter().map(|url| vec![url]).collect();
+            if let Some(cog) = cogzilla_tiler::mosaic::catalog_ops::mosaic_sizing_cog(
+                &engine.tiler,
+                &scenes,
+                wgs_bbox,
+                &ortho,
+            )
+            .await?
+            {
+                reference = Some(cog);
+                break;
+            }
+        }
+    }
+    Ok(crate::http::mosaic_composite::mosaic_window_sizer_with_cog(
+        engine, reference, pq, fixed, wgs_bbox, ortho,
+    ))
+}
+
 async fn handle_temporal_feature<B>(
     engine: &TileEngine,
     catalog: &dyn SceneCatalog,
@@ -638,15 +684,13 @@ where
 {
     let (explicit_dims, ext_opt) = parse_dims_and_ext(dims_ext_opt, feat_ext_opt)?;
     let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
+    let size = temporal_window_sizer(engine, catalog, pq, explicit_dims, bbox).await?;
     let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_feature_grid(
         &mask,
         bbox,
         resolve_bbox_dst_crs(pq),
         pq.coord_crs_epsg,
-        explicit_dims,
-        pq.image_max_size(),
-        pq.width,
-        pq.height,
+        size,
     )?;
     render_temporal_mosaic_bbox(
         engine,

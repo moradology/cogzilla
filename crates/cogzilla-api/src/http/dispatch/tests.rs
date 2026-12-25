@@ -732,13 +732,16 @@ mod ogc_regressions {
         );
         let (h, w, _) = coverage_shape(&engine, &uri).await;
         assert_eq!((w, h), (200, 8));
-        // Requested sizes are still passed through to /zarr/bbox.
+        // Requested sizes are still passed through to /zarr/bbox. The window is square in
+        // degrees but the store's pixels are not, so `max_size` keeps the native aspect.
         for (size, expected) in [
             ("width=50&height=20", (50, 20)),
-            ("max_size=100", (100, 100)),
+            ("max_size=100", (100, 80)),
         ] {
-            let (h, w, _) = coverage_shape(&engine, &format!("{zarr}&{around}&{size}")).await;
-            assert_eq!((w, h), expected, "{size}");
+            for route in [&zarr, &cog] {
+                let (h, w, _) = coverage_shape(&engine, &format!("{route}&{around}&{size}")).await;
+                assert_eq!((w, h), expected, "{route} {size}");
+            }
         }
     }
 

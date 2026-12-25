@@ -9,12 +9,13 @@ fn parse_dims_ext_valid_and_invalid_cases() {
         ((512, 256), Some("png"))
     );
     assert_eq!(parse_dims_ext("1x1").unwrap(), ((1, 1), None));
+    // The `/cog` limit, which `?width=` and `?height=` have too.
     assert_eq!(
-        parse_dims_ext("2048x2048.tif").unwrap(),
-        ((2048, 2048), Some("tif"))
+        parse_dims_ext("4096x4096.tif").unwrap(),
+        ((4096, 4096), Some("tif"))
     );
 
-    for bad in ["256", "axb", "0x10", "10x0", "2049x10", "10x2049", ""] {
+    for bad in ["256", "axb", "0x10", "10x0", "4097x10", "10x4097", ""] {
         assert!(
             matches!(parse_dims_ext(bad), Err(ZarrError::InvalidSelection { .. })),
             "expected InvalidSelection for {bad:?}"

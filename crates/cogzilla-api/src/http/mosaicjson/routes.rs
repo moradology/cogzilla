@@ -8,7 +8,9 @@ use crate::http::Resp;
 use crate::http::array_resolve::{array_asked, mosaic_array_in_its_type};
 use crate::http::format::DefaultBands;
 use crate::http::geo::{bbox_to_wgs84, coord_to_lonlat};
-use crate::http::mosaic_composite::{MosaicCompositeTarget, render_mosaic_scenes_bbox_composite};
+use crate::http::mosaic_composite::{
+    MosaicCompositeTarget, mosaic_window_sizer, render_mosaic_scenes_bbox_composite,
+};
 use crate::http::mosaic_render::filter_params_from_pq;
 use crate::http::mosaic_render::{
     build_mosaic_tile_request, implicit_style_bands, prepare_mosaic_pq, prepare_mosaic_tile_format,
@@ -526,15 +528,13 @@ where
     let mosaic = endpoint.resolve(engine).await?;
     let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let (_, mut scenes) = query_scenes_wgs84(&mosaic, bbox, pq, None).await?;
+    let size = mosaic_window_sizer(engine, &scenes, pq, explicit_dims, bbox).await?;
     let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_feature_grid(
         &mask,
         bbox,
         resolve_bbox_dst_crs(pq),
         pq.coord_crs_epsg,
-        explicit_dims,
-        pq.image_max_size(),
-        pq.width,
-        pq.height,
+        size,
     )?;
     add_count_halo_scenes(&mosaic, pq, &mut scenes, out_bbox, &dst_crs, (out_w, out_h)).await?;
     composite_and_attach(
@@ -582,16 +582,14 @@ async fn handle_mosaic_bbox(
         bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?,
     );
     let (_, mut scenes) = query_scenes_wgs84(&mosaic, wgs_bbox, pq, None).await?;
+    let size = mosaic_window_sizer(engine, &scenes, pq, explicit_dims, wgs_bbox).await?;
     let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_bbox_grid(
         bbox,
         wgs_bbox,
         resolve_bbox_dst_crs(pq),
         pq.coord_crs_epsg,
         pq.coord_crs_3857,
-        explicit_dims,
-        pq.image_max_size(),
-        pq.width,
-        pq.height,
+        size,
     )?;
     add_count_halo_scenes(&mosaic, pq, &mut scenes, out_bbox, &dst_crs, (out_w, out_h)).await?;
     composite_and_attach(

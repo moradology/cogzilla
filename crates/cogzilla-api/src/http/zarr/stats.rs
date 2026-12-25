@@ -294,9 +294,12 @@ pub(super) async fn handle_post_feature(
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(engine, q, true, false).await?;
     let (mut opts, _) = resolve_zarr_auto_rescale(engine, &reader, q, &spec).await?;
-    let (out_w, out_h) = dims.unwrap_or((256, 256));
     let (dst_crs, dst_epsg, dst_bounds) =
         resolve_zarr_feature_bounds(&mask, wgs_bbox, q.coord_crs, q.dst_crs)?;
+    let (out_w, out_h) = match dims {
+        Some(dims) => dims,
+        None => super::render::window_dims(q, &reader, &dst_crs, dst_bounds)?,
+    };
     opts.resample = q
         .resample_for(&reader.asset.geo.crs.model, &dst_crs, false)
         .0;

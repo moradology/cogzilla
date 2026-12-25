@@ -1647,7 +1647,11 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         }
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
-            let (nb, vals, _, _) = acc.into_f32(default_nb);
+            let (nb, mut vals, _, _) = acc.into_f32(default_nb);
+            if nb == 3 {
+                let alpha = alpha_out.as_deref_mut();
+                crate::style::paint::fill_missing_terrain_planes(&mut vals, alpha, &treq.style);
+            }
             let bytes = encode_raw_f32_or_npy(
                 &vals,
                 nb,

@@ -12,6 +12,7 @@ use cogzilla_tiler::ComplexMode;
 use cogzilla_tiler::GeoBox;
 use cogzilla_tiler::ZarrError;
 use cogzilla_tiler::plan::dims::tms_is_crs84;
+use cogzilla_tiler::stac::server_render::shared_grid_window_dims;
 #[cfg(test)]
 pub(super) use cogzilla_tiler::zarr::reproject_bbox_between_crs;
 use cogzilla_tiler::zarr::{
@@ -725,7 +726,18 @@ async fn handle_rect_common(
             }
             .into());
         };
-        let (w, h) = dims.unwrap_or_else(|| bbox_dims(q, bounds));
+        let (w, h) = match dims {
+            Some(dims) => dims,
+            None => {
+                // The pair is on one grid, so either variable sizes the window.
+                let mut first = q.clone();
+                first.common.algorithm = None;
+                first.zp.variables.clear();
+                first.zp.variable = Some(vars[0].clone());
+                let reader = open_zarr_reader(engine, &first, true, false).await?;
+                window_dims(q, &reader, &crs, bounds)?
+            }
+        };
         let (body, ct, token) = super::vector_field::render_vector_rect(
             engine,
             q,
@@ -755,7 +767,10 @@ async fn handle_rect_common(
     let (mut opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q, &render_spec).await?;
     let (dst_crs, dst_epsg, dst_bounds, (out_w, out_h)) = match target {
         Some((crs, epsg, bounds)) => {
-            let wh = dims.unwrap_or_else(|| bbox_dims(q, bounds));
+            let wh = match dims {
+                Some(dims) => dims,
+                None => window_dims(q, &reader, &crs, bounds)?,
+            };
             (crs, epsg, bounds, wh)
         }
         None => {
@@ -824,17 +839,33 @@ async fn handle_rect_common(
     Ok(resp)
 }
 
-/// Output size of a `/zarr/bbox` request without `{width}x{height}` in its path.
-fn bbox_dims(q: &ZarrQuery, bounds: [f64; 4]) -> (u32, u32) {
-    if q.common.width.is_none() && q.common.height.is_none() && q.max_size().unwrap_or(0) == 0 {
-        return (256, 256);
+/// Output size of a `/zarr/bbox` or `/zarr/feature` request without `{width}x{height}` in its
+/// path: the `/cog` rule on the array's native grid (the mean spacing of an irregular one).
+pub(super) fn window_dims(
+    q: &ZarrQuery,
+    reader: &ServerZarrReader,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+) -> Result<(u32, u32), TilerError> {
+    let (w, h) = (q.common.width, q.common.height);
+    if let (Some(w), Some(h)) = (w, h) {
+        return Ok((w.clamp(1, 4096), h.clamp(1, 4096)));
     }
-    cogzilla_tiler::plan::dims::bbox_aspect_dims(
-        bounds,
-        q.max_size().unwrap_or(256),
-        q.common.width,
-        q.common.height,
-    )
+    let geo = &reader.asset.geo;
+    let grid = match geo.regular_affine() {
+        Some(&affine) => GeoBox::new(geo.crs.model.clone(), affine, geo.width, geo.height),
+        None => GeoBox::from_bbox(geo.bounds, geo.crs.model.clone(), geo.width, geo.height),
+    }
+    .map_err(|e| invalid(e.to_string()))?;
+    Ok(shared_grid_window_dims(
+        &grid,
+        dst_crs,
+        cogzilla_tiler::geo::bbox_to_wgs84(dst_bounds, Some(dst_crs))?,
+        dst_bounds,
+        q.max_size().unwrap_or(0),
+        w,
+        h,
+    ))
 }
 
 pub(super) async fn handle_preview(

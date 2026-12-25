@@ -1762,3 +1762,56 @@ async fn zarr_statistics_route_resampling_by_crs_3289() {
         }
     }
 }
+
+#[tokio::test]
+async fn zarr_bbox_and_feature_are_sized_from_the_native_grid_3191() {
+    let dir = super::test_fixtures::make_temp_dir("native_sizing_3191");
+    // Pixels of 0.1 by 0.05 degrees over (-3, -3, 3, 3).
+    let xs: Vec<f64> = (0..60).map(|i| -2.95 + 0.1 * f64::from(i)).collect();
+    let ys: Vec<f64> = (0..120).map(|i| 2.975 - 0.05 * f64::from(i)).collect();
+    let url = super::test_fixtures::write_geo_zarr_v3_grid(&dir.0, &xs, &ys, &vec![1.0; 60 * 120]);
+    let engine = Arc::new(crate::TileEngine::new(4 * 1024 * 1024));
+    let polygon = br#"{"type":"Polygon","coordinates":[[[-2.22,-0.95],[0.84,-0.95],[0.84,0.83],[-2.22,0.83],[-2.22,-0.95]]]}"#;
+    for (size, height, width) in [
+        ("", 36, 31),
+        ("width=41&height=13", 13, 41),
+        ("width=37", 44, 37),
+        ("height=23", 23, 20),
+        ("max_size=29", 29, 25),
+        ("max_size=3000", 36, 31),
+        ("max_size=0", 36, 31),
+    ] {
+        for (method, route) in [
+            (Method::GET, "bbox/-2.22,-0.95,0.84,0.83.npy"),
+            (Method::POST, "feature.npy"),
+        ] {
+            let uri = format!("/zarr/{route}?url={url}&variable=band&{size}");
+            let body = if method == Method::POST {
+                Bytes::from_static(polygon)
+            } else {
+                Bytes::new()
+            };
+            let (status, _, npy) =
+                crate::http::test_support::send_req(&engine, method, &uri, &[], body).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let shape = cogzilla_raster::parse_npy_header(&npy).unwrap().shape;
+            assert_eq!(shape[1..], [height, width], "{uri}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn zarr_vector_bbox_is_sized_from_the_native_grid_3191() {
+    let dir = super::test_fixtures::make_temp_dir("vector_sizing_3191");
+    let xs: Vec<f64> = (0..20).map(|i| 0.05 + 0.1 * f64::from(i)).collect();
+    let ys: Vec<f64> = (0..40).map(|i| 1.975 - 0.05 * f64::from(i)).collect();
+    let url = super::test_fixtures::write_geo_zarr_v3_grid(&dir.0, &xs, &ys, &vec![1.0; 800]);
+    let engine = Arc::new(crate::TileEngine::new(4 * 1024 * 1024));
+    let uri = format!(
+        "/zarr/bbox/0.5,0.5,1.5,1.5.npy?url={url}&variables=band,band&algorithm=divergence"
+    );
+    let (status, _, npy) = zarr_get(&engine, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&npy));
+    let shape = cogzilla_raster::parse_npy_header(&npy).unwrap().shape;
+    assert_eq!(shape[1..], [20, 10]);
+}
