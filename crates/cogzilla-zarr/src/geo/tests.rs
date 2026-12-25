@@ -1844,3 +1844,30 @@ async fn curvilinear_huge_longitude_stride_subdivision_is_bounded_3278() {
     assert_eq!([w, e], [-180.0, 180.0]);
     assert!(s.is_finite() && n == 90.0, "{s}..{n}");
 }
+
+#[test]
+fn float32_tight_nonuniform_coords_are_not_classified_as_regular_3092() {
+    let step_ulp = 2.0_f32.powi(-17);
+    let asc: Vec<f64> = [0.0_f32, 1.0, 5.0]
+        .into_iter()
+        .map(|k| (-100.0_f32 + k * step_ulp) as f64)
+        .collect();
+    let mut desc = asc.clone();
+    desc.reverse();
+
+    assert!(
+        check_regular_axis_with_dtype("x", &asc, SampleType::Float32).is_err(),
+        "non-uniform Float32 ascending coords must not pass regularity check"
+    );
+    assert!(
+        check_regular_axis_with_dtype("x", &desc, SampleType::Float32).is_err(),
+        "non-uniform Float32 descending coords must not pass regularity check"
+    );
+
+    // Same guard for tight Float64 spacing below the 1e-9 absolute term.
+    let f64_nonuniform = [0.0_f64, 1e-10, 5e-10];
+    assert!(
+        check_regular_axis_with_dtype("x", &f64_nonuniform, SampleType::Float64).is_err(),
+        "non-uniform tight Float64 coords must not pass regularity check"
+    );
+}
