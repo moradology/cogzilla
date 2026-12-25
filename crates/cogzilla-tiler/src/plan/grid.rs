@@ -251,8 +251,10 @@ impl<'a> ValidatedGrid<'a> {
 
 impl NorthUp {
     #[inline]
-    #[cfg_attr(not(any(feature = "zarr", feature = "mosaic")), allow(dead_code))]
-    #[cfg_attr(not(feature = "native-io"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(feature = "zarr", feature = "mosaic"), feature = "native-io")),
+        allow(dead_code)
+    )]
     pub(crate) const fn bbox(&self) -> [f64; 4] {
         self.bbox
     }

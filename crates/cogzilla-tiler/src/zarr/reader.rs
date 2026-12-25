@@ -583,9 +583,9 @@ impl<S: ByteStore> ZarrReader<S> {
         #[cfg(not(feature = "vector"))]
         {
             let _ = (target_geobox, geojson_crs);
-            return Err(TilerError::BadRequest(
+            Err(TilerError::BadRequest(
                 "vector/contour extraction requires the `vector` feature".into(),
-            ));
+            ))
         }
         #[cfg(feature = "vector")]
         {

@@ -191,10 +191,10 @@ impl<S: ByteStore> ResolvedAssets<S> {
         if vec.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
             Self::AllCog(
                 vec.into_iter()
-                    .filter_map(|a| match a {
-                        StacRasterAsset::Cog(c) => Some(c),
+                    .map(|a| match a {
+                        StacRasterAsset::Cog(c) => c,
                         #[cfg(feature = "zarr")]
-                        StacRasterAsset::Zarr(_) => None,
+                        StacRasterAsset::Zarr(_) => unreachable!("checked all Cog above"),
                         #[cfg(not(feature = "zarr"))]
                         StacRasterAsset::_Phantom(_, never) => match never {},
                     })

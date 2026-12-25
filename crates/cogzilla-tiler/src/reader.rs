@@ -833,9 +833,9 @@ pub(crate) fn encode_geotiff_f32_chw_output(
 ) -> Result<EncodedOutput, TilerError> {
     #[cfg(not(feature = "writer"))]
     {
-        return Err(TilerError::BadRequest(
+        Err(TilerError::BadRequest(
             "GeoTIFF encoding requires the `writer` feature".into(),
-        ));
+        ))
     }
     #[cfg(feature = "writer")]
     {
@@ -946,9 +946,9 @@ pub(crate) fn prepare_vector_read(
     #[cfg(not(feature = "vector"))]
     {
         let _ = (target_geobox, plan);
-        return Err(TilerError::BadRequest(
+        Err(TilerError::BadRequest(
             "vector/contour extraction requires the `vector` feature".into(),
-        ));
+        ))
     }
     #[cfg(feature = "vector")]
     {
@@ -984,9 +984,9 @@ pub(crate) fn encode_vector_from_buffer(
     #[cfg(not(feature = "vector"))]
     {
         let _ = (buf, target_geobox, clip_bbox, sample_geobox, plan);
-        return Err(TilerError::BadRequest(
+        Err(TilerError::BadRequest(
             "vector/contour extraction requires the `vector` feature".into(),
-        ));
+        ))
     }
     #[cfg(feature = "vector")]
     {
@@ -1160,9 +1160,9 @@ pub fn encode_geotiff_from_buffer(
     #[cfg(not(feature = "writer"))]
     {
         let _ = (buf, opts, placement);
-        return Err(TilerError::BadRequest(
+        Err(TilerError::BadRequest(
             "GeoTIFF encoding requires the `writer` feature".into(),
-        ));
+        ))
     }
     #[cfg(feature = "writer")]
     {

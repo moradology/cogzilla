@@ -36,9 +36,11 @@ use crate::stac::server_helpers::PointStackMode;
 
 #[cfg(feature = "stac")]
 use super::parse::expression_parts;
-use super::parse::{PointExpr, apply_batch_expression, place_sampled_bands, select_matrix_bands};
+use super::parse::{PointExpr, place_sampled_bands, select_matrix_bands};
 #[cfg(feature = "zarr")]
-use super::parse::{build_points_response_json, build_profile_response_json};
+use super::parse::{
+    apply_batch_expression, build_points_response_json, build_profile_response_json,
+};
 
 /// Every source band, alpha included.
 fn all_bands(bands: DefaultBands) -> Vec<u16> {
