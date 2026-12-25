@@ -2,7 +2,9 @@
 
 use cogzilla_tiler::OpenedCog;
 use cogzilla_tiler::ZarrGeo;
-use cogzilla_tiler::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, resolve_cog_rpc};
+use cogzilla_tiler::ortho::{
+    OrthoOptions, cog_tms_zoom_range_resolved, resolve_cog_rpc_with_terrain,
+};
 use cogzilla_tiler::zarr::zoom_range_for_zarr_geo;
 use cogzilla_tiler::{ALL_TMS, TmsDef};
 use cogzilla_tiler::{CogBlockStore, TilerContext, TilerError};
@@ -151,7 +153,7 @@ pub fn build_wmts_capabilities_multi(
 }
 
 /// TiTiler-compatible TileJSON 3.0.0 (`/cog/{tms}/tilejson.json`) honouring RPC orthorectification.
-pub fn build_tilejson_with_ortho<S: CogBlockStore>(
+pub async fn build_tilejson_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
     host: &str,
@@ -159,12 +161,12 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
     raw_query: &str,
     ortho: &OrthoOptions,
 ) -> Result<Value, TilerError> {
-    Ok(build_tilejson_3(cog_tilejson_spec(
-        engine, cog, host, tms, raw_query, ortho,
-    )?))
+    Ok(build_tilejson_3(
+        cog_tilejson_spec(engine, cog, host, tms, raw_query, ortho).await?,
+    ))
 }
 
-pub(crate) fn cog_tilejson_spec<'a, S: CogBlockStore>(
+pub(crate) async fn cog_tilejson_spec<'a, S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &'a OpenedCog,
     host: &str,
@@ -174,12 +176,13 @@ pub(crate) fn cog_tilejson_spec<'a, S: CogBlockStore>(
 ) -> Result<TileJsonSpec<'a>, TilerError> {
     let _ = engine.get_or_build_crs_arc(cog)?;
     let full = cog.index.full_res();
-    let bounds = if let Some(resolved) = resolve_cog_rpc(cog, ortho)? {
+    let rpc = resolve_cog_rpc_with_terrain(engine, cog, ortho).await?;
+    let bounds = if let Some(resolved) = &rpc {
         resolved.wgs84_bounds(full)
     } else {
         engine.cached_wgs84_bounds(cog)?
     };
-    let (minzoom, maxzoom) = cog_tms_zoom_range_with_ortho(engine, cog, tms, ortho)?;
+    let (minzoom, maxzoom) = cog_tms_zoom_range_resolved(engine, cog, tms, rpc.as_ref())?;
     let origin = normalize_http_origin(host);
     let tile_url =
         TileTemplate::from_query(&origin, "cog", tms, Template::TileJson, raw_query, None).href;

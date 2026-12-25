@@ -10,7 +10,10 @@ use futures_util::future::try_join_all;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
-use crate::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, cog_wgs84_bounds_with_ortho};
+use crate::ortho::{
+    OrthoOptions, cog_tms_zoom_range_with_ortho, cog_wgs84_bounds_resolved,
+    cog_wgs84_bounds_with_ortho, resolve_cog_rpc,
+};
 use crate::output::select::DefaultBands;
 use crate::stac::item::{
     AssetFormat, EpochAssetSelection, MultiEpochPlan, StacAssetMeta, StacItem, StacZarrSlotOpts,
@@ -101,13 +104,30 @@ impl<S: ByteStore> StacRasterAsset<S> {
         }
     }
 
-    pub fn wgs84_bounds_with_ortho<C: CogBlockStore>(
+    /// Footprint without request ortho options.
+    pub fn wgs84_bounds<C: CogBlockStore>(
+        &self,
+        ctx: &TilerContext<C>,
+    ) -> Result<[f64; 4], TilerError> {
+        match self {
+            Self::Cog(cog) => {
+                let rpc = resolve_cog_rpc(cog, &OrthoOptions::default())?;
+                cog_wgs84_bounds_resolved(ctx, cog, rpc.as_ref())
+            }
+            #[cfg(feature = "zarr")]
+            Self::Zarr(z) => Ok(z.wgs84_bounds),
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
+        }
+    }
+
+    pub async fn wgs84_bounds_with_ortho<C: CogBlockStore>(
         &self,
         ctx: &TilerContext<C>,
         ortho: &OrthoOptions,
     ) -> Result<[f64; 4], TilerError> {
         match self {
-            Self::Cog(cog) => cog_wgs84_bounds_with_ortho(ctx, cog, ortho),
+            Self::Cog(cog) => cog_wgs84_bounds_with_ortho(ctx, cog, ortho).await,
             #[cfg(feature = "zarr")]
             Self::Zarr(z) => Ok(z.wgs84_bounds),
             #[cfg(not(feature = "zarr"))]
@@ -124,7 +144,8 @@ impl<S: ByteStore> StacRasterAsset<S> {
             Self::Cog(cog) => {
                 let crs = ctx.get_or_build_crs(cog)?;
                 let full = cog.index.full_res();
-                let wgs84 = cog_wgs84_bounds_with_ortho(ctx, cog, ortho)?;
+                let rpc = resolve_cog_rpc(cog, ortho)?;
+                let wgs84 = cog_wgs84_bounds_resolved(ctx, cog, rpc.as_ref())?;
                 let (nat_epsg, nat_bbox) = crate::geo::cog_native_epsg_and_bounds(cog);
                 Ok((
                     crs,
@@ -153,14 +174,14 @@ impl<S: ByteStore> StacRasterAsset<S> {
         }
     }
 
-    pub fn zoom_range<C: CogBlockStore>(
+    pub async fn zoom_range<C: CogBlockStore>(
         &self,
         ctx: &TilerContext<C>,
         tms: &cogzilla_tms::TmsDef,
         ortho: &OrthoOptions,
     ) -> Result<(u8, u8), TilerError> {
         match self {
-            Self::Cog(cog) => cog_tms_zoom_range_with_ortho(ctx, cog, tms.id, ortho),
+            Self::Cog(cog) => cog_tms_zoom_range_with_ortho(ctx, cog, tms.id, ortho).await,
             #[cfg(feature = "zarr")]
             Self::Zarr(z) => Ok(zarr_zoom_range(tms, z)),
             #[cfg(not(feature = "zarr"))]

@@ -20,14 +20,14 @@ use crate::bbox::{
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
+#[cfg(feature = "zonal")]
+use crate::geo::dataset_native_crs_and_bounds_with_ortho;
 use crate::geo::{normalize_render_bbox, reproject_wgs84_bounds};
-use crate::ortho::{OrthoOptions, cog_wgs84_bounds_with_ortho};
+use crate::ortho::{OrthoOptions, cog_wgs84_bounds_resolved, resolve_cog_rpc};
 #[cfg(feature = "zonal")]
 use crate::plan::RenderStyle;
 #[cfg(feature = "zonal")]
 use crate::statistics::compute_statistics_with_options;
-#[cfg(feature = "zonal")]
-use crate::{geo::dataset_native_crs_and_bounds_with_ortho, ortho::resolve_cog_rpc};
 
 /// Options for building a STAC 1.1.0 Item JSON from a COG (`GET /cog/stac`).
 #[derive(Debug, Clone)]
@@ -56,9 +56,14 @@ pub async fn build_cog_stac_item<S: CogBlockStore>(
     opts: CogStacItemOpts,
 ) -> Result<serde_json::Value, TilerError> {
     let (_crs, native_epsg, native_bounds) =
-        dataset_native_crs_and_bounds_with_ortho(tiler, cog, ortho)?;
+        dataset_native_crs_and_bounds_with_ortho(tiler, cog, ortho).await?;
     let full = cog.index.full_res();
-    let wgs_bbox = cog_wgs84_bounds_with_ortho(tiler, cog, ortho)?;
+    // RPC native bounds already are the (terrain-draped) WGS84 bounds.
+    let wgs_bbox = if resolve_cog_rpc(cog, ortho)?.is_some() {
+        native_bounds
+    } else {
+        cog_wgs84_bounds_resolved(tiler, cog, None)?
+    };
     let [w, s, e, n] = wgs_bbox;
     let [nw, ns, ne, nn] = native_bounds;
 
@@ -318,7 +323,7 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
 pub type ResolvedCogMapBboxes = (CrsModel, Option<u16>, bool, [f64; 4], [f64; 4]);
 
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_cog_map_crs_and_bboxes<S: CogBlockStore>(
+pub async fn resolve_cog_map_crs_and_bboxes<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     cog: &OpenedCog,
     ortho: &OrthoOptions,
@@ -340,7 +345,11 @@ pub fn resolve_cog_map_crs_and_bboxes<S: CogBlockStore>(
         let ob = crate::geo::map_output_bbox(raw_bbox, bbox_crs.map(|(c, _)| c), &dst_crs)?;
         (wb, ob)
     } else {
-        let wb = cog_wgs84_bounds_with_ortho(tiler, cog, ortho)?;
+        let wb = if resolve_cog_rpc(cog, ortho)?.is_some() {
+            native_bounds
+        } else {
+            cog_wgs84_bounds_resolved(tiler, cog, None)?
+        };
         let ob = if !used_native_crs {
             if cog.index.full_res().gcp_poly.is_none() {
                 crate::geo::map_projected_bounds_or_wgs84(native_bounds, &native_crs, wb, &dst_crs)?

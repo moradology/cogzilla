@@ -58,10 +58,12 @@ use cogzilla_tiler::analytics::{
     resolve_cog_map_crs_and_bboxes,
 };
 use cogzilla_tiler::bbox::{BboxStatsRequest, render_bbox_stats_in_crs};
+use cogzilla_tiler::geo::dataset_native_crs_and_bounds_resolved;
 use cogzilla_tiler::metadata::{
-    build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate,
+    build_cog_info_geojson_resolved, build_cog_info_resolved, build_cog_validate,
+    resolve_metadata_rpc,
 };
-use cogzilla_tiler::ortho::cog_tms_zoom_range_with_ortho;
+use cogzilla_tiler::ortho::{cog_tms_zoom_range_resolved, resolve_cog_rpc_with_terrain};
 use cogzilla_tiler::output::select::DefaultBands;
 use cogzilla_tiler::point_batch::{
     PointBands, cog_band_descriptions_for_names, stacked_band_descriptions,
@@ -101,27 +103,36 @@ pub(super) fn effective_nodata_override(
     if all_match { None } else { Some(nd) }
 }
 
-fn cog_bounds(
+async fn cog_bounds(
     engine: &TileEngine,
     cog: &Arc<cogzilla_tiler::OpenedCog>,
     ortho: &cogzilla_tiler::OrthoOptions,
 ) -> Result<[f64; 4], TilerError> {
-    Ok(cog_reader(engine, cog).info_with_ortho(ortho)?.bounds_wgs84)
+    Ok(cog_reader(engine, cog)
+        .info_with_terrain(ortho)
+        .await?
+        .bounds_wgs84)
 }
 
 type NativeCrsAndBounds = (cogzilla_tiler::CrsModel, Option<u16>, [f64; 4]);
 
-fn cog_native_crs_and_bounds_opt(
+/// WGS84 bounds and, unless GCP-warped, the native CRS and bounds, from one sensor model.
+fn cog_extents(
     engine: &TileEngine,
-    cog: &cogzilla_tiler::OpenedCog,
-    ortho: &cogzilla_tiler::OrthoOptions,
-) -> Result<Option<NativeCrsAndBounds>, TilerError> {
-    if cog.index.full_res().gcp_poly.is_some() {
-        return Ok(None);
-    }
-    Ok(Some(dataset_native_crs_and_bounds_with_ortho(
-        engine, cog, ortho,
-    )?))
+    cog: &Arc<cogzilla_tiler::OpenedCog>,
+    rpc: Option<cogzilla_tiler::ortho::ResolvedCogRpc>,
+) -> Result<([f64; 4], Option<NativeCrsAndBounds>), TilerError> {
+    let native = if cog.index.full_res().gcp_poly.is_some() {
+        None
+    } else {
+        Some(dataset_native_crs_and_bounds_resolved(
+            &engine.tiler,
+            cog,
+            rpc.as_ref(),
+        )?)
+    };
+    let wgs84 = cog_reader(engine, cog).info_resolved(rpc)?.bounds_wgs84;
+    Ok((wgs84, native))
 }
 
 pub(in crate::http) async fn render_cogs_with_plan(
@@ -393,10 +404,10 @@ where
             async {
                 let ortho = pq.ortho_options();
                 let cogs = open_query_urls(&engine, &pq.urls, None).await?;
-                let bounds = cog_bounds(&engine, &cogs[0], &ortho)?;
+                let rpc = resolve_cog_rpc_with_terrain(&engine.tiler, &cogs[0], &ortho).await?;
+                let (bounds, native) = cog_extents(&engine, &cogs[0], rpc)?;
                 let bounds = match pq.bounds_crs {
                     Some((ref dst, dst_epsg)) => {
-                        let native = cog_native_crs_and_bounds_opt(&engine, &cogs[0], &ortho)?;
                         let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
                         project_bounds_to_crs(bounds, native_ref, dst, dst_epsg)?
                     }
@@ -413,20 +424,31 @@ where
             async {
                 let cogs = open_query_urls(&engine, &pq.urls, None).await?;
                 let url = pq.urls.first().map(String::as_str).unwrap_or("");
-                json_payload_ok(build_cog_validate(&engine.tiler, &cogs[0], url, pq.strict)?)
+                let ortho = pq.ortho_options();
+                json_payload_ok(
+                    build_cog_validate(&engine.tiler, &cogs[0], url, pq.strict, &ortho).await?,
+                )
             }
             .await
         }
         (Method::GET, ["tiles"]) => {
             async {
                 let ortho = pq.ortho_options();
-                let bounds = if !pq.urls.is_empty() {
+                let cogs = if !pq.urls.is_empty() {
                     crate::engine::tolerate_asset_failure(
                         open_query_urls(&engine, &pq.urls, None).await,
                     )?
-                    .and_then(|cogs| cog_bounds(&engine, &cogs[0], &ortho).ok())
                 } else {
                     None
+                };
+                let bounds = match cogs {
+                    Some(cogs) => match cog_bounds(&engine, &cogs[0], &ortho).await {
+                        Ok(b) => Some(b),
+                        // A refused or unreadable DEM must not read as "no bounds".
+                        Err(e) if ortho.dem_url.is_some() => return Err(e),
+                        Err(_) => None,
+                    },
+                    None => None,
                 };
                 Ok(ogc_tilesets_list_resp(
                     host,
@@ -480,7 +502,8 @@ where
                     tms,
                     raw_query,
                     &pq.ortho_options(),
-                )?;
+                )
+                .await?;
                 apply_tilejson_overrides(&mut json, &pq, host, "cog", tms, raw_query);
                 json_payload_ok(json)
             }
@@ -693,14 +716,14 @@ async fn handle_cog_info(
 ) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let cogs = open_query_urls(engine, &pq.urls, None).await?;
+    let rpc = resolve_metadata_rpc(&engine.tiler, &cogs[0], &ortho).await?;
     let mut json = if as_geojson {
-        build_cog_info_geojson_with_ortho(&engine.tiler, &cogs[0], &ortho)?
+        build_cog_info_geojson_resolved(&engine.tiler, &cogs[0], rpc.as_ref())?
     } else {
-        build_cog_info_with_ortho(&engine.tiler, &cogs[0], &ortho)?
+        build_cog_info_resolved(&engine.tiler, &cogs[0], rpc.as_ref())?
     };
     if pq.bounds_crs.is_some() {
-        let wgs84 = cog_bounds(engine, &cogs[0], &ortho)?;
-        let native = cog_native_crs_and_bounds_opt(engine, &cogs[0], &ortho)?;
+        let (wgs84, native) = cog_extents(engine, &cogs[0], rpc)?;
         let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
         let target = if as_geojson {
             &mut json["properties"]
@@ -729,17 +752,33 @@ async fn handle_cog_tileset(
 ) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let tms_def = lookup_tms_or_404(tms)?;
-    let (bounds, minz, maxz) = if !pq.urls.is_empty()
-        && let Some(cogs) =
-            crate::engine::tolerate_asset_failure(open_query_urls(engine, &pq.urls, None).await)?
-        && let Ok(info) = cog_reader(engine, &cogs[0]).info_with_ortho(&ortho)
-        && let Ok((dmin, dmax)) = if tms == "WebMercatorQuad" {
-            Ok((info.minzoom, info.maxzoom))
-        } else {
-            cog_tms_zoom_range_with_ortho(&engine.tiler, &cogs[0], tms, &ortho)
-        } {
+    let cogs = if !pq.urls.is_empty() {
+        crate::engine::tolerate_asset_failure(open_query_urls(engine, &pq.urls, None).await)?
+    } else {
+        None
+    };
+    let mut extent = None;
+    if let Some(cogs) = &cogs {
+        let answer = async {
+            let rpc = resolve_cog_rpc_with_terrain(&engine.tiler, &cogs[0], &ortho).await?;
+            let info = cog_reader(engine, &cogs[0]).info_resolved(rpc.clone())?;
+            let zooms = if tms == "WebMercatorQuad" {
+                Ok((info.minzoom, info.maxzoom))
+            } else {
+                cog_tms_zoom_range_resolved(&engine.tiler, &cogs[0], tms, rpc.as_ref())
+            };
+            Ok::<_, TilerError>(zooms.ok().map(|z| (info.bounds_wgs84, z)))
+        };
+        match answer.await {
+            Ok(found) => extent = found,
+            // A refused or unreadable DEM must not read as "no bounds".
+            Err(e) if ortho.dem_url.is_some() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let (bounds, minz, maxz) = if let Some((bounds, (dmin, dmax))) = extent {
         let (mn, mx) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
-        (Some(info.bounds_wgs84), Some(mn), Some(mx))
+        (Some(bounds), Some(mn), Some(mx))
     } else {
         (None, pq.minzoom, pq.maxzoom)
     };
@@ -983,7 +1022,9 @@ async fn render_cog_raster_tile(
             }
         }
         if !any_intersects {
-            let b = cog_bounds(engine, &cogs[0], &ortho).unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+            let b = cog_bounds(engine, &cogs[0], &ortho)
+                .await
+                .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
             return Err(TilerError::OutOfBounds(format!(
                 "Tile {tms}/{z}/{x}/{y} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
                 b[0], b[1], b[2], b[3]
@@ -1337,7 +1378,7 @@ async fn handle_cog_map(
         .map(|raw| resolve_input_bbox(raw, pq.bbox_crs.as_ref().map(|(c, _)| c)))
         .transpose()?;
     let (native_crs, native_epsg, native_bounds) =
-        dataset_native_crs_and_bounds_with_ortho(engine, &r.cogs[0], &r.ortho)?;
+        dataset_native_crs_and_bounds_with_ortho(engine, &r.cogs[0], &r.ortho).await?;
     let (dst_crs, dst_epsg, used_native_crs, wgs_bbox, out_bbox) = resolve_cog_map_crs_and_bboxes(
         &engine.tiler,
         &r.cogs[0],
@@ -1349,7 +1390,8 @@ async fn handle_cog_map(
         r.render.ct == GEOTIFF_CONTENT_TYPE,
         resolved_raw,
         pq.bbox_crs.as_ref(),
-    )?;
+    )
+    .await?;
     let (out_w, out_h) = if used_native_crs && !rpc_active {
         let px_x = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d).max(1e-12);
         let px_y = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e).max(1e-12);
@@ -1421,7 +1463,10 @@ async fn handle_cog_wmts(
         lookup_tms_or_404(tms)?;
     }
     let cogs = open_query_urls(engine, &pq.urls, None).await?;
-    let bounds = cog_bounds(engine, &cogs[0], &ortho)?;
+    let rpc = resolve_cog_rpc_with_terrain(&engine.tiler, &cogs[0], &ortho).await?;
+    let bounds = cog_reader(engine, &cogs[0])
+        .info_resolved(rpc.clone())?
+        .bounds_wgs84;
     let wmts_params = build_wmts_params(
         host,
         "cog",
@@ -1434,21 +1479,19 @@ async fn handle_cog_wmts(
         raw_query,
     );
     let xml = if let Some(tms) = explicit_tms {
-        let (dmin, dmax) = cog_tms_zoom_range_with_ortho(&engine.tiler, &cogs[0], tms, &ortho)?;
+        let (dmin, dmax) = cog_tms_zoom_range_resolved(&engine.tiler, &cogs[0], tms, rpc.as_ref())?;
         let (minz, maxz) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
         build_wmts_capabilities(tms, minz, maxz, &wmts_params)
     } else {
-        let entries: Vec<(&str, u8, u8)> = cogzilla_tiler::ALL_TMS
-            .iter()
-            .filter_map(|t| {
-                cog_tms_zoom_range_with_ortho(&engine.tiler, &cogs[0], t.id, &ortho)
-                    .ok()
-                    .map(|(dmin, dmax)| {
-                        let (z0, z1) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
-                        (t.id, z0, z1)
-                    })
-            })
-            .collect();
+        let mut entries: Vec<(&str, u8, u8)> = Vec::new();
+        for t in cogzilla_tiler::ALL_TMS.iter() {
+            if let Ok((dmin, dmax)) =
+                cog_tms_zoom_range_resolved(&engine.tiler, &cogs[0], t.id, rpc.as_ref())
+            {
+                let (z0, z1) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
+                entries.push((t.id, z0, z1));
+            }
+        }
         build_wmts_capabilities_multi(&entries, None, &wmts_params)
     };
     Ok((Bytes::from(xml), "application/xml"))
@@ -1543,17 +1586,20 @@ async fn handle_cog_preview(
         let _ = engine.get_or_build_crs(grid_cog)?;
     }
     let rpc_active = cogzilla_tiler::ortho::resolve_cog_rpc(grid_cog, &r.ortho)?.is_some();
-    let (crs_opt, bbox) = if is_georef {
-        (
-            Some(engine.get_or_build_crs(grid_cog)?),
-            cog_bounds(engine, grid_cog, &r.ortho)?,
-        )
+    let (crs_opt, bbox, native) = if is_georef {
+        let crs = engine.get_or_build_crs(grid_cog)?;
+        let rpc = resolve_cog_rpc_with_terrain(&engine.tiler, grid_cog, &r.ortho).await?;
+        let (bbox, native) = cog_extents(engine, grid_cog, rpc)?;
+        (Some(crs), bbox, native)
     } else {
-        (None, [0.0, 0.0, full.width as f64, full.height as f64])
+        (
+            None,
+            [0.0, 0.0, full.width as f64, full.height as f64],
+            None,
+        )
     };
     let (data, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq.dst_crs
     {
-        let native = cog_native_crs_and_bounds_opt(engine, grid_cog, &r.ortho)?;
         let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
         let dst_bbox =
             crate::api::parsing::project_bounds_to_crs(bbox, native_ref, dst_crs, dst_epsg)?;
@@ -1876,7 +1922,7 @@ async fn compute_whole_cog_statistics_json(
     let full = cogs[0].index.full_res();
     let ortho = pq.ortho_options();
     let json = if is_dem_alg {
-        let bbox = cog_bounds(engine, &cogs[0], &ortho)?;
+        let bbox = cog_bounds(engine, &cogs[0], &ortho).await?;
         let (out_w, out_h) = cogzilla_tiler::plan::dims::preview_dims(
             full.width,
             full.height,
@@ -1967,19 +2013,23 @@ where
         build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?
     };
     // Prune the zone stream only when we know the extent of every source.
-    let ds_bounds = pq.zones_url.as_ref().and_then(|_| {
-        let mut bounds = cog_bounds(engine, &cogs[0], &ortho).ok()?;
-        for cog in &cogs[1..] {
-            let b = cog_bounds(engine, cog, &ortho).ok()?;
-            bounds = [
-                bounds[0].min(b[0]),
-                bounds[1].min(b[1]),
-                bounds[2].max(b[2]),
-                bounds[3].max(b[3]),
-            ];
+    let mut ds_bounds: Option<[f64; 4]> = None;
+    if pq.zones_url.is_some() {
+        for cog in &cogs {
+            let Ok(b) = cog_bounds(engine, cog, &ortho).await else {
+                ds_bounds = None;
+                break;
+            };
+            ds_bounds = Some(ds_bounds.map_or(b, |a| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            }));
         }
-        Some(bounds)
-    });
+    }
     let (eng_c, cogs_c, pq_c, ortho_c) = (Arc::clone(engine), cogs, Arc::new(pq.clone()), ortho);
     let compute_for_mask = Arc::new(
         move |mask: Arc<crate::stats::PolygonMask>, bbox: [f64; 4]| {
@@ -2081,3 +2131,5 @@ mod bounds_crs_tests;
 
 #[cfg(test)]
 mod cog_unit_tests;
+#[cfg(test)]
+mod dem_gcp_metadata_tests;

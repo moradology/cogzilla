@@ -67,14 +67,15 @@ fn parse_contours_request(
     ))
 }
 
-fn resolve_contour_bbox_dims(
+async fn resolve_contour_bbox_dims(
     engine: &TileEngine,
     primary_cog: &OpenedCog,
     pq: &ParsedQuery,
 ) -> Result<([f64; 4], CrsModel, u32, u32), TilerError> {
     let ortho = pq.ortho_options();
     let ds_wgs =
-        cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, primary_cog, &ortho)?;
+        cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, primary_cog, &ortho)
+            .await?;
     let (dst_crs, dst_epsg) = pq
         .dst_crs
         .clone()
@@ -339,7 +340,7 @@ pub(super) async fn handle_cog_contours(
 ) -> Result<(Bytes, &'static str), TilerError> {
     let (mode, fmt, spec) = parse_contours_request(pq)?;
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
-    let (dst_bbox, dst_crs, out_w, out_h) = resolve_contour_bbox_dims(engine, &cogs[0], pq)?;
+    let (dst_bbox, dst_crs, out_w, out_h) = resolve_contour_bbox_dims(engine, &cogs[0], pq).await?;
     let bands = scalar_band_request_for_contours(pq, &cogs, None)?;
     extract_cog_contours(
         &engine.tiler,
@@ -370,7 +371,7 @@ pub(super) async fn handle_stac_contours(
     let items = stac_source.load_epochs(engine).await?;
     let stac = resolve_stac_contour_cogs(engine, &items, pq).await?;
     let (dst_bbox, dst_crs, out_w, out_h) =
-        resolve_contour_bbox_dims(engine, &stac.cogs[0], &stac.pq)?;
+        resolve_contour_bbox_dims(engine, &stac.cogs[0], &stac.pq).await?;
     let ortho = stac.pq.ortho_options();
     let values = render_stac_scalar_grid(
         engine,

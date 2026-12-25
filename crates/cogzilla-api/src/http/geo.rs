@@ -29,12 +29,12 @@ pub(super) fn crs_uri(epsg: u16) -> String {
     format!("http://www.opengis.net/def/crs/EPSG/0/{epsg}")
 }
 
-pub(super) fn dataset_native_crs_and_bounds_with_ortho(
+pub(super) async fn dataset_native_crs_and_bounds_with_ortho(
     engine: &TileEngine,
     cog: &cogzilla_tiler::OpenedCog,
     ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<(CrsModel, Option<u16>, [f64; 4]), TilerError> {
-    cogzilla_tiler::geo::dataset_native_crs_and_bounds_with_ortho(&engine.tiler, cog, ortho)
+    cogzilla_tiler::geo::dataset_native_crs_and_bounds_with_ortho(&engine.tiler, cog, ortho).await
 }
 
 pub(super) fn tile_intersects_cog_with_ortho(

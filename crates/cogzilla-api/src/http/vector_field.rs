@@ -122,8 +122,12 @@ where
     let (w, h) = (grid.width as usize, grid.height as usize);
     let mut sources = Vec::with_capacity(cogs.len());
     for cog in cogs {
+        // Only the CRS matters here, so never sample a DEM for it.
         sources.push(
-            super::geo::dataset_native_crs_and_bounds_with_ortho(engine, cog, &plan.ortho)?.0,
+            match cogzilla_tiler::ortho::resolve_cog_rpc(cog, &plan.ortho)? {
+                Some(_) => cogzilla_tiler::CrsModel::WGS84,
+                None => engine.tiler.get_or_build_crs(cog)?,
+            },
         );
     }
     let source = sources[0].clone();

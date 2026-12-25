@@ -254,14 +254,17 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
     assert_eq!(dims, (64, 32));
 
     // asset_info_json (default WGS84 + explicit EPSG:3857 bounds_crs)
-    let info_wgs = asset_info_json(&engine, asset0, None, &ortho).unwrap();
+    let (info_wgs, _) = asset_info_json(&engine, asset0, None, &ortho)
+        .await
+        .unwrap();
     assert!(info_wgs.get("bounds").is_some());
-    let info_3857 = asset_info_json(
+    let (info_3857, _) = asset_info_json(
         &engine,
         asset0,
         Some(&(CrsModel::WEB_MERCATOR, 3857)),
         &ortho,
     )
+    .await
     .unwrap();
     assert!(info_3857.get("bounds").is_some());
 

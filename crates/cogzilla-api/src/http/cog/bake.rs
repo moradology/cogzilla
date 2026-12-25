@@ -100,7 +100,7 @@ pub async fn bake_cog_pmtiles(
     let ortho = pq.ortho_options();
     let cogs =
         open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
-    let bounds = cog_bounds(engine, &cogs[0], &ortho)?;
+    let bounds = cog_bounds(engine, &cogs[0], &ortho).await?;
     let mut metadata = json!({ "name": archive_name(&req.input), "type": "baselayer" });
     match pq.algorithm.as_deref() {
         Some("terrarium") => metadata["encoding"] = json!("terrarium"),

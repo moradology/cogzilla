@@ -23,6 +23,7 @@ use bytes::Bytes;
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::stac::route_ops::ResolvedStacRaw;
 use cogzilla_tiler::stac::server_helpers::{combined_item_id, list_item_asset_keys};
+use cogzilla_tiler::stac::server_ops::combine_slot_wgs84_bounds;
 
 async fn load_optional_bounds(
     engine: &TileEngine,
@@ -30,6 +31,13 @@ async fn load_optional_bounds(
     pq: &ParsedQuery,
 ) -> Result<Option<[f64; 4]>, TilerError> {
     match stac_source.load_epochs(engine).await {
+        // Stored item bboxes predate the requested terrain or height, and a DEM error must
+        // surface rather than read as "no bounds".
+        Ok(items) if pq.ortho_options().is_explicitly_requested() => {
+            compute_epochs_wgs84_bounds(engine, &items, None, pq)
+                .await
+                .map(Some)
+        }
         Ok(items) => Ok(if items.len() <= 1 {
             items.first().and_then(|it| it.bbox)
         } else {
@@ -75,23 +83,32 @@ pub(super) async fn handle_info(
     let raw = resolve_stac_epochs_raw(engine, stac_source, pq, None, None, false).await?;
     let assets = raw.resolved().as_polymorphic();
     let mut map = serde_json::Map::new();
+    let mut slot_bounds = Vec::with_capacity(assets.len());
     for (name, asset) in raw.names().iter().zip(&assets) {
-        map.insert(
-            name.clone(),
-            asset_info_json(engine, asset, pq.bounds_crs.as_ref(), &ortho)?,
-        );
+        let (info, wgs84) = asset_info_json(engine, asset, pq.bounds_crs.as_ref(), &ortho).await?;
+        map.insert(name.clone(), info);
+        slot_bounds.push(wgs84);
     }
     if !as_geojson {
         return json_payload_ok(serde_json::Value::Object(map));
     }
-    let multi_bounds = match &raw {
-        ResolvedStacRaw::Multi(_) => {
-            Some(raw_epochs_wgs84_bounds(engine, &raw, &assets, pq).await?)
-        }
-        ResolvedStacRaw::Single { .. } => None,
+    // A single item's own footprint stands unless the request moves the assets off it.
+    let asset_bounds = if ortho.is_explicitly_requested() {
+        // Reuse the bounds above rather than sampling the DEM a second time.
+        Some(combine_slot_wgs84_bounds(
+            raw.items().len(),
+            &slot_bounds,
+            &raw.slot_epochs(),
+            raw.referenced_epochs(),
+            raw.footprint_mode(),
+        )?)
+    } else if matches!(raw, ResolvedStacRaw::Multi(_)) {
+        Some(raw_epochs_wgs84_bounds(engine, &raw, &assets, pq).await?)
+    } else {
+        None
     };
     let feat =
-        cogzilla_tiler::stac::route_ops::build_stac_info_geojson(raw.items(), map, multi_bounds);
+        cogzilla_tiler::stac::route_ops::build_stac_info_geojson(raw.items(), map, asset_bounds);
     Ok((Bytes::from(feat.to_string()), "application/geo+json"))
 }
 
@@ -152,7 +169,7 @@ pub(super) async fn handle_tilejson(
     let items = raw.items();
     let mut spec = match &assets[0] {
         StacRasterAsset::Cog(cog) => {
-            cog_tilejson_spec(&engine.tiler, cog, host, tms, raw_query, &ortho)?
+            cog_tilejson_spec(&engine.tiler, cog, host, tms, raw_query, &ortho).await?
         }
         StacRasterAsset::Zarr(z) => {
             let tms_def = cogzilla_tiler::lookup_tms(tms)
@@ -262,11 +279,12 @@ pub(super) async fn handle_wmts(
         raw_query,
     );
     let xml = if let Some(tms) = explicit_tms {
-        let (dmin, dmax) = cogzilla_tiler::lookup_tms(tms)
-            .or_else(|| cogzilla_tiler::lookup_tms("WebMercatorQuad"))
-            .map(|t| assets[0].zoom_range(&engine.tiler, t, &ortho))
-            .transpose()?
-            .unwrap_or((0, 24));
+        let tms_def = cogzilla_tiler::lookup_tms(tms)
+            .or_else(|| cogzilla_tiler::lookup_tms("WebMercatorQuad"));
+        let (dmin, dmax) = match tms_def {
+            Some(t) => assets[0].zoom_range(&engine.tiler, t, &ortho).await?,
+            None => (0, 24),
+        };
         let (minz, maxz) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
         build_wmts_capabilities(tms, minz, maxz, &wmts_params)
     } else {
@@ -276,7 +294,8 @@ pub(super) async fn handle_wmts(
             &ortho,
             pq.minzoom,
             pq.maxzoom,
-        )?;
+        )
+        .await?;
         build_wmts_capabilities_multi(&entries, None, &wmts_params)
     };
     Ok((Bytes::from(xml), "application/xml"))

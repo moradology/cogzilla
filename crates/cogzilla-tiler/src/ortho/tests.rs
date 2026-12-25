@@ -1,7 +1,7 @@
 use super::*;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_tiff::RpcCoeffs;
-use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::fixture::{GeoTiffBuilder, RawTiffBuilder};
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
 
 /// Build a well-conditioned linear RPC00B model mapping lon in [10.0, 12.0], lat in [44.0, 46.0]
@@ -411,7 +411,9 @@ async fn bounds_and_zoom_ranges_with_ortho_cover_geotransform_and_rpc() {
     let cog = ctx.open_cog("mem://scene.tif").await.unwrap();
     let dual = store.with_rpc(&cog, sample_rpc());
 
-    let geo_bounds = cog_wgs84_bounds_with_ortho(&ctx, &dual, &OrthoOptions::default()).unwrap();
+    let geo_bounds = cog_wgs84_bounds_with_ortho(&ctx, &dual, &OrthoOptions::default())
+        .await
+        .unwrap();
     assert!((geo_bounds[0] - 10.0).abs() < 1e-6);
     assert!((geo_bounds[2] - 12.0).abs() < 1e-6);
 
@@ -419,32 +421,44 @@ async fn bounds_and_zoom_ranges_with_ortho_cover_geotransform_and_rpc() {
         rpc_override: Some(true),
         ..OrthoOptions::default()
     };
-    let rpc_bounds = cog_wgs84_bounds_with_ortho(&ctx, &dual, &rpc_opts).unwrap();
+    let rpc_bounds = cog_wgs84_bounds_with_ortho(&ctx, &dual, &rpc_opts)
+        .await
+        .unwrap();
     assert!((rpc_bounds[0] - 10.0).abs() < 0.05);
     assert!((rpc_bounds[2] - 12.0).abs() < 0.05);
     assert!((rpc_bounds[1] - 44.0).abs() < 0.05);
     assert!((rpc_bounds[3] - 46.0).abs() < 0.05);
 
     let (zmin_geo, zmax_geo) =
-        cog_web_mercator_zoom_range_with_ortho(&ctx, &dual, &OrthoOptions::default()).unwrap();
+        cog_web_mercator_zoom_range_with_ortho(&ctx, &dual, &OrthoOptions::default())
+            .await
+            .unwrap();
     assert!(zmin_geo <= zmax_geo);
-    let (zmin_rpc, zmax_rpc) =
-        cog_web_mercator_zoom_range_with_ortho(&ctx, &dual, &rpc_opts).unwrap();
+    let (zmin_rpc, zmax_rpc) = cog_web_mercator_zoom_range_with_ortho(&ctx, &dual, &rpc_opts)
+        .await
+        .unwrap();
     assert!(zmin_rpc <= zmax_rpc);
 
     let (cmin_rpc, cmax_rpc) =
-        cog_tms_zoom_range_with_ortho(&ctx, &dual, "WorldCRS84Quad", &rpc_opts).unwrap();
+        cog_tms_zoom_range_with_ortho(&ctx, &dual, "WorldCRS84Quad", &rpc_opts)
+            .await
+            .unwrap();
     assert!(cmin_rpc <= cmax_rpc);
     let (wmin_rpc, wmax_rpc) =
-        cog_tms_zoom_range_with_ortho(&ctx, &dual, "WebMercatorQuad", &rpc_opts).unwrap();
+        cog_tms_zoom_range_with_ortho(&ctx, &dual, "WebMercatorQuad", &rpc_opts)
+            .await
+            .unwrap();
     assert_eq!((wmin_rpc, wmax_rpc), (zmin_rpc, zmax_rpc));
 
     let (cmin_geo, cmax_geo) =
         cog_tms_zoom_range_with_ortho(&ctx, &dual, "WorldCRS84Quad", &OrthoOptions::default())
+            .await
             .unwrap();
     assert!(cmin_geo <= cmax_geo);
     let (unk_min, unk_max) =
-        cog_tms_zoom_range_with_ortho(&ctx, &dual, "UnknownTms", &OrthoOptions::default()).unwrap();
+        cog_tms_zoom_range_with_ortho(&ctx, &dual, "UnknownTms", &OrthoOptions::default())
+            .await
+            .unwrap();
     assert_eq!((unk_min, unk_max), (zmin_geo, zmax_geo));
 }
 
@@ -663,4 +677,291 @@ fn narrow_fixed_height_rpc_crossing_a_tile_is_covered_3189() {
     assert!(hits(10.0));
     assert!(!hits(10.02));
     assert!(!hits(9.5));
+}
+
+/// `n`x`n` RPC centred on `(long_off, 1.0)` over +/-0.02 degrees whose ground track moves west by
+/// `0.02 * relief / 250` degrees per metre of height above 100 m.
+fn relief_rpc(n: u32, long_off: f64, relief: f64) -> RpcCoeffs {
+    let half = f64::from(n) / 2.0;
+    let mut samp_num_coeff = [0.0; 20];
+    samp_num_coeff[1] = 1.0;
+    samp_num_coeff[3] = relief;
+    let mut line_num_coeff = [0.0; 20];
+    line_num_coeff[2] = -1.0;
+    let mut one = [0.0; 20];
+    one[0] = 1.0;
+    RpcCoeffs {
+        err_bias: 0.0,
+        err_rand: 0.0,
+        line_off: half - 0.5,
+        samp_off: half - 0.5,
+        lat_off: 1.0,
+        long_off,
+        height_off: 100.0,
+        line_scale: half,
+        samp_scale: half,
+        lat_scale: 0.02,
+        long_scale: 0.02,
+        height_scale: 250.0,
+        line_num_coeff,
+        line_den_coeff: one,
+        samp_num_coeff,
+        samp_den_coeff: one,
+        pixel_is_area: false,
+    }
+}
+
+/// DEM over `bbox` whose height depends on longitude only.
+fn lon_dem(width: u32, bbox: [f64; 4], height: impl Fn(f64) -> f64) -> bytes::Bytes {
+    let step = (bbox[2] - bbox[0]) / f64::from(width);
+    let row: Vec<f32> = (0..width)
+        .map(|c| height(bbox[0] + (f64::from(c) + 0.5) * step) as f32)
+        .collect();
+    make_f32_dem_tif(width, 16, bbox, &row.repeat(16))
+}
+
+async fn prefetched(dem: bytes::Bytes) -> PrefetchedDem {
+    let store = MemoryByteStore::new();
+    store.insert("mem://dem.tif", dem);
+    let ctx = TilerContext::new(store, 8 * 1024 * 1024);
+    prefetch_dem_for_wgs84_bounds(
+        &ctx,
+        "mem://dem.tif",
+        [0.9, 0.9, 1.1, 1.1],
+        (1e-9, 1e-9),
+        0.0,
+    )
+    .await
+    .unwrap()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn terrain_point_solves_steep_and_slowly_converging_slopes() {
+    // relief 5 moves the ground 4e-4 degrees west per metre.
+    let (relief, b) = (5.0, 4e-4);
+    let model = RpcModel::new(relief_rpc(4, 1.0, relief)).unwrap();
+    // `kb` is the slope of the terrain along the ray: plain iteration diverges above 1 and
+    // needs hundreds of steps just below it.
+    for (kb, cols) in [(3.0, [0.0, 1.0, 4.0]), (-0.97, [1.8, 2.0, 2.2])] {
+        let k: f64 = kb / b;
+        let dem = prefetched(lon_dem(400, [0.8, 0.8, 1.2, 1.2], |lon| {
+            100.0 + k * (lon - 1.0)
+        }))
+        .await;
+        for col in cols {
+            // Longitude under the ray at 100 m, then h = 100 + k (a - b (h - 100) - 1).
+            let a = 1.0 + 0.02 * (col - 2.0) / 2.0;
+            let expected = 100.0 + k * (a - 1.0) / (1.0 + kb);
+            let (lon, _, height) = terrain_point(&model, &dem, 100.0, col, 2.0)
+                .unwrap_or_else(|| panic!("no intersection for kb={kb} col={col}"));
+            // A 0.01 m residual is this far in height along the slope.
+            let slack = 0.01 / (1.0 + kb) + 1e-3;
+            assert!((height - expected).abs() < slack, "{height} vs {expected}");
+            assert!((lon - (a - b * (height - 100.0))).abs() < 1e-12);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn terrain_point_never_returns_a_height_between_coverage_and_fallback() {
+    // 350 m DEM covering only longitudes east of 0.995; the fallback height is 100 m.
+    let dem = prefetched(lon_dem(32, [0.995, 0.9, 1.1, 1.1], |_| 350.0)).await;
+    let model = RpcModel::new(relief_rpc(4, 1.0, 0.5)).unwrap();
+    // Column 2 is inside coverage at 100 m and outside it at 350 m.
+    assert_eq!(terrain_point(&model, &dem, 100.0, 2.0, 2.0), None);
+    for i in 0..=40 {
+        let col = f64::from(i) / 10.0;
+        if let Some((lon, lat, height)) = terrain_point(&model, &dem, 100.0, col, 2.0) {
+            let under = dem.sample_lonlat(lon, lat).unwrap_or(100.0);
+            assert!((under - height).abs() < 0.01, "col {col}: {height} {under}");
+        }
+    }
+    assert_eq!(
+        terrain_point(&model, &dem, 100.0, 0.0, 2.0).unwrap().2,
+        100.0
+    );
+    assert_eq!(
+        terrain_point(&model, &dem, 100.0, 4.0, 2.0).unwrap().2,
+        350.0
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn terrain_slope_changes_zoom_ranges() {
+    let store = MemoryByteStore::new();
+    store.insert("mem://scene.tif", make_u8_scene_tif(256, 256, false));
+    store.insert(
+        "mem://flat.tif",
+        lon_dem(400, [0.8, 0.8, 1.2, 1.2], |_| 100.0),
+    );
+    // kb = -0.75 stretches the ground footprint fourfold in longitude.
+    store.insert(
+        "mem://slope.tif",
+        lon_dem(400, [0.8, 0.8, 1.2, 1.2], |lon| {
+            100.0 - 1875.0 * (lon - 1.0)
+        }),
+    );
+    let ctx = TilerContext::new(store.clone(), 16 * 1024 * 1024);
+    let cog = ctx.open_cog("mem://scene.tif").await.unwrap();
+    let cog = store.with_rpc(&cog, relief_rpc(256, 1.0, 5.0));
+    for tms in ["WebMercatorQuad", "WorldCRS84Quad"] {
+        let mut ranges = Vec::new();
+        for dem in ["mem://flat.tif", "mem://slope.tif"] {
+            let opts = OrthoOptions {
+                dem_url: Some(dem.into()),
+                ..OrthoOptions::default()
+            };
+            ranges.push(
+                cog_tms_zoom_range_with_ortho(&ctx, &cog, tms, &opts)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let [(flat_min, flat_max), (min, max)] = ranges[..] else {
+            unreachable!()
+        };
+        assert!(min < flat_min && max < flat_max, "{tms}: {ranges:?}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn dem_nodata_matches_at_the_stored_precision() {
+    let scaled = "<GDALMetadata><Item name=\"SCALE\" sample=\"0\" role=\"scale\">2</Item>\
+                  <Item name=\"OFFSET\" sample=\"0\" role=\"offset\">5</Item></GDALMetadata>";
+    let grid = || {
+        RawTiffBuilder::new(4, 4)
+            .geo_4326(0.0, 4.0, 1.0)
+            .gdal_metadata(scaled)
+    };
+    let f32s = |nodata: f32| {
+        let mut v = [10.0f32; 16];
+        v[0] = nodata;
+        v
+    };
+    let mut i16s = Vec::new();
+    for i in 0..16 {
+        let v: i16 = if i == 0 { -32768 } else { 10 };
+        i16s.extend_from_slice(&v.to_le_bytes());
+    }
+    let cases = [
+        grid().nodata("-9999.1").pixels_f32(&f32s(-9999.1)),
+        grid().nodata("nan").pixels_f32(&f32s(f32::NAN)),
+        grid()
+            .nodata("-32768")
+            .bps(16)
+            .sample_format(2)
+            .pixels_bytes(i16s),
+    ];
+    for tif in cases {
+        let store = MemoryByteStore::new();
+        store.insert("mem://dem.tif", bytes::Bytes::from(tif.build()));
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let dem = prefetch_dem_for_wgs84_bounds(
+            &ctx,
+            "mem://dem.tif",
+            [0.0, 0.0, 4.0, 4.0],
+            (1.0, 1.0),
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dem.sample_lonlat(0.5, 3.5), None);
+        assert_eq!(dem.sample_lonlat(2.5, 1.5), Some(25.0));
+    }
+
+    // 2^53 + 1 and 2^53 differ only beyond f64 precision.
+    let nodata = (1u64 << 53) + 1;
+    let mut u64s = nodata.to_le_bytes().to_vec();
+    u64s.extend((1..16).flat_map(|_| (nodata - 1).to_le_bytes()));
+    let tif = RawTiffBuilder::new(4, 4)
+        .geo_4326(0.0, 4.0, 1.0)
+        .bps(64)
+        .sample_format(1)
+        .nodata(nodata.to_string())
+        .pixels_bytes(u64s)
+        .build();
+    let store = MemoryByteStore::new();
+    store.insert("mem://dem.tif", bytes::Bytes::from(tif));
+    let ctx = TilerContext::new(store, 1024 * 1024);
+    let dem =
+        prefetch_dem_for_wgs84_bounds(&ctx, "mem://dem.tif", [0.0, 0.0, 4.0, 4.0], (1.0, 1.0), 0.0)
+            .await
+            .unwrap();
+    assert_eq!(dem.sample_lonlat(0.5, 3.5), None);
+    assert_eq!(dem.sample_lonlat(2.5, 1.5), Some((nodata - 1) as f64));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn dateline_rpc_reads_only_the_blocks_it_covers_from_a_global_dem() {
+    let store = MemoryByteStore::new();
+    store.insert("mem://scene.tif", make_u8_scene_tif(4, 4, false));
+    // 45 blocks across: a window that wraps both sides reads the whole row.
+    store.insert(
+        "mem://world.tif",
+        make_f32_dem_tif(720, 360, [-180.0, -90.0, 180.0, 90.0], &[350.0; 720 * 360]),
+    );
+    let ctx = TilerContext::new(store.clone(), 16 * 1024 * 1024);
+    let window = [179.97, 0.98, 180.01, 1.02];
+    let dem = prefetch_dem_for_wgs84_bounds(&ctx, "mem://world.tif", window, (0.01, 0.01), 0.0)
+        .await
+        .unwrap();
+    assert!(dem.tiles.len() <= 4, "{} blocks", dem.tiles.len());
+    for lon in [179.98, -179.995] {
+        assert_eq!(dem.sample_lonlat(lon, 1.0), Some(350.0), "{lon}");
+    }
+    let cog = ctx.open_cog("mem://scene.tif").await.unwrap();
+    let cog = store.with_rpc(&cog, relief_rpc(4, 180.0, 0.5));
+    let opts = OrthoOptions {
+        dem_url: Some("mem://world.tif".into()),
+        ..OrthoOptions::default()
+    };
+    let bounds = cog_wgs84_bounds_with_ortho(&ctx, &cog, &opts)
+        .await
+        .unwrap();
+    assert!((bounds[0] - 179.969_687_5).abs() < 1e-6, "{bounds:?}");
+    assert!((bounds[2] - 180.010_312_5).abs() < 1e-6, "{bounds:?}");
+}
+
+#[tokio::test]
+async fn multi_cog_reader_activates_rpc_for_rpc_only_primary() {
+    use crate::{DatasetReader, MultiCogReader};
+
+    let mut rpc = relief_rpc(1024, 1.0, 0.0);
+    rpc.height_off = 0.0;
+    rpc.samp_num_coeff[7] = 0.2; // L^2
+    rpc.samp_num_coeff[11] = 4.0; // L^3
+    rpc.line_num_coeff[15] = -4.0; // P^3
+    let store = MemoryByteStore::new();
+    let tif = RawTiffBuilder::new(1024, 1024)
+        .pixels_u8(&vec![1; 1 << 20])
+        .build();
+    store.insert("mem://rpc.tif", bytes::Bytes::from(tif));
+    let ctx = Arc::new(TilerContext::new(store.clone(), 1024 * 1024));
+    let cog = ctx.open_cog("mem://rpc.tif").await.unwrap();
+    let cog = store.with_rpc(&cog, rpc);
+    let expected = cog_wgs84_bounds_with_ortho(&ctx, &cog, &OrthoOptions::default())
+        .await
+        .unwrap();
+    let affine = crate::geo::ifd_wgs84_bounds(&CrsModel::WGS84, cog.index.full_res());
+    assert!(
+        (expected[0] - affine[0]).abs() > 1e-3,
+        "{expected:?} {affine:?}"
+    );
+    let zooms =
+        cog_tms_zoom_range_with_ortho(&ctx, &cog, "WebMercatorQuad", &OrthoOptions::default())
+            .await
+            .unwrap();
+    let affine_zooms = cog_tms_zoom_range_resolved(&ctx, &cog, "WebMercatorQuad", None).unwrap();
+    assert_ne!(zooms, affine_zooms);
+    let reader = MultiCogReader::new(ctx, vec![cog]);
+    for info in [reader.info(), reader.try_info().unwrap()] {
+        assert_eq!(info.bounds_wgs84, expected);
+        assert_eq!(info.crs, Some(CrsModel::WGS84));
+        assert_eq!((info.minzoom, info.maxzoom), zooms);
+    }
 }

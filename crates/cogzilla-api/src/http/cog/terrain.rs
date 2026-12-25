@@ -103,12 +103,16 @@ pub(in crate::http) async fn handle_cog_layer_json(
     require_url(pq)?;
     let ortho = pq.ortho_options();
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
-    let bounds = super::cog_bounds(engine, &cogs[0], &ortho)?;
-    let (_, maxz) = cogzilla_tiler::ortho::cog_tms_zoom_range_with_ortho(
+    let rpc = cogzilla_tiler::ortho::resolve_cog_rpc_with_terrain(&engine.tiler, &cogs[0], &ortho)
+        .await?;
+    let bounds = super::cog_reader(engine, &cogs[0])
+        .info_resolved(rpc.clone())?
+        .bounds_wgs84;
+    let (_, maxz) = cogzilla_tiler::ortho::cog_tms_zoom_range_resolved(
         &engine.tiler,
         &cogs[0],
         TERRAIN_TMS,
-        &ortho,
+        rpc.as_ref(),
     )?;
     let maxz = pq.maxzoom.unwrap_or(maxz);
     let query = filter_tile_query(raw_query, &["scheme", "minzoom", "maxzoom"]);

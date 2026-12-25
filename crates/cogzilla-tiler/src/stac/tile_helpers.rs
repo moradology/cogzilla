@@ -417,11 +417,10 @@ pub fn union_assets_wgs84_bounds<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
 ) -> Option<[f64; 4]> {
-    let ortho = OrthoOptions::default();
     crate::stac::server_helpers::combine_all_bounds(
         assets
             .iter()
-            .filter_map(|asset| asset.wgs84_bounds_with_ortho(tiler, &ortho).ok()),
+            .filter_map(|asset| asset.wgs84_bounds(tiler).ok()),
         crate::stac::EpochFootprintMode::Union,
     )
 }
