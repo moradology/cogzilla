@@ -433,6 +433,20 @@ async fn item_fixup_rewrites_jpg_content_type_tilejson_extent_and_reports_bad_po
     assert_eq!(tj_doc["minzoom"], json!(3));
     assert_eq!(tj_doc["maxzoom"], json!(12));
 
+    // `crs=` moves the info.geojson footprint off the degrees extent (#3110).
+    let (gj_out, _) = item_fixup(
+        &["info.geojson"],
+        Some(&extent),
+        &query_pairs("crs=EPSG:3857"),
+        Bytes::from(json!({"type": "Feature", "properties": {}}).to_string()),
+        "application/geo+json",
+    )
+    .unwrap();
+    let gj: Value = serde_json::from_slice(&gj_out).unwrap();
+    let x = gj["bbox"][0].as_f64().unwrap();
+    assert!((x + 1_113_194.907_932_735_7).abs() < 1e-6, "{gj}");
+    assert_eq!(gj["geometry"]["coordinates"][0][0][0].as_f64(), Some(x));
+
     // Invalid expression on point route returns 400 BadRequest Resp.
     let pt_in = Bytes::from(
         json!({"coordinates": [0.0, 0.0], "values": [1.0], "band_names": ["red_b1"]}).to_string(),

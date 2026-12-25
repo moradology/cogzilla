@@ -111,7 +111,8 @@ pub fn build_wmts_xml(
             (name, qs.join("&"), (minzoom, maxzoom))
         })
         .collect();
-    const NOT_TILE_PARAMS: [&str; 10] = [
+    const NOT_TILE_PARAMS: [&str; 11] = [
+        "tilematrixsetid",
         "tile_format",
         "use_epsg",
         "tilesize",

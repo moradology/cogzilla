@@ -29,7 +29,7 @@ use crate::http::parsing::{
     ParsedTilePath, apply_info_bounds_crs_with_native, apply_tilejson_overrides, parse_bbox4,
     parse_point_coord, parse_pq_ext_format, parse_tile_path, parse_wxh_ext, percent_decode,
     project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims_f64,
-    resolve_zoom_range,
+    resolve_zoom_range, set_info_geojson_footprint_from_properties,
 };
 use crate::http::query::ParsedQuery;
 use crate::http::query::parse_bool_encoded as parse_bool_param;
@@ -731,6 +731,9 @@ async fn handle_cog_info(
             &mut json
         };
         apply_info_bounds_crs_with_native(target, wgs84, native_ref, pq.bounds_crs.as_ref())?;
+        if as_geojson {
+            set_info_geojson_footprint_from_properties(&mut json, pq.bounds_crs.as_ref());
+        }
     }
     Ok((
         Bytes::from(json.to_string()),
@@ -2000,7 +2003,10 @@ where
         return Ok(to_http_response_cached(engine, cached, if_none_match));
     }
 
-    if body_bytes.is_empty() && pq.zones_url.is_none() {
+    // `dst_crs` only takes effect on a masked grid, so with it an empty body means the
+    // dataset's full footprint posted as a Feature.
+    let whole_body = body_bytes.is_empty() && pq.zones_url.is_none();
+    if whole_body && pq.dst_crs.is_none() {
         let (bytes, ct) = compute_whole_cog_statistics_json(engine, &pq).await?;
         return Ok(plain_resp(StatusCode::OK, bytes, ct));
     }
@@ -2030,6 +2036,7 @@ where
             }));
         }
     }
+    let cogs_for_bounds = Arc::clone(&cogs[0]);
     let (eng_c, cogs_c, pq_c, ortho_c) = (Arc::clone(engine), cogs, Arc::new(pq.clone()), ortho);
     let compute_for_mask = Arc::new(
         move |mask: Arc<crate::stats::PolygonMask>, bbox: [f64; 4]| {
@@ -2110,6 +2117,15 @@ where
             }
         },
     );
+    if whole_body {
+        let bounds = cog_bounds(engine, &cogs_for_bounds, &pq.ortho_options()).await?;
+        let (_, geometry) = cogzilla_tiler::wgs84_bbox_geometry(bounds);
+        let feature = serde_json::json!({ "type": "Feature", "geometry": geometry });
+        let (mask, bbox) = super::request_helpers::parse_feature_mask_or_null(&feature, None)?;
+        let (stats, _) = compute_for_mask(Arc::new(mask), bbox).await?;
+        let (bytes, ct) = json_payload_ok(stats)?;
+        return Ok(plain_resp(StatusCode::OK, bytes, ct));
+    }
     super::statistics::dispatch_zones_or_geojson_stats(
         engine,
         &pq,

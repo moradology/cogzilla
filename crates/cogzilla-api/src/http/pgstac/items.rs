@@ -1,5 +1,5 @@
 use crate::http::Resp;
-use crate::http::parsing::{parse_y_scale_ext, percent_decode};
+use crate::http::parsing::{parse_y_scale_ext, percent_decode, set_info_geojson_footprint};
 use crate::http::pgstac::collections::{WmtsSource, tileset, tilesets, wmts};
 use crate::http::pgstac::point::point_asset_math;
 use crate::http::pgstac::routes::{MosaicRouteReq, item_path_error, mosaic_route};
@@ -21,7 +21,7 @@ use crate::pgstac_http::item_meta::{
     parse_preview_zero_dims, parse_respelled_headers, validate_item_asset_bidx,
     validate_item_readable_assets,
 };
-use crate::pgstac_http::query_params::error_parameter;
+use crate::pgstac_http::query_params::{error_parameter, query_value};
 use crate::pgstac_http::track_pgstac_wait;
 use crate::stac::{StacItem, stac_item_from_json};
 use bytes::Bytes;
@@ -295,6 +295,17 @@ pub(in crate::http) fn item_fixup(
         };
         detail(StatusCode::BAD_REQUEST, msg)
     })?;
+    // The fixup states the item's footprint in degrees; `crs=` moves it like on `/stac`.
+    if sub == ["info.geojson"]
+        && let Some(e) = extent
+        && let Some(raw) = query_value(pairs, "crs")
+    {
+        let (dst, _) = crate::http::parse_coord_crs_with_epsg(raw)
+            .map_err(|msg| engine_error(&TilerError::BadRequest(msg)))?;
+        let bounds = crate::http::geo::reproject_wgs84_bounds(e.wgs84, &dst)
+            .map_err(|err| engine_error(&err))?;
+        set_info_geojson_footprint(&mut doc, bounds, &dst);
+    }
     Ok((Bytes::from(doc.to_string()), content_type))
 }
 

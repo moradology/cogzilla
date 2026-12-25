@@ -296,7 +296,11 @@ async fn handle_info(
         info[key] = value;
     }
     if as_geojson {
-        let gj = cogzilla_tiler::info_feature(wgs84, info);
+        let mut gj = cogzilla_tiler::info_feature(wgs84, info);
+        crate::http::parsing::set_info_geojson_footprint_from_properties(
+            &mut gj,
+            pq.bounds_crs.as_ref(),
+        );
         Ok(json_ok(&gj, "application/geo+json"))
     } else {
         Ok(json_ok(&info, "application/json"))

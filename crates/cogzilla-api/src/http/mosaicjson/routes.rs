@@ -26,7 +26,7 @@ use crate::http::ogc::{
 use crate::http::parsing::{
     apply_info_bounds_crs, apply_tilejson_overrides, parse_bbox4, parse_point_coord,
     parse_pq_ext_format, parse_u8_like, parse_u32_like, parse_y_scale_ext, resolve_input_bbox,
-    resolve_zoom_range,
+    resolve_zoom_range, set_info_geojson_footprint_from_properties,
 };
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{
@@ -695,10 +695,9 @@ pub(super) async fn handle_mosaic_get(
             let reader = mosaic_reader(engine, &mosaic, pq);
             let (mut props, b) = (mosaic.info_json(), reader.info().bounds_wgs84);
             apply_info_bounds_crs(&mut props, b, pq.bounds_crs.as_ref())?;
-            Ok((
-                Bytes::from(build_mosaic_info_geojson(b, props).to_string()),
-                "application/geo+json",
-            ))
+            let mut feature = build_mosaic_info_geojson(b, props);
+            set_info_geojson_footprint_from_properties(&mut feature, pq.bounds_crs.as_ref());
+            Ok((Bytes::from(feature.to_string()), "application/geo+json"))
         }
         ["assets"] => {
             let mosaic = endpoint.resolve(engine).await?;

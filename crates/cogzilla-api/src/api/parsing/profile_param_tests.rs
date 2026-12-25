@@ -291,3 +291,14 @@ fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflatio
         );
     }
 }
+
+#[test]
+fn filter_tile_queries_drop_tile_matrix_set_id_in_any_case_3110() {
+    let query = "url=a&TileMatrixSetId=WorldCRS84Quad&tilesize=256&tilematrixsetid=x\
+                 &TILEMATRIXSETID&TileMatrix%53etId=y";
+    assert_eq!(
+        super::filter_tile_template_query(query),
+        "url=a&tilesize=256"
+    );
+    assert_eq!(super::filter_tile_query(query, &[]), "url=a&tilesize=256");
+}
