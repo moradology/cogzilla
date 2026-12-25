@@ -176,6 +176,73 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     .await
 }
 
+/// `(width, height)` of a mosaic `/bbox` or `/feature` window: the `/cog` rule, on the
+/// resolution of the first of its `scenes` under `wgs_bbox`. The window's own aspect is used
+/// only when there is none.
+pub(super) async fn mosaic_window_sizer<'a>(
+    engine: &'a TileEngine,
+    scenes: &[Vec<String>],
+    pq: &'a ParsedQuery,
+    explicit_dims: Option<(u32, u32)>,
+    wgs_bbox: [f64; 4],
+) -> Result<impl FnOnce(&cogzilla_tiler::CrsModel, [f64; 4]) -> (u32, u32) + use<'a>, TilerError> {
+    let fixed = explicit_dims.or_else(|| {
+        pq.width
+            .zip(pq.height)
+            .map(|(w, h)| (w.clamp(1, 4096), h.clamp(1, 4096)))
+    });
+    let ortho = pq.ortho_options();
+    let reference = match fixed {
+        Some(_) => None,
+        None => {
+            cogzilla_tiler::mosaic::catalog_ops::mosaic_sizing_cog(
+                &engine.tiler,
+                scenes,
+                wgs_bbox,
+                &ortho,
+            )
+            .await?
+        }
+    };
+    Ok(mosaic_window_sizer_with_cog(
+        engine, reference, pq, fixed, wgs_bbox, ortho,
+    ))
+}
+
+pub(super) fn mosaic_window_sizer_with_cog<'a>(
+    engine: &'a TileEngine,
+    reference: Option<std::sync::Arc<cogzilla_tiler::OpenedCog>>,
+    pq: &'a ParsedQuery,
+    fixed: Option<(u32, u32)>,
+    wgs_bbox: [f64; 4],
+    ortho: cogzilla_tiler::OrthoOptions,
+) -> impl FnOnce(&cogzilla_tiler::CrsModel, [f64; 4]) -> (u32, u32) + use<'a> {
+    move |dst_crs: &cogzilla_tiler::CrsModel, dst_bbox| {
+        if let Some(dims) = fixed {
+            return dims;
+        }
+        let max_dim = crate::http::ogc::effective_bbox_max_size(pq);
+        match reference {
+            Some(cog) => resolve_bbox_query_dims_with_ortho(
+                engine,
+                &cog,
+                &BboxDimsQuery {
+                    dst_crs,
+                    wgs_bbox,
+                    dst_bbox,
+                    max_dim,
+                    q_w: pq.width,
+                    q_h: pq.height,
+                    ortho: &ortho,
+                },
+            ),
+            None => {
+                cogzilla_tiler::plan::dims::bbox_aspect_dims(dst_bbox, max_dim, pq.width, pq.height)
+            }
+        }
+    }
+}
+
 fn mosaic_stats_opts<'a>(
     pq: &'a ParsedQuery,
     orig_expr_raw: Option<&'a str>,

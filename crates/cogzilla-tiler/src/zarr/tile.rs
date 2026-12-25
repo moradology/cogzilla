@@ -675,7 +675,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     Ok(Value::Object(out))
 }
 
-/// Parse a `"{W}x{H}[.{ext}]"` path segment into `((width, height), ext)` within `1..=2048`.
+/// Parse a `"{W}x{H}[.{ext}]"` path segment into `((width, height), ext)` within `1..=4096`.
 pub fn parse_dims_ext(seg: &str) -> Result<((u32, u32), Option<&str>), ZarrError> {
     let (dims_part, ext) = seg
         .rfind('.')
@@ -693,9 +693,9 @@ pub fn parse_dims_ext(seg: &str) -> Result<((u32, u32), Option<&str>), ZarrError
             detail: format!("invalid width/height in {seg:?}"),
         });
     };
-    if w == 0 || h == 0 || w > 2048 || h > 2048 {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
         return Err(ZarrError::InvalidSelection {
-            detail: format!("dimensions {w}x{h} out of allowed range 1..=2048"),
+            detail: format!("dimensions {w}x{h} out of allowed range 1..=4096"),
         });
     }
     Ok(((w, h), ext))

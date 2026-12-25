@@ -536,7 +536,70 @@ pub fn is_temporal_mosaic_subroute(
     }
 }
 
+/// Strict positive-area WGS84 bounding-box overlap (excluding edge/corner-only contact),
+/// supporting antimeridian-crossing (`west > east`) and unwrapped (`east > 180`) boxes.
+fn wgs84_bboxes_overlap_strict(a: [f64; 4], b: [f64; 4]) -> bool {
+    if !(a[1] < a[3] && b[1] < b[3] && a[1] < b[3] && a[3] > b[1]) {
+        return false;
+    }
+    let split = |w: f64, e: f64| -> ([f64; 2], Option<[f64; 2]>) {
+        if w > e {
+            ([w, 180.0], Some([-180.0, e]))
+        } else if e > 180.0 && w < 180.0 {
+            ([w, 180.0], Some([-180.0, e - 360.0]))
+        } else if w >= 180.0 {
+            ([w - 360.0, e - 360.0], None)
+        } else {
+            ([w, e], None)
+        }
+    };
+    let (a0, a1) = split(a[0], a[2]);
+    let (b0, b1) = split(b[0], b[2]);
+    let hit = |x: [f64; 2], y: [f64; 2]| x[0] < x[1] && y[0] < y[1] && x[0] < y[1] && x[1] > y[0];
+    hit(a0, b0)
+        || a1.is_some_and(|x| hit(x, b0))
+        || b1.is_some_and(|y| hit(a0, y))
+        || a1.zip(b1).is_some_and(|(x, y)| hit(x, y))
+}
+
+/// The raster a mosaic `/bbox` or `/feature` window takes its native resolution from: the first
+/// asset of the first candidate scene (of 64) whose assets all open and whose first one lies under
+/// `wgs_bbox`. `None` when there is none, which leaves a missing or unreadable scene for
+/// compositing to report.
+pub async fn mosaic_sizing_cog<S: crate::block_store::CogBlockStore>(
+    tiler: &crate::context::TilerContext<S>,
+    scenes: &[Vec<String>],
+    wgs_bbox: [f64; 4],
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Option<Arc<cogzilla_io::OpenedCog>>, TilerError> {
+    'scenes: for scene in scenes.iter().take(64) {
+        let mut primary = None;
+        for uri in scene {
+            match tiler.open_cog(uri).await {
+                Ok(cog) => {
+                    primary.get_or_insert(cog);
+                }
+                Err(e) if crate::mosaic::engine::is_skippable_scene_error(&e) => continue 'scenes,
+                Err(e) => return Err(e),
+            }
+        }
+        let Some(cog) = primary else {
+            continue;
+        };
+        match crate::ortho::cog_wgs84_bounds_with_ortho(tiler, &cog, ortho) {
+            Ok(bounds) if wgs84_bboxes_overlap_strict(bounds, wgs_bbox) => {
+                return Ok(Some(cog));
+            }
+            Ok(_) => {}
+            Err(e) if crate::mosaic::engine::is_skippable_scene_error(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 /// Resolve output `(dst_crs, dst_epsg, out_bbox, out_w, out_h)` for a mosaic `/bbox` request.
+/// `size` gives `(out_w, out_h)` for the output CRS and window.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_mosaic_bbox_grid(
     bbox: [f64; 4],
@@ -544,10 +607,7 @@ pub fn resolve_mosaic_bbox_grid(
     resolved_dst_crs: Option<(cogzilla_proj::CrsModel, u16)>,
     coord_crs_epsg: Option<u16>,
     coord_crs_3857: bool,
-    explicit_dims: Option<(u32, u32)>,
-    max_size: u32,
-    width: Option<u32>,
-    height: Option<u32>,
+    size: impl FnOnce(&cogzilla_proj::CrsModel, [f64; 4]) -> (u32, u32),
 ) -> Result<(cogzilla_proj::CrsModel, u16, [f64; 4], u32, u32), TilerError> {
     let (dst_crs, dst_epsg) = resolved_dst_crs.unwrap_or(if coord_crs_3857 {
         (cogzilla_proj::CrsModel::WEB_MERCATOR, 3857)
@@ -563,12 +623,12 @@ pub fn resolve_mosaic_bbox_grid(
     } else {
         crate::stac::server_helpers::reproject_wgs84_bounds(wgs_bbox, &dst_crs)?
     };
-    let (out_w, out_h) = explicit_dims
-        .unwrap_or_else(|| crate::plan::dims::bbox_aspect_dims(out_bbox, max_size, width, height));
+    let (out_w, out_h) = size(&dst_crs, out_bbox);
     Ok((dst_crs, dst_epsg, out_bbox, out_w, out_h))
 }
 
 /// Resolve output `(dst_crs, dst_epsg, out_bbox, out_w, out_h)` for a mosaic `/feature` request.
+/// `size` gives `(out_w, out_h)` for the output CRS and window.
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "zonal")]
 pub fn resolve_mosaic_feature_grid(
@@ -576,10 +636,7 @@ pub fn resolve_mosaic_feature_grid(
     bbox: [f64; 4],
     resolved_dst_crs: Option<(cogzilla_proj::CrsModel, u16)>,
     coord_crs_epsg: Option<u16>,
-    explicit_dims: Option<(u32, u32)>,
-    max_size: u32,
-    width: Option<u32>,
-    height: Option<u32>,
+    size: impl FnOnce(&cogzilla_proj::CrsModel, [f64; 4]) -> (u32, u32),
 ) -> Result<(cogzilla_proj::CrsModel, u16, [f64; 4], u32, u32), TilerError> {
     let (dst_crs, dst_epsg) = resolved_dst_crs.unwrap_or((cogzilla_proj::CrsModel::WGS84, 4326));
     let out_bbox = if coord_crs_epsg == Some(dst_epsg) {
@@ -589,8 +646,7 @@ pub fn resolve_mosaic_feature_grid(
     } else {
         crate::stac::server_helpers::reproject_wgs84_bounds(bbox, &dst_crs)?
     };
-    let (out_w, out_h) = explicit_dims
-        .unwrap_or_else(|| crate::plan::dims::bbox_aspect_dims(out_bbox, max_size, width, height));
+    let (out_w, out_h) = size(&dst_crs, out_bbox);
     Ok((dst_crs, dst_epsg, out_bbox, out_w, out_h))
 }
 
