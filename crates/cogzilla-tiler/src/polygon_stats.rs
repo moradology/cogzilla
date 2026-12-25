@@ -57,7 +57,22 @@ pub(crate) fn union_reference_grid(
     let invalid = || TilerError::BadRequest("union exceeds the reference pixel grid".into());
     let inv = grid.affine.invert().ok_or_else(invalid)?;
     // Project densified edges, then enclose all four corners even on rotated grids.
-    let [west, south, east, north] = crate::geo::reproject_wgs84_bounds(bounds, &grid.crs)?;
+    let [mut west, south, mut east, north] = crate::geo::reproject_wgs84_bounds(bounds, &grid.crs)?;
+    if grid.crs.is_geographic() {
+        if east < west {
+            east += 360.0;
+        }
+        if east - west < 360.0 {
+            // Shift compact geographic bounds onto the longitude turn nearest the reference grid,
+            // whether the input arrived wrapped (`west > east`) or already unwrapped (`east > 180`).
+            let centre = grid
+                .affine
+                .forward(f64::from(grid.width) / 2.0, f64::from(grid.height) / 2.0)
+                .0;
+            let turn = ((centre - west.midpoint(east)) / 360.0).round() * 360.0;
+            (west, east) = (west + turn, east + turn);
+        }
+    }
     let (mut left, mut top) = (0_f64, 0_f64);
     let (mut right, mut bottom) = (f64::from(grid.width), f64::from(grid.height));
     for x in [west, east] {

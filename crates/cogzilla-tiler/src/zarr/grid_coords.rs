@@ -926,10 +926,10 @@ fn estimate_fallback_scale(
     let step_y = (max_y - min_y) / (out_h.max(1) as f64);
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
-    let same_3857 = *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
+    let same_crs = *dst_crs == geo.crs.model;
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
     let project = |dx: f64, dy: f64| -> Option<(f64, f64)> {
-        let (sx, sy) = if same_3857 || same_geo {
+        let (sx, sy) = if same_crs || same_geo {
             (dx, dy)
         } else {
             let (lon, lat) = dst_crs.to_lonlat_deg_raw(dx, dy);

@@ -105,7 +105,7 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
     resolve_dst_dims: impl FnOnce(&CrsModel, [f64; 4]) -> (u32, u32),
 ) -> Result<StacPreviewPlan, TilerError> {
     let first_cog = grid_asset.as_cog().map(|c| c.as_ref());
-    let (crs, full_w, full_h, source, nat_epsg, nat_bbox_opt) =
+    let (crs, full_w, full_h, _, nat_epsg, nat_bbox_opt) =
         grid_asset.crs_and_bounds_with_ortho(tiler, ortho)?;
     let rpc_active = first_cog
         .map(|c| resolve_cog_rpc(c, ortho))
@@ -162,22 +162,39 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
         });
     }
     if multi_epoch && composite {
-        let (eval_crs, eval_epsg) = if nat_epsg.is_some() && !matches!(crs, CrsModel::WGS84) {
-            (crs, nat_epsg.unwrap_or(4326))
-        } else {
-            (CrsModel::WGS84, 4326)
-        };
-        let eval_bbox = reproject_wgs84_bounds(bbox, &eval_crs)?;
-        let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-            if req_w.is_none()
-                && req_h.is_none()
-                && crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native
-            {
-                crate::plan::dims::native_window_dims(bbox, source, full_w, full_h)
-            } else {
-                crate::plan::dims::bbox_aspect_dims(eval_bbox, max_size, req_w, req_h)
+        let mut all_same_crs = true;
+        for asset in assets {
+            let (asset_crs, _, _, _, _, _) = asset.crs_and_bounds_with_ortho(tiler, ortho)?;
+            if asset_crs != crs {
+                all_same_crs = false;
+                break;
             }
-        });
+        }
+        let (eval_crs, eval_epsg) =
+            if all_same_crs && nat_epsg.is_some() && !matches!(crs, CrsModel::WGS84) {
+                (crs, nat_epsg.unwrap_or(4326))
+            } else {
+                (CrsModel::WGS84, 4326)
+            };
+        let eval_bbox = reproject_wgs84_bounds(bbox, &eval_crs)?;
+        let (out_w, out_h) = if let Some(dims) = explicit_dims {
+            dims
+        } else if req_w.is_none()
+            && req_h.is_none()
+            && crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native
+        {
+            // The finest resolution of any asset on each axis, so their order does not matter.
+            let (mut w, mut h) = (1, 1);
+            for asset in assets {
+                let (_, full_w, full_h, source, _, _) =
+                    asset.crs_and_bounds_with_ortho(tiler, ortho)?;
+                let (x, y) = crate::plan::dims::native_window_size(bbox, source, full_w, full_h);
+                (w, h) = (w.max(x), h.max(y));
+            }
+            crate::plan::dims::max_size_dims(w, h, 4096)
+        } else {
+            crate::plan::dims::bbox_aspect_dims(eval_bbox, max_size, req_w, req_h)
+        };
         return Ok(StacPreviewPlan {
             render_bbox: eval_bbox,
             out_bbox: eval_bbox,

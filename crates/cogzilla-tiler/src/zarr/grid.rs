@@ -61,12 +61,25 @@ pub(super) fn straddles_src_branch_cut(
 
 #[inline]
 fn is_identity_crs_pair(geo: &ZarrGeo, dst_crs: &CrsModel) -> bool {
-    (*dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR)
-        || (dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees())
+    *dst_crs == geo.crs.model || (dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees())
+}
+
+/// Undo float noise from an identity mapping, so an aligned grid samples exact pixel centres.
+/// The noise is a few ULPs of `coord`, which spans more pixels the finer `spacing` is.
+#[inline]
+fn snap_to_center(edge: f64, coord: f64, spacing: f64) -> f64 {
+    let tolerance = (coord.abs() * f64::EPSILON * 16.0 / spacing.abs()).clamp(1e-8, 1e-3);
+    let nearest = (edge - 0.5).round() + 0.5;
+    if (edge - nearest).abs() < tolerance {
+        nearest
+    } else {
+        edge
+    }
 }
 
 pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) -> Option<f64> {
-    let sx = if is_identity_crs_pair(geo, dst_crs) {
+    let identity = is_identity_crs_pair(geo, dst_crs);
+    let sx = if identity {
         dx
     } else {
         let (lon, _) = dst_crs.to_lonlat_deg_raw(dx, 0.0);
@@ -79,13 +92,25 @@ pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) ->
         return None;
     }
     let sx = geo.lon_domain().wrap(sx);
-    Some(geo.sampling_column(match &geo.grid {
+    let (col, spacing) = match &geo.grid {
+        // Subtracting the origin first avoids cancellation in the inverse affine.
+        ZarrGrid::Regular(aff) if aff.is_axis_aligned() && aff.invert().is_some() => {
+            ((sx - aff.c) / aff.a, aff.a)
+        }
         ZarrGrid::Regular(aff) => {
             let inv = aff.invert()?;
-            inv.a * sx + inv.c
+            (inv.a * sx + inv.c, aff.a)
         }
-        ZarrGrid::Rectilinear1D(rect) => rect.x.coord_to_pixel(sx),
+        ZarrGrid::Rectilinear1D(rect) => (
+            rect.x.coord_to_pixel(sx),
+            (rect.x.max_val - rect.x.min_val) / f64::from(geo.width.saturating_sub(1).max(1)),
+        ),
         ZarrGrid::Curvilinear2D(_) => return None,
+    };
+    Some(geo.sampling_column(if identity {
+        snap_to_center(col, sx, spacing)
+    } else {
+        col
     }))
 }
 
@@ -95,7 +120,8 @@ pub(super) fn map_separable_y_val(
     mid_x: f64,
     dy: f64,
 ) -> Option<f64> {
-    let sy = if is_identity_crs_pair(geo, dst_crs) {
+    let identity = is_identity_crs_pair(geo, dst_crs);
+    let sy = if identity {
         dy
     } else {
         let (_, lat) = dst_crs.to_lonlat_deg_raw(mid_x, dy);
@@ -113,13 +139,25 @@ pub(super) fn map_separable_y_val(
     if !sy.is_finite() {
         return None;
     }
-    Some(match &geo.grid {
+    let (row, spacing) = match &geo.grid {
+        // Subtracting the origin first avoids cancellation in the inverse affine.
+        ZarrGrid::Regular(aff) if aff.is_axis_aligned() && aff.invert().is_some() => {
+            ((sy - aff.f) / aff.e, aff.e)
+        }
         ZarrGrid::Regular(aff) => {
             let inv = aff.invert()?;
-            inv.e * sy + inv.f
+            (inv.e * sy + inv.f, aff.e)
         }
-        ZarrGrid::Rectilinear1D(rect) => rect.y.coord_to_pixel(sy),
+        ZarrGrid::Rectilinear1D(rect) => (
+            rect.y.coord_to_pixel(sy),
+            (rect.y.max_val - rect.y.min_val) / f64::from(geo.height.saturating_sub(1).max(1)),
+        ),
         ZarrGrid::Curvilinear2D(_) => return None,
+    };
+    Some(if identity {
+        snap_to_center(row, sy, spacing)
+    } else {
+        row
     })
 }
 
@@ -204,10 +242,18 @@ pub fn plan_zarr_rect_uv(
 
     // Zero-2D-allocation Separable fast path for Regular & Rectilinear1D when dst_crs -> src_crs
     // is axis-separable and unmasked.
+    // The same CRS needs no projection, which keeps axis-aligned grids separable and exact.
+    let same_axes = *dst_crs == geo.crs.model
+        && match &geo.grid {
+            ZarrGrid::Regular(aff) => aff.is_axis_aligned(),
+            ZarrGrid::Rectilinear1D(_) => true,
+            ZarrGrid::Curvilinear2D(_) => false,
+        };
     if poly_mask.is_none()
         && !matches!(geo.grid, ZarrGrid::Curvilinear2D(_))
-        && is_separable_crs_pair(dst_crs, &geo.crs.model)
-        && !straddles_src_branch_cut(&geo.crs.model, dst_crs, dst_bounds)
+        && (same_axes
+            || (is_separable_crs_pair(dst_crs, &geo.crs.model)
+                && !straddles_src_branch_cut(&geo.crs.model, dst_crs, dst_bounds)))
     {
         let mut u_cols = vec![f32::NAN; grid_w];
         let mut v_rows = vec![f32::NAN; grid_h];

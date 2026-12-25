@@ -846,3 +846,57 @@ async fn projected_native_grid() {
         }
     }
 }
+
+#[tokio::test]
+async fn projected_native_grid_bilinear_read_is_exact() {
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+    // The issue's UTM grid, then ones with inexact coordinates, down to 3 cm pixels.
+    for (x0, y0, res) in [
+        (500_000., 4_200_000., 10.),
+        (433_960.7, 4_649_776.3, 0.3),
+        (500_000., 4_649_776., 0.03),
+    ] {
+        for (builder, dtype) in [
+            (ZarrFixtureBuilder::v2().consolidated(true), "<f4"),
+            (ZarrFixtureBuilder::v3(), "float32"),
+        ] {
+            let mem = MemoryByteStore::new();
+            let base = "mem://utm.zarr";
+            let values = [0., 0., 1e8, 1e8];
+            insert_fixture(
+                &mem,
+                base,
+                builder
+                    .coord_f64("x", &[x0, x0 + res], json!({}))
+                    .coord_f64("y", &[y0, y0 - res], json!({}))
+                    .array_meta(
+                        "v",
+                        &[2, 2],
+                        &[2, 2],
+                        dtype,
+                        &["y", "x"],
+                        json!("NaN"),
+                        json!({"epsg": 32614}),
+                    )
+                    .chunk("v", &[0, 0], f32_le_bytes(&values)),
+            );
+            let reader = ZarrReader::open(
+                &mem,
+                &Arc::new(ZarrCaches::new()),
+                crate::gpu::GpuSlot::none(),
+                None,
+                base,
+                Some("v"),
+                None,
+                &ZarrOpenOpts::default(),
+            )
+            .await
+            .unwrap();
+            let grid = crate::plan::Target::preview(0)
+                .geobox(|| Ok(reader.dataset_info()))
+                .unwrap();
+            let buf = reader.read(&grid, &ReadOpts::default()).await.unwrap();
+            assert_eq!(buf.band_f32_slice(0).unwrap(), &values, "{x0} {res}");
+        }
+    }
+}

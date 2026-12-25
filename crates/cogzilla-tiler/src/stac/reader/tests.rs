@@ -34,7 +34,8 @@ fn combine_asset_infos_union_intersection_and_fallbacks() {
     assert_eq!(union.band_count, 2);
     assert_eq!(union.band_descriptions, names);
     assert_eq!(union.sample_type, SampleType::Uint16);
-    assert_eq!((union.width, union.height), (64, 64));
+    // No common grid: the union footprint at the finest degrees per pixel.
+    assert_eq!((union.width, union.height), (96, 64));
 
     let inter = combine_asset_infos(vec![a, b], &names, None, EpochFootprintMode::Intersection);
     assert_eq!(inter.bounds_wgs84, [10.0, 15.0, 20.0, 25.0]);
@@ -1307,5 +1308,379 @@ fn semicolon_point_expression_shares_inputs_only() {
             .unwrap()
             .0,
         [None, Some(4.)]
+    );
+}
+
+#[test]
+fn combine_wgs84_bounds_handles_antimeridian_and_disjoint_boxes() {
+    use EpochFootprintMode::{Intersection, Union};
+    let lat = |w: f64, e: f64| [w, -5.0, e, 5.0];
+    let inter = |a: [f64; 4], b: [f64; 4]| {
+        let out = combine_wgs84_bounds(&[a, b], Intersection);
+        assert_eq!(out, combine_wgs84_bounds(&[b, a], Intersection));
+        out
+    };
+    let cross = lat(170., -170.);
+    assert_eq!(inter(lat(0., 2.), lat(3., 5.)), None);
+    assert_eq!(inter(lat(0., 2.), lat(2., 5.)), None);
+    assert_eq!(inter(cross, lat(0., 10.)), None);
+    assert_eq!(inter(cross, lat(175., -175.)), Some(lat(175., -175.)));
+    assert_eq!(inter(cross, lat(-178., -172.)), Some(lat(-178., -172.)));
+    assert_eq!(inter(cross, lat(175., 179.)), Some(lat(175., 179.)));
+    // Unwrapped `east > 180` inputs keep that form.
+    assert_eq!(
+        inter(lat(170., 190.), lat(-178., -172.)),
+        Some(lat(-178., -172.))
+    );
+    assert_eq!(
+        inter(lat(170., 190.), lat(175., 185.)),
+        Some(lat(175., 185.))
+    );
+
+    let union = |mut boxes: Vec<[f64; 4]>| {
+        let out = combine_wgs84_bounds(&boxes, Union).unwrap();
+        boxes.reverse();
+        assert_eq!(combine_wgs84_bounds(&boxes, Union), Some(out));
+        out
+    };
+    assert_eq!(union(vec![lat(0., 2.), lat(3., 5.)]), lat(0., 5.));
+    assert_eq!(union(vec![cross, lat(175., -175.)]), lat(170., -170.));
+    assert_eq!(union(vec![cross, lat(160., 165.)]), lat(160., -170.));
+    assert_eq!(union(vec![cross, lat(-160., -150.)]), lat(170., -150.));
+    assert_eq!(
+        union(vec![cross, lat(0., 10.), lat(160., 165.)]),
+        lat(0., -170.)
+    );
+    assert_eq!(union(vec![lat(-180., 180.), cross]), lat(-180., 180.));
+}
+
+#[test]
+fn combine_wgs84_bounds_is_order_independent() {
+    use EpochFootprintMode::{Intersection, Union};
+    let lat = |w: f64, e: f64| [w, -5.0, e, 5.0];
+    let check = |mode, mut boxes: Vec<[f64; 4]>, expected: Option<[f64; 4]>| {
+        for _ in 0..2 {
+            for _ in 0..boxes.len() {
+                boxes.rotate_left(1);
+                assert_eq!(combine_wgs84_bounds(&boxes, mode), expected, "{boxes:?}");
+            }
+            boxes.reverse();
+        }
+    };
+    // `A ∩ B` has two pieces, and `C` lies in neither.
+    let (a, b) = (lat(-170., 170.), lat(160., -160.));
+    check(Intersection, vec![a, b, lat(175., 179.)], None);
+    check(
+        Intersection,
+        vec![a, b, lat(165., 168.)],
+        Some(lat(165., 168.)),
+    );
+    check(Intersection, vec![a, b], Some(lat(160., -160.)));
+    // Equal gaps: the smaller west wins.
+    check(
+        Union,
+        vec![lat(170., -170.), lat(-10., 10.)],
+        Some(lat(-10., -170.)),
+    );
+    // Neighbours across the antimeridian need no `west > east` input.
+    check(
+        Union,
+        vec![lat(170., 179.), lat(-179., -170.)],
+        Some(lat(170., -170.)),
+    );
+    check(Union, vec![lat(0., 2.), lat(3., 5.)], Some(lat(0., 5.)));
+    check(
+        Union,
+        vec![lat(0.3, 5.5), lat(10.1, 20.7)],
+        Some(lat(0.3, 20.7)),
+    );
+    check(Union, vec![lat(5., 5.), lat(10., 20.)], Some(lat(5., 20.)));
+    check(
+        Union,
+        vec![lat(0., 180.), lat(180., 360.)],
+        Some(lat(0., 360.)),
+    );
+    check(
+        Union,
+        vec![lat(200., 210.), lat(220., 230.)],
+        Some(lat(200., 230.)),
+    );
+}
+
+#[test]
+fn combined_geographic_grid_crosses_the_antimeridian() {
+    let grid = |w, e| Some(GeoBox::from_bbox([w, 0., e, 9.], CrsModel::WGS84, 9, 9).unwrap());
+    for (first, second) in [
+        ((170., 179.), (-179., -170.)),
+        ((-179., -170.), (170., 179.)),
+    ] {
+        let out = combined_grid(
+            [grid(first.0, first.1), grid(second.0, second.1)],
+            EpochFootprintMode::Union,
+        )
+        .unwrap();
+        assert_eq!(out.bounds(), [170., 0., 190., 9.]);
+        assert_eq!((out.width, out.height), (20, 9));
+    }
+}
+
+#[test]
+fn footprint_dims_survive_degenerate_spacing() {
+    let info = |b| sample_info(b, SampleType::Float32, 100, 100);
+    let normal = info([0., 0., 10., 5.]);
+    let bounds = [0., 0., 10., 5.];
+    for degenerate in [[5., 0., 5., 5.], [0., 2., 10., 2.]] {
+        let infos = [info(degenerate), normal.clone()];
+        assert_eq!(footprint_dims(&infos, bounds), (100, 100));
+    }
+    assert_eq!(footprint_dims(&[info([5., 0., 5., 5.])], bounds), (0, 0));
+    // A spacing so fine that the pixel count overflows keeps the aspect ratio.
+    let fine = info([0., 0., 1e-310, 1e-310]);
+    assert_eq!(footprint_dims(&[fine], bounds), (200, 100));
+}
+
+#[test]
+fn window_dims_measure_antimeridian_boxes_the_short_way() {
+    let cross = [170., -10., -170., 10.];
+    assert_eq!(
+        crate::plan::dims::bbox_aspect_dims(cross, 100, None, None),
+        (100, 100)
+    );
+    #[cfg(feature = "polygon-stats")]
+    assert_eq!(
+        crate::plan::dims::native_window_dims(cross, [170., -10., 190., 10.], 200, 200),
+        (200, 200)
+    );
+}
+
+#[cfg(feature = "polygon-stats")]
+#[test]
+fn union_reference_grid_extends_across_the_antimeridian() {
+    for (west, expected) in [
+        (170., [170., 0., 190., 10.]),
+        (-180., [-190., 0., -170., 10.]),
+    ] {
+        let first = GeoBox::from_bbox([west, 0., west + 10., 10.], CrsModel::WGS84, 10, 10);
+        let grid = crate::polygon_stats::union_reference_grid(
+            Some(first.unwrap()),
+            [170., 0., -170., 10.],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(grid.bounds(), expected);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod footprint_tests {
+    use super::*;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_kernel::ResampleMode;
+
+    type Raster = (u32, u16, [f64; 4], f32);
+
+    fn context(rasters: [Raster; 2]) -> Arc<TilerContext<MemoryByteStore>> {
+        let store = MemoryByteStore::new();
+        for (name, (size, epsg, bounds, value)) in ["a", "b"].into_iter().zip(rasters) {
+            let tiff = cogzilla_tiff::fixture::GeoTiffBuilder::new(size, size)
+                .bounds(bounds)
+                .epsg(epsg)
+                .build_f32_const(&[value]);
+            store.insert(format!("mem://fp/{name}.tif"), tiff);
+            let item = serde_json::json!({
+                "type": "Feature", "id": name,
+                "assets": {"val": {"href": format!("./{name}.tif")}}
+            });
+            store.insert(
+                format!("mem://fp/{name}.json"),
+                item.to_string().into_bytes(),
+            );
+        }
+        let item = serde_json::json!({
+            "type": "Feature", "id": "both",
+            "assets": {"a": {"href": "./a.tif"}, "b": {"href": "./b.tif"}}
+        });
+        store.insert("mem://fp/both.json", item.to_string().into_bytes());
+        Arc::new(TilerContext::new(store, 8 * 1024 * 1024))
+    }
+
+    #[tokio::test]
+    async fn disjoint_intersection_is_an_error() {
+        let utm = |x: f64| [x, 4_200_000., x + 1000., 4_201_000.];
+        for rasters in [
+            [
+                (2, 4326, [0., 0., 2., 2.], 1.),
+                (2, 4326, [3., 0., 5., 2.], 2.),
+            ],
+            [
+                (2, 4326, [3., 0., 5., 2.], 1.),
+                (2, 4326, [0., 0., 2., 2.], 2.),
+            ],
+            // Disjoint in UTM, although the WGS84 envelopes overlap.
+            [(2, 32614, utm(700_000.), 1.), (2, 32614, utm(701_001.), 2.)],
+        ] {
+            let reader = StacMultiEpochReader::open(
+                context(rasters),
+                &["mem://fp/a.json".into(), "mem://fp/b.json".into()],
+                &StacMultiEpochOpenOpts {
+                    asset_specs: &[AssetSpec::named("val")],
+                    asset_bidx_by_name: &[],
+                    expr_raw: Some("t2_val - t1_val"),
+                    top_bidx: &[],
+                    nodata: None,
+                    asset_as_band: true,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(reader.try_info(), Err(TilerError::BadRequest(_))));
+            let target = crate::plan::Target::preview(1024);
+            assert!(target.geobox(|| reader.try_info()).is_err());
+            assert!(target.geobox(|| Ok(reader.info())).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_crs_default_read_ignores_asset_order() {
+        let ctx = context([
+            (10, 4326, [0., 0., 10., 10.], 1.),
+            (2, 3857, [556_597., 0., 1_669_792., 1_118_890.], 2.),
+        ]);
+        let mut results = Vec::new();
+        for names in [["a", "b"], ["b", "a"]] {
+            let names = names.map(String::from);
+            let reader = StacReader::open(ctx.clone(), "mem://fp/both.json", &names, None, None)
+                .await
+                .unwrap();
+            let info = reader.try_info().unwrap();
+            let grid = crate::plan::Target::preview(0)
+                .geobox(|| Ok(info.clone()))
+                .unwrap();
+            let opts = ReadOpts {
+                resample: ResampleMode::Nearest,
+                ..Default::default()
+            };
+            let buf = reader.read(&grid, &opts).await.unwrap();
+            let mut bands: Vec<Vec<u32>> = (0..2)
+                .map(|i| {
+                    let band = buf.band_to_f32(i).unwrap();
+                    band.iter().map(|v| v.to_bits()).collect()
+                })
+                .collect();
+            if names[0] == "b" {
+                bands.reverse();
+            }
+            assert!(bands[1].iter().any(|&v| f32::from_bits(v) == 2.));
+            results.push((
+                (info.width, info.height, info.bounds_wgs84),
+                (info.minzoom, info.maxzoom),
+                bands,
+            ));
+        }
+        assert_eq!(results[0], results[1]);
+        let (width, height, bounds) = results[0].0;
+        assert_eq!(
+            f64::from(width),
+            (bounds[2] - bounds[0]).ceil(),
+            "finest pixel is 1 degree"
+        );
+        assert_eq!(f64::from(height), (bounds[3] - bounds[1]).ceil());
+    }
+
+    #[cfg(feature = "zonal")]
+    #[tokio::test]
+    async fn mixed_crs_native_sizing_ignores_asset_order() {
+        let rasters = [
+            (10, 4326, [0., 0., 10., 10.], 1.),
+            (2, 3857, [556_597., 0., 1_669_792., 1_118_890.], 2.),
+        ];
+        let ctx = context(rasters);
+        let mut uris = ["mem://fp/a.json".to_string(), "mem://fp/b.json".to_string()];
+        let mut counts = Vec::new();
+        for _ in 0..2 {
+            let reader = StacMultiEpochReader::open(
+                ctx.clone(),
+                &uris,
+                &StacMultiEpochOpenOpts {
+                    asset_specs: &[AssetSpec::named("val")],
+                    asset_bidx_by_name: &[],
+                    expr_raw: None,
+                    top_bidx: &[],
+                    nodata: None,
+                    asset_as_band: true,
+                },
+            )
+            .await
+            .unwrap();
+            let info = reader.try_info().unwrap();
+            let opts = DatasetStatsOpts {
+                max_size: 0,
+                ..Default::default()
+            };
+            let stats = reader.statistics(&opts).await.unwrap();
+            let mut total: Vec<String> = stats
+                .bands
+                .values()
+                .map(|b| format!("{:?}", (b.count, b.masked_pixels)))
+                .collect();
+            total.sort();
+
+            let assets: Vec<_> = reader
+                .assets
+                .iter()
+                .map(|a| {
+                    crate::stac::native_assets::NativeStacAsset::Cog(a.as_cog().unwrap().clone())
+                })
+                .collect();
+            let plan = crate::stac::route_ops::choose_stac_preview_plan(
+                &ctx,
+                &assets,
+                &assets[0],
+                info.bounds_wgs84,
+                true,
+                EpochFootprintMode::Union,
+                None,
+                None,
+                0,
+                None,
+                None,
+                "image/png",
+                &crate::ortho::OrthoOptions::default(),
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+            counts.push((info.width, info.height, total, plan.out_w, plan.out_h));
+            uris.reverse();
+        }
+        assert_eq!(counts[0], counts[1]);
+    }
+}
+
+#[test]
+fn covering_arc_near_tie_gaps_and_unwrapped_union_reference_grid_are_order_independent_3223() {
+    use EpochFootprintMode::Union;
+    // Astra Turn 2 near-tie stairstep counterexample: 3 gaps differing by 0.75 * LON_EPS.
+    let boxes = vec![
+        [-120.0, -5.0, -110.000_000_000_75, 5.0],
+        [0.0, -5.0, 9.999_999_998_50, 5.0],
+        [120.0, -5.0, 130.0, 5.0],
+    ];
+    let fwd = combine_wgs84_bounds(&boxes, Union).unwrap();
+    let mut rev = boxes.clone();
+    rev.reverse();
+    assert_eq!(combine_wgs84_bounds(&rev, Union).unwrap(), fwd);
+    let rot = vec![boxes[1], boxes[2], boxes[0]];
+    assert_eq!(combine_wgs84_bounds(&rot, Union).unwrap(), fwd);
+
+    // Unwrapped antimeridian bounds [170, 190] aligned onto [-180, -170] reference grid: 20 deg, not 370 deg.
+    let ref_grid = GeoBox::from_bbox([-180.0, -5.0, -170.0, 5.0], CrsModel::WGS84, 10, 10).unwrap();
+    let expanded =
+        crate::polygon_stats::union_reference_grid(Some(ref_grid), [170.0, -5.0, 190.0, 5.0])
+            .unwrap()
+            .unwrap();
+    let b = expanded.bounds();
+    assert!(
+        (b[2] - b[0] - 20.0).abs() < 1e-6,
+        "expected 20 deg span, got {b:?}"
     );
 }
