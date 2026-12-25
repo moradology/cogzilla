@@ -12,11 +12,11 @@ use crate::png_fast::{
 use crate::source::BandSource;
 
 use super::{
-    AxisTapTable, OutputFormat, ResampleMode, RgbStyle, SCRATCH, SeparableTables, coord_plan_scale,
-    empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, fill_uv_row, for_each_pixel_in_row,
-    nearest_block_index, plan_separable_conv_scale, sample_bilinear, sample_bilinear_outlined,
-    sample_cubic, sample_general_unwidened, sample_nearest, sample_val, widened_plane,
-    widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
+    AxisTapTable, OutputFormat, PlanScale, ResampleMode, RgbStyle, SCRATCH, SeparableTables,
+    coord_plan_scale, empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, fill_uv_row,
+    for_each_pixel_in_row, nearest_block_index, plan_separable_conv_scale, sample_bilinear,
+    sample_bilinear_outlined, sample_cubic, sample_general_unwidened, sample_nearest, sample_val,
+    widened_plane, widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
 };
 
 thread_local! {
@@ -1588,8 +1588,9 @@ pub fn render_rgb_bands_strict<const N: usize>(
         return render_rgb_bands(plan, srcs, style);
     }
     if matches!(style.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
-        let (sx, sy) = coord_plan_scale(plan);
+        let scale = PlanScale::new(plan, style.resample);
         return encode_sampled_planes(plan, style.format, |_, _, u, v| {
+            let (sx, sy) = scale.at(u, v);
             let rgb = sample_bands_f64(srcs, u, v, sx, sy, style.resample);
             if rgb.into_iter().all(f64::is_finite) {
                 rgb
@@ -1628,8 +1629,9 @@ pub fn render_rgb_bands<const N: usize>(
         return empty_tile_bytes(N as u32, style.format, 3);
     }
     if matches!(style.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
-        let (sx, sy) = coord_plan_scale(plan);
+        let scale = PlanScale::new(plan, style.resample);
         return encode_sampled_planes(plan, style.format, |_, _, u, v| {
+            let (sx, sy) = scale.at(u, v);
             sample_bands_f64(srcs, u, v, sx, sy, style.resample)
         });
     }
@@ -1782,11 +1784,12 @@ pub fn render_rgb_bands<const N: usize>(
             render_rgb_specialized::<N, true, false>(plan, srcs, style)
         }
         (mode, _) => {
-            let (sx, sy) = coord_plan_scale(plan);
+            let scale = PlanScale::new(plan, mode);
             render_rgb_cubic::<N>(plan, style, opaque, fill, |b, u, v| {
                 if mode == ResampleMode::Cubic {
                     sample_cubic(&srcs[b], u, v)
                 } else {
+                    let (sx, sy) = scale.at(u, v);
                     sample_general_unwidened(&srcs[b], u, v, sx, sy, mode)
                 }
             })
@@ -2031,7 +2034,8 @@ pub fn render_lupton_rgb<const N: usize>(
         srcs[2].nodata_fill(),
     ];
     let clean = srcs.iter().all(super::clean_sampler(plan, resample));
-    let (scale_x, scale_y) = coord_plan_scale(plan);
+    let scale = PlanScale::new(plan, resample);
+    let (scale_x, scale_y) = scale.mean;
     let widen =
         resample != ResampleMode::Nearest && super::plan_widened_scale(plan, resample).is_some();
     let wide = widen.then(|| {
@@ -2043,6 +2047,7 @@ pub fn render_lupton_rgb<const N: usize>(
     });
 
     let sample_rgb = |u: f32, v: f32| -> (f32, f32, f32) {
+        let (scale_x, scale_y) = scale.at(u, v);
         let (w0, w1, w2) = match &wide {
             Some(w) => (Some(&w[0]), Some(&w[1]), Some(&w[2])),
             None => (None, None, None),
@@ -2058,6 +2063,7 @@ pub fn render_lupton_rgb<const N: usize>(
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             encode_sampled_planes(plan, format, |_, _, u, v| {
                 let rgb = if matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+                    let (scale_x, scale_y) = scale.at(u, v);
                     sample_bands_f64(srcs, u, v, scale_x, scale_y, resample)
                 } else {
                     let (r, g, b) = sample_rgb(u, v);

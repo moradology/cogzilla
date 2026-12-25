@@ -62,13 +62,13 @@ fn separable_and_masked_uv_and_for_each_parity() {
 
 #[test]
 fn grid2d_and_masked_bilinear_interpolation_and_exact2d() {
-    let mut grid_u = [0.0f32; 289];
-    let mut grid_v = [0.0f32; 289];
+    let mut grid_u = [0.0; 289];
+    let mut grid_v = [0.0; 289];
     for gy in 0..17 {
         for gx in 0..17 {
             // Linear ramp u = gx * 2, v = gy * 4
-            grid_u[gy * 17 + gx] = (gx as f32) * 2.0;
-            grid_v[gy * 17 + gx] = (gy as f32) * 4.0;
+            grid_u[gy * 17 + gx] = (gx as f64) * 2.0;
+            grid_v[gy * 17 + gx] = (gy as f64) * 4.0;
         }
     }
     let g = BboxCoordMap::Grid2D { grid_u, grid_v };

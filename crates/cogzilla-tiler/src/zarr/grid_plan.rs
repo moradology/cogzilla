@@ -81,8 +81,8 @@ fn try_build_grid2d_plan<const N: usize>(
     let (grid_u, grid_v) = grid.knots();
     // Additional curvilinear accuracy probes on a 4×4 subset of cell centres.
     let cell_px = N as f64 / (GRID_DIM - 1) as f64;
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
+    let fw = f64::from(ifd_w);
+    let fh = f64::from(ifd_h);
     for gy in (0..GRID_DIM - 1).step_by(4) {
         for gx in (0..GRID_DIM - 1).step_by(4) {
             let i00 = gy * GRID_DIM + gx;

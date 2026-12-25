@@ -1310,17 +1310,21 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     rpc_scale_x,
                     rpc_scale_y,
                 };
-                let project_px = |px_f: f64, py_f: f64| -> (f32, f32) {
+                let project_px = |px_f: f64, py_f: f64| {
                     let (x_coord, y_coord) = match dst_affine {
                         Some(aff) => aff.forward(px_f + 0.5, py_f + 0.5),
                         None => (bbox[0] + (px_f + 0.5) * dlx, bbox[3] - (py_f + 0.5) * dly),
                     };
-                    let (u, v) = project_dst_to_ifd_uv(&uv_ctx, x_coord, y_coord);
-                    (u as f32, v as f32)
+                    project_dst_to_ifd_uv(&uv_ctx, x_coord, y_coord)
                 };
-                if let Some(grid) =
-                    cogzilla_proj::ControlGrid::try_build(w, h, ifd.width, ifd.height, project_px)
-                {
+                if let Some(grid) = cogzilla_proj::ControlGrid::try_build_at(
+                    Default::default(),
+                    w,
+                    h,
+                    ifd.width,
+                    ifd.height,
+                    project_px,
+                ) {
                     let (grid_u, grid_v) = grid.into_knots();
                     use cogzilla_raster::grid::{GRID_CELLS, eval_grid_cell};
                     let cell_x = w as f64 / GRID_CELLS as f64;
@@ -1329,7 +1333,8 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                         let (ex_u, ex_v) =
                             project_px((gx as f64 + 0.5) * cell_x, (gy as f64 + 0.5) * cell_y);
                         let (bi_u, bi_v) = eval_grid_cell(&grid_u, &grid_v, gx, gy, 0.5, 0.5);
-                        (ex_u - bi_u).abs() <= 0.05 && (ex_v - bi_v).abs() <= 0.05
+                        (ex_u - f64::from(bi_u)).abs() <= 0.05
+                            && (ex_v - f64::from(bi_v)).abs() <= 0.05
                     };
                     let accurate = if rpc_ctx.is_some() {
                         (0..GRID_CELLS).all(|gy| (0..GRID_CELLS).all(|gx| accurate_at((gx, gy))))

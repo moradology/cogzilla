@@ -10,10 +10,10 @@ fn all_extents_match_shader_divmod_and_visit_each_pixel_once() {
                 let (cell, frac) = grid_axis(i, n);
                 let scaled = i as u32 * 16;
                 let gx = scaled / n as u32;
-                let tx = (scaled - gx * n as u32) as f32 / n as f32;
-                assert_eq!((cell, frac as f32), (gx as usize, tx));
+                let rem = scaled - gx * n as u32;
+                assert_eq!((cell, frac as f32), (gx as usize, rem as f32 / n as f32));
                 assert!(cell < GRID_CELLS && (0.0..1.0).contains(&frac));
-                gx as f32 + tx
+                (f64::from(gx) + frac) as f32
             })
             .collect();
         let mut next = 0;
@@ -26,6 +26,18 @@ fn all_extents_match_shader_divmod_and_visit_each_pixel_once() {
         }
         assert_eq!(next, n * n);
     }
+}
+
+#[test]
+fn compact_only_steps_back_from_a_promoted_half() {
+    let below = 256.5 - 1e-6;
+    assert_eq!(below as f32, 256.5);
+    assert_eq!(compact(below), 256.5_f32.next_down());
+    assert_eq!(compact(-below), -256.5);
+    for x in [256.5, -0.5, 7.0, 256.5 + 1e-6, 1e30, f64::INFINITY] {
+        assert_eq!(compact(x), x as f32);
+    }
+    assert!(compact(f64::NAN).is_nan());
 }
 
 #[test]

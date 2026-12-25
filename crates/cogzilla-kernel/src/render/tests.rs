@@ -4422,3 +4422,66 @@ fn round_integer_mean_restores_inexact_ties() {
     }
     assert!(round_integer_mean(f64::NAN).is_nan());
 }
+
+#[test]
+fn sum_follows_local_row_spacing_in_every_renderer_3210() {
+    let band = f32_band(32, 64, 1., 1., |_, _| 1.);
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    // Row edges at i^2 / 8 + 2 i tile the 64 source rows exactly, with steps of 2.125 to 5.875.
+    let edge = |i: usize| (i * i) as f32 / 8. + 2. * i as f32;
+    let mut plan = sep_plan::<16>((0.5, 2.), (0., 1.), (0, 31), (0, 63));
+    let CoordPlan::Separable1D { v, .. } = &mut plan else {
+        unreachable!()
+    };
+    **v = std::array::from_fn(|i| 0.5 * (edge(i) + edge(i + 1)) - 0.5);
+
+    let check = |name: &str, out: &[f32]| {
+        for (i, &value) in out.iter().enumerate() {
+            let row = i / 16 % 16;
+            assert_eq!(value, 2. * (edge(row + 1) - edge(row)), "{name} {i}");
+        }
+    };
+    let f32s = |raw: &[u8]| -> Vec<f32> {
+        let words = raw.as_chunks::<4>().0;
+        words.iter().map(|&b| f32::from_le_bytes(b)).collect()
+    };
+    let f64s = |raw: &[u8]| -> Vec<f32> {
+        let words = raw.as_chunks::<8>().0;
+        words
+            .iter()
+            .map(|&b| f64::from_le_bytes(b) as f32)
+            .collect()
+    };
+    let mode = ResampleMode::Sum;
+    let single = SingleBandStyle::default().resample(mode);
+    let raw = single.format(OutputFormat::RawF32);
+    check("single", &f32s(&render_single_band(&plan, &src, &raw)));
+    let mut plane = vec![0.; 256];
+    sample_single_band_into(&plan, &src, mode, &mut plane);
+    check("into", &plane);
+    super::dem::sample_halo_plane_into(&plan, &src, mode, 0, &mut plane);
+    check("halo", &plane);
+
+    let srcs = [
+        single_src(&blocks),
+        single_src(&blocks),
+        single_src(&blocks),
+    ];
+    let rgb = |format| RgbStyle {
+        resample: mode,
+        format,
+        ..Default::default()
+    };
+    let narrow = render_rgb_bands(&plan, &srcs, &rgb(OutputFormat::RawF32));
+    check("rgb", &f32s(&narrow));
+    let wide = render_rgb_bands(&plan, &srcs, &rgb(OutputFormat::RawF64));
+    check("rgb f64", &f64s(&wide));
+
+    // The fetch window must cover the widest row, not the mean one.
+    assert_eq!(plan_fetch_scale(&plan, mode), (2., 5.875));
+    assert_eq!(
+        plan_fetch_scale(&plan, ResampleMode::Bilinear),
+        coord_plan_scale(&plan)
+    );
+}

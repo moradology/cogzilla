@@ -35,7 +35,7 @@ fn bbox_coord_source_dims_and_upload_bytes_exact() {
     assert_eq!(separable(&u, &v).dims_and_upload_bytes(), Some((5, 7, 0)));
     assert_eq!(separable(&[], &v).dims_and_upload_bytes(), Some((0, 7, 0)));
 
-    let grid = [0.0f32; 289];
+    let grid = [0.0f64; 289];
     assert_eq!(
         BboxCoordSource::Grid2D {
             dst_w: 16,
@@ -368,8 +368,8 @@ fn to_owned_plan_shifts_all_variants_by_slab_base_offset() {
         other => panic!("expected SeparableMasked, got {other:?}"),
     }
 
-    let grid_u = [300.0f32; 289];
-    let grid_v = [600.0f32; 289];
+    let grid_u = [300.0; 289];
+    let grid_v = [600.0; 289];
     match to_owned_plan(
         BboxCoordSource::Grid2D {
             dst_w: 8,
@@ -1000,4 +1000,69 @@ fn unscale_cancellation_requires_gpu_fallback() {
         GpuEligibility::sources(&[src], GpuOp::FusedColormapBilinear),
         GpuEligibility::Fallback(GpuFallbackReason::PrecisionDomainExceeded)
     );
+}
+
+#[test]
+fn rebasing_keeps_the_nearest_cell_3210() {
+    // Moving to a coarser binade rounds this centre up to 256.5, the next cell.
+    let below = 0.5_f32.next_down();
+    assert_eq!(below + 256.0, 256.5);
+    assert_eq!(rebase(below, -256.0), 256.5_f32.next_down());
+    assert_eq!(rebase(0.5, -256.0), 256.5);
+
+    let line = [below; 4];
+    let bits = [u32::MAX];
+    let maps = |masked: bool| {
+        if masked {
+            BboxCoordSource::SeparableMasked {
+                u: &line,
+                v: &line,
+                mask_bits: &bits,
+            }
+        } else {
+            separable(&line, &line)
+        }
+    };
+    let exact = BboxCoordSource::Exact2D {
+        dst_w: 2,
+        dst_h: 2,
+        u_map: &line,
+        v_map: &line,
+    };
+    for coords in [maps(false), maps(true), exact] {
+        let got = match to_owned_plan(coords, -256.0, -256.0) {
+            OwnedCoordPlan::Separable1D { u, v } => [u, v].concat(),
+            OwnedCoordPlan::SeparableMasked { uv_packed, .. } => uv_packed,
+            OwnedCoordPlan::Exact2D { u, v, .. } => [u, v].concat(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(got, [256.5_f32.next_down(); 8]);
+    }
+}
+
+#[test]
+fn nearest_control_grids_upload_cpu_centres_3210() {
+    let grid = cogzilla_proj::GridPlan::<32>::try_build(64, 64, |x, y| {
+        (
+            (3.1 + 0.9 * x + 0.2 * y) as f32,
+            (9.7 - 0.2 * x + 0.9 * y) as f32,
+        )
+    });
+    let plan = cogzilla_proj::CoordPlan::Grid2D(grid.unwrap());
+    assert!(matches!(
+        BboxCoordSource::from_coord_plan(&plan, ResampleMode::Bilinear),
+        BboxCoordSource::Grid2D { .. }
+    ));
+    let src = BboxCoordSource::from_coord_plan(&plan, ResampleMode::Nearest);
+    assert!(matches!(src, BboxCoordSource::Grid2DNearest { .. }));
+    assert_eq!(src.dims_and_upload_bytes(), Some((32, 32, 32 * 32 * 8)));
+    let OwnedCoordPlan::Exact2D { u, v, .. } = to_owned_plan(src, 0.0, 0.0) else {
+        panic!("nearest must not interpolate knots in f32 on the GPU")
+    };
+    let cogzilla_proj::CoordPlan::Grid2D(grid) = &plan else {
+        unreachable!()
+    };
+    for (i, uv) in u.iter().copied().zip(v.iter().copied()).enumerate() {
+        assert_eq!(uv, grid.eval_uv(i % 32, i / 32));
+    }
 }

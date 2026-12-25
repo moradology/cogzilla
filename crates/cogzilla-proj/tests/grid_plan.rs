@@ -16,7 +16,9 @@ fn last_pixel_slivers_and_adjacent_misses() {
             };
             let grid = build(0.25).expect("last pixel must survive culling");
             assert!(grid.touches(1024, 1024));
-            assert!(build(0.75).is_none());
+            // At -0.75 the centre misses, but half of its unit footprint still reaches in.
+            assert!(build(0.75).is_some());
+            assert!(build(1.01).is_none());
             let mut hits = 0;
             for py in 0..N {
                 grid.for_each_row_uv(py, |px, u, v| {

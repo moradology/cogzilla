@@ -3,6 +3,7 @@ use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::{CoordPlan, FilterFootprint};
+use cogzilla_raster::coord_scale::AxisScale;
 pub use cogzilla_raster::coord_scale::{
     exact_coord_scale, grid_coord_scale, separable_coord_scale,
 };
@@ -2230,6 +2231,46 @@ pub fn coord_plan_scale<const N: usize>(plan: &CoordPlan<N>) -> (f32, f32) {
             grid_coord_scale(u, v, N, N)
         }
         CoordPlan::Exact2D { u, v, .. } => exact_coord_scale(&u[..], &v[..], N, N),
+    }
+}
+
+/// Largest per-pixel source scale at the edges of `plan`, for padding the source window that `mode` reads.
+pub fn plan_fetch_scale<const N: usize>(plan: &CoordPlan<N>, mode: ResampleMode) -> (f32, f32) {
+    let scale = PlanScale::new(plan, mode);
+    match &scale.axes {
+        Some((u, v)) => (u.at_ends(), v.at_ends()),
+        None => scale.mean,
+    }
+}
+
+/// Source pixels per output pixel of a plan at each sample position. Aggregates over a separable
+/// plan follow its local spacing. Everything else has the one scale of [`coord_plan_scale`].
+pub(super) struct PlanScale<'a> {
+    pub(super) mean: (f32, f32),
+    axes: Option<(AxisScale<'a>, AxisScale<'a>)>,
+}
+
+impl<'a> PlanScale<'a> {
+    pub(super) fn new<const N: usize>(plan: &'a CoordPlan<N>, mode: ResampleMode) -> Self {
+        let axes = match plan {
+            CoordPlan::Separable1D { u, v, .. } if mode.is_footprint() => {
+                Some((AxisScale::new(&u[..]), AxisScale::new(&v[..])))
+            }
+            _ => None,
+        };
+        Self {
+            mean: coord_plan_scale(plan),
+            axes,
+        }
+    }
+
+    /// Scale at plan coordinates `(u, v)`.
+    #[inline]
+    pub(super) fn at(&self, u: f32, v: f32) -> (f32, f32) {
+        match &self.axes {
+            Some((x, y)) => (x.at(u), y.at(v)),
+            None => self.mean,
+        }
     }
 }
 

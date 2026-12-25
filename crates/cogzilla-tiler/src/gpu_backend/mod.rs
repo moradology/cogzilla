@@ -853,11 +853,17 @@ fn slab_local_plan(
     )
 }
 
+/// `x - delta`, still in the nearest cell of `x` when the slab moves it to a coarser binade.
+#[inline]
+fn rebase(x: f32, delta: f32) -> f32 {
+    cogzilla_raster::grid::compact(f64::from(x) - f64::from(delta))
+}
+
 fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPlan {
     match coords {
         BboxCoordSource::Separable { u, v } => OwnedCoordPlan::Separable1D {
-            u: u.iter().map(|&x| x - bc).collect(),
-            v: v.iter().map(|&y| y - br).collect(),
+            u: u.iter().map(|&x| rebase(x, bc)).collect(),
+            v: v.iter().map(|&y| rebase(y, br)).collect(),
         },
         BboxCoordSource::Grid2D {
             dst_w,
@@ -868,8 +874,8 @@ fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPla
             let mut gu = [0.0f32; 289];
             let mut gv = [0.0f32; 289];
             for i in 0..289 {
-                gu[i] = grid_u[i] - bc;
-                gv[i] = grid_v[i] - br;
+                gu[i] = (grid_u[i] - f64::from(bc)) as f32;
+                gv[i] = (grid_v[i] - f64::from(br)) as f32;
             }
             OwnedCoordPlan::Grid2D {
                 dst_w,
@@ -877,6 +883,39 @@ fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPla
                 grid_u: gu,
                 grid_v: gv,
             }
+        }
+        BboxCoordSource::Grid2DNearest {
+            dst_w,
+            dst_h,
+            grid_u,
+            grid_v,
+        } => {
+            // Shift knots in f64 before per-pixel evaluation so WGSL receives single-rounded
+            // nearest centres, allocated only once after admission and eligibility succeed.
+            let (bc64, br64) = (f64::from(bc), f64::from(br));
+            let mut gu = [0.0f64; 289];
+            let mut gv = [0.0f64; 289];
+            for i in 0..289 {
+                gu[i] = grid_u[i] - bc64;
+                gv[i] = grid_v[i] - br64;
+            }
+            let n = dst_w * dst_h;
+            let mut u = Vec::with_capacity(n);
+            let mut v = Vec::with_capacity(n);
+            for py in 0..dst_h {
+                cogzilla_raster::grid::for_each_grid_row_uv(
+                    &gu,
+                    &gv,
+                    py,
+                    dst_w,
+                    dst_h,
+                    |_, cu, cv| {
+                        u.push(cu);
+                        v.push(cv);
+                    },
+                );
+            }
+            OwnedCoordPlan::Exact2D { dst_w, dst_h, u, v }
         }
         BboxCoordSource::Exact2D {
             dst_w,
@@ -899,14 +938,14 @@ fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPla
                         for (dst_c, src_c) in out.chunks_mut(chunk).zip(src.chunks(chunk)) {
                             s.spawn(move || {
                                 for (d, &v) in dst_c.iter_mut().zip(src_c.iter()) {
-                                    *d = v - delta;
+                                    *d = rebase(v, delta);
                                 }
                             });
                         }
                     });
                 } else {
                     for (d, &v) in out.iter_mut().zip(src.iter()) {
-                        *d = v - delta;
+                        *d = rebase(v, delta);
                     }
                 }
                 out
@@ -930,8 +969,8 @@ fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPla
             let dst_h = v.len();
             let need = (dst_w * dst_h).div_ceil(32);
             let mut uv_packed = Vec::with_capacity(dst_w + dst_h);
-            uv_packed.extend(u.iter().map(|&x| x - bc));
-            uv_packed.extend(v.iter().map(|&y| y - br));
+            uv_packed.extend(u.iter().map(|&x| rebase(x, bc)));
+            uv_packed.extend(v.iter().map(|&y| rebase(y, br)));
             OwnedCoordPlan::SeparableMasked {
                 dst_w,
                 dst_h,
@@ -948,8 +987,8 @@ fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPla
         } => {
             let need = (dst_w * dst_h).div_ceil(32);
             let mut uv_packed = Vec::with_capacity(578);
-            uv_packed.extend(grid_u.iter().map(|&x| x - bc));
-            uv_packed.extend(grid_v.iter().map(|&y| y - br));
+            uv_packed.extend(grid_u.iter().map(|&x| (x - f64::from(bc)) as f32));
+            uv_packed.extend(grid_v.iter().map(|&y| (y - f64::from(br)) as f32));
             OwnedCoordPlan::Grid2DMasked {
                 dst_w,
                 dst_h,

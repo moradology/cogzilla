@@ -642,3 +642,124 @@ async fn float_rgba_alpha_is_normalized_3331() {
         wrong.join("\n")
     );
 }
+
+/// Render `size` x `size` Float32 pixels under `affine` through the XYZ path (#3210).
+async fn xyz_affine(
+    epsg: u16,
+    size: u32,
+    [a, b, c, d, e, f]: [f64; 6],
+    pixel: impl Fn(u32, u32) -> f64,
+    tile: TileCoord,
+    resample: ResampleMode,
+) -> Vec<f32> {
+    let affine = cogzilla_proj::Affine2D { a, b, c, d, e, f };
+    let tiff = cogzilla_tiff::fixture::GeoTiffBuilder::new(size, size)
+        .epsg(epsg)
+        .build_typed_f64_fn(crate::SampleType::Float32, 1, |_, x, y| pixel(x, y));
+    let (ctx, cog) = crate::test_support::open_mem_cog("mem://3210.tif", tiff).await;
+    let mut index = (*cog.index).clone();
+    let ifd = &mut Arc::make_mut(&mut index.ifds)[0];
+    ifd.pixel_to_crs = affine;
+    ifd.crs_to_pixel = affine.invert().unwrap();
+    let cog = OpenedCog::from_index(3210, cog.uri.clone(), index);
+    let req = TileDispatch {
+        tile,
+        tile_size: 256,
+        style: &RenderStyle::default(),
+        resample,
+        format: OutputFormat::RawF32,
+        unscale: false,
+    };
+    let (raw, _) = ctx
+        .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
+        .await
+        .unwrap();
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect()
+}
+
+#[tokio::test]
+async fn xyz_rotated_nearest_matches_exact_affine_3210() {
+    let affine = [
+        2.794728846674552,
+        0.549391140799271,
+        14658898.659139285,
+        0.549391140799271,
+        -2.65140941863996,
+        9402567.823997298,
+    ];
+    let tile = TileCoord::new(16, 56741, 17392);
+    let out = xyz_affine(
+        3857,
+        512,
+        affine,
+        |x, _| f64::from(x + 1),
+        tile,
+        ResampleMode::Nearest,
+    )
+    .await;
+    assert_eq!(out[7 * 256 + 217], 335.);
+
+    let [a, b, c, d, e, f] = affine;
+    let inverse = cogzilla_proj::Affine2D { a, b, c, d, e, f }
+        .invert()
+        .unwrap();
+    let [west, south, east, north] = tile_bounds_3857(tile).to_array();
+    let mut wrong = 0;
+    for (i, &value) in out.iter().enumerate() {
+        let x = west + ((i % 256) as f64 + 0.5) * (east - west) / 256.;
+        let y = north - ((i / 256) as f64 + 0.5) * (north - south) / 256.;
+        let (col, row) = inverse.forward(x, y);
+        let inside = (0. ..512.).contains(&col) && (0. ..512.).contains(&row);
+        let expected = if inside {
+            col.floor() as f32 + 1.
+        } else {
+            f32::NAN
+        };
+        wrong += usize::from(value != expected && !(value.is_nan() && expected.is_nan()));
+    }
+    assert_eq!(wrong, 0);
+}
+
+#[tokio::test]
+async fn xyz_utm_edge_footprint_is_not_dropped_3210() {
+    use ResampleMode::*;
+    let affine = [
+        14.331513356650248,
+        0.,
+        701901.777146995,
+        0.,
+        -13.551532563753426,
+        4360254.5554498425,
+    ];
+    let tile = TileCoord::new(10, 219, 390);
+    for mode in [Average, Mode, Min, Max, Med, Q1, Q3, Rms, Sum] {
+        let out = xyz_affine(32613, 1, affine, |_, _| 7., tile, mode).await;
+        // The source spans destination columns 255.973..256.097.
+        // Weighing the warped pixel as an upright box gives 1.97185, where GDAL weighs the exact
+        // quadrilateral and gives 1.45155.
+        let expected = if mode == Sum { 1.97185 } else { 7. };
+        assert!((out[255] - expected).abs() < 1e-3, "{mode:?}: {}", out[255]);
+        assert_eq!(out.iter().filter(|v| !v.is_nan()).count(), 1, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn xyz_geographic_sum_uses_local_row_spacing_3210() {
+    let affine = [
+        0.00020480854165327855,
+        0.,
+        -103.00767517089844,
+        0.,
+        -0.00015833427566747105,
+        39.368405816551935,
+    ];
+    let tile = TileCoord::new(10, 219, 390);
+    let out = xyz_affine(4326, 1, affine, |_, _| 7., tile, ResampleMode::Sum).await;
+    // GDAL: 20% of the source row lies in the tile.
+    assert!((out[0] - 1.4).abs() < 1e-3, "{}", out[0]);
+}

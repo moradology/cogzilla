@@ -196,7 +196,7 @@ pub use render::{
     footprint_cells, formula_levels, grid_coord_scale, is_valid_mask_sample, kernel_widens,
     lowpass_pan_box_into, lupton_rgb_f32, lupton_rgb_u8, nearest_index, nearest_index_f64,
     npy_descr, oklab_modulate_rgb, oklab_modulate_rgb_horizon, pack_wind_png_rgba,
-    pansharpen_hpm_strip, pansharpen_pixel, pansharpen_scanline, project_complex,
+    pansharpen_hpm_strip, pansharpen_pixel, pansharpen_scanline, plan_fetch_scale, project_complex,
     project_complex_f64, render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3,
     render_bandmath4, render_complex_coherence_tile, render_complex_tile, render_dem_algorithm,
     render_f32_array, render_f32_array_to_size, render_lupton_rgb, render_rgb_bands,

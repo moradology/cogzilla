@@ -7,6 +7,7 @@ use crate::sensor::RpcModel;
 use crate::tiles::from_3857;
 use crate::{CrsModel, Projection};
 use crate::{TileCoord, mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857};
+use cogzilla_raster::{coord_scale::AxisScale, grid::compact};
 
 /// Absolute raster pixel represented by local coordinates (0, 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,28 +25,15 @@ fn pick_origin(min: f64, dim: u32) -> i32 {
     }
 }
 
-// A plan is shared by nearest and interpolating samplers. Move only one ULP
-// when rounding would promote a coordinate just below a half-integer.
-fn compact(c: f64) -> f32 {
-    let x = c as f32;
-    if f64::from(x) > c + 1e-11 && x - x.floor() == 0.5 {
-        x.next_down()
-    } else {
-        x
-    }
-}
-
 // Retain a clipped fetch anchor when only the output footprint intersects.
 // The renderer adds the mode-specific fetch margin around this window.
-fn fetch_axis(lo: f64, hi: f64, dim: u32, scale: f32) -> Option<(f64, f64)> {
+fn fetch_axis(lo: f64, hi: f64, dim: u32, coords: &[f32]) -> Option<(f64, f64)> {
     let end = f64::from(dim) - 0.5;
-    let half = 0.5 * f64::from(scale);
-    let outside = if scale > 1.0 {
-        hi + half <= -0.5 || lo - half >= end
-    } else {
-        hi < -0.5 || lo > end
-    };
-    if outside {
+    let scale = AxisScale::new(coords);
+    let (first, last) = (*coords.first()?, *coords.last()?);
+    let (at_lo, at_hi) = (scale.at(first.min(last)), scale.at(first.max(last)));
+    // Footprints reach half an output pixel past the centre at any scale.
+    if hi + 0.5 * f64::from(at_hi) <= -0.5 || lo - 0.5 * f64::from(at_lo) >= end {
         return None;
     }
     Some((lo.min(end), hi.max(-0.5)))
@@ -444,12 +432,17 @@ pub fn fill_cell<F, G>(
             let err = probes.iter().fold(0.0_f32, |err, (p, est)| {
                 err.max((p.0 - est.0).abs()).max((p.1 - est.1).abs())
             });
+            // An aggregate reads half an output pixel past its centre, so a centre that far
+            // outside still needs coordinates.
+            let half_px = |x: f32, y: f32| 0.5 * (x / w as f32).hypot(y / h as f32);
             let margin = 2.0 + err * 2.0;
+            let margin_u = margin + half_px(c10.0 - c00.0, c01.0 - c00.0);
+            let margin_v = margin + half_px(c10.1 - c00.1, c01.1 - c00.1);
             let pts = [c00, c10, c01, c11, cm, ct, cb, cl, cr];
-            let all_outside = pts.iter().all(|p| p.0 < left - margin)
-                || pts.iter().all(|p| p.0 > fw + margin)
-                || pts.iter().all(|p| p.1 < top - margin)
-                || pts.iter().all(|p| p.1 > fh + margin);
+            let all_outside = pts.iter().all(|p| p.0 < left - margin_u)
+                || pts.iter().all(|p| p.0 > fw + margin_u)
+                || pts.iter().all(|p| p.1 < top - margin_v)
+                || pts.iter().all(|p| p.1 > fh + margin_v);
             let sub_ok = if cfg.check_subcell && (w >= 4 || h >= 4) && (err <= 0.05 || all_outside)
             {
                 let xq1 = x0 + w / 4;
@@ -720,26 +713,26 @@ pub use grid::{ControlGrid, FilterFootprint, GridPlan};
 /// source raster extent) or excessive second-difference curvature (`> 0.4` px, corresponding
 /// to `> 0.05` px bilinear midpoint error) that would smear pixels across a longitude seam
 /// (such as `±180°` in polar/conic projections) or near a pole.
-pub fn grid2d_has_seam_or_curvature(
-    grid_u: &[f32; GRID_DIM * GRID_DIM],
-    grid_v: &[f32; GRID_DIM * GRID_DIM],
+pub fn grid2d_has_seam_or_curvature<K: Copy + Into<f64>>(
+    grid_u: &[K; GRID_DIM * GRID_DIM],
+    grid_v: &[K; GRID_DIM * GRID_DIM],
     src_w: f32,
     src_h: f32,
 ) -> bool {
-    let max_span_u = 0.35 * src_w.max(4.0);
-    let max_span_v = 0.35 * src_h.max(4.0);
+    let max_span_u = 0.35 * f64::from(src_w.max(4.0));
+    let max_span_v = 0.35 * f64::from(src_h.max(4.0));
     for gy in 0..(GRID_DIM - 1) {
         let row0 = gy * GRID_DIM;
         let row1 = row0 + GRID_DIM;
         for gx in 0..(GRID_DIM - 1) {
-            let u00 = grid_u[row0 + gx];
-            let u10 = grid_u[row0 + gx + 1];
-            let u01 = grid_u[row1 + gx];
-            let u11 = grid_u[row1 + gx + 1];
-            let v00 = grid_v[row0 + gx];
-            let v10 = grid_v[row0 + gx + 1];
-            let v01 = grid_v[row1 + gx];
-            let v11 = grid_v[row1 + gx + 1];
+            let u00: f64 = grid_u[row0 + gx].into();
+            let u10: f64 = grid_u[row0 + gx + 1].into();
+            let u01: f64 = grid_u[row1 + gx].into();
+            let u11: f64 = grid_u[row1 + gx + 1].into();
+            let v00: f64 = grid_v[row0 + gx].into();
+            let v10: f64 = grid_v[row0 + gx + 1].into();
+            let v01: f64 = grid_v[row1 + gx].into();
+            let v11: f64 = grid_v[row1 + gx + 1].into();
             if !u00.is_finite()
                 || !u10.is_finite()
                 || !u01.is_finite()
@@ -760,25 +753,17 @@ pub fn grid2d_has_seam_or_curvature(
             }
         }
     }
-    const MAX_D2: f32 = 0.4;
-    for gy in 0..GRID_DIM {
-        let row = gy * GRID_DIM;
-        for gx in 1..(GRID_DIM - 1) {
-            let d2u = (grid_u[row + gx + 1] - 2.0 * grid_u[row + gx] + grid_u[row + gx - 1]).abs();
-            let d2v = (grid_v[row + gx + 1] - 2.0 * grid_v[row + gx] + grid_v[row + gx - 1]).abs();
-            if d2u > MAX_D2 || d2v > MAX_D2 {
-                return true;
-            }
-        }
-    }
-    for gy in 1..(GRID_DIM - 1) {
-        let prev = (gy - 1) * GRID_DIM;
-        let curr = gy * GRID_DIM;
-        let next = (gy + 1) * GRID_DIM;
-        for gx in 0..GRID_DIM {
-            let d2u = (grid_u[next + gx] - 2.0 * grid_u[curr + gx] + grid_u[prev + gx]).abs();
-            let d2v = (grid_v[next + gx] - 2.0 * grid_v[curr + gx] + grid_v[prev + gx]).abs();
-            if d2u > MAX_D2 || d2v > MAX_D2 {
+    const MAX_D2: f64 = 0.4;
+    let bent = |prev: usize, i: usize, next: usize| {
+        let d2 = |g: &[K; GRID_DIM * GRID_DIM]| {
+            (g[next].into() - 2.0 * g[i].into() + g[prev].into()).abs()
+        };
+        d2(grid_u) > MAX_D2 || d2(grid_v) > MAX_D2
+    };
+    for a in 0..GRID_DIM {
+        for b in 1..(GRID_DIM - 1) {
+            let (row, col) = (a * GRID_DIM + b, b * GRID_DIM + a);
+            if bent(row - 1, row, row + 1) || bent(col - GRID_DIM, col, col + GRID_DIM) {
                 return true;
             }
         }
@@ -788,7 +773,7 @@ pub fn grid2d_has_seam_or_curvature(
 
 /// Precomputed coordinate mapping from output XYZ tile pixels -> source IFD pixel-center space
 /// relative to [Self::origin]. Source windows and tile ranges are absolute.
-#[allow(clippy::large_enum_variant)] // Grid2D keeps 17x17 f32 control grids stack-inline on the tile hot path
+#[allow(clippy::large_enum_variant)] // Grid2D keeps 17x17 control grids stack-inline on the tile hot path
 pub enum CoordPlan<const N: usize> {
     /// Separable 1D mapping (`EPSG:3857` and `EPSG:4326` with axis-aligned GeoTransform).
     /// Vertical weight and source row pointers are invariant across every output scanline!
@@ -944,9 +929,8 @@ impl<const N: usize> CoordPlan<N> {
                 _ => unreachable!(),
             };
 
-            let (sx, sy) = cogzilla_raster::coord_scale::separable_coord_scale(&u[..], &v[..]);
-            let (left, right) = fetch_axis(min_u, max_u, ifd_w, sx)?;
-            let (top, bottom) = fetch_axis(min_v, max_v, ifd_h, sy)?;
+            let (left, right) = fetch_axis(min_u, max_u, ifd_w, &u[..])?;
+            let (top, bottom) = fetch_axis(min_v, max_v, ifd_h, &v[..])?;
             let (src_min_col, src_max_col, src_min_row, src_max_row) = absolute_bounds(
                 PlanOrigin::default(),
                 left,
@@ -1043,8 +1027,7 @@ impl<const N: usize> CoordPlan<N> {
                 let mut accurate = true;
                 if matches!(crs.projection(), Projection::RotatedPole(_)) {
                     // Reject Grid2D if adjacent control knots jump across the rotated ±180° antimeridian.
-                    let max_step_px =
-                        (180.0 * crs_to_pixel.a.hypot(crs_to_pixel.b)).max(1.0) as f32;
+                    let max_step_px = (180.0 * crs_to_pixel.a.hypot(crs_to_pixel.b)).max(1.0);
                     'rot_check: for gy in 0..GRID_DIM {
                         for gx in 0..GRID_DIM {
                             let u0 = grid_u[gy * GRID_DIM + gx];
@@ -1069,7 +1052,10 @@ impl<const N: usize> CoordPlan<N> {
                 // across all 4 corners are already rejected by `grid2d_has_seam_or_curvature` above.
                 if accurate && tile.z() <= 8 {
                     let cell_px = N as f64 / (GRID_DIM - 1) as f64;
-                    let [left, fw, top, fh] = grid.origin.limits(ifd_w.into(), ifd_h.into());
+                    let [left, fw, top, fh] = grid
+                        .origin
+                        .limits(ifd_w.into(), ifd_h.into())
+                        .map(f64::from);
 
                     'low_z_check: for gy_i in 0..(GRID_DIM - 1) {
                         for gx_i in 0..(GRID_DIM - 1) {
@@ -1278,23 +1264,17 @@ impl<const N: usize> CoordPlan<N> {
         ifd_w: u32,
         ifd_h: u32,
     ) -> Option<Self> {
-        if !bounds.any_in {
-            // The adaptive pass only records bilinear neighbours. Test paired
-            // coordinates here so a rotated tile cannot pass on extrema alone.
-            let (sx, sy) = cogzilla_raster::coord_scale::exact_coord_scale(&u, &v, N, N);
-            let limits @ [left, right, top, bottom] = origin.limits(ifd_w.into(), ifd_h.into());
+        // `record` keeps centres within a pixel of the raster, which covers every footprint up to
+        // two source pixels wide. Wider ones reach blocks that no centre does. Test paired
+        // coordinates so a rotated tile cannot pass on extrema alone.
+        let (sx, sy) = cogzilla_raster::coord_scale::exact_coord_scale(&u, &v, N, N);
+        if !bounds.any_in || sx.max(sy) > 1.0 {
+            let limits = origin.limits(ifd_w.into(), ifd_h.into());
+            let [left, right, top, bottom] = limits.map(|x| x - 0.5);
+            let (hx, hy) = (sx * 0.5, sy * 0.5);
             for (&x, &y) in u.iter().zip(v.iter()) {
-                if x + sx * 0.5 > left - 0.5
-                    && x - sx * 0.5 < right - 0.5
-                    && y + sy * 0.5 > top - 0.5
-                    && y - sy * 0.5 < bottom - 0.5
-                {
-                    bounds.record(
-                        x.clamp(left - 0.5, right - 0.5),
-                        y.clamp(top - 0.5, bottom - 0.5),
-                        limits,
-                        true,
-                    );
+                if x + hx > left && x - hx < right && y + hy > top && y - hy < bottom {
+                    bounds.record(x.clamp(left, right), y.clamp(top, bottom), limits, true);
                 }
             }
             if !bounds.any_in {

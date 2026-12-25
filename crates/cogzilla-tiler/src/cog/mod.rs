@@ -274,7 +274,7 @@ pub fn resample_fetch_margin(resample: ResampleMode, halo_out_px: usize) -> (i32
 }
 
 /// Compute the inclusive source tile range `(tx0, tx1, ty0, ty1)` required to sample `plan`
-/// under `resample` (using `coord_plan_scale` for footprint modes, widened kernels, and
+/// under `resample` (using `plan_fetch_scale` for footprint modes, widened kernels, and
 /// multi-pixel `halo_out_px` extrapolation across internal COG block boundaries).
 pub(crate) fn tile_fetch_range_for_plan<const N: usize>(
     plan: &CoordPlan<N>,
@@ -286,7 +286,7 @@ pub(crate) fn tile_fetch_range_for_plan<const N: usize>(
         return None;
     }
     let (sx, sy) = if resample != ResampleMode::Nearest || halo_out_px > 0 {
-        cogzilla_kernel::coord_plan_scale(plan)
+        cogzilla_kernel::plan_fetch_scale(plan, resample)
     } else {
         (1.0, 1.0)
     };

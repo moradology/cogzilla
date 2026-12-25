@@ -1,6 +1,7 @@
 //! Source pixel coordinate map representations for bbox and preview renders.
 
 use cogzilla_kernel::ResampleMode;
+use cogzilla_raster::grid::Knots;
 
 /// Source pixel coordinate representation for `render_bbox_core`.
 ///
@@ -15,8 +16,8 @@ pub enum BboxCoordMap {
         v_rows: Vec<f32>,
     },
     Grid2D {
-        grid_u: [f32; 289],
-        grid_v: [f32; 289],
+        grid_u: Knots,
+        grid_v: Knots,
     },
     SeparableMasked {
         u_cols: Vec<f32>,
@@ -24,8 +25,8 @@ pub enum BboxCoordMap {
         mask_bits: Vec<u32>,
     },
     Grid2DMasked {
-        grid_u: [f32; 289],
-        grid_v: [f32; 289],
+        grid_u: Knots,
+        grid_v: Knots,
         mask_bits: Vec<u32>,
     },
     Exact2D {

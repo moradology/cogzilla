@@ -20,8 +20,8 @@ use super::single_band::{
     encode_single_band_rows_with_scratch,
 };
 use super::{
-    OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, SingleBlockRef, WidenedSampler,
-    build_plte_nodata, coord_plan_scale, empty_tile_bytes, encode_rgba_tile, fill_uv_row,
+    OutputFormat, PlanScale, ResampleMode, SCRATCH, SingleBandStyle, SingleBlockRef,
+    WidenedSampler, build_plte_nodata, empty_tile_bytes, encode_rgba_tile, fill_uv_row,
     for_each_pixel_in_row, plan_widened_scale, sample_cubic, sample_general_unwidened,
     sample_kernel_widened, sample_nearest,
 };
@@ -297,7 +297,7 @@ struct DemRowSampler<'a, 'src> {
     src: &'a BandSource<'src>,
     mode: ResampleMode,
     clean: bool,
-    scale: (f32, f32),
+    scale: &'a PlanScale<'a>,
     wide: Option<&'a WidenedSampler>,
 }
 
@@ -337,11 +337,12 @@ impl DemRowSampler<'_, '_> {
             src,
             mode,
             clean,
-            scale: (sx, sy),
+            scale,
             wide,
         } = *self;
         if complex {
             fill(u, v, out, |u, v| {
+                let (sx, sy) = scale.at(u, v);
                 super::complex::sample_complex_general_scaled(
                     src,
                     u,
@@ -377,6 +378,7 @@ impl DemRowSampler<'_, '_> {
             }
             (ResampleMode::Cubic, _, _) => fill(u, v, out, |u, v| sample_cubic(src, u, v)),
             (other, _, _) => fill(u, v, out, |u, v| {
+                let (sx, sy) = scale.at(u, v);
                 sample_general_unwidened(src, u, v, sx, sy, other)
             }),
         }
@@ -404,7 +406,8 @@ pub fn render_terrain_tile<const N: usize>(
     let opaque = clean && src.all_finite();
 
     let precise = algorithm.is_terrain_rgb_encoding() && src.has_f64_samples();
-    let (scale_x, scale_y) = coord_plan_scale(plan);
+    let plan_scale = PlanScale::new(plan, resample);
+    let (scale_x, scale_y) = plan_scale.mean;
     let widen = resample != ResampleMode::Nearest && plan_widened_scale(plan, resample).is_some();
     let wide = widen.then(|| WidenedSampler::new(resample, scale_x, scale_y));
 
@@ -423,7 +426,10 @@ pub fn render_terrain_tile<const N: usize>(
             (ResampleMode::Nearest, true) => sample_nearest::<true>(src, u, v),
             (ResampleMode::Nearest, false) => sample_nearest::<false>(src, u, v),
             (ResampleMode::Cubic, _) => sample_cubic(src, u, v),
-            (other, _) => sample_general_unwidened(src, u, v, scale_x, scale_y, other),
+            (other, _) => {
+                let (sx, sy) = plan_scale.at(u, v);
+                sample_general_unwidened(src, u, v, sx, sy, other)
+            }
         }
     };
 
@@ -432,7 +438,7 @@ pub fn render_terrain_tile<const N: usize>(
         src,
         mode: resample,
         clean,
-        scale: (scale_x, scale_y),
+        scale: &plan_scale,
         wide: wide.as_ref(),
     };
 
@@ -443,12 +449,13 @@ pub fn render_terrain_tile<const N: usize>(
                 // CoordPlan offsets are local, while the f64 sampler takes absolute pixels.
                 let origin = plan.origin();
                 for_each_pixel_in_row(plan, $py, |$px, u, v| {
+                    let (sx, sy) = plan_scale.at(u, v);
                     let $elev = super::sample_f64_scaled(
                         src,
                         f64::from(origin.col) + f64::from(u),
                         f64::from(origin.row) + f64::from(v),
-                        scale_x.into(),
-                        scale_y.into(),
+                        sx.into(),
+                        sy.into(),
                         resample,
                     );
                     $encode
@@ -1553,7 +1560,8 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
     elev: &mut [f32],
 ) -> (bool, bool) {
     let clean = super::clean_sampler(plan, resample)(src);
-    let (scale_x, scale_y) = coord_plan_scale(plan);
+    let plan_scale = PlanScale::new(plan, resample);
+    let (scale_x, scale_y) = plan_scale.mean;
     let widen = resample != ResampleMode::Nearest && plan_widened_scale(plan, resample).is_some();
     let wide = widen.then(|| WidenedSampler::new(resample, scale_x, scale_y));
 
@@ -1562,18 +1570,19 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
         src,
         mode: resample,
         clean,
-        scale: (scale_x, scale_y),
+        scale: &plan_scale,
         wide: wide.as_ref(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     let sample_px = |u: f32, v: f32| -> f32 {
         if src.is_complex() {
+            let (sx, sy) = plan_scale.at(u, v);
             return super::complex::sample_complex_general_scaled(
                 src,
                 u,
                 v,
-                scale_x,
-                scale_y,
+                sx,
+                sy,
                 resample,
                 cogzilla_raster::ComplexMode::Intensity,
             );
@@ -1591,17 +1600,21 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
             (ResampleMode::Nearest, true) => sample_nearest::<true>(src, u, v),
             (ResampleMode::Nearest, false) => sample_nearest::<false>(src, u, v),
             (ResampleMode::Cubic, _) => sample_cubic(src, u, v),
-            (other, _) => sample_general_unwidened(src, u, v, scale_x, scale_y, other),
+            (other, _) => {
+                let (sx, sy) = plan_scale.at(u, v);
+                sample_general_unwidened(src, u, v, sx, sy, other)
+            }
         }
     };
     let sample_border = |u: f32, v: f32| -> f32 {
         if src.is_complex() {
+            let (sx, sy) = plan_scale.at(u, v);
             return super::complex::sample_complex_general_scaled(
                 src,
                 u,
                 v,
-                scale_x,
-                scale_y,
+                sx,
+                sy,
                 resample,
                 cogzilla_raster::ComplexMode::Intensity,
             );
@@ -1618,7 +1631,10 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
             ResampleMode::Bilinear => sample_bilinear::<false>(src, u, v),
             ResampleMode::Nearest => sample_nearest::<false>(src, u, v),
             ResampleMode::Cubic => sample_cubic(src, u, v),
-            other => sample_general_unwidened(src, u, v, scale_x, scale_y, other),
+            other => {
+                let (sx, sy) = plan_scale.at(u, v);
+                sample_general_unwidened(src, u, v, sx, sy, other)
+            }
         }
     };
 
