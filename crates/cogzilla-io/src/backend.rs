@@ -693,6 +693,12 @@ impl CogSource {
             });
         }
         if let Some(cloud) = self.cloud_target() {
+            // These backends buffer the body; a flight still slices and checks it per waiter.
+            let coverage = if flight.is_some() {
+                crate::retry::RangeCoverage::PerWaiter
+            } else {
+                crate::retry::RangeCoverage::Complete
+            };
             return match cloud {
                 CloudTarget::S3 { ctx, bucket, key } => {
                     let range_hdr = format!("bytes={start}-{}", end.saturating_sub(1));
@@ -704,16 +710,21 @@ impl CogSource {
                         Some(&range_hdr),
                         expected_len,
                         validator,
+                        coverage,
                     )
                     .await
                 }
                 CloudTarget::Gcs { ctx, bucket, key } => {
                     let range = Some((start, end));
-                    crate::cloud::fetch_gcs(&ctx, bucket, key, range, None, None, validator).await
+                    crate::cloud::fetch_gcs(
+                        &ctx, bucket, key, range, None, None, validator, coverage,
+                    )
+                    .await
                 }
                 CloudTarget::Azure { ctx, target } => {
                     let range = Some((start, end));
-                    crate::cloud::fetch_azure(&ctx, target, range, None, None, validator).await
+                    crate::cloud::fetch_azure(&ctx, target, range, None, None, validator, coverage)
+                        .await
                 }
             };
         }
@@ -733,7 +744,10 @@ impl CogSource {
                 let redacted = redact_http_url(url);
                 crate::retry::execute_get_with_shape_and_retry(
                     || {
-                        let mut req = client.get(url).header("Range", &range_hdr);
+                        let mut req = client
+                            .get(url)
+                            .header("Range", &range_hdr)
+                            .header("Accept-Encoding", "identity");
                         if let Some(etag) = strong_etag {
                             req = req.header("If-Match", etag);
                         }
@@ -775,13 +789,41 @@ impl CogSource {
             let (hdr, cap) = (Some(range_hdr.as_str()), suffix_bytes as usize);
             let res = match cloud {
                 CloudTarget::S3 { ctx, bucket, key } => {
-                    crate::s3::fetch_s3(&ctx, bucket, key, hdr, cap, None).await
+                    crate::s3::fetch_s3(
+                        &ctx,
+                        bucket,
+                        key,
+                        hdr,
+                        cap,
+                        None,
+                        crate::retry::RangeCoverage::Complete,
+                    )
+                    .await
                 }
                 CloudTarget::Gcs { ctx, bucket, key } => {
-                    crate::cloud::fetch_gcs(&ctx, bucket, key, None, hdr, Some(cap), None).await
+                    crate::cloud::fetch_gcs(
+                        &ctx,
+                        bucket,
+                        key,
+                        None,
+                        hdr,
+                        Some(cap),
+                        None,
+                        crate::retry::RangeCoverage::Complete,
+                    )
+                    .await
                 }
                 CloudTarget::Azure { ctx, target } => {
-                    crate::cloud::fetch_azure(&ctx, target, None, hdr, Some(cap), None).await
+                    crate::cloud::fetch_azure(
+                        &ctx,
+                        target,
+                        None,
+                        hdr,
+                        Some(cap),
+                        None,
+                        crate::retry::RangeCoverage::Complete,
+                    )
+                    .await
                 }
             };
             return normalize_suffix_response(res, suffix_bytes);
@@ -823,7 +865,10 @@ impl CogSource {
                 let res = crate::retry::execute_get_with_shape_and_retry(
                     || {
                         Ok((
-                            client.get(url).header("Range", &range_hdr),
+                            client
+                                .get(url)
+                                .header("Range", &range_hdr)
+                                .header("Accept-Encoding", "identity"),
                             redacted.clone(),
                         ))
                     },
@@ -852,15 +897,43 @@ impl CogSource {
         if let Some(cloud) = self.cloud_target() {
             let res = match cloud {
                 CloudTarget::S3 { ctx, bucket, key } => {
-                    crate::s3::fetch_s3(&ctx, bucket, key, Some("bytes=0-0"), 1, None).await
+                    crate::s3::fetch_s3(
+                        &ctx,
+                        bucket,
+                        key,
+                        Some("bytes=0-0"),
+                        1,
+                        None,
+                        crate::retry::RangeCoverage::Complete,
+                    )
+                    .await
                 }
                 CloudTarget::Gcs { ctx, bucket, key } => {
                     let range = Some((0, 1));
-                    crate::cloud::fetch_gcs(&ctx, bucket, key, range, None, Some(1), None).await
+                    crate::cloud::fetch_gcs(
+                        &ctx,
+                        bucket,
+                        key,
+                        range,
+                        None,
+                        Some(1),
+                        None,
+                        crate::retry::RangeCoverage::Complete,
+                    )
+                    .await
                 }
                 CloudTarget::Azure { ctx, target } => {
                     let range = Some((0, 1));
-                    crate::cloud::fetch_azure(&ctx, target, range, None, Some(1), None).await
+                    crate::cloud::fetch_azure(
+                        &ctx,
+                        target,
+                        range,
+                        None,
+                        Some(1),
+                        None,
+                        crate::retry::RangeCoverage::Complete,
+                    )
+                    .await
                 }
             };
             return map_size_status(res.map(|rr| rr.total_size));
@@ -911,6 +984,7 @@ impl CogSource {
                         let req = client
                             .get(url)
                             .header("Range", "bytes=0-0")
+                            .header("Accept-Encoding", "identity")
                             .header("If-None-Match", etag);
                         Ok((req, redacted.clone()))
                     },
@@ -1123,14 +1197,42 @@ impl CogSource {
     ) -> Result<RangeResponse, IoError> {
         match self.cloud_target() {
             Some(CloudTarget::S3 { ctx, bucket, key }) => {
-                crate::s3::fetch_s3(&ctx, bucket, key, None, max_bytes, None).await
+                crate::s3::fetch_s3(
+                    &ctx,
+                    bucket,
+                    key,
+                    None,
+                    max_bytes,
+                    None,
+                    crate::retry::RangeCoverage::Complete,
+                )
+                .await
             }
             Some(CloudTarget::Gcs { ctx, bucket, key }) => {
                 let cap = Some(max_bytes);
-                crate::cloud::fetch_gcs(&ctx, bucket, key, None, None, cap, None).await
+                crate::cloud::fetch_gcs(
+                    &ctx,
+                    bucket,
+                    key,
+                    None,
+                    None,
+                    cap,
+                    None,
+                    crate::retry::RangeCoverage::Complete,
+                )
+                .await
             }
             Some(CloudTarget::Azure { ctx, target }) => {
-                crate::cloud::fetch_azure(&ctx, target, None, None, Some(max_bytes), None).await
+                crate::cloud::fetch_azure(
+                    &ctx,
+                    target,
+                    None,
+                    None,
+                    Some(max_bytes),
+                    None,
+                    crate::retry::RangeCoverage::Complete,
+                )
+                .await
             }
             None => Err(IoError::Unsupported(
                 "fetch_object_capped_with_meta is only supported for cloud sources".into(),

@@ -2508,7 +2508,7 @@ async fn coalescer_sparse_uri_bypass_rejects_mid_file_truncation() {
         .unwrap_err();
     assert!(
         matches!(err, IoError::Transport(ref msg) if msg.contains("expected 100 bytes")
-        && msg.contains("returned 50 bytes")),
+        && msg.contains("Content-Range covers 50")),
         "{err:?}"
     );
 }

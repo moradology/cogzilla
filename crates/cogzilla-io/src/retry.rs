@@ -401,6 +401,7 @@ async fn read_body_with_deadline(
     permit: Option<AimdPermit<'_>>,
     body_cap: Option<usize>,
     shape: ReadShape,
+    expected: Option<u64>,
     ctx: AttemptContext<'_>,
 ) -> Result<Bytes, AttemptError> {
     // Even a 200 fallback for an ignored Range must keep the origin's byte offsets.
@@ -416,12 +417,22 @@ async fn read_body_with_deadline(
     };
     match tokio::time::timeout_at(ctx.overall_deadline, body_future).await {
         Ok(Ok(data)) => {
-            if let Some(p) = permit {
-                p.on_success();
-            }
             if let Some(m) = ctx.metrics {
                 m.remote_bytes_fetched
                     .fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+            if let Some(expected) = expected
+                && data.len() as u64 != expected
+            {
+                return Err(IoError::Transport(format!(
+                    "206 body length mismatch for {}: expected {expected} bytes, received {}",
+                    ctx.redacted_url,
+                    data.len()
+                ))
+                .into());
+            }
+            if let Some(p) = permit {
+                p.on_success();
             }
             // Content-Length and transfer metrics describe the encoded body. Bound the
             // decoded object independently and let callers compute its size from the result.
@@ -491,6 +502,98 @@ fn partial_body_len(
     }
 }
 
+/// Bytes a `Range` header asks for, or `None` when it is absent or open-ended.
+pub(crate) fn requested_range_len(range_header: Option<&str>) -> Option<u64> {
+    let (start, end) = range_header?.split_once('=')?.1.split_once('-')?;
+    let end: u64 = end.trim().parse().ok()?;
+    match start.trim() {
+        "" => Some(end),
+        start => end.checked_sub(start.parse().ok()?)?.checked_add(1),
+    }
+}
+
+/// Who checks that a buffered `206` covers what was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeCoverage {
+    /// The response is returned as is, so it must cover the whole request.
+    Complete,
+    /// A coalescer flight slices per waiter and rejects uncovered ones, so a ranged read may
+    /// accept a shorter `Content-Range`.
+    PerWaiter,
+}
+
+/// Body length a buffered `206` must deliver, or `None` when its headers cannot fix one.
+///
+/// `requested` is the number of bytes asked for. A known total clamps it at EOF; an unknown
+/// total (`/*`) is no evidence of EOF. A whole-object read needs the whole object.
+pub(crate) fn buffered_body_len(
+    head: &ResponseHead<'_>,
+    shape: ReadShape,
+    requested: Option<u64>,
+    total: Option<u64>,
+    coverage: RangeCoverage,
+    url: &str,
+) -> Result<Option<u64>, IoError> {
+    let mismatch = || IoError::Transport(format!("inconsistent 206 range for {url}"));
+    let Some(content_range) = head.content_range else {
+        // Without `Content-Range`, only an exact-length ranged body proves nothing was cut off.
+        return match shape {
+            ReadShape::From(_) => Ok(requested),
+            ReadShape::Suffix => Ok(None),
+            ReadShape::Whole | ReadShape::UnsupportedRange => Err(mismatch()),
+        };
+    };
+    let content_range = content_range.trim();
+    let (first, last, parsed_total) = content_range
+        .get(..6)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes "))
+        .and_then(|_| content_range[6..].split_once('/'))
+        .and_then(|(range, total_str)| {
+            let (first, last) = range.split_once('-')?;
+            let first: u64 = first.trim().parse().ok()?;
+            let last: u64 = last.trim().parse().ok()?;
+            let total_str = total_str.trim();
+            let parsed_total = if total_str == "*" {
+                None
+            } else {
+                Some(total_str.parse::<u64>().ok()?)
+            };
+            Some((first, last, parsed_total))
+        })
+        .ok_or_else(mismatch)?;
+    if parsed_total != total || parsed_total.is_some_and(|t| last >= t) {
+        return Err(mismatch());
+    }
+    let len = last
+        .checked_sub(first)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(mismatch)?;
+    if head.content_length.is_some_and(|n| n != len) {
+        return Err(mismatch());
+    }
+    // Bytes the response must span.
+    let want = match (shape, total) {
+        (ReadShape::From(start), Some(total)) => {
+            let end = requested.map_or(total, |n| start.saturating_add(n).min(total));
+            Some(end.saturating_sub(start))
+        }
+        (ReadShape::From(_), None) => requested,
+        (ReadShape::Suffix, Some(total)) => requested.map(|n| n.min(total)),
+        (ReadShape::Suffix, None) => None,
+        (ReadShape::Whole, Some(total)) if first == 0 => Some(total),
+        (ReadShape::Whole | ReadShape::UnsupportedRange, _) => return Err(mismatch()),
+    };
+    let may_be_short = coverage == RangeCoverage::PerWaiter && matches!(shape, ReadShape::From(_));
+    if let Some(want) = want
+        && (len > want || (len < want && !may_be_short))
+    {
+        return Err(IoError::Transport(format!(
+            "206 range mismatch for {url}: expected {want} bytes, Content-Range covers {len}"
+        )));
+    }
+    Ok(Some(len))
+}
+
 async fn read_partial_body(
     mut resp: reqwest::Response,
     permit: Option<AimdPermit<'_>>,
@@ -548,6 +651,8 @@ pub(crate) async fn finish_classified_get_response(
     validator: Option<&RemoteValidator>,
     max_full_response_len: Option<u64>,
     body_cap: Option<usize>,
+    requested_len: Option<u64>,
+    coverage: RangeCoverage,
     stream: Option<(&dyn PartialBody, (u64, u64))>,
     ctx: AttemptContext<'_>,
 ) -> Result<RangeResponse, AttemptError> {
@@ -589,7 +694,27 @@ pub(crate) async fn finish_classified_get_response(
         }
         read_partial_body(resp, permit, expected, flight, ctx).await?
     } else {
-        read_body_with_deadline(resp, permit, body_cap, shape, ctx).await?
+        let expected = match decision {
+            ReadDecision::Partial { total } => buffered_body_len(
+                &head,
+                shape,
+                requested_len,
+                total,
+                coverage,
+                &ctx.redacted_url,
+            )?,
+            _ => None,
+        };
+        if let (Some(expected), Some(cap)) = (expected, body_cap)
+            && expected > cap as u64
+        {
+            return Err(IoError::ResponseTooLarge {
+                limit: cap,
+                actual: Some(expected),
+            }
+            .into());
+        }
+        read_body_with_deadline(resp, permit, body_cap, shape, expected, ctx).await?
     };
 
     let total_size = match decision {
@@ -736,6 +861,7 @@ where
         spec,
         shape_override,
         flight,
+        RangeCoverage::Complete,
         limiter,
         metrics,
         overall_deadline,
@@ -743,11 +869,13 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_get_with_shape_and_retry_until<F>(
     build_req: F,
     spec: FetchSpec<'_>,
     shape_override: Option<ReadShape>,
     flight: Option<&dyn PartialBody>,
+    coverage: RangeCoverage,
     limiter: &AimdLimiter,
     metrics: &IoMetrics,
     overall_deadline: tokio::time::Instant,
@@ -773,6 +901,12 @@ where
         ReadShape::Suffix | ReadShape::UnsupportedRange => spec.max_bytes.map(|m| m as u64),
     };
 
+    let requested_len = match eff_shape {
+        ReadShape::From(_) => spec.range.map(|(s, e)| e.saturating_sub(s)),
+        ReadShape::Suffix => spec.max_bytes.map(|m| m as u64),
+        ReadShape::Whole | ReadShape::UnsupportedRange => None,
+    };
+
     run_attempts_until(
         build_req,
         spec.max_retries,
@@ -787,6 +921,8 @@ where
                 spec.validator,
                 max_full_response_len,
                 eff_cap,
+                requested_len,
+                coverage,
                 flight.zip(spec.range),
                 ctx,
             )
@@ -853,7 +989,7 @@ where
 
             let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
             let data =
-                read_body_with_deadline(resp, permit, Some(max_bytes), ReadShape::Whole, ctx)
+                read_body_with_deadline(resp, permit, Some(max_bytes), ReadShape::Whole, None, ctx)
                     .await?;
 
             let total_size = Some(data.len() as u64);

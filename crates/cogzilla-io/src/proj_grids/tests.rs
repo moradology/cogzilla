@@ -203,3 +203,27 @@ async fn get_range_guards_overflow_rejects_nonzero_200_and_validates_206_headers
         );
     }
 }
+
+#[tokio::test]
+async fn grid_206_must_be_complete_or_clamped_at_eof_3086() {
+    // (Content-Range, body) for a request of bytes 0-99.
+    for (content_range, len) in [
+        ("bytes 0-99/1000", 50),
+        ("bytes 0-99/1000", 101),
+        ("bytes 0-49/1000", 50),
+        ("bytes 0-49/*", 50),
+    ] {
+        let srv = MockHttpServer::spawn(move |_| {
+            MockResponse::status(206, vec![0u8; len]).header("Content-Range", content_range)
+        })
+        .await;
+        let s = ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap();
+        let got = s.get_range("g.tif", 0, 100).await;
+        assert!(got.is_err(), "{content_range} {len}: {got:?}");
+    }
+
+    let srv = MockHttpServer::spawn(|_| MockResponse::partial(vec![1u8; 50], 0, 49, 50)).await;
+    let s = ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap();
+    let got = s.get_range("g.tif", 0, 100).await.unwrap();
+    assert_eq!(&got.bytes[..], &[1u8; 50][..]);
+}

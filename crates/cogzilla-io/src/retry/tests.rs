@@ -36,7 +36,13 @@ mod content_encoding {
             response = response.header("Content-Encoding", value);
         }
         if status == 206 {
-            response = response.header("Content-Range", format!("bytes 0-{}/1024", wire.len() - 1));
+            let total = if shape == ReadShape::Whole {
+                wire.len()
+            } else {
+                1024
+            };
+            let last = wire.len() - 1;
+            response = response.header("Content-Range", format!("bytes 0-{last}/{total}"));
         }
         let metrics = IoMetrics::default();
         let timeout = Duration::from_secs(5);
@@ -47,6 +53,8 @@ mod content_encoding {
             None,
             Some(cap as u64),
             Some(cap),
+            Some(wire.len() as u64),
+            crate::retry::RangeCoverage::Complete,
             None,
             AttemptContext {
                 attempt: 0,
@@ -144,7 +152,7 @@ mod content_encoding {
             assert_eq!(response.bytes, wire);
             assert_eq!(
                 response.total_size,
-                Some(if status == 206 {
+                Some(if status == 206 && shape != ReadShape::Whole {
                     1024
                 } else {
                     wire.len() as u64
@@ -253,6 +261,7 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         Some("bytes=0-7"),
         8,
         None,
+        crate::retry::RangeCoverage::Complete,
     )
     .await
     .unwrap();
@@ -289,6 +298,7 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         None,
         None,
         None,
+        crate::retry::RangeCoverage::Complete,
     )
     .await
     .unwrap();
@@ -322,9 +332,17 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
         metrics: &m_az,
         limiter: &lim_az,
     };
-    let b = fetch_azure(&az_ctx, &az_target, Some((0, 8)), None, None, None)
-        .await
-        .unwrap();
+    let b = fetch_azure(
+        &az_ctx,
+        &az_target,
+        Some((0, 8)),
+        None,
+        None,
+        None,
+        crate::retry::RangeCoverage::Complete,
+    )
+    .await
+    .unwrap();
     assert_eq!(&b.bytes[..], payload);
     assert_eq!(m_az.remote_range_requests.load(Ordering::Relaxed), 3);
     assert_eq!(m_az.remote_bytes_fetched.load(Ordering::Relaxed), 8);
@@ -1081,4 +1099,279 @@ async fn chunked_oversized_200_on_ranged_get_returns_range_not_supported_1901() 
     );
 
     srv.await.unwrap();
+}
+
+fn http_source(url: &str) -> crate::backend::CogSource {
+    crate::backend::CogSource::open_remote(url, reqwest::Client::new(), None, Default::default())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn truncated_or_mismatched_206_is_rejected_on_single_range_reads_3086() {
+    use crate::error::IoError;
+
+    // (requested end, Content-Range, body)
+    let rejected: [(u64, Option<&str>, &str); 8] = [
+        (100, Some("bytes 0-2/*"), "abc"),
+        (1, Some("bytes 0-0/200000"), ""),
+        (2, Some("bytes 0-1/200000"), "a"),
+        (2, Some("bytes 0-0/200000"), "a"),
+        (8, Some("bytes 0-2/10"), "abc"),
+        (4, Some("bytes 0-1/*"), "abc"),
+        (2, Some("bytes 0-2/200000"), "abc"),
+        (2, None, "a"),
+    ];
+    for (end, content_range, body) in rejected {
+        let srv = MockHttpServer::spawn(move |_| {
+            let resp = MockResponse::status(206, body);
+            match content_range {
+                Some(cr) => resp.header("Content-Range", cr),
+                None => resp,
+            }
+        })
+        .await;
+        let got = http_source(&format!("{}/a.tif", srv.url()))
+            .fetch_range_with_meta(0, end, None)
+            .await;
+        assert!(
+            matches!(
+                got,
+                Err(IoError::Transport(_) | IoError::ResponseTooLarge { .. })
+            ),
+            "0..{end} {content_range:?} {body:?}: {got:?}"
+        );
+        // A clean-framed bad body is not retried, matching the streaming path.
+        assert_eq!(srv.hits(), 1);
+    }
+
+    // Known-EOF clamping, complete unknown-total ranges, and exact-length replies without Content-Range stay valid.
+    let accepted: [(u64, Option<&str>, &str); 4] = [
+        (100, Some("bytes 0-2/3"), "abc"),
+        (3, Some("bytes 0-2/*"), "abc"),
+        (3, Some("bytes 0-2/10"), "abc"),
+        (3, None, "abc"),
+    ];
+    for (end, content_range, body) in accepted {
+        let srv = MockHttpServer::spawn(move |_| {
+            let resp = MockResponse::status(206, body);
+            match content_range {
+                Some(cr) => resp.header("Content-Range", cr),
+                None => resp,
+            }
+        })
+        .await;
+        let got = http_source(&format!("{}/a.tif", srv.url()))
+            .fetch_range_with_meta(0, end, None)
+            .await
+            .unwrap();
+        assert_eq!(&got.bytes[..], body.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn cleanly_framed_short_chunked_206_is_rejected_3086() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        sock.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let got = http_source(&format!("http://{addr}/a.tif"))
+        .fetch_range_with_meta(0, 4, None)
+        .await;
+    assert!(
+        matches!(got, Err(crate::error::IoError::Transport(_))),
+        "{got:?}"
+    );
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn truncated_206_on_suffix_whole_and_s3_reads_is_rejected_3086() {
+    use crate::error::{IoError, IoMetrics};
+    use crate::limiter::AimdLimiter;
+    use crate::s3::{S3Config, S3RequestContext, fetch_s3};
+
+    // Suffix shorter than both the request and the object, and longer than its body.
+    for (content_range, body) in [("bytes 8-9/10", "89"), ("bytes 6-9/10", "6")] {
+        let srv = MockHttpServer::spawn(move |_| {
+            MockResponse::status(206, body).header("Content-Range", content_range)
+        })
+        .await;
+        let got = http_source(&format!("{}/a.zarr", srv.url()))
+            .fetch_suffix_with_meta(4)
+            .await;
+        assert!(matches!(got, Err(IoError::Transport(_))), "{got:?}");
+    }
+
+    // Whole-object GET answered with a 206 whose body is short of its own Content-Range.
+    let srv = MockHttpServer::spawn(|_| MockResponse::partial("abc", 0, 9, 10)).await;
+    let got = http_source(&format!("{}/a.json", srv.url()))
+        .fetch_object_capped(64)
+        .await;
+    assert!(matches!(got, Err(IoError::Transport(_))), "{got:?}");
+
+    let srv = MockHttpServer::spawn(|_| {
+        MockResponse::status(206, "").header("Content-Range", "bytes 0-0/200000")
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let cfg = S3Config {
+        endpoint_url: Some(srv.url()),
+        region: "us-east-1".into(),
+        force_path_style: true,
+        no_sign_request: true,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let limiter = std::sync::Arc::new(AimdLimiter::new(1, 1));
+    let metrics = std::sync::Arc::new(IoMetrics::default());
+    let ctx = S3RequestContext {
+        client: &client,
+        cfg: &cfg,
+        dynamic_creds: None,
+        limiter: Some(&limiter),
+        metrics: Some(&metrics),
+    };
+    let got = fetch_s3(
+        &ctx,
+        "bkt",
+        "a.tif",
+        Some("bytes=0-0"),
+        1,
+        None,
+        crate::retry::RangeCoverage::Complete,
+    )
+    .await;
+    assert!(matches!(got, Err(IoError::Transport(_))), "{got:?}");
+}
+
+#[tokio::test]
+async fn truncated_206_never_enters_the_range_cache_3086() {
+    use crate::byte_store::ByteStore;
+
+    let srv = MockHttpServer::spawn_seq([
+        MockResponse::status(206, "a").header("Content-Range", "bytes 0-1/200000"),
+        MockResponse::partial("ab", 0, 1, 200_000),
+    ])
+    .await;
+    let store = crate::CachedStore::new(
+        crate::CogStore::new(0).with_allowlist(crate::UrlAllowlist::allow_all()),
+        1 << 20,
+    );
+    let url = format!("{}/a.tif", srv.url());
+    assert!(store.get_range(&url, 0, 2).await.is_err());
+    assert_eq!(&store.get_range(&url, 0, 2).await.unwrap().bytes[..], b"ab");
+}
+
+#[tokio::test]
+async fn range_requests_ask_for_identity_encoding_3086() {
+    let srv = MockHttpServer::spawn(|req| {
+        assert_eq!(
+            req.header("accept-encoding"),
+            Some("identity"),
+            "{}",
+            req.raw
+        );
+        MockResponse::range_bytes(&req, b"0123456789").header("ETag", "\"v1\"")
+    })
+    .await;
+    let src = http_source(&format!("{}/a.tif", srv.url()));
+    src.fetch_range_with_meta(0, 4, None).await.unwrap();
+    src.fetch_suffix_with_meta(4).await.unwrap().unwrap();
+    src.revalidate_remote(&crate::error::RemoteValidator {
+        etag: Some("\"v1\"".into()),
+        last_modified: None,
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn whole_get_rejects_anything_but_a_complete_206_3086() {
+    use crate::error::IoError;
+
+    let rejected: [Option<&str>; 7] = [
+        None,
+        Some("bytes 4-6/10"),
+        Some("bytes 0-2/10"),
+        Some("bytes 0-2/*"),
+        Some("items 0-2/3"),
+        Some("bytes 0-2/10/3"),
+        Some("bytes 0-2/10, bytes 0-2/3"),
+    ];
+    for content_range in rejected {
+        let srv = MockHttpServer::spawn(move |_| {
+            let resp = MockResponse::status(206, "abc");
+            match content_range {
+                Some(cr) => resp.header("Content-Range", cr),
+                None => resp,
+            }
+        })
+        .await;
+        let got = http_source(&format!("{}/a.json", srv.url()))
+            .fetch_object_capped(64)
+            .await;
+        assert!(
+            matches!(got, Err(IoError::Transport(_))),
+            "{content_range:?}: {got:?}"
+        );
+    }
+
+    let srv = MockHttpServer::spawn(|_| MockResponse::partial("abc", 0, 2, 3)).await;
+    let got = http_source(&format!("{}/a.json", srv.url()))
+        .fetch_object_capped(64)
+        .await;
+    assert_eq!(&got.unwrap()[..], b"abc");
+}
+
+#[tokio::test]
+async fn coalesced_cloud_read_serves_slices_covered_by_a_shorter_206_3086() {
+    use crate::cloud::{GcsConfig, GcsTokenCache};
+    use crate::coalescer::RemoteRangeCoalescer;
+    use crate::error::IoMetrics;
+    use crate::limiter::AimdLimiter;
+
+    for (total, sent) in [("1000", 100), ("*", 100), ("1000", 50)] {
+        let srv = MockHttpServer::spawn(move |req| {
+            assert_eq!(req.header("range"), Some("bytes=0-199"));
+            MockResponse::status(206, vec![7u8; sent])
+                .header("Content-Range", format!("bytes 0-99/{total}"))
+        })
+        .await;
+        let source = crate::backend::CogSource::RemoteGcs {
+            bucket: "bkt".into(),
+            key: "a.tif".into(),
+            client: reqwest::Client::new(),
+            cfg: GcsConfig {
+                endpoint: srv.url(),
+                no_sign: true,
+                bearer_token: None,
+                hmac_access_key: None,
+                hmac_secret_key: None,
+                user_project: None,
+                max_retries: 0,
+            },
+            token_cache: std::sync::Arc::new(GcsTokenCache::default()),
+            metrics: std::sync::Arc::new(IoMetrics::default()),
+            limiter: std::sync::Arc::new(AimdLimiter::new(1, 8)),
+        };
+        let coalescer = RemoteRangeCoalescer::new(std::time::Duration::from_millis(5), 64, 1024);
+        let got = coalescer
+            .fetch_ranges(1, source, None, &[(0, 100), (100, 100)], None)
+            .await;
+        assert_eq!(srv.hits(), 1);
+        if sent == 100 {
+            assert_eq!(&got[0].as_ref().unwrap()[..], &[7u8; 100][..], "{total}");
+        } else {
+            assert!(got[0].is_err(), "truncated body served a slice");
+        }
+        assert!(got[1].is_err(), "uncovered slice served for total {total}");
+    }
 }

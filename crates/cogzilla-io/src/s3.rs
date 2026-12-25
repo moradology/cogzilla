@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::env_parse::{env_falsy, env_truthy};
 use crate::error::IoError;
+use crate::retry::RangeCoverage;
 pub use crate::retry::{is_retryable_status, is_retryable_transport_error, retry_backoff_duration};
 
 /// Structured diagnostic for a failed cloud credential or metadata token lookup.
@@ -1203,6 +1204,7 @@ pub(crate) async fn fetch_s3(
     range_header: Option<&str>,
     max_bytes: usize,
     validator: Option<&crate::error::RemoteValidator>,
+    coverage: RangeCoverage,
 ) -> Result<crate::error::RangeResponse, IoError> {
     let (query, sign_range, cap) = ("", true, Some(max_bytes));
     fetch_s3_query(
@@ -1214,6 +1216,7 @@ pub(crate) async fn fetch_s3(
         sign_range,
         cap,
         validator,
+        coverage,
     )
     .await
 }
@@ -1480,7 +1483,9 @@ pub(crate) async fn revalidate_s3_object(
             fallback_error,
         } = state
             .send_once(ctx, bucket, key, "", Some("bytes=0-0"), true, |req| {
-                let req = req.header("Range", "bytes=0-0");
+                let req = req
+                    .header("Range", "bytes=0-0")
+                    .header("Accept-Encoding", "identity");
                 if let Some(ref etag) = validator.etag {
                     req.header("If-None-Match", etag)
                 } else if let Some(ref lm) = validator.last_modified {
@@ -1545,6 +1550,7 @@ async fn list_s3_page(
         false,
         Some(crate::xml::RESPONSE_CAP),
         None,
+        RangeCoverage::Complete,
     )
     .await?
     .bytes;
@@ -1561,6 +1567,7 @@ async fn fetch_s3_query(
     sign_range: bool,
     max_bytes: Option<usize>,
     validator: Option<&crate::error::RemoteValidator>,
+    coverage: RangeCoverage,
 ) -> Result<crate::error::RangeResponse, IoError> {
     let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     let strong_etag = validator.and_then(crate::error::RemoteValidator::strong_etag);
@@ -1582,7 +1589,9 @@ async fn fetch_s3_query(
                 sign_range,
                 |mut req| {
                     if let Some(rng) = range_header {
-                        req = req.header("Range", rng);
+                        req = req
+                            .header("Range", rng)
+                            .header("Accept-Encoding", "identity");
                     }
                     if let Some(etag) = strong_etag {
                         req = req.header("If-Match", etag);
@@ -1600,6 +1609,8 @@ async fn fetch_s3_query(
             validator,
             max_bytes.map(|cap| cap as u64),
             max_bytes,
+            crate::retry::requested_range_len(range_header),
+            coverage,
             None,
             attempt_ctx,
         )
