@@ -1056,3 +1056,55 @@ fn viewshed_options_decode_aliases_and_require_observer() {
         );
     }
 }
+
+#[test]
+fn build_render_plan_attaches_and_validates_custom_colormap_3082() {
+    // Exact #3082 reproducer: discrete custom_colormap on single-band plan.
+    let opts: RenderOptions =
+        serde_json::from_str(r#"{"bidx": [1], "custom_colormap": {"1": [255, 0, 0, 255]}}"#)
+            .unwrap();
+    let plan = build_render_plan(&opts, 1, 1).unwrap();
+    let cmap = plan
+        .custom_colormap
+        .as_ref()
+        .expect("build_render_plan must attach custom_colormap");
+    assert_eq!(cmap.color(1.0, 0.0, 255.0), [255, 0, 0, 255]);
+    assert_eq!(cmap.color(2.0, 0.0, 255.0), [0, 0, 0, 0]);
+
+    // Interval custom_colormap with explicit rescale.
+    let interval_opts: RenderOptions = serde_json::from_str(
+        r#"{"bidx": [1], "rescale": [0, 100], "custom_colormap": [[[0, 10], [0, 255, 0, 255]]]}"#,
+    )
+    .unwrap();
+    let interval_plan = build_render_plan(&interval_opts, 1, 1).unwrap();
+    let icmap = interval_plan
+        .custom_colormap
+        .as_ref()
+        .expect("interval custom_colormap must attach");
+    assert_eq!(icmap.color(1.0, 0.0, 100.0), [0, 255, 0, 255]);
+    assert_eq!(icmap.color(5.0, 0.0, 100.0), [0, 0, 0, 0]);
+
+    // Blank/whitespace custom_colormap is treated as absent.
+    let blank_opts: RenderOptions =
+        serde_json::from_str(r#"{"bidx": [1], "custom_colormap": "   "}"#).unwrap();
+    assert!(
+        build_render_plan(&blank_opts, 1, 1)
+            .unwrap()
+            .custom_colormap
+            .is_none()
+    );
+
+    // Invalid JSON and non-single-band styles fail cleanly, matching WasmEngine.
+    let bad_json: RenderOptions =
+        serde_json::from_str(r#"{"bidx": [1], "custom_colormap": "{not json"}"#).unwrap();
+    assert!(build_render_plan(&bad_json, 1, 1).is_err());
+
+    let rgb_opts: RenderOptions =
+        serde_json::from_str(r#"{"bidx": [1, 2, 3], "custom_colormap": {"1": [255, 0, 0, 255]}}"#)
+            .unwrap();
+    assert!(
+        build_render_plan(&rgb_opts, 3, 1)
+            .unwrap_err()
+            .contains("multi-band or RGB")
+    );
+}
