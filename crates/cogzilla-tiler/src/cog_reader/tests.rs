@@ -2452,21 +2452,31 @@ fn zero_pixel_payloads_3109() -> Vec<(u16, Option<u32>, Vec<u8>)> {
         sum2 = (sum2 & 0xffff) + (sum2 >> 16);
     }
     lerc[10..14].copy_from_slice(&((sum2 << 16) | sum1).to_le_bytes());
+    let compress_zstd = |src: &[u8]| -> Vec<u8> {
+        if cfg!(all(feature = "c-codecs", not(target_arch = "wasm32"))) {
+            return cogzilla_codec::compress_zstd(src, 3).unwrap();
+        }
+        // Pure-Rust builds only decode Zstd; wrap small fixtures in a single-segment
+        // RFC 8878 frame containing one final raw block.
+        assert!(src.len() <= 128 * 1024);
+        let size = src.len() as u32;
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+        frame.extend_from_slice(&size.to_le_bytes());
+        frame.extend_from_slice(&((size << 3) | 1).to_le_bytes()[..3]);
+        frame.extend_from_slice(src);
+        frame
+    };
     vec![
         (1, None, vec![0]),
         (8, None, cogzilla_codec::compress_zlib(&[0]).unwrap()),
-        (50000, None, cogzilla_codec::compress_zstd(&[0], 3).unwrap()),
+        (50000, None, compress_zstd(&[0])),
         (34887, None, lerc.clone()),
         (
             34887,
             Some(1),
             cogzilla_codec::compress_zlib(&lerc).unwrap(),
         ),
-        (
-            34887,
-            Some(2),
-            cogzilla_codec::compress_zstd(&lerc, 3).unwrap(),
-        ),
+        (34887, Some(2), compress_zstd(&lerc)),
     ]
 }
 
