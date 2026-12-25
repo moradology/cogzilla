@@ -471,6 +471,20 @@ async fn asset_and_epoch_tile_intersection_checks() {
     assert!(asset_intersects_tile_native(&ctx, &a1, &hit_only_1).unwrap());
     assert!(!asset_intersects_tile_native(&ctx, &a2, &hit_only_1).unwrap());
 
+    // #3189: `a1` ends at 2.0 with 0.25 degree pixels; contact and a near miss are outside.
+    for (west, want) in [(2.0, false), (2.1, false), (1.999, true)] {
+        let check = StacTileCheck {
+            dst_crs: &CrsModel::WGS84,
+            tile_bbox: [west, 0.5, west + 0.01, 0.51],
+            ortho: &ortho,
+        };
+        assert_eq!(
+            asset_intersects_tile_native(&ctx, &a1, &check).unwrap(),
+            want,
+            "west={west}"
+        );
+    }
+
     let assets = [a1, a2];
     let slot_epochs = [1usize, 2usize];
     let refs = [1usize, 2usize];

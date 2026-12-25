@@ -488,3 +488,61 @@ async fn stac_tiles_apply_reproject_on_world_crs84_quad_3289() {
     }
     assert!(wrong.is_empty(), "wrong pixels for {wrong:#?}");
 }
+
+/// #3189: a tile with no area inside the raster is a 404 on `/cog` and `/stac`.
+#[tokio::test]
+async fn tiles_beside_or_touching_the_raster_are_not_found_3189() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let status = async |uri: String| send_req(&engine, Method::GET, &uri, &[], "").await.0;
+    let touch = cogzilla_tms::lookup_tms("WebMercatorQuad")
+        .unwrap()
+        .tile_bounds(22, 1_404_495, 2_427_936, 0.0, 256)
+        .unwrap();
+    // Each raster with a tile just west of it and the next tile east.
+    for (tif, row, west) in [
+        (
+            TempTestFile::write_geotiff(
+                "beside",
+                4326,
+                [42.48, 16.134, 42.483, 16.139],
+                1,
+                SampleType::Uint8,
+                &[1.0; 15],
+                3,
+                5,
+            ),
+            1_906_583,
+            2_592_078,
+        ),
+        (
+            TempTestFile::write_geotiff(
+                "touching",
+                3857,
+                [touch[2], touch[1], touch[2] + 100.0, touch[3]],
+                1,
+                SampleType::Int16,
+                &[1.0],
+                1,
+                1,
+            ),
+            2_427_936,
+            1_404_495,
+        ),
+    ] {
+        let item = TempTestFile::write_json(
+            "edge",
+            &json!({
+                "type":"Feature", "id":"edge", "stac_version":"1.0.0",
+                "geometry":null, "properties":{},
+                "assets":{"a":{"href":tif.url(),"type":"image/tiff; application=geotiff"}}
+            }),
+        );
+        for (x, want) in [(west, StatusCode::NOT_FOUND), (west + 1, StatusCode::OK)] {
+            let tile = format!("tiles/WebMercatorQuad/22/{x}/{row}@2x.npy");
+            let cog = format!("/cog/{tile}?url={}", tif.url());
+            assert_eq!(status(cog.clone()).await, want, "{cog}");
+            let stac = format!("/stac/{tile}?url={}&assets=a", item.url());
+            assert_eq!(status(stac.clone()).await, want, "{stac}");
+        }
+    }
+}

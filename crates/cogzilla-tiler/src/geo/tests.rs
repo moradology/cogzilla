@@ -372,3 +372,168 @@ fn wide_rotated_bbox_to_wgs84_is_not_truncated_3278() {
         assert!((g - w).abs() < 1e-6, "{got:?}");
     }
 }
+
+fn web_mercator_tile_hits(ifd: cogzilla_tiff::IfdMeta, epsg: u16, z: u8, x: u32, y: u32) -> bool {
+    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+        .epsg(epsg)
+        .build();
+    let cog = OpenedCog::from_index(3189, "mem://edge.tif", index);
+    let tiler = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
+    tile_intersects_cog_with_ortho(
+        &tiler,
+        &cog,
+        "WebMercatorQuad",
+        TileCoord::new(z, x, y),
+        0.0,
+        512,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .unwrap()
+}
+
+/// #3189: tiles up to half a source pixel outside the raster were accepted.
+#[test]
+fn tile_beside_geographic_raster_is_outside_3189() {
+    let ifd = || north_up_ifd((3, 5), (42.48, 16.139), 0.001);
+    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+    let dst = tms.crs_model().unwrap();
+    let both = |x: u32, y: u32| {
+        let tb = tms.tile_bounds(22, x, y, 0.0, 512).unwrap();
+        let exact = tile_box_intersects_cog(&CrsModel::WGS84, &ifd(), &dst, tb);
+        assert_eq!(
+            web_mercator_tile_hits(ifd(), 4326, 22, x, y),
+            exact,
+            "{x}/{y}"
+        );
+        exact
+    };
+    // The issue's tile: its east edge is 42.4799252.
+    assert!(!both(2_592_078, 1_906_583));
+    assert!(both(2_592_079, 1_906_583));
+
+    // The last tile in and the first tile out on every side.
+    let tile_of = |lon: f64, lat: f64| {
+        let (mx, my) = dst.from_lonlat_deg_raw(lon, lat);
+        let size = 2.0 * cogzilla_proj::ORIGIN_SHIFT / f64::from(1u32 << 22);
+        (
+            ((mx + cogzilla_proj::ORIGIN_SHIFT) / size) as u32,
+            ((cogzilla_proj::ORIGIN_SHIFT - my) / size) as u32,
+        )
+    };
+    let (x0, y0) = tile_of(42.48, 16.139);
+    let (x1, y1) = tile_of(42.483, 16.134);
+    let (cx, cy) = tile_of(42.4815, 16.1365);
+    for (inside, outside) in [
+        ((x0, cy), (x0 - 1, cy)),
+        ((x1, cy), (x1 + 1, cy)),
+        ((cx, y0), (cx, y0 - 1)),
+        ((cx, y1), (cx, y1 + 1)),
+    ] {
+        assert!(both(inside.0, inside.1), "{inside:?}");
+        assert!(!both(outside.0, outside.1), "{outside:?}");
+    }
+}
+
+/// #3189: edge or corner contact covers no area.
+#[test]
+fn tile_touching_raster_is_outside_3189() {
+    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+    let [tx0, ty0, tx1, ty1] = tms.tile_bounds(22, 1_404_495, 2_427_936, 0.0, 512).unwrap();
+    let (w, h) = (tx1 - tx0, ty1 - ty0);
+    let wm = CrsModel::WEB_MERCATOR;
+    let hits = |west: f64, north: f64, res: f64| {
+        let ifd = || north_up_ifd((1, 1), (west, north), res);
+        let exact = tile_box_intersects_cog(&wm, &ifd(), &wm, [tx0, ty0, tx1, ty1]);
+        assert_eq!(
+            web_mercator_tile_hits(ifd(), 3857, 22, 1_404_495, 2_427_936),
+            exact,
+            "west={west} north={north} res={res}"
+        );
+        exact
+    };
+    // Each side and each corner, for a pixel larger than, equal to and smaller than the tile.
+    for res in [100.0, w, w / 8.0] {
+        let (mid_x, mid_y) = (tx0 + 0.5 * (w - res), ty0 + 0.5 * (h + res));
+        for (west, north) in [
+            (tx1, mid_y),
+            (tx0 - res, mid_y),
+            (mid_x, ty1 + res),
+            (mid_x, ty0),
+            (tx1, ty0),
+            (tx0 - res, ty1 + res),
+        ] {
+            assert!(!hits(west, north, res), "west={west} north={north}");
+        }
+        // A centimetre of overlap is inside.
+        assert!(hits(tx1 - 0.01, mid_y, res));
+        assert!(hits(tx0 - res + 0.01, mid_y, res));
+        assert!(hits(mid_x, ty0 + 0.01, res));
+    }
+    // A raster that is exactly the tile.
+    assert!(hits(tx0, ty1, w));
+}
+
+#[test]
+fn strict_wgs84_overlap_excludes_contact_across_the_seam() {
+    let west = [170.0, 0.0, 180.0, 1.0];
+    assert!(!wgs84_bboxes_overlap_strict(
+        west,
+        [-180.0, 0.0, -170.0, 1.0]
+    ));
+    assert!(!wgs84_bboxes_overlap_strict(west, [160.0, 0.0, 170.0, 1.0]));
+    assert!(!wgs84_bboxes_overlap_strict(west, [170.0, 1.0, 180.0, 2.0]));
+    assert!(wgs84_bboxes_overlap_strict(
+        [170.0, 0.0, 190.0, 1.0],
+        [-180.0, 0.0, -175.0, 1.0]
+    ));
+    assert!(wgs84_bboxes_overlap_strict(
+        [-180.0, -90.0, 180.0, 90.0],
+        west
+    ));
+}
+
+/// A z22 tile covers under a millionth of a 100 degree pixel; the contact margin must shrink
+/// with it, on the `/cog` path and on the exact test `/stac` uses.
+#[test]
+fn tile_far_smaller_than_a_pixel_is_inside_3189() {
+    let ifd = || north_up_ifd((1, 1), (0.0, 100.0), 100.0);
+    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+    let dst = tms.crs_model().unwrap();
+    let first = 1u32 << 21;
+    // The first column east of the raster's west edge, the last one west of it, and one inside.
+    for (x, want) in [(first, true), (first - 1, false), (first + 1000, true)] {
+        let y = first - 100_000;
+        let tb = tms.tile_bounds(22, x, y, 0.0, 256).unwrap();
+        assert_eq!(
+            tile_box_intersects_cog(&CrsModel::WGS84, &ifd(), &dst, tb),
+            want,
+            "exact {x}"
+        );
+        assert_eq!(web_mercator_tile_hits(ifd(), 4326, 22, x, y), want, "{x}");
+    }
+}
+
+/// #3189: the overlap margin shrinks with a tiny box, yet still absorbs reprojection roundoff.
+#[test]
+fn strict_wgs84_overlap_scales_with_tiny_boxes_3189() {
+    let raster = [0.0, 0.0, 10.0, 10.0];
+    let tiny = |west: f64| [west, 5.0, west + 5e-10, 5.0 + 5e-10];
+    for west in [0.0, 10.0 - 5e-10, 5.0] {
+        assert!(wgs84_bboxes_overlap_strict(raster, tiny(west)), "{west}");
+        assert!(wgs84_bboxes_overlap_strict(tiny(west), raster), "{west}");
+    }
+    assert!(!wgs84_bboxes_overlap_strict(raster, tiny(-5e-10)));
+    assert!(!wgs84_bboxes_overlap_strict(raster, tiny(10.0)));
+    assert!(!wgs84_bboxes_overlap_strict(raster, [5.0, 5.0, 5.0, 6.0]));
+
+    // A raster and the tile east of it, sharing an edge through two reprojections.
+    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+    for x in [1_404_495, 3_000_000] {
+        let tb = tms.tile_bounds(22, x, 2_427_936, 0.0, 256).unwrap();
+        let tile = mercator_bbox_to_wgs84(tb);
+        let west = mercator_bbox_to_wgs84([tb[0] - 1000.0, tb[1], tb[0], tb[3]]);
+        assert!(!wgs84_bboxes_overlap_strict(west, tile), "{x}");
+        let into = mercator_bbox_to_wgs84([tb[0] - 1000.0, tb[1], tb[0] + 0.01, tb[3]]);
+        assert!(wgs84_bboxes_overlap_strict(into, tile), "{x}");
+    }
+}

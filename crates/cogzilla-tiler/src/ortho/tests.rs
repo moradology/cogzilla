@@ -623,3 +623,44 @@ async fn prefetch_dem_converts_scaled_feet_before_metric_height_offset() {
     // 495 * 2 + 10 = 1000 ft = 304.8 m.
     assert!((height - (304.8 + 5.0)).abs() < 1e-9, "got {height}");
 }
+
+/// #3189: at a fixed height the footprint ends at the outer pixel edges; with a DEM it may move.
+#[test]
+fn fixed_height_rpc_contact_is_outside_3189() {
+    for pixel_is_area in [true, false] {
+        let mut rpc = sample_rpc();
+        rpc.pixel_is_area = pixel_is_area;
+        let model = RpcModel::new(rpc).unwrap();
+        let (samp, line) = model.corner_to_rpc_samp_line(0.0, 50.0);
+        let (west, lat) = model.inverse_pixel_h(samp, line, 250.0);
+        let hits = |west_offset: f64, height| {
+            let east = west + west_offset;
+            tile_box_intersects_rpc(
+                &model,
+                100,
+                100,
+                height,
+                &CrsModel::WGS84,
+                [east - 1e-4, lat - 5e-5, east, lat + 5e-5],
+            )
+        };
+        assert!(!hits(0.0, Some(250.0)), "area={pixel_is_area} contact");
+        assert!(!hits(-1e-3, Some(250.0)), "area={pixel_is_area} near miss");
+        assert!(hits(5e-5, Some(250.0)), "area={pixel_is_area} overlap");
+        assert!(hits(-1e-3, None), "area={pixel_is_area} DEM");
+    }
+}
+
+/// #3189: a one-pixel strip, affine in lon/lat, crosses the box between lattice points and anchors.
+#[test]
+fn narrow_fixed_height_rpc_crossing_a_tile_is_covered_3189() {
+    let model = RpcModel::new(sample_rpc()).unwrap();
+    // One column of the 100 x 100 image: lon [10.0, 10.02], lat [44, 46].
+    let hits = |west: f64| {
+        let tb = [west, 45.2, west + 0.5, 45.4];
+        tile_box_intersects_rpc(&model, 1, 100, 250.0, &CrsModel::WGS84, tb)
+    };
+    assert!(hits(10.0));
+    assert!(!hits(10.02));
+    assert!(!hits(9.5));
+}

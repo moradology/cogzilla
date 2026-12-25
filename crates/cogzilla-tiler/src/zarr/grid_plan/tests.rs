@@ -252,6 +252,24 @@ fn zarr_geo_covers_bbox_and_wgs84_bounds_for_geo() {
         [x0, y0, x1, y1]
     ));
 
+    // #3189: the grid ends at 20E with 1 degree cells, on both the same-CRS and sampled paths.
+    for (west, want) in [(20.0, false), (20.2, false), (19.9, true)] {
+        let bbox = [west, 14.0, west + 0.4, 15.0];
+        assert_eq!(
+            zarr_geo_covers_bbox(&reg, &CrsModel::WGS84, bbox),
+            want,
+            "west={west}"
+        );
+        let rect = rectilinear_geo_wgs84(
+            &std::array::from_fn::<_, 10, _>(|i| 10.5 + i as f64),
+            &std::array::from_fn::<_, 10, _>(|i| 19.5 - i as f64),
+        );
+        assert_eq!(
+            zarr_geo_covers_bbox(&rect, &CrsModel::WGS84, bbox),
+            want,
+            "rectilinear west={west}"
+        );
+    }
     let curv = smooth_curvilinear_geo_wgs84(16, 16);
     assert!(zarr_geo_covers_bbox(
         &curv,
@@ -397,4 +415,72 @@ fn feature_footprint_preserves_holes_unions_and_longitude_wrap() {
     let (mask, _) = PolygonMask::from_geojson_in_crs(&seam, None).unwrap();
     let cells = sample_zarr_footprint_grid(&geo, geo.bounds, &CrsModel::WGS84, 4, 2, Some(&mask));
     assert_eq!(cells, [false, true, true, false, false, true, true, false]);
+}
+
+/// #3189: the only lattice point of tile 0/0/0 on this grid is its own corner.
+#[test]
+fn zarr_grid_between_lattice_points_is_covered_3189() {
+    let geo = regular_geo_wgs84(10, 10, 0.0, 10.0, 1.0, -1.0);
+    let tms = TmsDef::by_id("WebMercatorQuad").unwrap();
+    let merc = CrsModel::WEB_MERCATOR;
+    let hits = |z, x, y| {
+        let tb = tms.tile_bounds(z, x, y, 0.0, 256).unwrap();
+        zarr_geo_covers_bbox(&geo, &merc, tb)
+    };
+    assert!(hits(0, 0, 0));
+    // The same grid written a turn east.
+    let turned = regular_geo_wgs84(10, 10, 360.0, 10.0, 1.0, -1.0);
+    let world = tms.tile_bounds(0, 0, 0, 0.0, 256).unwrap();
+    assert!(zarr_geo_covers_bbox(&turned, &merc, world));
+    // Tiles sharing only an edge or corner with it.
+    assert!(hits(1, 1, 0));
+    assert!(!hits(1, 0, 0));
+    assert!(!hits(1, 1, 1));
+}
+
+#[test]
+fn zarr_tile_far_smaller_than_a_cell_is_covered_3189() {
+    let regular = regular_geo_wgs84(1, 1, 0.0, 100.0, 100.0, -100.0);
+    let rect = rectilinear_geo_wgs84(&[50.0, 150.0], &[150.0, 50.0]);
+    let tms = TmsDef::by_id("WebMercatorQuad").unwrap();
+    let first = 1u32 << 21;
+    for (x, want) in [(first, true), (first - 1, false)] {
+        let tb = tms.tile_bounds(22, x, first - 100_000, 0.0, 256).unwrap();
+        assert_eq!(
+            zarr_geo_covers_bbox(&regular, &CrsModel::WEB_MERCATOR, tb),
+            want,
+            "{x}"
+        );
+        // The same tile in degrees takes the rectilinear same-CRS path.
+        let (w, s) = CrsModel::WEB_MERCATOR.to_lonlat_deg_raw(tb[0], tb[1]);
+        let (e, n) = CrsModel::WEB_MERCATOR.to_lonlat_deg_raw(tb[2], tb[3]);
+        assert_eq!(
+            zarr_geo_covers_bbox(&rect, &CrsModel::WGS84, [w, s, e, n]),
+            want,
+            "rectilinear {x}"
+        );
+    }
+}
+
+/// #3189: a strip one degree wide crosses the tile between every lattice point and anchor.
+#[test]
+fn zarr_narrow_grid_crossing_a_tile_is_covered_3189() {
+    let ys: [f64; 70] = std::array::from_fn(|i| 59.5 - i as f64);
+    for geo in [
+        regular_geo_wgs84(1, 70, 0.0, 60.0, 1.0, -1.0),
+        rectilinear_geo_wgs84(&[0.25, 0.75], &ys),
+    ] {
+        // Both tiles start at (0, 0) and are 22.5 degrees wide.
+        for (tms, z, x, y) in [("WorldCRS84Quad", 3, 8, 3), ("WebMercatorQuad", 4, 8, 7)] {
+            let tms = TmsDef::by_id(tms).unwrap();
+            let crs = tms.crs_model().unwrap();
+            let hits = |x| {
+                let tb = tms.tile_bounds(z, x, y, 0.0, 256).unwrap();
+                zarr_geo_covers_bbox(&geo, &crs, tb)
+            };
+            assert!(hits(x), "{}", tms.id);
+            assert!(!hits(x - 1), "{} west, touching", tms.id);
+            assert!(!hits(x + 1), "{} east", tms.id);
+        }
+    }
 }

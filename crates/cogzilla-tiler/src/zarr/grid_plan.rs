@@ -1,6 +1,10 @@
 //! Zarr tile coordinate plans, zoom-range estimation, footprint sampling, and multiscale helpers.
 
 use crate::PolygonMask;
+use crate::geo::{
+    chord_crosses_seam, contact_rect, contact_tolerance_px, lonlat_strictly_inside,
+    outline_enters_rect,
+};
 use cogzilla_proj::{CoordPlan, CrsModel, GRID_DIM, GridPlan, TileCoord};
 use cogzilla_tms::TmsDef;
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
@@ -348,38 +352,70 @@ pub fn zarr_geo_covers_bbox(geo: &ZarrGeo, dst_crs: &CrsModel, dst_bounds: [f64;
         && (*dst_crs == geo.crs.model
             || (dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees()))
     {
-        let overlaps = |lo, hi| min_x <= hi && max_x >= lo;
-        let mut x_overlap = overlaps(grid.x.min_val, grid.x.max_val);
+        // Positive-area overlap: touching the outer cell edge is outside (#3189).
+        let overlaps = |a: f64, b: f64, lo: f64, hi: f64, cells: f64| {
+            let cell = (hi - lo) / cells;
+            b.min(hi) - a.max(lo) > contact_tolerance_px((b - a) / cell) * cell
+        };
+        let (x0, x1) = (grid.x.min_val, grid.x.max_val);
+        let mut x_overlap = overlaps(min_x, max_x, x0, x1, fw);
         let domain = geo.lon_domain();
         if domain.wrap_below().is_some()
             || domain.wrap_above().is_some()
             || domain.global_extent().is_some()
         {
-            let shift = ((min_x - grid.x.max_val) / 360.0).ceil() * 360.0;
-            x_overlap = overlaps(grid.x.min_val + shift, grid.x.max_val + shift);
+            let shift = ((min_x - x1) / 360.0).ceil() * 360.0;
+            // The first turn reaching `min_x` may only touch it, so try the next one too.
+            x_overlap = [shift, shift + 360.0]
+                .iter()
+                .any(|s| overlaps(min_x, max_x, x0 + s, x1 + s, fw));
         }
-        return x_overlap && min_y <= grid.y.max_val && max_y >= grid.y.min_val;
+        return x_overlap && overlaps(min_y, max_y, grid.y.min_val, grid.y.max_val, fh);
     }
+    let project = |x: f64, y: f64| -> [f64; 2] {
+        let (lon, lat) = dst_crs.to_lonlat_deg_raw(x, y);
+        geo.lonlat_to_pixel(lon, lat)
+            .map_or([f64::NAN; 2], <[f64; 2]>::from)
+    };
+    let corners = [
+        (min_x, min_y),
+        (max_x, min_y),
+        (min_x, max_y),
+        (max_x, max_y),
+    ]
+    .map(|(x, y)| project(x, y));
+    let rect = contact_rect([0.0, 0.0], [fw, fh], &corners);
     let samples = 8usize;
     for py in 0..=samples {
         let fy = min_y + (max_y - min_y) * (py as f64 / samples as f64);
         for px in 0..=samples {
             let fx = min_x + (max_x - min_x) * (px as f64 / samples as f64);
-            let (lon, lat) = dst_crs.to_lonlat_deg_raw(fx, fy);
-            if !lon.is_finite() || !lat.is_finite() {
-                continue;
-            }
-            if let Some((col, row)) = geo.lonlat_to_pixel(lon, lat)
-                && col >= -0.5
-                && col <= fw + 0.5
-                && row >= -0.5
-                && row <= fh + 0.5
-            {
+            let [col, row] = project(fx, fy);
+            if col >= rect[0] && col <= rect[2] && row >= rect[1] && row <= rect[3] {
                 return true;
             }
         }
     }
-    false
+    // A dataset smaller than the lattice spacing: look for its corners, edge midpoints and center
+    // inside the box.
+    let anchored = [0.0, 0.5, 1.0].into_iter().any(|fx| {
+        [0.0, 0.5, 1.0].into_iter().any(|fy| {
+            let (sx, sy) = geo.pixel_to_crs(fx * fw, fy * fh);
+            let (lon, lat) = geo.crs.model.to_lonlat_deg_raw(sx, sy);
+            lonlat_strictly_inside(dst_crs, dst_bounds, lon, lat)
+        })
+    });
+    // A narrow dataset can cross the box between all of those points.
+    let is_seam = |p: [f64; 2], q: [f64; 2]| {
+        let pt = |[col, row]: [f64; 2]| geo.pixel_to_crs(col, row);
+        chord_crosses_seam(&geo.crs.model, pt(p), pt(q))
+    };
+    let curved = *dst_crs != geo.crs.model;
+    let curvature_pad = |p: [f64; 2], q: [f64; 2], ratio: f64| {
+        let pad = ratio * (q[0] - p[0]).hypot(q[1] - p[1]);
+        curved.then_some([pad, pad])
+    };
+    anchored || outline_enters_rect(&project, dst_bounds, rect, &is_seam, &curvature_pad)
 }
 
 /// Sample footprint validity mask (`true` where output pixel lands inside `geo` and optional `poly_mask`).
