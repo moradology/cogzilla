@@ -260,14 +260,14 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
         };
         assets.push((own_expr, columns, stacked));
     }
-    let effective_expr = match opts.expr_raw {
-        Some(expr) if matches!(mode, PointStackMode::Named) => {
+    let effective_expr = match (opts.expr_raw, &mode) {
+        (Some(expr), PointStackMode::Named) => {
             let stacked: Vec<_> = assets.iter().map(|(_, _, s)| s.clone()).collect();
             Some(crate::stac::server_helpers::rewrite_named_stac_point_expr(
                 expr, &names, &stacked,
             )?)
         }
-        Some(expr) if let Some(sel) = mode.pick() => Some(
+        (Some(expr), PointStackMode::SingleAsset { pick: Some(sel) }) => Some(
             crate::stac::server_helpers::rewrite_picked_point_expr(expr, &names, sel, route_mode)?,
         ),
         _ => rewritten_expr,

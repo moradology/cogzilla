@@ -18,6 +18,9 @@ updates:
       # doubles the decoder and takes the WASM package over its size budget.
       - dependency-name: "zune-jpeg"
         versions: [">=0.5.16, <0.6"]
+      # parking_lot 0.13 / lock_api 0.5 / parking_lot_core 0.10 require rustc 1.95 (workspace MSRV is 1.88).
+      - dependency-name: "parking_lot"
+        versions: [">=0.13"]
     groups:
       cargo-minor-and-patch:
         update-types:
