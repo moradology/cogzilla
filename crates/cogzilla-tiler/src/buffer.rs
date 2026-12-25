@@ -1247,7 +1247,11 @@ impl RasterBuffer {
                                 && (v - nd32).abs() <= 2.0 * f32::EPSILON * (v + nd32).abs()
                         })
                 }
-                BandSlice::F64(s) => s.iter().take(pixels).any(|&v| v == nd),
+                // GDAL compares `Float64` with the tolerance of `Float32` too.
+                BandSlice::F64(s) => s.iter().take(pixels).any(|&v| {
+                    v.is_finite()
+                        && (v - nd).abs() <= 2.0 * f64::from(f32::EPSILON) * (v + nd).abs()
+                }),
                 BandSlice::U8(s) => {
                     nd.fract() == 0.0
                         && nd >= 0.0

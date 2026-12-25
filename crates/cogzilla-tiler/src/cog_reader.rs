@@ -330,10 +330,10 @@ pub(crate) fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
         .and_then(|g| g.webmercator_xyz())
 }
 
-/// Derive a [`RasterMask`] from a contiguous CHW `f32` slab (`AlphaU8` allocated lazily only when
+/// Derive a [`RasterMask`] from contiguous CHW `f32` or `f64` samples (`AlphaU8` allocated lazily only when
 /// at least one pixel is non-finite across all bands; `AllValid` allocates zero bytes).
-pub(crate) fn derive_slab_finite_mask(
-    slab: &[f32],
+pub(crate) fn derive_slab_finite_mask<T: Copy + Into<f64>>(
+    slab: &[T],
     bands: usize,
     pixels: usize,
     return_mask: bool,
@@ -341,7 +341,8 @@ pub(crate) fn derive_slab_finite_mask(
     if !return_mask || bands == 0 {
         return RasterMask::AllValid;
     }
-    let pixel_valid = |px: usize| -> bool { (0..bands).any(|b| slab[b * pixels + px].is_finite()) };
+    let pixel_valid =
+        |px: usize| -> bool { (0..bands).any(|b| slab[b * pixels + px].into().is_finite()) };
     for px in 0..pixels {
         if !pixel_valid(px) {
             let mut alpha = vec![255u8; pixels];
@@ -970,9 +971,16 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
             selection,
             full.samples_per_pixel.max(1),
+            opts.nodata_override,
             |indices| indices.iter().map(|&b| cog_band_meta(&cog, b)).collect(),
         )?;
+        // `f32` rounds 32-bit integers and overflows large `Float64` samples to `inf`, which would
+        // also mark them invalid (#3088). The exact sampler takes only north-up grids.
+        let wide = full.sample_type.needs_f64()
+            && style.direct_band_indices().is_some()
+            && dst_affine.is_none();
         if let Some(bands_1based) = style.direct_band_indices()
+            && !wide
             && opts.return_mask
             && !has_extra_alpha
             && nodata_f32.is_none()
@@ -995,22 +1003,41 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             });
         }
 
-        let (slab, _) = crate::bbox::core::render_same_grid_slab(
-            ctx,
-            std::slice::from_ref(&cog),
-            &crate::bbox::BboxRenderRequest {
-                dst_crs: &geobox.crs,
-                resample: opts.resample,
-                nodata_override: nodata_f32,
-                return_mask: opts.return_mask,
-                unscale: opts.unscale,
-                ortho: &opts.ortho,
-                ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &style, OutputFormat::RawF32)
-            },
-            dst_affine,
-            true,
-        )
-        .await?;
+        let format = if wide {
+            OutputFormat::RawF64
+        } else {
+            OutputFormat::RawF32
+        };
+        let request = crate::bbox::BboxRenderRequest {
+            dst_crs: &geobox.crs,
+            resample: opts.resample,
+            nodata_override: nodata_f32,
+            return_mask: opts.return_mask,
+            unscale: opts.unscale,
+            ortho: &opts.ortho,
+            ..crate::bbox::BboxRenderRequest::new(bbox, w, h, &style, format)
+        };
+        let cogs = std::slice::from_ref(&cog);
+        if wide {
+            let (raw, _) =
+                crate::bbox::render_bbox_style_with_ortho_and_affine(ctx, cogs, &request, None)
+                    .await?;
+            let (chunks, _) = raw.as_chunks::<8>();
+            let values: Vec<f64> = chunks.iter().map(|&c| f64::from_le_bytes(c)).collect();
+            drop(raw);
+            let storage = RasterStorage::ContiguousChw {
+                bands: out_bands,
+                data: RasterPlanes::F64(values),
+            };
+            let mut buf =
+                RasterBuffer::try_new(geobox.clone(), storage, RasterMask::AllValid, band_meta)?;
+            if let Some(values) = buf.contiguous_f64() {
+                buf.mask = derive_slab_finite_mask(values, out_bands, pixels, opts.return_mask);
+            }
+            return Ok(buf);
+        }
+        let (slab, _) =
+            crate::bbox::core::render_same_grid_slab(ctx, cogs, &request, dst_affine, true).await?;
 
         let expected_vals = out_bands.saturating_mul(pixels);
         if slab.len() != expected_vals {

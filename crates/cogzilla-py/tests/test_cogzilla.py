@@ -1443,3 +1443,77 @@ def test_missing_optional_dependencies_hint(monkeypatch, extra):
         getattr(arr, f"to_{extra}")()
     assert exc.value.name == extra
     assert f"pip install cogzilla[{extra}]" in str(exc.value)
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "int32", "float32", "float64", "bool", ">u2"])
+def test_from_numpy_keeps_masked_array_validity_3088(dtype):
+    """A MaskedArray's hidden pixels must stay invalid, through GeoTIFF export too."""
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 3.0, 1.0], crs="EPSG:4326", width=3, height=1)
+    data = np.array([[[42, 99, 7]], [[1, 2, 3]]]).astype(dtype)
+
+    def mask_of(mask):
+        raster = cogzilla.RasterArray.from_numpy(np.ma.MaskedArray(data, mask=mask), gbox)
+        assert raster.data.tolist() == data.tolist()
+        return raster.mask.tolist(), raster
+
+    assert mask_of(np.ma.nomask)[0] == [[255, 255, 255]]
+    assert mask_of(False)[0] == [[255, 255, 255]]
+    assert mask_of(True)[0] == [[0, 0, 0]]
+    assert mask_of([[[0, 1, 0]], [[0, 1, 0]]])[0] == [[255, 0, 255]]
+    # One mask serves all bands, so a pixel masked in either band is invalid.
+    assert mask_of([[[1, 0, 0]], [[0, 1, 0]]])[0] == [[0, 0, 255]]
+
+
+@pytest.mark.parametrize("dtype", ["bool", "uint8", "int32", "float32", "float64"])
+def test_from_numpy_reads_masked_arrays_in_any_memory_layout_3088(dtype):
+    """Samples and mask must stay paired whatever the strides of the MaskedArray."""
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 3.0, 2.0], crs="EPSG:4326", width=3, height=2)
+    data = np.array([[[1, 0, 0], [1, 1, 0]], [[0, 0, 1], [1, 0, 1]]]).astype(dtype)
+    mask = np.zeros(data.shape, dtype=bool)
+    mask[0, 0, 1] = mask[1, 1, 2] = True
+    masked = np.ma.MaskedArray(data, mask=mask)
+    layouts = {
+        "C": masked,
+        "fortran": np.ma.MaskedArray(np.asfortranarray(data), mask=np.asfortranarray(mask)),
+        "fortran data, C mask": np.ma.MaskedArray(np.asfortranarray(data), mask=mask),
+        "reversed rows": masked[:, ::-1, :],
+        "reversed": masked[::-1, ::-1, ::-1],
+    }
+    assert layouts["fortran"].flags.f_contiguous and layouts["reversed"].strides[-1] < 0
+    for name, arr in layouts.items():
+        raster = cogzilla.RasterArray.from_numpy(arr, gbox)
+        assert raster.data.dtype == arr.dtype, name
+        assert raster.data.tolist() == arr.data.tolist(), name
+        expected = np.where(np.ma.getmaskarray(arr).any(axis=0), 0, 255)
+        assert raster.mask.tolist() == expected.tolist(), name
+        back = cogzilla.open_cog(raster.to_cog_bytes()).read(gbox, resampling="nearest")
+        assert back.mask.tolist() == expected.tolist(), name
+        valid = expected == 255
+        assert (back.data[:, valid] == arr.data[:, valid]).all(), name
+
+
+def test_from_numpy_masked_array_export_and_shape_3088():
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 2.0, 1.0], crs="EPSG:4326", width=2, height=1)
+    masked = np.ma.MaskedArray(np.array([[[42, 99]]], dtype=np.uint8), mask=[[[0, 1]]])
+    raster = cogzilla.RasterArray.from_numpy(masked, gbox)
+    back = cogzilla.open_cog(raster.to_cog_bytes()).read(gbox, resampling="nearest")
+    assert back.mask.tolist() == [[255, 0]]
+
+    with pytest.raises(ValueError, match="does not match GeoBox"):
+        cogzilla.RasterArray.from_numpy(np.ma.masked_equal(np.ones((1, 2, 2)), 1), gbox)
+    with pytest.raises(ValueError, match="3D"):
+        cogzilla.RasterArray.from_numpy(np.ma.masked_equal(np.ones((1, 2)), 1), gbox)
+
+
+def test_float64_read_and_zonal_stats_keep_wide_values_3088():
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 16.0, 16.0], crs="EPSG:4326", width=16, height=16)
+    zone = {"type": "Polygon", "coordinates": [[[0, 0], [16, 0], [16, 16], [0, 16], [0, 0]]]}
+    for dtype, value in [("float64", 1e39), ("float64", 16777217.0), ("int32", 16777217)]:
+        raster = cogzilla.RasterArray.from_numpy(np.full((1, 16, 16), value, dtype=dtype), gbox)
+        reader = cogzilla.open_cog(raster.to_cog_bytes())
+        out = reader.read(gbox)
+        assert out.data.dtype == np.float64
+        assert (out.data == value).all() and (out.mask == 255).all()
+        for exact in (True, False):
+            row = reader.zonal_stats(zone, stats=["min", "max", "count"], exact=exact).to_dicts()[0]
+            assert (row["min"], row["max"], row["count"]) == (value, value, 256)

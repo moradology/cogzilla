@@ -495,3 +495,149 @@ fn union_reference_grid_snaps_rotated_axes_and_rejects_invalid_extents() {
     let tiny = GeoBox::from_bbox([0., 0., 1., 1.], CrsModel::WGS84, 100_000_000, 1).unwrap();
     assert!(union_reference_grid(Some(tiny), [0., 0., 90., 1.]).is_err());
 }
+
+/// Wide samples reach the reducers without passing through `f32` (#3088).
+#[tokio::test]
+async fn polygon_stats_keep_wide_samples_exact_3088() {
+    use cogzilla_raster::SampleType;
+    let zone = serde_json::json!({
+        "type":"Polygon","coordinates":[[[0,0],[16,0],[16,16],[0,16],[0,0]]]
+    });
+    let (mask, bbox) = PolygonMask::from_geojson(&zone).unwrap();
+    for (kind, value) in [
+        (SampleType::Float64, 16_777_217.0),
+        (SampleType::Float64, 1e39),
+        (SampleType::Int32, -16_777_217.0),
+        (SampleType::Uint32, 4_294_967_295.0),
+        (SampleType::Int64, 9_007_199_254_740_991.0),
+    ] {
+        let store = cogzilla_io::MemoryByteStore::new();
+        store.insert(
+            "mem://test/wide.tif",
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(16, 16)
+                .bounds([0., 0., 16., 16.])
+                .build_typed_f64(kind, 1, &[value; 256]),
+        );
+        let ctx = Arc::new(crate::TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = crate::CogReader::open(ctx, "mem://test/wide.tif")
+            .await
+            .unwrap();
+        for exact in [true, false] {
+            let stats = compute_dataset_polygon_stats_with_mode(
+                &reader,
+                &mask,
+                bbox,
+                0,
+                &ReadOpts::default(),
+                &StatsOptions::default(),
+                exact,
+            )
+            .await
+            .unwrap();
+            let band = &stats["b1"];
+            assert_eq!(band["count"].as_f64(), Some(256.0), "{kind:?} {exact}");
+            for key in ["min", "max", "median"] {
+                assert_eq!(band[key].as_f64(), Some(value), "{kind:?} {exact} {key}");
+            }
+            let mean = band["mean"].as_f64().unwrap();
+            assert!(
+                (mean / value - 1.0).abs() < 1e-14,
+                "{kind:?} {exact} {mean}"
+            );
+        }
+    }
+}
+
+/// WASM reduces every type as `f64`; narrow bands must give what native `f32` planes give (#3088).
+#[test]
+fn narrow_planes_reduce_alike_in_f32_and_f64_3088() {
+    use crate::buffer::{RasterMask, RasterPlanes, RasterStorage};
+    let zone = serde_json::json!({
+        "type":"Polygon","coordinates":[[[1.3,0.4],[15.2,2.1],[12.7,15.6],[0.2,9.9],[1.3,0.4]]]
+    });
+    let (pm, _) = PolygonMask::from_geojson(&zone).unwrap();
+    let geobox = GeoBox::from_bbox([0., 0., 16., 16.], CrsModel::WGS84, 16, 16).unwrap();
+    let plane =
+        |step: f32| -> Vec<f32> { (0..256).map(|i| ((i * 37) % 101) as f32 * step).collect() };
+    // Pixel 100 is masked; its fraction must not reach the bins.
+    let mut masked_fraction = plane(1.0);
+    masked_fraction[100] = 0.5;
+    let float32 = |planes: &[&[f32]]| RasterPlanes::from_f32_planes(planes);
+    let cases = [
+        ("whole", 1, float32(&[&plane(1.0)])),
+        ("fractional", 1, float32(&[&plane(0.1)])),
+        ("masked fraction", 1, float32(&[&masked_fraction])),
+        (
+            "mixed",
+            3,
+            float32(&[&plane(1.0), &plane(0.1), &masked_fraction]),
+        ),
+        (
+            "integer",
+            1,
+            RasterPlanes::U8(plane(1.0).iter().map(|&v| v as u8).collect()),
+        ),
+    ];
+    let categories = |values: Vec<f64>| StatsOptions {
+        categorical: true,
+        categories: Some(values),
+        ..StatsOptions::default()
+    };
+    // The edges of seven bins over 0 to 100 differ between `f32` and `f64`.
+    let bins = |hist_dtype| StatsOptions {
+        histogram_bins: 7,
+        hist_dtype,
+        ..StatsOptions::default()
+    };
+    let requests = [
+        bins(None),
+        bins(Some(HistDtype::Float64)),
+        categories(vec![0.1]),
+        categories(vec![37.0, 0.1, 1e39]),
+    ];
+    for (name, bands, planes) in cases {
+        let buf = || {
+            let mut alpha = vec![255; 256];
+            alpha[100] = 0;
+            RasterBuffer::try_new(
+                geobox.clone(),
+                RasterStorage::ContiguousChw {
+                    bands,
+                    data: planes.clone(),
+                },
+                RasterMask::AlphaU8(alpha),
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        for (exact, opts) in [true, false]
+            .into_iter()
+            .flat_map(|exact| requests.iter().map(move |opts| (exact, opts)))
+        {
+            let lease = cogzilla_rt::WorkingMemoryLease::inert;
+            let zone = || ZoneOnGrid {
+                geobox: &geobox,
+                pm: &pm,
+                opts: opts.clone(),
+                exact,
+            };
+            let narrow = zone()
+                .stats(
+                    buf(),
+                    lease(),
+                    RasterBuffer::band_to_f32,
+                    f32::NAN,
+                    |_| None,
+                    cogzilla_zonal::compute_f32_band_stats,
+                )
+                .unwrap();
+            let wide = zone().stats_f64(buf(), lease(), true).unwrap();
+            assert_eq!(narrow, wide, "{name} {exact} {opts:?}");
+            if name == "fractional" && opts.categories == Some(vec![0.1]) {
+                // `plane(0.1)` holds one `0.1_f32`, at pixel 71.
+                let count = &wide["b1"]["histogram"][0][0];
+                assert!(count.as_f64().unwrap() > 0.0, "{exact} {wide}");
+            }
+        }
+    }
+}

@@ -466,14 +466,18 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
 
 /// Translate a [`BandSelection`] into `(RenderStyle, output_band_count, Vec<BandMeta>)`
 /// for COG and Multi-COG `DatasetReader::read` implementations.
+///
+/// Computed bands have no nodata of their own and report `nodata_override`.
 pub(crate) fn resolve_band_selection(
     selection: &BandSelection,
     available_bands: u16,
+    nodata_override: Option<f64>,
     build_band_meta: impl Fn(&[u16]) -> Vec<BandMeta>,
 ) -> Result<(RenderStyle, usize, Vec<BandMeta>), TilerError> {
     let f32_meta = |name: String| BandMeta {
         name,
         source_sample_type: SampleType::Float32,
+        nodata: nodata_override,
         ..BandMeta::default()
     };
     match selection {

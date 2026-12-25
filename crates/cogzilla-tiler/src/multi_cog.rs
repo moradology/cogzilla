@@ -445,6 +445,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
         let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
             &opts.bands,
             reader.cogs.len() as u16,
+            opts.nodata_override,
             |indices| reader.build_band_meta(indices),
         )?;
 

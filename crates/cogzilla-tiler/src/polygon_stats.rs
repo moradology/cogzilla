@@ -3,32 +3,48 @@
 use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{
-    GeomKind, GridDesc, Window, compute_exact_polygon_stats_on_grid, ec_grid, project_mask_to_grid,
+    GeomKind, GridDesc, HistDtype, Window, compute_exact_polygon_stats_on_grid, ec_grid,
+    project_mask_to_grid,
 };
 pub use cogzilla_zonal::{PolygonMask, StatsOptions};
 
+use crate::buffer::RasterBuffer;
 use crate::error::TilerError;
 use crate::plan::ReadOpts;
 use crate::reader::DatasetReader;
 
 /// Estimate peak transient working memory (bytes) for [`compute_dataset_polygon_stats`]
 /// after [`DatasetReader::read`] returns `buf`: the larger of the conversion peak
-/// (`typed_buf + alpha + f32_planes`) and the exact-zonal peak (`f32_planes + eval_bytes`).
+/// (`typed_buf + alpha + planes`) and the exact-zonal peak (`planes + eval_bytes`), for planes of
+/// `plane_sample_bytes` per sample.
 pub(crate) fn estimate_dataset_zonal_working_bytes(
     w: usize,
     h: usize,
     bands: usize,
     typed_sample_bytes: usize,
+    plane_sample_bytes: usize,
     area_weighted: bool,
 ) -> Option<u64> {
     let n = cogzilla_rt::checked_working_bytes(&[w, h])?;
     let bands = bands.max(1);
-    let planes_bytes = cogzilla_rt::checked_working_bytes(&[w, h, bands, 4])?;
-    let stats_peak = crate::work::exact_grid_stats_bytes(w, h, bands, area_weighted)?;
+    let planes_bytes = cogzilla_rt::checked_working_bytes(&[w, h, bands, plane_sample_bytes])?;
+    let stats_peak = zonal_stats_peak_bytes(w, h, bands, plane_sample_bytes, area_weighted)?;
     let typed_bytes =
         cogzilla_rt::checked_working_bytes(&[w, h, bands, typed_sample_bytes.max(1)])?;
     let convert_peak = typed_bytes.checked_add(n)?.checked_add(planes_bytes)?;
     Some(convert_peak.max(stats_peak))
+}
+
+/// Bytes held while the reducers run: every band plane and the exact-zonal scratch.
+fn zonal_stats_peak_bytes(
+    w: usize,
+    h: usize,
+    bands: usize,
+    plane_sample_bytes: usize,
+    area_weighted: bool,
+) -> Option<u64> {
+    cogzilla_rt::checked_working_bytes(&[w, h, bands, plane_sample_bytes])?
+        .checked_add(crate::work::exact_zonal_eval_bytes(w, h, area_weighted)?)
 }
 
 pub(crate) fn reference_grid(info: crate::DatasetInfo) -> Result<Option<GeoBox>, TilerError> {
@@ -169,7 +185,7 @@ pub(crate) fn selected_names(
     info: crate::DatasetInfo,
 ) -> Result<Vec<String>, TilerError> {
     let (style, count, metas) =
-        crate::reader::resolve_band_selection(bands, info.band_count, |_| Vec::new())?;
+        crate::reader::resolve_band_selection(bands, info.band_count, None, |_| Vec::new())?;
     if let Some(indices) = style.direct_band_indices() {
         return indices
             .iter()
@@ -296,7 +312,6 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
         };
         GeoBox::from_bbox(bbox_wgs84, CrsModel::WGS84, w, h)?
     };
-    let (w, h) = (geobox.width, geobox.height);
     // Let `reader.read` admit its own I/O & decode buffers without holding a nested reservation
     // for downstream conversion/coverage buffers that do not exist yet (#1904).
     let buf = reader.read(&geobox, read_opts).await?;
@@ -315,6 +330,14 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
             .unwrap_or(4)
             .max(1),
     };
+    // Reduce in `f64` if any band holds values that `f32` rounds or overflows (#3088).
+    let wide = (0..buf.bands()).any(|b| {
+        buf.band_slice(b)
+            .is_some_and(|s| s.sample_type().needs_f64())
+    });
+    // WASM has room for one copy of the reducers, so there `f64` serves every type.
+    let reduce_f64 = wide || cfg!(target_arch = "wasm32");
+    let plane_bytes = if reduce_f64 { 8 } else { 4 };
     let mut work_lease = cogzilla_rt::WorkingMemoryLease::inert();
     if let Some(budget) = reader.working_mem() {
         crate::work::resize_lease_checked(
@@ -326,87 +349,179 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
                 buf.height(),
                 buf.bands(),
                 sample_bytes,
+                plane_bytes,
                 stats_opts.area_weighted,
             ),
         )?;
     }
-    let alpha = buf.mask.as_alpha_slice();
-    let (mut planes, mut keys, mut names) = (
-        Vec::with_capacity(buf.bands()),
-        Vec::with_capacity(buf.bands()),
-        Vec::with_capacity(buf.bands()),
-    );
-    for b in 0..buf.bands() {
-        let mut p = buf
-            .band_to_f32(b)
-            .ok_or_else(|| TilerError::BadRequest(format!("missing band {b}")))?;
-        if let Some(alpha) = alpha {
-            for (v, &a) in p.iter_mut().zip(alpha) {
-                if a == 0 {
-                    *v = f32::NAN;
-                }
-            }
-        }
-        let key = format!("b{}", b + 1);
-        let name = buf
-            .band_meta
-            .get(b)
-            .map(|m| m.name.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| key.clone());
-        planes.push(p);
-        keys.push(key);
-        names.push(name);
-    }
-    let n_bands = planes.len();
-    drop(buf);
-    if !exact {
-        let (w_us, h_us) = (w as usize, h as usize);
-        let mut center_inside = vec![false; w_us * h_us];
-        for r in 0..h_us {
-            for c in 0..w_us {
-                let (x, y) = geobox.affine.forward(c as f64 + 0.5, r as f64 + 0.5);
-                let (lon, lat) = crate::ortho::dst_xy_to_lonlat_deg(&geobox.crs, x, y);
-                if pm.contains(lon, lat) {
-                    center_inside[r * w_us + c] = true;
-                }
-            }
-        }
-        let mut out = serde_json::Map::new();
-        for ((mut p, key), name) in planes.into_iter().zip(keys).zip(names) {
-            for (v, &inside) in p.iter_mut().zip(&center_inside) {
-                if !inside {
-                    *v = f32::NAN;
-                }
-            }
-            out.insert(
-                key,
-                cogzilla_zonal::compute_f32_band_stats(&p, &name, stats_opts),
-            );
-        }
-        return Ok(serde_json::Value::Object(out));
-    }
-    let stats_peak = crate::work::exact_grid_stats_bytes(
-        w as usize,
-        h as usize,
-        n_bands.max(1),
-        stats_opts.area_weighted,
-    )
-    .unwrap_or(u64::MAX);
-    work_lease.shrink_to(stats_peak);
-    let band_slices: Vec<(&str, &str, &[f32])> = planes
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (keys[i].as_str(), names[i].as_str(), p.as_slice()))
-        .collect();
-    let grid = ec_grid(&geobox.affine, w, h, geobox.crs.is_geographic())?;
-    Ok(compute_exact_polygon_stats_on_grid(
-        &band_slices,
-        &grid,
-        &geobox.crs,
+    let zone = ZoneOnGrid {
+        geobox: &geobox,
         pm,
-        stats_opts,
-    )?)
+        opts: stats_opts.clone(),
+        exact,
+    };
+    if reduce_f64 {
+        zone.stats_f64(buf, work_lease, !wide)
+    } else {
+        zone.stats(
+            buf,
+            work_lease,
+            RasterBuffer::band_to_f32,
+            f32::NAN,
+            |_| None,
+            cogzilla_zonal::compute_f32_band_stats,
+        )
+    }
+}
+
+/// Round categories as the `f32` reducers do, so that `0.1` matches a sample of `0.1_f32`. A category
+/// outside the range of `f32` matches nothing and stays as it is.
+fn round_categories_to_f32(opts: &mut StatsOptions) {
+    for c in opts.categories.iter_mut().flatten() {
+        if c.abs() <= f64::from(f32::MAX) {
+            *c = f64::from(*c as f32);
+        }
+    }
+}
+
+/// The bin edge precision that the `f32` reducers infer for a band, if it is not the `Float64` of
+/// the `f64` reducers.
+fn narrow_bin_dtype(plane: &[f64]) -> Option<HistDtype> {
+    let inferred = HistDtype::infer(plane.iter().map(|&v| v as f32));
+    (inferred == HistDtype::Float32).then_some(inferred)
+}
+
+struct ZoneOnGrid<'a> {
+    geobox: &'a GeoBox,
+    pm: &'a PolygonMask,
+    opts: StatsOptions,
+    exact: bool,
+}
+
+impl ZoneOnGrid<'_> {
+    /// Whether the center of each pixel lies in the zone.
+    fn centers_inside(&self) -> Vec<bool> {
+        let (w, h) = (self.geobox.width, self.geobox.height);
+        let mut inside = Vec::with_capacity(w as usize * h as usize);
+        for r in 0..h {
+            for c in 0..w {
+                let (col, row) = (f64::from(c) + 0.5, f64::from(r) + 0.5);
+                let (x, y) = self.geobox.affine.forward(col, row);
+                let (lon, lat) = crate::ortho::dst_xy_to_lonlat_deg(&self.geobox.crs, x, y);
+                inside.push(self.pm.contains(lon, lat));
+            }
+        }
+        inside
+    }
+
+    /// Statistics of every band of `buf`, reduced as `f64`. `narrow` samples fit `f32`, and give
+    /// what the `f32` reducers would.
+    fn stats_f64(
+        mut self,
+        buf: RasterBuffer,
+        work_lease: cogzilla_rt::WorkingMemoryLease,
+        narrow: bool,
+    ) -> Result<serde_json::Value, TilerError> {
+        let infer = narrow && self.opts.hist_dtype.is_none();
+        if narrow {
+            round_categories_to_f32(&mut self.opts);
+        }
+        self.stats(
+            buf,
+            work_lease,
+            RasterBuffer::band_to_f64,
+            f64::NAN,
+            if infer { narrow_bin_dtype } else { |_| None },
+            cogzilla_zonal::compute_f64_band_stats,
+        )
+    }
+
+    /// Statistics of every band of `buf`, reduced as `T`. `bin_dtype` gives the bin edge precision
+    /// of a band's valid samples unless the caller chose one; `None` is that of the reducers.
+    fn stats<T: cogzilla_zonal::Sample>(
+        mut self,
+        buf: RasterBuffer,
+        mut work_lease: cogzilla_rt::WorkingMemoryLease,
+        band_plane: fn(&RasterBuffer, usize) -> Option<Vec<T>>,
+        nan: T,
+        bin_dtype: fn(&[T]) -> Option<HistDtype>,
+        dense_stats: fn(&[T], &str, &StatsOptions) -> serde_json::Value,
+    ) -> Result<serde_json::Value, TilerError> {
+        let alpha = buf.mask.as_alpha_slice();
+        let n_bands = buf.bands();
+        let mut planes = Vec::with_capacity(n_bands);
+        for b in 0..n_bands {
+            let mut p = band_plane(&buf, b)
+                .ok_or_else(|| TilerError::BadRequest(format!("missing band {b}")))?;
+            if let Some(alpha) = alpha {
+                for (v, &a) in p.iter_mut().zip(alpha) {
+                    if a == 0 {
+                        *v = nan;
+                    }
+                }
+            }
+            let key = format!("b{}", b + 1);
+            let name = buf
+                .band_meta
+                .get(b)
+                .map(|m| m.name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| key.clone());
+            planes.push((key, name, p));
+        }
+        drop(buf);
+        let requested = self.opts.hist_dtype;
+        if !self.exact {
+            let inside = self.centers_inside();
+            let mut out = serde_json::Map::new();
+            for (key, name, mut p) in planes {
+                for (v, &inside) in p.iter_mut().zip(&inside) {
+                    if !inside {
+                        *v = nan;
+                    }
+                }
+                self.opts.hist_dtype = requested.or_else(|| bin_dtype(&p));
+                out.insert(key, dense_stats(&p, &name, &self.opts));
+            }
+            return Ok(serde_json::Value::Object(out));
+        }
+        let (w, h) = (self.geobox.width, self.geobox.height);
+        let stats_peak = zonal_stats_peak_bytes(
+            w as usize,
+            h as usize,
+            n_bands.max(1),
+            size_of::<T>(),
+            self.opts.area_weighted,
+        )
+        .unwrap_or(u64::MAX);
+        work_lease.shrink_to(stats_peak);
+        let crs = &self.geobox.crs;
+        let grid = ec_grid(&self.geobox.affine, w, h, crs.is_geographic())?;
+        let bands: Vec<(&str, &str, &[T])> = planes
+            .iter()
+            .map(|(key, name, p)| (key.as_str(), name.as_str(), p.as_slice()))
+            .collect();
+        let mut out = serde_json::Map::new();
+        let mut rest = bands.as_slice();
+        // One pass over the zone serves each run of bands with the same bin edge precision.
+        while let Some(&(_, _, first)) = rest.first() {
+            self.opts.hist_dtype = requested.or_else(|| bin_dtype(first));
+            let mut n = 1;
+            while n < rest.len()
+                && requested.or_else(|| bin_dtype(rest[n].2)) == self.opts.hist_dtype
+            {
+                n += 1;
+            }
+            let (run, tail) = rest.split_at(n);
+            let mut stats =
+                compute_exact_polygon_stats_on_grid(run, &grid, crs, self.pm, &self.opts)?;
+            for &(key, ..) in run {
+                out.insert(key.to_string(), stats[key].take());
+            }
+            rest = tail;
+        }
+        Ok(serde_json::Value::Object(out))
+    }
 }
 
 #[cfg(test)]

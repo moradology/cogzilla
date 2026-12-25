@@ -33,7 +33,7 @@ impl NativeCrop {
 }
 
 impl<S: CogBlockStore> CogReader<S> {
-    /// Read `bands` (all data bands when `None`) without narrowing 32-bit integers or `Float64`.
+    /// Read `bands` (all data bands when `None`) without narrowing wide integers or `Float64`.
     ///
     /// The source alpha band follows the data bands unless `include_mask` is `Some(false)`. An
     /// explicit selection without it gets it only when `include_mask` is `Some(true)` or some
@@ -100,7 +100,7 @@ impl<S: CogBlockStore> CogReader<S> {
                     ortho: opts.ortho.clone(),
                     ..ReadOpts::default()
                 };
-                let buf = self.read_exact(geobox, &[band], &alpha_opts).await?;
+                let buf = self.read_bands(geobox, &[band], &alpha_opts).await?;
                 (required || !is_opaque(&buf, full.sample_type)).then_some((buf, kind))
             }
         };
@@ -116,7 +116,7 @@ impl<S: CogBlockStore> CogReader<S> {
             return_mask: !unmasked,
             ..opts.clone()
         };
-        let mut data = self.read_exact(geobox, data_bands, &data_opts).await?;
+        let mut data = self.read_bands(geobox, data_bands, &data_opts).await?;
         let masked = level.mask_ifd.is_some();
         let valid_nan = self
             .valid_nan(geobox, data_bands, opts, &data, masked)
@@ -253,8 +253,8 @@ impl<S: CogBlockStore> CogReader<S> {
         Ok(valid.contains(&true).then_some(valid))
     }
 
-    /// [`DatasetReader::read`] of plain bands, in `f64` where the source needs it.
-    async fn read_exact(
+    /// [`DatasetReader::read`] of plain bands. Callers derive validity from the samples.
+    async fn read_bands(
         &self,
         geobox: &GeoBox,
         bands: &[u16],
@@ -264,56 +264,7 @@ impl<S: CogBlockStore> CogReader<S> {
             bands: BandSelection::Indices(bands.to_vec()),
             ..opts.clone()
         };
-        let full = self.cog.index.full_res();
-        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
-        let wide = matches!(
-            full.sample_type,
-            SampleType::Uint32 | SampleType::Int32 | SampleType::Float64
-        );
-        if !wide || opts.unscale || grid.general_affine().is_some() {
-            return self.read(geobox, &opts).await;
-        }
-
-        let cog = self.ctx.with_nodata(&self.cog, opts.nodata_override);
-        let (style, _, band_meta) = crate::reader::resolve_band_selection(
-            &opts.bands,
-            full.samples_per_pixel.max(1),
-            |indices| indices.iter().map(|&b| cog_band_meta(&cog, b)).collect(),
-        )?;
-        let request = crate::bbox::BboxRenderRequest {
-            dst_crs: &geobox.crs,
-            resample: opts.resample,
-            nodata_override: normalize_nodata_override(&cog, opts.nodata_override),
-            return_mask: opts.return_mask,
-            ortho: &opts.ortho,
-            ..crate::bbox::BboxRenderRequest::new(
-                grid.envelope(),
-                grid.width(),
-                grid.height(),
-                &style,
-                OutputFormat::RawF64,
-            )
-        };
-        let (raw, _) = crate::bbox::render_bbox_style_with_ortho_and_affine(
-            &self.ctx,
-            std::slice::from_ref(&cog),
-            &request,
-            None,
-        )
-        .await?;
-        let values: Vec<f64> = raw
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| f64::from_le_bytes(c))
-            .collect();
-        drop(raw);
-        let storage = RasterStorage::ContiguousChw {
-            bands: bands.len(),
-            data: RasterPlanes::F64(values),
-        };
-        // The caller derives validity from the samples.
-        RasterBuffer::try_new(geobox.clone(), storage, RasterMask::AllValid, band_meta)
+        self.read(geobox, &opts).await
     }
 }
 
@@ -698,22 +649,21 @@ mod encode {
         }
     }
 
-    /// Whether GDAL masks `value` once it is stored in `target`. Floats match within two ulps.
+    /// Whether GDAL masks `value` once it is stored in `target`. Floats of either
+    /// width match within two `f32` ulps.
     fn reads_as_nodata(value: f64, nodata: f64, target: SampleType) -> bool {
-        let (stored, nodata, epsilon) = match target.storable_range() {
+        let (stored, nodata) = match target.storable_range() {
             Some((lo, hi)) => return value.round().clamp(lo, hi) == nodata,
-            None if target == SampleType::Float32 => (
-                f64::from(value as f32),
-                f64::from(nodata as f32),
-                f64::from(f32::EPSILON),
-            ),
-            None => (value, nodata, f64::EPSILON),
+            None if target == SampleType::Float32 => {
+                (f64::from(value as f32), f64::from(nodata as f32))
+            }
+            None => (value, nodata),
         };
         // Halves keep the sum finite.
         let (a, b) = (stored / 2.0, nodata / 2.0);
         stored == nodata
             || (stored.is_nan() && nodata.is_nan())
-            || (a - b).abs() < 2.0 * epsilon * (a + b).abs()
+            || (a - b).abs() < 2.0 * f64::from(f32::EPSILON) * (a + b).abs()
     }
 
     /// `GDAL_METADATA` items for bands whose scale or offset is not the identity.

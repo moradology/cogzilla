@@ -9,7 +9,8 @@ use cogzilla_tiler::{
     encode_geotiff_from_buffer,
 };
 use numpy::{
-    PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods,
+    PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArray,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyModuleNotFoundError, PyValueError};
 use pyo3::prelude::*;
@@ -112,7 +113,8 @@ fn normalize_numpy_input<'py>(
     let py = data.py();
     let np = py.import("numpy")?;
     // Strip any `ndarray` subclass (e.g. custom `.view()` overrides) to a base `ndarray`
-    // before invoking NumPy methods; zero-copy when `arr` is already a base `ndarray`.
+    // before invoking NumPy methods; zero-copy when `arr` is already a base `ndarray`. This
+    // drops the mask of a `MaskedArray`, which `masked_array_validity` reads.
     let base = np.call_method1("asarray", (arr,))?;
     let dtype = arr.dtype();
     let is_bool = dtype.kind() == b'b';
@@ -131,6 +133,29 @@ fn normalize_numpy_input<'py>(
     )))
 }
 
+/// Per-pixel validity of a 3D `np.ma.MaskedArray`; every other input is all valid.
+///
+/// [`RasterMask`] holds one flag per pixel, so a pixel masked in any band is invalid in all.
+fn masked_array_validity(data: &Bound<'_, PyAny>) -> PyResult<RasterMask> {
+    let ma = data.py().import("numpy")?.getattr("ma")?;
+    if !ma.call_method1("isMaskedArray", (data,))?.is_truthy()?
+        || data.getattr("ndim")?.extract::<usize>()? != 3
+    {
+        return Ok(RasterMask::AllValid);
+    }
+    // `getmaskarray` expands a scalar `nomask` to the shape of the data.
+    let masked = ma
+        .call_method1("getmaskarray", (data,))?
+        .call_method1("any", (0,))?;
+    let masked = masked.extract::<PyReadonlyArray2<'_, bool>>()?;
+    let masked = masked.as_array();
+    Ok(if masked.iter().any(|&m| m) {
+        RasterMask::AlphaU8(masked.iter().map(|&m| if m { 0 } else { 255 }).collect())
+    } else {
+        RasterMask::AllValid
+    })
+}
+
 /// Copy a 3D `(C, H, W)` array produced by [`normalize_numpy_input`] into a `Vec<T>`.
 fn copy_chw_vec<T: Copy + numpy::Element>(arr: &PyReadonlyArray3<'_, T>) -> Vec<T> {
     let view = arr.as_array();
@@ -144,6 +169,9 @@ fn copy_chw_vec<T: Copy + numpy::Element>(arr: &PyReadonlyArray3<'_, T>) -> Vec<
 impl PyRasterArray {
     /// Copy a (bands, height, width) NumPy array onto a GeoBox with matching dimensions.
     /// Accepts strided, unaligned and non-native byte order inputs.
+    ///
+    /// The mask of a numpy.ma.MaskedArray becomes the raster mask. That mask is shared by all
+    /// bands, so a pixel masked in any band is invalid in every band. Samples are kept as stored.
     #[classmethod]
     fn from_numpy(
         _cls: &Bound<'_, pyo3::types::PyType>,
@@ -153,6 +181,7 @@ impl PyRasterArray {
         fn build_from_array<T: numpy::Element>(
             arr: PyReadonlyArray3<'_, T>,
             grid: &PyGeoBox,
+            mask: RasterMask,
             to_planes: impl FnOnce(&PyReadonlyArray3<'_, T>) -> RasterPlanes,
         ) -> PyResult<PyRasterArray> {
             let dims = arr.dims();
@@ -171,7 +200,7 @@ impl PyRasterArray {
                         bands,
                         data: to_planes(&arr),
                     },
-                    RasterMask::AllValid,
+                    mask,
                     vec![BandMeta::default(); bands],
                 )
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
@@ -179,13 +208,14 @@ impl PyRasterArray {
             ))
         }
 
+        let mask = masked_array_validity(data)?;
         let Some((data, is_bool)) = normalize_numpy_input(data)? else {
             return Err(PyValueError::new_err(FROM_NUMPY_DTYPE_ERR));
         };
         let data = &data;
 
         if is_bool && let Ok(arr) = data.extract::<PyReadonlyArray3<'_, u8>>() {
-            return build_from_array(arr, geobox, |a| {
+            return build_from_array(arr, geobox, mask, |a| {
                 RasterPlanes::Bool(a.as_array().iter().map(|&b| u8::from(b != 0)).collect())
             });
         }
@@ -193,7 +223,7 @@ impl PyRasterArray {
         macro_rules! try_extract {
             ($ty:ty, $variant:ident) => {
                 if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, $ty>>() {
-                    return build_from_array(arr, geobox, |a| {
+                    return build_from_array(arr, geobox, mask, |a| {
                         RasterPlanes::$variant(copy_chw_vec(a))
                     });
                 }
@@ -211,7 +241,7 @@ impl PyRasterArray {
         try_extract!(f64, F64);
 
         if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, f32>>() {
-            return build_from_array(arr, geobox, |a| {
+            return build_from_array(arr, geobox, mask, |a| {
                 let view = a.as_array();
                 let mut slab = cogzilla_tiler::AlignedF32Slab::new_uninit(view.len());
                 if let Some(slice) = view.as_slice() {

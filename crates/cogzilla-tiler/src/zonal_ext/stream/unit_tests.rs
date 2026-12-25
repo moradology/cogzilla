@@ -392,11 +392,16 @@ async fn compute_dataset_polygon_stats_enforces_working_mem_too_large_and_busy_1
 
     // 1024x1024 1-band f32 post-read peak: max(4 + 1 + 4 = 9 MiB, 4 + 48 = 52 MiB).
     assert_eq!(
-        estimate_dataset_zonal_working_bytes(1024, 1024, 1, 4, false),
+        estimate_dataset_zonal_working_bytes(1024, 1024, 1, 4, 4, false),
         Some(52 * 1024 * 1024)
     );
+    // The same raster in f64 planes: max(8 + 1 + 8, 8 + 48).
     assert_eq!(
-        estimate_dataset_zonal_working_bytes(1024, 1024, 1, 4, true),
+        estimate_dataset_zonal_working_bytes(1024, 1024, 1, 8, 8, false),
+        Some(56 * 1024 * 1024)
+    );
+    assert_eq!(
+        estimate_dataset_zonal_working_bytes(1024, 1024, 1, 4, 4, true),
         Some(68 * 1024 * 1024)
     );
 

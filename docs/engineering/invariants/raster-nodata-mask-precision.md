@@ -3,6 +3,7 @@ title: Nodata and validity mask precision across raster, kernel, and GeoTIFF
 kind: invariant
 crates:
   - cogzilla-kernel
+  - cogzilla-py
   - cogzilla-tiff
   - cogzilla-raster
   - cogzilla-tiler
@@ -15,14 +16,19 @@ paths:
   - crates/cogzilla-kernel/src/render/single_band.rs
   - crates/cogzilla-kernel/src/source.rs
   - crates/cogzilla-kernel/src/source/tests.rs
+  - crates/cogzilla-py/src/raster.rs
   - crates/cogzilla-raster/src/lib.rs
   - crates/cogzilla-raster/src/scalar.rs
   - crates/cogzilla-raster/src/tests.rs
   - crates/cogzilla-tiff/src/block.rs
   - crates/cogzilla-tiff/src/geotiff.rs
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs
+  - crates/cogzilla-tiler/src/buffer.rs
+  - crates/cogzilla-tiler/src/cog_reader.rs
   - crates/cogzilla-tiler/src/cog_reader/native_crop.rs
+  - crates/cogzilla-tiler/src/polygon_stats.rs
   - crates/cogzilla-tiler/src/reader.rs
+  - crates/cogzilla-tiler/src/zarr/reader.rs
   - crates/cogzilla-wasm/src/export.rs
 enforced_by:
   - crates/cogzilla-kernel/src/source/tests.rs::copy_band_data_rect_to_f64_preserves_wide_values_and_exact_nodata
@@ -38,7 +44,13 @@ enforced_by:
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::a_float32_geotiff_is_rewritten_in_another_type
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::retype_f32_geotiff_replaces_nan_with_zero_on_valid_masked_pixels
   - crates/cogzilla-tiff/src/block/tests.rs::tiff_block_internal_mask_replaces_gdal_nodata_3109
+  - crates/cogzilla-tiler/src/buffer/tests.rs::f64_samples_near_nodata_need_a_dataset_mask_3088
   - crates/cogzilla-tiler/src/cog_reader/tests.rs::internal_mask_takes_precedence_over_gdal_nodata_3109
+  - crates/cogzilla-tiler/src/cog_reader/tests.rs::wide_reads_keep_f64_values_and_validity_3088
+  - crates/cogzilla-tiler/src/cog_reader/tests.rs::read_reports_the_nodata_override_3088
+  - crates/cogzilla-tiler/src/zarr/reader/tests.rs::zarr_read_reports_the_nodata_override_3088
+  - crates/cogzilla-tiler/src/polygon_stats/tests.rs::polygon_stats_keep_wide_samples_exact_3088
+  - crates/cogzilla-tiler/src/polygon_stats/tests.rs::narrow_planes_reduce_alike_in_f32_and_f64_3088
   - crates/cogzilla-tiler/src/reader/tests.rs::encode_raster_buffer_writes_masks_that_gdal_reads
   - crates/cogzilla-tiff/src/geotiff/cog_compressed_tests.rs::translucent_overviews_average_opacity_3340
   - crates/cogzilla-wasm/src/export/fidelity_tests.rs::transparency_reads_as_gdal_validity_for_every_band_count
@@ -54,6 +66,7 @@ enforced_by:
   - crates/cogzilla-wasm/src/export/fidelity_tests.rs::rgba_crops_keep_translucent_and_opaque_alpha
   - crates/cogzilla-wasm/src/export/fidelity_tests.rs::wide_dtypes_export_bit_exact
   - crates/cogzilla-wasm/src/export/fidelity_tests.rs::raw_crops_keep_band_scaling_and_unscaled_crops_drop_it
+  - crates/cogzilla-wasm/src/export/fidelity_tests.rs::unscaled_float64_crops_stay_float64_3088
 ---
 
 # Nodata and validity mask precision across raster, kernel, and GeoTIFF
@@ -71,8 +84,12 @@ Narrowing sample values through `f32` or treating non-zero mask sentinels as val
 7. **A tap of zero weight is never read into a blend:** `0 * Inf` is `NaN`, so an infinity would erase the finite pixels beside it at whole-pixel offsets. Checked samplers and the GPU shaders skip such taps. The clean blends of single-band, RGB, SAR and speckle images do not test weights: if the source is not `all_finite` and a clean blend is non-finite, the pixel is sampled again with the checked sampler (#3510).
 8. **An alpha band is validity to GDAL only in `UInt8`/`UInt16` files with one or three data bands:** Full opacity is the type's maximum (`65535`, not `255`). A nodata tag switches it off, so the two are never written together without a mask IFD. Every other mask goes into the internal 1-bit IFD (#3340).
 9. **GDAL ignores nodata beside a mask IFD:** One dataset mask turns a sentinel missing from a single band into data, so bands that miss different pixels rely on the nodata tag alone. If the output type cannot hold the nodata value, or a valid sample equals it, crops pick an unused one, or fail if an integer type has none left. They store a finite nodata value in every missing sample whenever they write its tag (#3340). Reads follow the same rule per IFD: `OpenedCog::ifd_tile_nodata` (decode) and `ifd_sample_nodata` (comparisons after decode, always with the level actually read) drop the file's `GDAL_NODATA` beside a usable mask IFD, while a caller's `?nodata=` override still applies, even when it names the file's own value (#3109).
-10. **A plain crop is a copy:** `NativeCrop` reads `Int32`, `UInt32` and `Float64` in `f64`, writes source alpha as stored with its `ExtraSamples` code, and records each selected band's scale and offset unless `unscale` applied them. On the source's own pixel grid it never interpolates. `±Inf`, and `NaN` that a mask IFD shows or that stands beside another nodata value, are valid samples, as in GDAL (#3340).
+10. **A plain crop is a copy:** `NativeCrop` reads wide types in `f64`, writes source alpha as stored with its `ExtraSamples` code, and records each selected band's scale and offset unless `unscale` applied them. On the source's own pixel grid it never interpolates. `±Inf`, and `NaN` that a mask IFD shows or that stands beside another nodata value, are valid samples, as in GDAL (#3340).
 11. **Overview alpha is a mask or an opacity, never both:** If the full-resolution alpha is only transparent or opaque, an overview pixel is opaque when any source pixel is. Otherwise alpha is averaged over the whole footprint, straight colors are weighted by it, and premultiplied colors are averaged with the transparent pixels (#3340).
+12. **Wide band reads are `f64`:** `CogReader::read` returns `RasterPlanes::F64` for plain bands of every type where `SampleType::needs_f64()` holds, because `1e39` becomes `inf` in `f32` and so also loses its validity. `zonal_stats` reduces such buffers in `f64`. Expressions and grids that are not north-up still compute in `f32`. WASM links only the `f64` reducers, as a second copy costs about 70 KB: for narrower samples `ZoneOnGrid::stats_f64` rounds categories to `f32` and infers the bin edge precision per band after masking, as the `f32` reducers do. A crop of a `Float64` file stays `Float64` with `unscale` too (#3088).
+13. **A `MaskedArray` keeps its mask:** `RasterMask` has one flag per pixel, so `RasterArray.from_numpy` marks a pixel invalid if any band masks it (#3088).
+14. **GDAL matches `Float64` nodata with `Float32` tolerance:** it masks any float sample within two `f32` ulps of the tag (`16_777_216` beside nodata `16_777_217`), so a valid sample that close needs a dataset mask (#3088).
+15. **A buffer reports the nodata it was read with:** `ReadOpts::nodata_override` replaces `BandMeta::nodata` on plain, expression and Zarr reads (where it masks in addition to the fill value). Without one, a computed COG band reports none (#3088).
 
 ## Verify
 

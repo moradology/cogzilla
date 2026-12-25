@@ -1317,7 +1317,7 @@ pub enum RenderPath {
     FusedCpu,
     /// Hardware GPU compute render path.
     Gpu,
-    /// Generic fallback (`DatasetReader::read` to f32 planes followed by `encode_raster_buffer`).
+    /// Generic fallback (`DatasetReader::read` followed by `encode_raster_buffer`).
     Generic,
 }
 

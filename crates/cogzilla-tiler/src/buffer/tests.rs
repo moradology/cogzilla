@@ -593,3 +593,32 @@ fn band_slice_and_typed_slice_views_cover_all_dtypes_and_bounds() {
     ));
     assert!(sar.band_slice(2).is_none());
 }
+
+/// GDAL masks `Float64` samples that are within `Float32` tolerance of the nodata tag, so such
+/// valid samples need a dataset mask (#3088).
+#[test]
+fn f64_samples_near_nodata_need_a_dataset_mask_3088() {
+    let grid = GeoBox::from_bbox([0., 0., 1., 1.], CrsModel::WGS84, 1, 1).unwrap();
+    for (value, nodata, expected) in [
+        (16_777_216.0, 16_777_217.0, true),
+        (16_777_224.0, 16_777_217.0, true),
+        (16_777_000.0, 16_777_217.0, false),
+        (1e-8, 0.0, false),
+        (0.0, 0.0, true),
+    ] {
+        let buf = RasterBuffer::try_new(
+            grid.clone(),
+            RasterStorage::ContiguousChw {
+                bands: 1,
+                data: RasterPlanes::F64(vec![value]),
+            },
+            RasterMask::AllValid,
+            vec![BandMeta {
+                nodata: Some(nodata),
+                ..BandMeta::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(buf.needs_internal_geotiff_mask(), expected, "{value}");
+    }
+}
