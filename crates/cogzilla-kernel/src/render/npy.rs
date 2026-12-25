@@ -176,7 +176,7 @@ pub fn encode_npy_typed(
         absent.map(f64::from).into(),
         None,
         mask,
-        f64::from,
+        &f64::from,
     )
 }
 
@@ -190,7 +190,7 @@ fn encode_npy_typed_slice<T: Copy>(
     absent: NodataFill<'_>,
     alpha_mask: Option<&[f32]>,
     mask: bool,
-    to_f64: impl Fn(T) -> f64,
+    to_f64: &dyn Fn(T) -> f64,
 ) -> Bytes {
     let pixels = width * height;
     let planes = bands + usize::from(mask);
@@ -507,7 +507,7 @@ pub fn encode_npy_typed_f64_with_alpha<'a>(
         absent.into(),
         alpha_mask,
         mask,
-        |v| {
+        &|v| {
             if v.is_nan() { v } else { prepare(v) }
         },
     )
