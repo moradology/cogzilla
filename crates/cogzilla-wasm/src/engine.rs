@@ -14,8 +14,8 @@ use rustc_hash::FxHashMap;
 use bytes::Bytes;
 use cogzilla_tiler::output::DefaultBands;
 use cogzilla_tiler::{
-    CogReader, ColormapName, ColormapSpace, CustomColormapLookup, DatasetReader, IoError,
-    MultiCogReader, OutputFormat, RenderPlan, RenderStyle, ResampleMode, TilerContext, TilerError,
+    CogReader, ColormapName, CustomColormapLookup, DatasetReader, IoError, MultiCogReader,
+    OutputFormat, RenderPlan, RenderStyle, ResampleMode, TilerContext, TilerError,
     TilerOutputFormat,
 };
 #[cfg(feature = "zarr")]
@@ -39,7 +39,7 @@ use crate::options::parse_pixel_selection;
 use crate::options::{
     CogMetadata, RenderOptions, WasmCacheStats, build_render_plan_with_parsed, non_empty_trimmed,
     parse_colormap, parse_opt_colormap, parse_resample, resolve_tile_geobox_with_tms,
-    resolve_tms_def,
+    resolve_tms_def, supports_custom_colormap,
 };
 #[cfg(feature = "vector")]
 use crate::options::{TerrainTileOptions, ViewshedOptions};
@@ -925,43 +925,12 @@ async fn execute_batch_attempt(
     Ok(asm.finish()?)
 }
 
-/// Returns `true` when `style` produces a single scalar channel that can accept a custom colormap.
-fn supports_custom_colormap(style: &RenderStyle) -> bool {
-    match style {
-        RenderStyle::SingleBand { .. }
-        | RenderStyle::Spectral { .. }
-        | RenderStyle::ExprVm { .. }
-        | RenderStyle::Dem { .. }
-        | RenderStyle::Complex { .. }
-        | RenderStyle::ComplexCoherence { .. } => true,
-        RenderStyle::Speckle {
-            bands_1based, post, ..
-        } => post.is_none() && bands_1based.len() == 1,
-        RenderStyle::Rgb { .. }
-        | RenderStyle::SarRgb { .. }
-        | RenderStyle::LuptonRgb { .. }
-        | RenderStyle::ExprRgb { .. }
-        | RenderStyle::ExprMulti { .. }
-        | RenderStyle::MultiBand { .. }
-        | RenderStyle::Terrain { .. }
-        | RenderStyle::Pansharpen { .. }
-        | RenderStyle::Vector { .. } => false,
-    }
-}
-
 /// Normalize and parse an optional custom JSON colormap string.
 fn parse_custom_colormap(
     raw: Option<&str>,
     rescale_explicit: bool,
 ) -> Result<Option<CustomColormapLookup>, WasmError> {
-    match non_empty_trimmed(raw) {
-        None => Ok(None),
-        Some(trimmed) => {
-            let kind = cogzilla_tiler::plan::dims::colormap_json_kind(false, ColormapSpace::Srgb);
-            cogzilla_tiler::plan::dims::parse_custom_colormap(trimmed, rescale_explicit, kind)
-                .map_err(|e| WasmError::bad_request(e.to_string()))
-        }
-    }
+    crate::options::parse_custom_colormap(raw, rescale_explicit).map_err(WasmError::bad_request)
 }
 
 /// Attach a parsed `custom_colormap` to `plan`, rejecting non-single-band styles.
@@ -969,15 +938,7 @@ fn attach_custom_colormap(
     plan: &mut RenderPlan,
     custom_colormap: Option<&CustomColormapLookup>,
 ) -> Result<(), WasmError> {
-    if let Some(cmap) = custom_colormap {
-        if !supports_custom_colormap(&plan.style) {
-            return Err(WasmError::bad_request(
-                "custom_colormap cannot be applied to multi-band or RGB output",
-            ));
-        }
-        plan.custom_colormap = Some(cmap.clone());
-    }
-    Ok(())
+    crate::options::attach_custom_colormap(plan, custom_colormap).map_err(WasmError::bad_request)
 }
 
 /// Auto-apply an embedded TIFF RGBA palette when no explicit colormap/rescale was supplied and

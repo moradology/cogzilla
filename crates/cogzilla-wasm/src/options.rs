@@ -10,9 +10,9 @@
 use cogzilla_tiler::Selection;
 use cogzilla_tiler::output::DefaultBands;
 use cogzilla_tiler::{
-    AlgorithmId, ColormapName, CurvatureKind, DEFAULT_RESAMPLE_MODE, DemParams, GeoBox,
-    RenderOptions as TilerRenderOptions, RenderPlan, RenderStyle, ResampleMode, lookup_tms,
-    resolve_dem_spec,
+    AlgorithmId, ColormapName, ColormapSpace, CurvatureKind, CustomColormapLookup,
+    DEFAULT_RESAMPLE_MODE, DemParams, GeoBox, RenderOptions as TilerRenderOptions, RenderPlan,
+    RenderStyle, ResampleMode, lookup_tms, resolve_dem_spec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -554,15 +554,72 @@ pub fn resolve_render_style(
         .map_err(|e| e.to_string())
 }
 
+/// Returns `true` when `style` produces a single scalar channel that can accept a custom colormap.
+pub(crate) fn supports_custom_colormap(style: &RenderStyle) -> bool {
+    match style {
+        RenderStyle::SingleBand { .. }
+        | RenderStyle::Spectral { .. }
+        | RenderStyle::ExprVm { .. }
+        | RenderStyle::Dem { .. }
+        | RenderStyle::Complex { .. }
+        | RenderStyle::ComplexCoherence { .. } => true,
+        RenderStyle::Speckle {
+            bands_1based, post, ..
+        } => post.is_none() && bands_1based.len() == 1,
+        RenderStyle::Rgb { .. }
+        | RenderStyle::SarRgb { .. }
+        | RenderStyle::LuptonRgb { .. }
+        | RenderStyle::ExprRgb { .. }
+        | RenderStyle::ExprMulti { .. }
+        | RenderStyle::MultiBand { .. }
+        | RenderStyle::Terrain { .. }
+        | RenderStyle::Pansharpen { .. }
+        | RenderStyle::Vector { .. } => false,
+    }
+}
+
+/// Normalize and parse an optional custom JSON colormap string.
+pub(crate) fn parse_custom_colormap(
+    raw: Option<&str>,
+    rescale_explicit: bool,
+) -> Result<Option<CustomColormapLookup>, String> {
+    match non_empty_trimmed(raw) {
+        None => Ok(None),
+        Some(trimmed) => {
+            let kind = cogzilla_tiler::plan::dims::colormap_json_kind(false, ColormapSpace::Srgb);
+            cogzilla_tiler::plan::dims::parse_custom_colormap(trimmed, rescale_explicit, kind)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Attach a parsed `custom_colormap` to `plan`, rejecting non-single-band styles.
+pub(crate) fn attach_custom_colormap(
+    plan: &mut RenderPlan,
+    custom_colormap: Option<&CustomColormapLookup>,
+) -> Result<(), &'static str> {
+    if let Some(cmap) = custom_colormap {
+        if !supports_custom_colormap(&plan.style) {
+            return Err("custom_colormap cannot be applied to multi-band or RGB output");
+        }
+        plan.custom_colormap = Some(cmap.clone());
+    }
+    Ok(())
+}
+
 /// Build a PNG [`RenderPlan`] from [`RenderOptions`] via [`cogzilla_tiler::RenderOptions`].
 pub fn build_render_plan(
     opts: &RenderOptions,
     bands: impl Into<DefaultBands>,
     multi_cog_count: usize,
 ) -> Result<RenderPlan, String> {
-    to_tiler_options_inner(opts, true, true)?
+    let mut plan = to_tiler_options_inner(opts, true, true)?
         .into_render_plan(|| total_bands(bands, multi_cog_count))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let custom_colormap =
+        parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
+    attach_custom_colormap(&mut plan, custom_colormap.as_ref())?;
+    Ok(plan)
 }
 
 /// Build a PNG [`RenderPlan`] using pre-parsed [`ResampleMode`] and optional explicit
