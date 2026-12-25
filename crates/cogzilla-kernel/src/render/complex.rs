@@ -12,8 +12,8 @@ pub use cogzilla_raster::ComplexMode;
 use crate::source::BandSource;
 
 use super::{
-    ResampleFloat, ResampleMode, SingleBandStyle, coord_plan_scale, cubic_weights,
-    empty_tile_bytes, for_each_pixel_in_row, kernel_widens, nearest_index_f64, render_plane_single,
+    PlanScale, ResampleFloat, ResampleMode, SingleBandStyle, cubic_weights, empty_tile_bytes,
+    for_each_pixel_in_row, kernel_widens, nearest_index_f64, render_plane_single,
     widened::{WIDE_MAX_TAPS, positive_share_valid, widened_axis_taps, widened_scale},
 };
 
@@ -616,12 +616,13 @@ pub fn render_complex_tile<const N: usize>(
     if src.all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
-    let (sx, sy) = coord_plan_scale(plan);
+    let scale = PlanScale::new(plan, style.resample);
     if matches!(
         style.format,
         super::OutputFormat::RawF64 | super::OutputFormat::NpyF64 | super::OutputFormat::Npy
     ) {
         return super::rgb::encode_sampled_planes(plan, style.format, |_, _, u, v| {
+            let (sx, sy) = scale.at(u, v);
             [sample_complex_f64_general_scaled(
                 src,
                 u,
@@ -637,6 +638,7 @@ pub fn render_complex_tile<const N: usize>(
     for py in 0..N {
         let row_off = py * N;
         for_each_pixel_in_row(plan, py, |px, u, v| {
+            let (sx, sy) = scale.at(u, v);
             plane[row_off + px] =
                 sample_complex_general_scaled(src, u, v, sx, sy, style.resample, complex_mode);
         });
@@ -662,7 +664,7 @@ pub fn render_complex_coherence_tile<const N: usize>(
     let w = window.clamp(3, 15);
     let halo = (w as usize) / 2;
     let pad = N + 2 * halo;
-    let (sx, sy) = coord_plan_scale(plan);
+    let scale = PlanScale::new(plan, style.resample);
     let mut re1 = vec![f32::NAN; pad * pad];
     let mut im1 = vec![f32::NAN; pad * pad];
     let mut re2 = vec![f32::NAN; pad * pad];
@@ -706,6 +708,7 @@ pub fn render_complex_coherence_tile<const N: usize>(
             let u = extrapolate(&u_rows);
             let v = extrapolate(&v_rows);
             let idx = oy * pad + ox;
+            let (sx, sy) = scale.at(u, v);
             let (r1, i1) = sample_complex_pair_scaled(src1, u, v, sx, sy, style.resample);
             let (r2, i2) = sample_complex_pair_scaled(src2, u, v, sx, sy, style.resample);
             re1[idx] = r1;

@@ -12,6 +12,7 @@ use cogzilla_kernel::{
 };
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use cogzilla_proj::CoordPlan;
+use cogzilla_raster::grid::Knots;
 
 pub use cogzilla_raster::DecodeMask;
 
@@ -145,8 +146,16 @@ pub enum BboxCoordSource<'a> {
     Grid2D {
         dst_w: usize,
         dst_h: usize,
-        grid_u: &'a [f32; 289],
-        grid_v: &'a [f32; 289],
+        grid_u: &'a Knots,
+        grid_v: &'a Knots,
+    },
+    /// Borrowed `17×17` `f64` control grid for `Nearest`: evaluated directly into an owned
+    /// rebased `Exact2D` buffer only after GPU admission and eligibility checks succeed.
+    Grid2DNearest {
+        dst_w: usize,
+        dst_h: usize,
+        grid_u: &'a Knots,
+        grid_v: &'a Knots,
     },
     /// Per-pixel 2D coordinate maps (used by extreme-curvature CRSs & GCP rasters).
     Exact2D {
@@ -165,15 +174,18 @@ pub enum BboxCoordSource<'a> {
     Grid2DMasked {
         dst_w: usize,
         dst_h: usize,
-        grid_u: &'a [f32; 289],
-        grid_v: &'a [f32; 289],
+        grid_u: &'a Knots,
+        grid_v: &'a Knots,
         mask_bits: &'a [u32],
     },
 }
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 impl<'a> BboxCoordSource<'a> {
-    pub(crate) fn from_coord_plan<const N: usize>(plan: &'a CoordPlan<N>) -> Self {
+    pub(crate) fn from_coord_plan<const N: usize>(
+        plan: &'a CoordPlan<N>,
+        resample: cogzilla_kernel::ResampleMode,
+    ) -> Self {
         match plan {
             CoordPlan::Separable1D { u, v, .. } => Self::Separable {
                 u: u.as_slice(),
@@ -181,11 +193,20 @@ impl<'a> BboxCoordSource<'a> {
             },
             CoordPlan::Grid2D(grid) => {
                 let (grid_u, grid_v) = grid.knots();
-                Self::Grid2D {
-                    dst_w: N,
-                    dst_h: N,
-                    grid_u,
-                    grid_v,
+                if resample == cogzilla_kernel::ResampleMode::Nearest {
+                    Self::Grid2DNearest {
+                        dst_w: N,
+                        dst_h: N,
+                        grid_u,
+                        grid_v,
+                    }
+                } else {
+                    Self::Grid2D {
+                        dst_w: N,
+                        dst_h: N,
+                        grid_u,
+                        grid_v,
+                    }
                 }
             }
             CoordPlan::Exact2D { u, v, .. } => Self::Exact2D {
@@ -204,6 +225,12 @@ impl<'a> BboxCoordSource<'a> {
                 cogzilla_kernel::separable_coord_scale(u, v)
             }
             Self::Grid2D {
+                dst_w,
+                dst_h,
+                grid_u,
+                grid_v,
+            }
+            | Self::Grid2DNearest {
                 dst_w,
                 dst_h,
                 grid_u,
@@ -229,6 +256,9 @@ impl<'a> BboxCoordSource<'a> {
         match *self {
             Self::Separable { u, v } => Some((u.len(), v.len(), 0)),
             Self::Grid2D { dst_w, dst_h, .. } => Some((dst_w, dst_h, 0)),
+            Self::Grid2DNearest { dst_w, dst_h, .. } => {
+                Some((dst_w, dst_h, dst_w.saturating_mul(dst_h).saturating_mul(8)))
+            }
             Self::Exact2D {
                 dst_w,
                 dst_h,

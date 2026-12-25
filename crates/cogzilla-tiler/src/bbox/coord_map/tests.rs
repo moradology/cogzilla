@@ -62,16 +62,19 @@ fn separable_and_masked_uv_and_for_each_parity() {
 
 #[test]
 fn grid2d_and_masked_bilinear_interpolation_and_exact2d() {
-    let mut grid_u = [0.0f32; 289];
-    let mut grid_v = [0.0f32; 289];
+    let mut grid_u = [0.0; 289];
+    let mut grid_v = [0.0; 289];
     for gy in 0..17 {
         for gx in 0..17 {
             // Linear ramp u = gx * 2, v = gy * 4
-            grid_u[gy * 17 + gx] = (gx as f32) * 2.0;
-            grid_v[gy * 17 + gx] = (gy as f32) * 4.0;
+            grid_u[gy * 17 + gx] = (gx as f64) * 2.0;
+            grid_v[gy * 17 + gx] = (gy as f64) * 4.0;
         }
     }
-    let g = BboxCoordMap::Grid2D { grid_u, grid_v };
+    let g = BboxCoordMap::Grid2D {
+        grid_u: Box::new(grid_u),
+        grid_v: Box::new(grid_v),
+    };
     // At (w=32, h=16), px=16 => gx_f = 8.0 => u = 16.0; py=4 => gy_f = 4.0 => v = 16.0
     assert_uv_eq(g.uv(16, 4, 32, 16), (16.0, 16.0));
     let mut seen = Vec::new();
@@ -85,8 +88,8 @@ fn grid2d_and_masked_bilinear_interpolation_and_exact2d() {
 
     // Grid2DMasked masks out cleared bits
     let gm = BboxCoordMap::Grid2DMasked {
-        grid_u,
-        grid_v,
+        grid_u: Box::new(grid_u),
+        grid_v: Box::new(grid_v),
         mask_bits: vec![1u32 << 5],
     };
     let mut seen_m = Vec::new();

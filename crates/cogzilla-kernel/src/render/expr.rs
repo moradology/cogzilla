@@ -14,9 +14,10 @@ use super::SCRATCH;
 use super::sample_bilinear;
 use super::single_band::render_single_from_rows;
 use super::{
-    OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SingleBlockRef, WidenedSampler,
-    coord_plan_scale, empty_tile_bytes, for_each_pixel_in_row, plan_separable_conv_scale,
-    plan_widened_scale, sample_cubic, sample_general_unwidened, sample_nearest, widened_plane,
+    OutputFormat, PlanScale, ResampleMode, RgbStyle, SingleBandStyle, SingleBlockRef,
+    WidenedSampler, coord_plan_scale, empty_tile_bytes, for_each_pixel_in_row,
+    plan_separable_conv_scale, plan_widened_scale, sample_cubic, sample_general_unwidened,
+    sample_nearest, widened_plane,
 };
 
 // ============================================================================
@@ -79,8 +80,9 @@ fn sample_band_row<const N: usize>(
             row[px] = sample_cubic(src, u, v);
         }),
         (other, _) => {
-            let (sx, sy) = coord_plan_scale(plan);
+            let scale = PlanScale::new(plan, other);
             for_each_pixel_in_row(plan, py, |px, u, v| {
+                let (sx, sy) = scale.at(u, v);
                 row[px] = sample_general_unwidened(src, u, v, sx, sy, other);
             });
         }
@@ -237,8 +239,9 @@ fn render_nband_eval<const N: usize, const B: usize>(
             eval_checked(std::array::from_fn(|i| sample_cubic(srcs[i], u, v)))
         }),
         (other, _) => {
-            let (scale_x, scale_y) = coord_plan_scale(plan);
+            let scale = PlanScale::new(plan, other);
             render_eval_fn(plan, style, |u, v| {
+                let (scale_x, scale_y) = scale.at(u, v);
                 eval_checked(std::array::from_fn(|i| {
                     sample_general_unwidened(srcs[i], u, v, scale_x, scale_y, other)
                 }))
@@ -271,7 +274,8 @@ pub fn render_sar_rgb<const N: usize>(
     let clean = srcs.iter().all(super::clean_sampler(plan, style.resample));
 
     let ramps = style.ramps();
-    let (scale_x, scale_y) = coord_plan_scale(plan);
+    let scale = PlanScale::new(plan, style.resample);
+    let (scale_x, scale_y) = scale.mean;
     let widen = style.resample != ResampleMode::Nearest
         && plan_widened_scale(plan, style.resample).is_some();
     let wide = widen.then(|| {
@@ -282,6 +286,7 @@ pub fn render_sar_rgb<const N: usize>(
     });
 
     let sample_pair = |u: f32, v: f32| -> (f32, f32, f32) {
+        let (scale_x, scale_y) = scale.at(u, v);
         let (w0, w1) = match &wide {
             Some(w) => (Some(&w[0]), Some(&w[1])),
             None => (None, None),
@@ -315,6 +320,7 @@ pub fn render_sar_rgb<const N: usize>(
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             super::rgb::encode_sampled_planes(plan, style.format, |_, _, u, v| {
                 if matches!(style.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+                    let (scale_x, scale_y) = scale.at(u, v);
                     let [vv, vh] =
                         super::rgb::sample_bands_f64(srcs, u, v, scale_x, scale_y, style.resample)
                             .map(|p| if p > 0.0 { 10.0 * p.log10() } else { f64::NAN });
@@ -592,8 +598,9 @@ fn render_expr_vm_rows<const N: usize>(
                 });
             }
             (other, _) => {
-                let (scale_x, scale_y) = coord_plan_scale(plan);
+                let scale = PlanScale::new(plan, other);
                 for_each_pixel_in_row(plan, py, |px, u, v| {
+                    let (scale_x, scale_y) = scale.at(u, v);
                     for b in 0..nb {
                         band_rows[b][px] =
                             sample_general_unwidened(&srcs[b], u, v, scale_x, scale_y, other);

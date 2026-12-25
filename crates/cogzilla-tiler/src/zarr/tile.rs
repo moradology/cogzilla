@@ -155,7 +155,7 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
         });
     };
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let (sx, sy) = cogzilla_kernel::coord_plan_scale(&plan);
+    let (sx, sy) = cogzilla_kernel::plan_fetch_scale(&plan, opts.resample);
     let (pad_x, pad_y) = crate::zarr::grid_coords::zarr_resample_pad(opts.resample, sx, sy);
     let wx0 = (c0.max(0) as u32).saturating_sub(pad_x);
     let wy0 = (r0.max(0) as u32).saturating_sub(pad_y);

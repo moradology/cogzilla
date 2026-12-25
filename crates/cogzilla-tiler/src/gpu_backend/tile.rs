@@ -33,7 +33,7 @@ impl GpuBackend {
         } else {
             None
         };
-        let coords = BboxCoordSource::from_coord_plan(plan);
+        let coords = BboxCoordSource::from_coord_plan(plan, spec.single_style.resample);
         let speckle = SpeckleFilterSpec {
             algorithm: spec.algorithm,
             post: spec.post,
@@ -96,7 +96,7 @@ impl GpuBackend {
         src: &BandSource<'_>,
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
+        let coords = BboxCoordSource::from_coord_plan(plan, style.resample);
         let ticket = self.admit()?;
         let active = ticket.active();
         let out = StyledOutput::for_tile(style);
@@ -115,7 +115,7 @@ impl GpuBackend {
         src: &BandSource<'_>,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
+        let coords = BboxCoordSource::from_coord_plan(plan, resample);
         let ticket = self.admit()?;
         let active = ticket.active();
         let job = self.prepare_bbox_single_band_f32(cache_key, coords, src, resample, active)?;
@@ -148,7 +148,7 @@ impl GpuBackend {
         dem: DemTileParams,
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
+        let coords = BboxCoordSource::from_coord_plan(plan, style.resample);
         let ticket = self.admit()?;
         let active = ticket.active();
         let styled = StyledOutput::for_tile(style);
@@ -218,7 +218,7 @@ impl GpuBackend {
         plan: &CoordPlan<N>,
         terrain: TerrainOutputParams,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
+        let coords = BboxCoordSource::from_coord_plan(plan, terrain.resample);
         let ticket = self.admit()?;
         let active = ticket.active();
         let (job, dst_w, dst_h) =
@@ -278,7 +278,7 @@ impl GpuBackend {
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
         let instrs = Self::compile_spectral_to_gpu(expr)?;
-        let coords = BboxCoordSource::from_coord_plan(plan);
+        let coords = BboxCoordSource::from_coord_plan(plan, style.resample);
         let cache_key = Self::multiband_key(
             source_id.cog_id,
             source_id.ifd_idx,
@@ -306,7 +306,7 @@ impl GpuBackend {
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
         let instrs = self.resolve_eligible(GpuEligibility::expr(prog))?;
-        let coords = BboxCoordSource::from_coord_plan(plan);
+        let coords = BboxCoordSource::from_coord_plan(plan, style.resample);
         let cache_key =
             Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &prog.used_bands, srcs);
         let ticket = self.admit()?;
@@ -328,7 +328,7 @@ impl GpuBackend {
         srcs: &[BandSource<'_>; 3],
         style: &RgbStyle,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
+        let coords = BboxCoordSource::from_coord_plan(plan, style.resample);
         let cache_key =
             Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &bands_1based, srcs);
         let ticket = self.admit()?;
@@ -358,7 +358,7 @@ impl GpuBackend {
         resample: ResampleMode,
         format: OutputFormat,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
+        let coords = BboxCoordSource::from_coord_plan(plan, resample);
         let cache_key = Self::multiband_key(
             source_id.cog_id,
             source_id.ifd_idx,
@@ -395,7 +395,7 @@ impl GpuBackend {
         srcs: &[BandSource<'_>; 2],
         style: &RgbStyle,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
+        let coords = BboxCoordSource::from_coord_plan(plan, style.resample);
         let cache_key =
             Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &bands_1based, srcs);
         let ticket = self.admit()?;

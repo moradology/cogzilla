@@ -8,8 +8,8 @@ use cogzilla_raster::grid::{
 #[derive(Debug)]
 pub struct ControlGrid {
     pub(super) origin: PlanOrigin,
-    u: Knots,
-    v: Knots,
+    u: Box<Knots>,
+    v: Box<Knots>,
 }
 
 impl ControlGrid {
@@ -73,12 +73,14 @@ impl ControlGrid {
             col: pick_origin(u.iter().copied().fold(f64::INFINITY, f64::min), ifd_w),
             row: pick_origin(v.iter().copied().fold(f64::INFINITY, f64::min), ifd_h),
         });
-        let u = u.map(|x| super::compact(x - origin.col as f64));
-        let v = v.map(|y| super::compact(y - origin.row as f64));
-        (!grid2d_has_seam_or_curvature(&u, &v, ifd_w as f32, ifd_h as f32)).then_some(Self {
+        for (x, y) in u.iter_mut().zip(&mut v) {
+            *x -= f64::from(origin.col);
+            *y -= f64::from(origin.row);
+        }
+        (!grid2d_has_seam_or_curvature(&u, &v, ifd_w as f32, ifd_h as f32)).then(|| Self {
             origin,
-            u,
-            v,
+            u: Box::new(u),
+            v: Box::new(v),
         })
     }
 
@@ -86,7 +88,7 @@ impl ControlGrid {
         (&self.u, &self.v)
     }
 
-    pub fn into_knots(self) -> (Knots, Knots) {
+    pub fn into_knots(self) -> (Box<Knots>, Box<Knots>) {
         (self.u, self.v)
     }
 }
@@ -186,15 +188,18 @@ impl<const N: usize> GridPlan<N> {
             max_v,
         } = self.bounds;
         let [lo_u, hi_u, lo_v, hi_v] = self.origin().limits(w.into(), h.into()).map(|x| x - 0.5);
-        let (sx, sy) =
-            cogzilla_raster::coord_scale::grid_coord_scale(&self.grid.u, &self.grid.v, N, N);
+        let (sx, sy) = cogzilla_raster::coord_scale::grid_coord_scale(
+            &self.grid.u[..],
+            &self.grid.v[..],
+            N,
+            N,
+        );
         // grid_touches_raster uses inclusive comparisons. Exclude edge-only contact.
         let expand = |lo: f32, hi: f32, scale: f32| {
-            if scale > 1.0 {
-                ((lo - scale * 0.5).next_up(), (hi + scale * 0.5).next_down())
-            } else {
-                (lo, hi)
-            }
+            (
+                (lo - scale * 0.5).next_up().min(lo),
+                (hi + scale * 0.5).next_down().max(hi),
+            )
         };
         let (lo_u, hi_u) = expand(lo_u, hi_u, sx);
         let (lo_v, hi_v) = expand(lo_v, hi_v, sy);

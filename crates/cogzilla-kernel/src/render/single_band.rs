@@ -14,7 +14,7 @@ use crate::png_fast::{
 use crate::source::{BandSource, sample_at, transform_wide};
 
 use super::{
-    AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
+    AxisTapTable, OutputFormat, PlanScale, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
     SingleBlockRef, build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
     encode_rgba_or_rgb_tail_wh, for_each_pixel_in_row, nearest_block_index,
     plan_separable_conv_scale, render_eval_fn, render_plane_single, sample_bilinear_outlined,
@@ -1317,9 +1317,10 @@ pub fn sample_single_band_into<const N: usize>(
             });
         }
         (other, _) => {
-            let (sx, sy) = coord_plan_scale(plan);
+            let scale = PlanScale::new(plan, other);
             let _ = finish_single_rows::<N>(SingleBandSink::Slice(dst), false, |py, row_f32| {
                 for_each_pixel_in_row(plan, py, |px, u, v| {
+                    let (sx, sy) = scale.at(u, v);
                     row_f32[px] = sample_general_unwidened(src, u, v, sx, sy, other);
                 });
             });
@@ -1631,8 +1632,9 @@ pub fn render_single_band<const N: usize>(
         }
         (ResampleMode::Cubic, _) => render_eval_fn(plan, style, |u, v| sample_cubic(src, u, v)),
         (other, _) => {
-            let (sx, sy) = coord_plan_scale(plan);
+            let scale = PlanScale::new(plan, other);
             render_eval_fn(plan, style, |u, v| {
+                let (sx, sy) = scale.at(u, v);
                 sample_general_unwidened(src, u, v, sx, sy, other)
             })
         }

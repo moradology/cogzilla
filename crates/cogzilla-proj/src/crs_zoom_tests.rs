@@ -168,13 +168,13 @@ fn grid2d_pixels_in_raster(plan: &CoordPlan<256>, npx: u32) -> usize {
         panic!("expected Grid2D");
     };
     let (grid_u, grid_v) = grid.knots();
-    let hi = npx as f32 - 0.5;
+    let hi = f64::from(npx) - 0.5;
     let mut n = 0;
     for py in 0..256usize {
         for px in 0..256usize {
             let i = (py / 16) * crate::GRID_DIM + px / 16;
-            let (fx, fy) = ((px % 16) as f32 / 16.0, (py % 16) as f32 / 16.0);
-            let at = |g: &[f32; crate::GRID_DIM * crate::GRID_DIM]| {
+            let (fx, fy) = ((px % 16) as f64 / 16.0, (py % 16) as f64 / 16.0);
+            let at = |g: &[f64; crate::GRID_DIM * crate::GRID_DIM]| {
                 let l = g[i] + (g[i + crate::GRID_DIM] - g[i]) * fy;
                 let r = g[i + 1] + (g[i + crate::GRID_DIM + 1] - g[i + 1]) * fy;
                 l + (r - l) * fx
