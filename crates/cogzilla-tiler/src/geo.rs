@@ -80,16 +80,60 @@ pub fn web_mercator_buffered_3857_bbox(
     [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
 }
 
+/// Bounds of `point(col, row)` over an edge and interior lattice of a nonlinearly warped raster,
+/// which can bow between its corners and peak inside. With `geographic`, x is a longitude kept
+/// continuous between neighbouring samples, so a dateline crossing stays narrow. `None` when no
+/// sample is finite.
+fn warped_bounds(
+    ifd: &cogzilla_tiff::IfdMeta,
+    geographic: bool,
+    point: &dyn Fn(f64, f64) -> (f64, f64),
+) -> Option<[f64; 4]> {
+    const STEPS: u32 = 32;
+    let mut acc = EdgeBoundsAcc::new(f64::INFINITY);
+    let mut row_start = None;
+    for iy in 0..=STEPS {
+        let mut previous: Option<f64> = row_start;
+        for ix in 0..=STEPS {
+            let at = |i: u32, len: u32| f64::from(len) * f64::from(i) / f64::from(STEPS);
+            let (mut x, y) = point(at(ix, ifd.width), at(iy, ifd.height));
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
+            if geographic && let Some(p) = previous {
+                x = p + (x - p + 180.0).rem_euclid(360.0) - 180.0;
+            }
+            if ix == 0 {
+                row_start = Some(x);
+            }
+            previous = Some(x);
+            acc.push_point(Some((x, y)));
+        }
+    }
+    (acc.min_x <= acc.max_x && acc.min_y <= acc.max_y).then(|| acc.bounds())
+}
+
 /// Unwrapped WGS84 `[min_lon, min_lat, max_lon, max_lat]` of an image georeferenced in `crs`.
 pub fn ifd_wgs84_bounds(crs: &CrsModel, ifd: &cogzilla_tiff::IfdMeta) -> [f64; 4] {
-    crs.wgs84_bounds(
-        &ifd.pixel_to_crs,
-        ifd.gcp_poly.as_deref(),
-        ifd.width,
-        ifd.height,
-    )
-    .to_unwrapped_bounds()
-    .to_array()
+    let warped = ifd.gcp_poly.as_ref().and_then(|_| {
+        warped_bounds(ifd, true, &|col, row| {
+            let (x, y) = ifd.pixel_to_crs_pt(col, row);
+            crs.to_lonlat_deg_raw(x, y)
+        })
+    });
+    if let Some([west, south, east, north]) = warped {
+        // West in [-180, 180), with east beyond 180 across the antimeridian.
+        let (west, east) = if east - west >= 360.0 {
+            (-180.0, 180.0)
+        } else {
+            let shift = 360.0 * ((west + 180.0) / 360.0).floor();
+            (west - shift, east - shift)
+        };
+        return [west, south.max(-90.0), east, north.min(90.0)];
+    }
+    crs.wgs84_bounds_affine(&ifd.pixel_to_crs, ifd.width, ifd.height)
+        .to_unwrapped_bounds()
+        .to_array()
 }
 
 /// Convert a WebMercator EPSG:3857 bounding box to WGS84 `[min_lon, min_lat, max_lon, max_lat]`.
@@ -104,14 +148,23 @@ pub fn mercator_bbox_to_wgs84(bbox: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-pub fn dataset_native_crs_and_bounds_with_ortho<S: CogBlockStore>(
+pub async fn dataset_native_crs_and_bounds_with_ortho<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     cog: &cogzilla_io::OpenedCog,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<(CrsModel, Option<u16>, [f64; 4]), TilerError> {
-    if let Some(resolved) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
-        let full = cog.index.full_res();
-        let rb = resolved.wgs84_bounds(full);
+    let rpc = crate::ortho::resolve_cog_rpc_with_terrain(tiler, cog, ortho).await?;
+    dataset_native_crs_and_bounds_resolved(tiler, cog, rpc.as_ref())
+}
+
+/// Native CRS, EPSG code and bounds for an already resolved sensor model.
+pub fn dataset_native_crs_and_bounds_resolved<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    cog: &cogzilla_io::OpenedCog,
+    rpc: Option<&crate::ortho::ResolvedCogRpc>,
+) -> Result<(CrsModel, Option<u16>, [f64; 4]), TilerError> {
+    if let Some(resolved) = rpc {
+        let rb = resolved.wgs84_bounds(cog.index.full_res());
         return Ok((CrsModel::WGS84, Some(4326), rb));
     }
     let crs = tiler.get_or_build_crs(cog)?;
@@ -210,6 +263,15 @@ pub fn cog_native_epsg_and_bounds(cog: &cogzilla_io::OpenedCog) -> (Option<u16>,
     let epsg = cog_standard_epsg(&cog.index.geo_keys);
     let w = full.width as f64;
     let h = full.height as f64;
+    if full.gcp_poly.is_some() {
+        let geographic =
+            CrsModel::from_geokeys(&cog.index.geo_keys).is_ok_and(|crs| crs.is_geographic());
+        let project = |col, row| full.pixel_to_crs_pt(col, row);
+        // With no finite sample, fall through to the affine corners.
+        if let Some(bounds) = warped_bounds(full, geographic, &project) {
+            return (epsg, bounds);
+        }
+    }
     let corners = [
         full.pixel_to_crs.forward(0.0, 0.0),
         full.pixel_to_crs.forward(w, 0.0),

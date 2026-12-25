@@ -15,7 +15,7 @@ use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStor
 use crate::cog::{TileDispatch, TilerContext};
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
-use crate::ortho::{OrthoOptions, cog_web_mercator_zoom_range_with_ortho};
+use crate::ortho::{OrthoOptions, cog_tms_zoom_range_resolved};
 #[cfg(test)]
 use crate::plan::TilerOutputFormat;
 use crate::plan::{
@@ -166,25 +166,46 @@ impl<S: CogBlockStore> CogReader<S> {
     }
 
     /// Compute [`DatasetInfo`] honouring explicit RPC00B / DEM orthorectification options (#823).
+    ///
+    /// Synchronous, so `ortho.dem_url` is not read and RPC extents are at the fixed height.
+    /// Use [`Self::info_with_terrain`] to follow the DEM.
     pub fn info_with_ortho(&self, ortho: &OrthoOptions) -> Result<DatasetInfo, TilerError> {
+        self.info_resolved(crate::ortho::resolve_cog_rpc(&self.cog, ortho)?)
+    }
+
+    /// [`Self::info_with_ortho`] with RPC bounds and zooms draped over `ortho.dem_url`.
+    pub async fn info_with_terrain(&self, ortho: &OrthoOptions) -> Result<DatasetInfo, TilerError> {
+        self.info_resolved(
+            crate::ortho::resolve_cog_rpc_with_terrain(&self.ctx, &self.cog, ortho).await?,
+        )
+    }
+
+    /// [`Self::info_with_ortho`] for an already resolved sensor model, so that one terrain
+    /// resolution can serve several metadata answers.
+    pub fn info_resolved(
+        &self,
+        resolved_rpc: Option<crate::ortho::ResolvedCogRpc>,
+    ) -> Result<DatasetInfo, TilerError> {
         let full = self.cog.index.full_res();
-        let mut rpc = false;
-        let (bounds_wgs84, crs) =
-            if let Some(resolved) = crate::ortho::resolve_cog_rpc(&self.cog, ortho)? {
-                rpc = true;
-                (resolved.wgs84_bounds(full), CrsModel::WGS84)
-            } else {
-                let crs = self.ctx.get_or_build_crs(&self.cog)?;
-                let bounds = self.ctx.cached_wgs84_bounds(&self.cog)?;
-                (bounds, crs)
-            };
+        let rpc = resolved_rpc.is_some();
+        let (bounds_wgs84, crs) = if let Some(resolved) = &resolved_rpc {
+            (resolved.wgs84_bounds(full), CrsModel::WGS84)
+        } else {
+            let crs = self.ctx.get_or_build_crs(&self.cog)?;
+            let bounds = self.ctx.cached_wgs84_bounds(&self.cog)?;
+            (bounds, crs)
+        };
         if !bounds_wgs84.iter().all(|v| v.is_finite()) || bounds_wgs84[1] >= bounds_wgs84[3] {
             return Err(TilerError::BadRequest(
                 "dataset has non-finite or empty WGS84 bounds".into(),
             ));
         }
-        let (minzoom, maxzoom) =
-            cog_web_mercator_zoom_range_with_ortho(&self.ctx, &self.cog, ortho)?;
+        let (minzoom, maxzoom) = cog_tms_zoom_range_resolved(
+            &self.ctx,
+            &self.cog,
+            "WebMercatorQuad",
+            resolved_rpc.as_ref(),
+        )?;
         Ok(DatasetInfo {
             bounds_wgs84,
             minzoom,
@@ -834,7 +855,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         _bounds: [f64; 4],
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Option<GeoBox>, TilerError> {
-        crate::polygon_stats::reference_grid(self.info_with_ortho(ortho)?)
+        crate::polygon_stats::reference_grid(self.info_with_terrain(ortho).await?)
     }
 
     async fn read(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
@@ -1025,7 +1046,14 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         plan: &RenderPlan,
     ) -> Result<EncodedOutput, TilerError> {
         // Resolve preview extent with the plan's RPC/DEM options so it matches the render.
-        let geobox = target.geobox(|| self.info_with_ortho(&plan.ortho))?;
+        // Only previews need dataset metadata, so tiles and grids never pay for terrain.
+        let geobox = match target {
+            crate::plan::Target::Preview { .. } if plan.ortho.dem_url.is_some() => {
+                let info = self.info_with_terrain(&plan.ortho).await;
+                target.geobox(|| info)?
+            }
+            _ => target.geobox(|| self.info_with_ortho(&plan.ortho))?,
+        };
         self.render(&geobox, plan).await
     }
 

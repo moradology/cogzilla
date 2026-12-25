@@ -537,3 +537,19 @@ fn strict_wgs84_overlap_scales_with_tiny_boxes_3189() {
         assert!(wgs84_bboxes_overlap_strict(into, tile), "{x}");
     }
 }
+
+#[test]
+fn warped_bounds_reach_interior_peaks_and_reject_all_non_finite_warps() {
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(4, 4).build();
+    // Both axes peak strictly inside the image, beyond every edge.
+    let peak = |c: f64, r: f64| {
+        let bump = 8.0 - (c - 3.0).powi(2) - (r - 1.0).powi(2);
+        (bump, -bump)
+    };
+    let [min_x, min_y, max_x, max_y] = warped_bounds(&ifd, false, &peak).unwrap();
+    assert_eq!([min_x, max_x, min_y, max_y], [-10.0, 8.0, -8.0, 10.0]);
+    assert_eq!(
+        warped_bounds(&ifd, true, &|_, _| (f64::NAN, f64::NAN)),
+        None
+    );
+}

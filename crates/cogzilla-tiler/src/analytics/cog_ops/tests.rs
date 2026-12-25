@@ -149,6 +149,7 @@ async fn resolve_cog_map_crs_and_bboxes_handles_native_explicit_and_raw_bbox() {
         None,
         None,
     )
+    .await
     .unwrap();
     assert_eq!(epsg, Some(4326));
     assert!(used_native);
@@ -168,6 +169,7 @@ async fn resolve_cog_map_crs_and_bboxes_handles_native_explicit_and_raw_bbox() {
         Some([-9.8, 40.2, -9.2, 40.8]),
         None,
     )
+    .await
     .unwrap();
     assert_eq!(epsg2, Some(3857));
     assert!(!used_native2);

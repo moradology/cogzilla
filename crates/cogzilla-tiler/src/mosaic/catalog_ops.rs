@@ -561,7 +561,7 @@ pub async fn mosaic_sizing_cog<S: crate::block_store::CogBlockStore>(
         let Some(cog) = primary else {
             continue;
         };
-        match crate::ortho::cog_wgs84_bounds_with_ortho(tiler, &cog, ortho) {
+        match crate::ortho::cog_wgs84_bounds_with_ortho(tiler, &cog, ortho).await {
             Ok(bounds) if wgs84_bboxes_overlap_strict(bounds, wgs_bbox) => {
                 return Ok(Some(cog));
             }

@@ -1101,8 +1101,9 @@ async fn stac_all_tms_zoom_entries_overrides_and_clamps() {
     let asset = NativeStacAsset::Cog(cog);
     let ortho = OrthoOptions::default();
 
-    let defaults =
-        stac_all_tms_zoom_entries(&ctx, &asset, &ortho, None, None).expect("default zoom entries");
+    let defaults = stac_all_tms_zoom_entries(&ctx, &asset, &ortho, None, None)
+        .await
+        .expect("default zoom entries");
     assert_eq!(defaults.len(), cogzilla_tms::ALL_TMS.len());
     for (entry, tms) in defaults.iter().zip(cogzilla_tms::ALL_TMS.iter()) {
         assert_eq!(entry.0, tms.id);
@@ -1111,6 +1112,7 @@ async fn stac_all_tms_zoom_entries_overrides_and_clamps() {
 
     // Explicit minzoom > maxzoom clamps maxzoom to minzoom.
     let clamped = stac_all_tms_zoom_entries(&ctx, &asset, &ortho, Some(12), Some(5))
+        .await
         .expect("clamped zoom entries");
     assert!(
         clamped

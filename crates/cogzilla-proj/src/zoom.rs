@@ -374,59 +374,146 @@ pub trait RpcZoomExt {
 impl RpcZoomExt for RpcModel {
     /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WebMercatorQuad` for this RPC dataset.
     fn web_mercator_zoom_range(&self, width: u32, height: u32, height_m: f64) -> (u8, u8) {
-        let wf = (width.max(1)) as f64;
-        let hf = (height.max(1)) as f64;
-
-        let to_merc = |col_c: f64, row_c: f64| -> Option<(f64, f64)> {
-            let (s, l) = self.corner_to_rpc_samp_line(col_c, row_c);
-            let (lon, lat) = self.inverse_pixel_h(s, l, height_m);
-            if !lon.is_finite() || !lat.is_finite() {
-                return None;
-            }
-            let (mx, my) = lonlat_deg_to_mercator(lon, lat);
-            (mx.is_finite() && my.is_finite()).then_some((mx, my))
+        let footprint = || {
+            self.wgs84_bounds(width, height, height_m)
+                .to_unwrapped_bounds()
+                .to_array()
         };
-
-        let acc = walk_edge_bounds(wf, hf, 16, ORIGIN_SHIFT, to_merc);
-        let (res, warp_w, warp_h) =
-            warped_diagonal_res(&acc, to_merc(0.0, 0.0), to_merc(wf, hf), wf, hf, 1e-3)
-                .unwrap_or_else(|| {
-                    let (rx_deg, ry_deg) =
-                        self.deg_per_px_at_height(height_m).unwrap_or_else(|| {
-                            let [w, s, e, n] = self
-                                .wgs84_bounds(width, height, height_m)
-                                .to_unwrapped_bounds()
-                                .to_array();
-                            ((e - w) / wf, (n - s) / hf)
-                        });
-                    let MercatorResolution { x, y } = MercatorResolution::from_degrees(
-                        LonDegreesPerPixel(rx_deg),
-                        LatDegreesPerPixel(ry_deg),
-                        self.coeffs().lat_off,
-                    );
-                    let res = x.max(y).max(1e-3);
-                    (res, wf, hf)
-                });
-
-        zoom_range_from_res(res, warp_w, warp_h, CELL0_MERC, MAX_Z_MERC)
+        web_mercator_zooms(
+            self,
+            width,
+            height,
+            height_m,
+            &footprint,
+            None,
+            &|col, row| {
+                let (s, l) = self.corner_to_rpc_samp_line(col, row);
+                Some(self.inverse_pixel_h(s, l, height_m))
+            },
+        )
     }
 
     /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WorldCRS84Quad` for this RPC dataset.
     fn world_crs84_zoom_range(&self, width: u32, height: u32, height_m: f64) -> (u8, u8) {
-        let wf = (width.max(1)) as f64;
-        let hf = (height.max(1)) as f64;
-        let [w, s, e, n] = self
+        let bounds = self
             .wgs84_bounds(width, height, height_m)
             .to_unwrapped_bounds()
             .to_array();
-        let (rx_deg, ry_deg) = self
-            .deg_per_px_at_height(height_m)
-            .unwrap_or(((e - w) / wf, (n - s) / hf));
-        let res = rx_deg.max(ry_deg).max(1e-8);
-        let ww = ((e - w) / res + 0.5).floor().max(1.0).min(wf * 4.0);
-        let wh = ((n - s) / res + 0.5).floor().max(1.0).min(hf * 4.0);
-        zoom_range_from_res(res, ww, wh, CELL0_CRS84, MAX_Z_CRS84)
+        world_crs84_zooms(self, width, height, height_m, bounds, [1.0, 1.0])
     }
+}
+
+/// [`RpcZoomExt::web_mercator_zoom_range`] with a caller-supplied image-to-ground mapping
+/// `(col, row) -> (lon, lat)`, e.g. one that follows a DEM. `height_m` is representative, and
+/// `footprint` gives the unwrapped WGS84 bounds of the whole image on the ground, which can
+/// reach beyond the mapped edges where terrain peaks inside.
+pub fn rpc_web_mercator_zoom_range_with(
+    model: &RpcModel,
+    width: u32,
+    height: u32,
+    height_m: f64,
+    footprint: &dyn Fn() -> [f64; 4],
+    inverse: &dyn Fn(f64, f64) -> Option<(f64, f64)>,
+) -> (u8, u8) {
+    let extent = Some(footprint());
+    web_mercator_zooms(model, width, height, height_m, footprint, extent, inverse)
+}
+
+/// `extent` widens the warped grid beyond the mapped edges.
+fn web_mercator_zooms(
+    model: &RpcModel,
+    width: u32,
+    height: u32,
+    height_m: f64,
+    footprint: &dyn Fn() -> [f64; 4],
+    extent: Option<[f64; 4]>,
+    inverse: &dyn Fn(f64, f64) -> Option<(f64, f64)>,
+) -> (u8, u8) {
+    let wf = (width.max(1)) as f64;
+    let hf = (height.max(1)) as f64;
+
+    let to_merc = |col_c: f64, row_c: f64| -> Option<(f64, f64)> {
+        let (lon, lat) = inverse(col_c, row_c)?;
+        if !lon.is_finite() || !lat.is_finite() {
+            return None;
+        }
+        let (mx, my) = lonlat_deg_to_mercator(lon, lat);
+        (mx.is_finite() && my.is_finite()).then_some((mx, my))
+    };
+
+    let mut acc = walk_edge_bounds(wf, hf, 16, ORIGIN_SHIFT, to_merc);
+    // Across the seam the edge walk has already given up on a planar extent.
+    if let Some([w, s, e, n]) = extent
+        && w >= -180.0
+        && e <= 180.0
+    {
+        for (lon, lat) in [(w, s), (e, n)] {
+            let (x, y) = lonlat_deg_to_mercator(lon, lat);
+            if x.is_finite() && y.is_finite() {
+                acc.push_point(Some((x, y)));
+            }
+        }
+    }
+    let (res, warp_w, warp_h) =
+        warped_diagonal_res(&acc, to_merc(0.0, 0.0), to_merc(wf, hf), wf, hf, 1e-3).unwrap_or_else(
+            || {
+                let (rx_deg, ry_deg) = model.deg_per_px_at_height(height_m).unwrap_or_else(|| {
+                    let [w, s, e, n] = footprint();
+                    ((e - w) / wf, (n - s) / hf)
+                });
+                let MercatorResolution { x, y } = MercatorResolution::from_degrees(
+                    LonDegreesPerPixel(rx_deg),
+                    LatDegreesPerPixel(ry_deg),
+                    model.coeffs().lat_off,
+                );
+                let res = x.max(y).max(1e-3);
+                (res, wf, hf)
+            },
+        );
+
+    zoom_range_from_res(res, warp_w, warp_h, CELL0_MERC, MAX_Z_MERC)
+}
+
+/// [`RpcZoomExt::world_crs84_zoom_range`] over an unwrapped WGS84 footprint draped on terrain.
+/// The pixel size at `height_m` is stretched as much as `bounds` stretches the footprint there.
+pub fn rpc_world_crs84_zoom_range_for_bounds(
+    model: &RpcModel,
+    width: u32,
+    height: u32,
+    height_m: f64,
+    bounds: [f64; 4],
+) -> (u8, u8) {
+    let [w, s, e, n] = model
+        .wgs84_bounds(width, height, height_m)
+        .to_unwrapped_bounds()
+        .to_array();
+    let ratio = |draped: f64, flat: f64| if flat > 0.0 { draped / flat } else { 1.0 };
+    let stretch = [
+        ratio(bounds[2] - bounds[0], e - w),
+        ratio(bounds[3] - bounds[1], n - s),
+    ];
+    world_crs84_zooms(model, width, height, height_m, bounds, stretch)
+}
+
+fn world_crs84_zooms(
+    model: &RpcModel,
+    width: u32,
+    height: u32,
+    height_m: f64,
+    [w, s, e, n]: [f64; 4],
+    stretch: [f64; 2],
+) -> (u8, u8) {
+    let wf = (width.max(1)) as f64;
+    let hf = (height.max(1)) as f64;
+    let (rx_deg, ry_deg) = model
+        .deg_per_px_at_height(height_m)
+        .map_or(((e - w) / wf, (n - s) / hf), |(x, y)| {
+            (x * stretch[0], y * stretch[1])
+        });
+    let res = rx_deg.max(ry_deg).max(1e-8);
+    let ww = ((e - w) / res + 0.5).floor().max(1.0).min(wf * 4.0);
+    let wh = ((n - s) / res + 0.5).floor().max(1.0).min(hf * 4.0);
+    zoom_range_from_res(res, ww, wh, CELL0_CRS84, MAX_Z_CRS84)
 }
 
 #[cfg(test)]

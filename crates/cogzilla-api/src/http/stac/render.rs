@@ -328,7 +328,9 @@ pub(super) async fn handle_preview(
     let bbox = if r.items.len() > 1 {
         r.epochs_wgs84_bounds(engine, &pq).await?
     } else {
-        grid_asset.wgs84_bounds_with_ortho(&engine.tiler, &ortho)?
+        grid_asset
+            .wgs84_bounds_with_ortho(&engine.tiler, &ortho)
+            .await?
     };
     let plan = choose_stac_preview_plan(
         &engine.tiler,

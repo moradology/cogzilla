@@ -1,7 +1,7 @@
 //! COG dataset metadata, GeoJSON feature, and structural validation builders.
 
 use cogzilla_io::OpenedCog;
-use cogzilla_proj::{CrsZoomExt, RpcZoomExt};
+use cogzilla_proj::CrsZoomExt;
 use cogzilla_raster::geojson::info_feature;
 use cogzilla_tiff::PlanarConfig;
 
@@ -128,7 +128,7 @@ struct CogDatasetDesc {
 fn describe_cog_dataset<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
-    ortho: &crate::ortho::OrthoOptions,
+    rpc: Option<&crate::ortho::ResolvedCogRpc>,
     warnings: Option<&mut Vec<String>>,
 ) -> Result<CogDatasetDesc, TilerError> {
     let full = cog.index.full_res();
@@ -157,13 +157,14 @@ fn describe_cog_dataset<S: CogBlockStore>(
             w.push(msg.into());
         }
         None
-    } else if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+    } else if let Some(resolved_rpc) = rpc {
         let bounds = resolved_rpc.wgs84_bounds(full);
-        let (minzoom, maxzoom) = resolved_rpc.model.web_mercator_zoom_range(
-            full.width,
-            full.height,
-            resolved_rpc.base_height,
-        );
+        let (minzoom, maxzoom) = crate::ortho::cog_tms_zoom_range_resolved(
+            engine,
+            cog,
+            "WebMercatorQuad",
+            Some(resolved_rpc),
+        )?;
         Some(CogGeoDesc {
             epsg: 4326,
             reported_bounds: bounds,
@@ -215,14 +216,37 @@ fn describe_cog_dataset<S: CogBlockStore>(
     })
 }
 
+/// The sensor model behind a dataset's metadata, draped over `ortho.dem_url` when given.
+/// Ungeoreferenced datasets have none, whatever `ortho` asks.
+pub async fn resolve_metadata_rpc<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Option<crate::ortho::ResolvedCogRpc>, TilerError> {
+    if !cog.index.is_georeferenced() {
+        return Ok(None);
+    }
+    crate::ortho::resolve_cog_rpc_with_terrain(engine, cog, ortho).await
+}
+
 /// TiTiler-compatible `/cog/info` JSON payload honouring active RPC orthorectification options.
-pub fn build_cog_info_with_ortho<S: CogBlockStore>(
+pub async fn build_cog_info_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
+    let rpc = resolve_metadata_rpc(engine, cog, ortho).await?;
+    build_cog_info_resolved(engine, cog, rpc.as_ref())
+}
+
+/// [`build_cog_info_with_ortho`] for a sensor model from [`resolve_metadata_rpc`].
+pub fn build_cog_info_resolved<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    rpc: Option<&crate::ortho::ResolvedCogRpc>,
+) -> Result<serde_json::Value, TilerError> {
     let full = cog.index.full_res();
-    let desc = describe_cog_dataset(engine, cog, ortho, None)?;
+    let desc = describe_cog_dataset(engine, cog, rpc, None)?;
     let band_metadata: Vec<_> = (0..desc.count)
         .map(|i| {
             let mut m = serde_json::Map::new();
@@ -334,13 +358,23 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
 }
 
 /// TiTiler-compatible `/cog/info.geojson` Feature honouring active RPC orthorectification options.
-pub fn build_cog_info_geojson_with_ortho<S: CogBlockStore>(
+pub async fn build_cog_info_geojson_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
+    let rpc = resolve_metadata_rpc(engine, cog, ortho).await?;
+    build_cog_info_geojson_resolved(engine, cog, rpc.as_ref())
+}
+
+/// [`build_cog_info_geojson_with_ortho`] for a sensor model from [`resolve_metadata_rpc`].
+pub fn build_cog_info_geojson_resolved<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    rpc: Option<&crate::ortho::ResolvedCogRpc>,
+) -> Result<serde_json::Value, TilerError> {
     let _ = engine.get_or_build_crs_arc(cog)?;
-    let info = build_cog_info_with_ortho(engine, cog, ortho)?;
+    let info = build_cog_info_resolved(engine, cog, rpc)?;
     let b = info["wgs84_bounds"]
         .as_array()
         .ok_or_else(|| TilerError::BadRequest("invalid wgs84_bounds".into()))?;
@@ -362,22 +396,19 @@ pub fn build_cog_info_geojson_with_ortho<S: CogBlockStore>(
 /// Structural COG validation (tiling, overviews, IFD/block layout) works for any readable TIFF,
 /// including ungeoreferenced and RPC-only TIFFs; missing/unsupported georeferencing is reported
 /// as a warning in `COG_warnings` with `GEO` fields set to `null` rather than failing with 400.
-pub fn build_cog_validate<S: CogBlockStore>(
+pub async fn build_cog_validate<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
     url: &str,
     strict: bool,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
     let full = cog.index.full_res();
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    let desc = describe_cog_dataset(
-        engine,
-        cog,
-        &crate::ortho::OrthoOptions::default(),
-        Some(&mut warnings),
-    )?;
+    let rpc = resolve_metadata_rpc(engine, cog, ortho).await?;
+    let desc = describe_cog_dataset(engine, cog, rpc.as_ref(), Some(&mut warnings))?;
 
     if full.is_stripped && (full.width > 512 || full.height > 512) {
         errors

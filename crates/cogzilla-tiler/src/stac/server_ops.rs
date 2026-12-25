@@ -802,17 +802,48 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
 }
 
 /// Compute union WGS84 bounds across a slice of [`NativeStacAsset`]s.
-pub fn union_native_assets_bounds<S: CogBlockStore>(
+pub async fn union_native_assets_bounds<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     ortho: &OrthoOptions,
 ) -> Result<[f64; 4], TilerError> {
-    let all = assets
-        .iter()
-        .map(|asset| asset.wgs84_bounds_with_ortho(ctx, ortho))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut all = Vec::with_capacity(assets.len());
+    for asset in assets {
+        all.push(asset.wgs84_bounds_with_ortho(ctx, ortho).await?);
+    }
     combine_all_bounds(all, EpochFootprintMode::Union)
         .ok_or_else(|| TilerError::BadRequest("STAC item has no valid bounds".into()))
+}
+
+/// Footprint of a STAC request from the WGS84 bounds already computed for each of its slots:
+/// the union within an epoch, then epochs combined by `mode`.
+pub fn combine_slot_wgs84_bounds(
+    n_items: usize,
+    slot_bounds: &[[f64; 4]],
+    slot_epochs: &[usize],
+    referenced_epochs: &[usize],
+    mode: EpochFootprintMode,
+) -> Result<[f64; 4], TilerError> {
+    let union = |boxes: Vec<[f64; 4]>| {
+        combine_all_bounds(boxes, EpochFootprintMode::Union)
+            .ok_or_else(|| TilerError::BadRequest("STAC item has no valid bounds".into()))
+    };
+    if n_items <= 1 {
+        return union(slot_bounds.to_vec());
+    }
+    let per_epoch = referenced_epochs
+        .iter()
+        .map(|epoch| {
+            let slots = slot_bounds.iter().zip(slot_epochs);
+            union(
+                slots
+                    .filter(|(_, e)| *e == epoch)
+                    .map(|(b, _)| *b)
+                    .collect(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::stac::server_helpers::combine_epoch_bboxes(&per_epoch, mode)
 }
 
 /// Pre-resolved epoch assets and slot-to-epoch mapping for [`compute_epochs_wgs84_bounds_native`].
@@ -850,7 +881,7 @@ where
             return Ok(b);
         }
         if let Some((a, _, _, _)) = pre_resolved {
-            return union_native_assets_bounds(ctx, a, ortho);
+            return union_native_assets_bounds(ctx, a, ortho).await;
         }
         let names: Vec<String> = if requested_assets.is_empty() && expr_raw.is_none() {
             item.assets.keys().take(16).cloned().collect()
@@ -858,9 +889,11 @@ where
             crate::stac::select_stac_asset_names(item, requested_assets, expr_raw)?
         };
         let resolved = resolve_item_assets(Arc::clone(item), names).await?;
-        return union_native_assets_bounds(ctx, &resolved, ortho);
+        return union_native_assets_bounds(ctx, &resolved, ortho).await;
     }
 
+    // `selections` keeps the planned asset names, so that unselected assets are never opened.
+    let mut selections = Vec::new();
     let (mode, referenced_epochs) = if let Some((_, _, refs, mode)) = pre_resolved {
         (mode, refs.to_vec())
     } else if !requested_assets.is_empty() || expr_raw.is_some() {
@@ -871,6 +904,7 @@ where
             expr_raw,
             top_bidx,
         )?;
+        selections = plan.selections;
         (plan.footprint_mode, plan.referenced_epochs)
     } else {
         (
@@ -882,7 +916,7 @@ where
     let mut per_epoch = Vec::with_capacity(referenced_epochs.len());
     for epoch in referenced_epochs {
         let item = &items[epoch - 1];
-        if let Some(b) = item.bbox {
+        if let Some(b) = item.bbox.filter(|_| !ortho.is_explicitly_requested()) {
             per_epoch.push(b);
             continue;
         }
@@ -897,13 +931,23 @@ where
             })
             .unwrap_or_default();
         if ep_assets.is_empty() {
-            let names: Vec<String> = item.assets.keys().take(16).cloned().collect();
+            let mut names: Vec<String> = Vec::new();
+            for selection in selections.iter().filter(|s| s.epoch_1based == epoch) {
+                if !names.contains(&selection.asset_name) {
+                    names.push(selection.asset_name.clone());
+                }
+            }
+            if requested_assets.is_empty() && expr_raw.is_none() {
+                names = item.assets.keys().take(16).cloned().collect();
+            }
             ep_assets = resolve_item_assets(Arc::clone(item), names).await?;
         }
         per_epoch.push(
-            union_native_assets_bounds(ctx, &ep_assets, ortho).map_err(|_| {
-                TilerError::BadRequest(format!("STAC epoch t{epoch} has no valid bounds"))
-            })?,
+            union_native_assets_bounds(ctx, &ep_assets, ortho)
+                .await
+                .map_err(|_| {
+                    TilerError::BadRequest(format!("STAC epoch t{epoch} has no valid bounds"))
+                })?,
         );
     }
     crate::stac::server_helpers::combine_epoch_bboxes(&per_epoch, mode)

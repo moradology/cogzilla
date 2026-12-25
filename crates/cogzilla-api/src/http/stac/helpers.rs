@@ -6,7 +6,7 @@ use crate::http::band_request::{
     BboxDimsQuery, resolve_bbox_query_dims_with_ortho, resolve_resample, resolve_resample_for_tms,
 };
 use crate::http::format::StacAssetLike;
-use crate::http::geo::{dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds};
+use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::{OutputStyleSpec, build_resolved_style_for_output, build_style_for_output};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, parse_wxh_ext};
 use crate::http::query::ParsedQuery;
@@ -16,7 +16,8 @@ use bytes::Bytes;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::ResampleMode;
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::metadata::build_cog_info_with_ortho;
+use cogzilla_tiler::geo::dataset_native_crs_and_bounds_resolved;
+use cogzilla_tiler::metadata::{build_cog_info_resolved, resolve_metadata_rpc};
 use cogzilla_tiler::stac::route_ops::{ResolvedMultiEpoch, ResolvedStacExpanded, ResolvedStacRaw};
 use cogzilla_tiler::stac::server_helpers::check_epoch_bounds_overlap;
 use cogzilla_tiler::stac::server_ops::compute_epochs_wgs84_bounds_native;
@@ -330,28 +331,29 @@ pub(super) async fn build_resolved_style_for_assets(
     }
 }
 
-pub(super) fn asset_info_json(
+pub(super) async fn asset_info_json(
     engine: &TileEngine,
     asset: &StacRasterAsset,
     bounds_crs: Option<&(cogzilla_tiler::CrsModel, u16)>,
     ortho: &cogzilla_tiler::ortho::OrthoOptions,
-) -> Result<serde_json::Value, TilerError> {
+) -> Result<(serde_json::Value, [f64; 4]), TilerError> {
     let (mut info, wgs84, native) = match asset {
         StacRasterAsset::Cog(cog) => {
+            let rpc = resolve_metadata_rpc(&engine.tiler, cog, ortho).await?;
             let native = if bounds_crs.is_some() && cog.index.full_res().gcp_poly.is_none() {
-                Some(dataset_native_crs_and_bounds_with_ortho(
-                    engine, cog, ortho,
+                Some(dataset_native_crs_and_bounds_resolved(
+                    &engine.tiler,
+                    cog,
+                    rpc.as_ref(),
                 )?)
             } else {
                 None
             };
-            (
-                build_cog_info_with_ortho(&engine.tiler, cog, ortho)?,
-                CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog))
-                    .info_with_ortho(ortho)?
-                    .bounds_wgs84,
-                native,
-            )
+            let info = build_cog_info_resolved(&engine.tiler, cog, rpc.as_ref())?;
+            let wgs84 = CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog))
+                .info_resolved(rpc)?
+                .bounds_wgs84;
+            (info, wgs84, native)
         }
         StacRasterAsset::Zarr(z) => (
             crate::http::zarr::build_zarr_asset_info_value(z),
@@ -363,7 +365,7 @@ pub(super) fn asset_info_json(
         let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
         apply_info_bounds_crs_with_native(&mut info, wgs84, native_ref, bounds_crs)?;
     }
-    Ok(info)
+    Ok((info, wgs84))
 }
 
 pub(super) type PreResolvedStacEpochAssets<'a> = (
@@ -433,11 +435,10 @@ pub(super) fn check_epochs_intersect_wgs84(
     if r.items.len() <= 1 {
         return Ok(());
     }
-    let ortho = cogzilla_tiler::ortho::OrthoOptions::default();
     let bounds: Vec<_> = r
         .assets
         .iter()
-        .map(|a| a.wgs84_bounds_with_ortho(&engine.tiler, &ortho).ok())
+        .map(|a| a.wgs84_bounds(&engine.tiler).ok())
         .collect();
     check_epoch_bounds_overlap(
         &bounds,

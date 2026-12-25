@@ -831,12 +831,14 @@ async fn union_native_assets_bounds_and_compute_epochs_wgs84_bounds() {
     // Empty slice fails
     let empty_assets: [NativeStacAsset<MemoryByteStore>; 0] = [];
     assert!(matches!(
-        union_native_assets_bounds(&ctx, &empty_assets, &ortho),
+        union_native_assets_bounds(&ctx, &empty_assets, &ortho).await,
         Err(TilerError::BadRequest(_))
     ));
 
     // Union of two assets
-    let u = union_native_assets_bounds(&ctx, &[a1.clone(), a2.clone()], &ortho).expect("union");
+    let u = union_native_assets_bounds(&ctx, &[a1.clone(), a2.clone()], &ortho)
+        .await
+        .expect("union");
     assert_eq!(u, [0.0, 10.0, 4.0, 15.0]);
 
     // compute_epochs_wgs84_bounds_native: empty items fails
@@ -973,7 +975,11 @@ async fn strict_vs_preview_bounds_union_error_and_partial_success() {
     let ortho = OrthoOptions::default();
 
     // Strict union propagates the first asset error.
-    assert!(union_native_assets_bounds(&ctx, &[bad.clone(), good.clone()], &ortho).is_err());
+    assert!(
+        union_native_assets_bounds(&ctx, &[bad.clone(), good.clone()], &ortho)
+            .await
+            .is_err()
+    );
 
     // Preview union skips individual asset errors and returns the union of remaining assets.
     assert_eq!(

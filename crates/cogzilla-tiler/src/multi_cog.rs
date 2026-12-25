@@ -366,12 +366,20 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 native_affine: None,
             };
         };
-        let ortho = crate::ortho::OrthoOptions::default();
-        let bounds_wgs84 = crate::ortho::cog_wgs84_bounds_with_ortho(&self.ctx, primary, &ortho)
-            .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
-        let (minzoom, maxzoom) =
-            crate::ortho::cog_web_mercator_zoom_range_with_ortho(&self.ctx, primary, &ortho)
-                .unwrap_or((0, 0));
+        // RPC-only primaries activate RPC without being asked.
+        let rpc = crate::ortho::resolve_cog_rpc(primary, &crate::ortho::OrthoOptions::default())
+            .ok()
+            .flatten();
+        let bounds_wgs84 =
+            crate::ortho::cog_wgs84_bounds_resolved(&self.ctx, primary, rpc.as_ref())
+                .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+        let (minzoom, maxzoom) = crate::ortho::cog_tms_zoom_range_resolved(
+            &self.ctx,
+            primary,
+            "WebMercatorQuad",
+            rpc.as_ref(),
+        )
+        .unwrap_or((0, 0));
         build_multi_cog_dataset_info(
             &self.cogs,
             primary,
@@ -388,16 +396,21 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 "multi-COG dataset has no bands; bounds are unavailable".into(),
             ));
         };
-        let ortho = crate::ortho::OrthoOptions::default();
         let crs = self.ctx.get_or_build_crs(primary)?;
-        let bounds_wgs84 = crate::ortho::cog_wgs84_bounds_with_ortho(&self.ctx, primary, &ortho)?;
+        let rpc = crate::ortho::resolve_cog_rpc(primary, &crate::ortho::OrthoOptions::default())?;
+        let bounds_wgs84 =
+            crate::ortho::cog_wgs84_bounds_resolved(&self.ctx, primary, rpc.as_ref())?;
         if !bounds_wgs84.iter().all(|v| v.is_finite()) || bounds_wgs84[1] >= bounds_wgs84[3] {
             return Err(TilerError::BadRequest(
                 "multi-COG dataset has non-finite or empty WGS84 bounds".into(),
             ));
         }
-        let (minzoom, maxzoom) =
-            crate::ortho::cog_web_mercator_zoom_range_with_ortho(&self.ctx, primary, &ortho)?;
+        let (minzoom, maxzoom) = crate::ortho::cog_tms_zoom_range_resolved(
+            &self.ctx,
+            primary,
+            "WebMercatorQuad",
+            rpc.as_ref(),
+        )?;
         Ok(build_multi_cog_dataset_info(
             &self.cogs,
             primary,

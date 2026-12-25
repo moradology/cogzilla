@@ -83,7 +83,7 @@ pub(super) async fn handle_cog_viewshed(
     let bands = scalar_band_request_for_contours(pq, &cogs, None)?;
     let ortho = pq.ortho_options();
     let bounds =
-        cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, &cogs[0], &ortho)?;
+        cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, &cogs[0], &ortho).await?;
     compute_cog_viewshed(
         &engine.tiler,
         &cogs,

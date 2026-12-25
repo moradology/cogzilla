@@ -16,7 +16,9 @@ use crate::cog::TilerContext;
 use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
 pub use crate::geo::mercator_bbox_to_wgs84;
-use crate::ortho::{OrthoOptions, resolve_cog_rpc};
+use crate::ortho::{
+    OrthoOptions, cog_tms_zoom_range_resolved, resolve_cog_rpc, resolve_cog_rpc_with_terrain,
+};
 use crate::plan::RenderStyle;
 use crate::stac::item::EpochFootprintMode;
 use crate::stac::native_assets::NativeStacAsset;
@@ -309,7 +311,8 @@ pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
         },
     )? {
         let b = assets[0]
-            .wgs84_bounds_with_ortho(tiler, ortho)
+            .crs_and_bounds_with_ortho(tiler, ortho)
+            .map(|(_, _, _, wgs84, _, _)| wgs84)
             .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
         return Err(TilerError::OutOfBounds(format!(
             "Tile {tms}/{}/{}/{} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
@@ -607,21 +610,28 @@ pub fn resolve_stac_header_assets(
 }
 
 /// Compute `(tms_id, minzoom, maxzoom)` entries for all registered TMS definitions.
-pub fn stac_all_tms_zoom_entries<S: CogBlockStore>(
+pub async fn stac_all_tms_zoom_entries<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     asset: &NativeStacAsset<S>,
     ortho: &OrthoOptions,
     req_minzoom: Option<u8>,
     req_maxzoom: Option<u8>,
 ) -> Result<Vec<(&'static str, u8, u8)>, TilerError> {
-    cogzilla_tms::ALL_TMS
-        .iter()
-        .map(|t| {
-            let (dmin, dmax) = asset.zoom_range(tiler, t, ortho)?;
-            let z0 = req_minzoom.unwrap_or(dmin);
-            Ok((t.id, z0, req_maxzoom.unwrap_or(dmax).max(z0)))
-        })
-        .collect()
+    // One terrain resolution serves every TileMatrixSet.
+    let rpc = match asset.as_cog() {
+        Some(cog) => resolve_cog_rpc_with_terrain(tiler, cog, ortho).await?,
+        None => None,
+    };
+    let mut entries = Vec::new();
+    for t in cogzilla_tms::ALL_TMS.iter() {
+        let (dmin, dmax) = match asset.as_cog() {
+            Some(cog) => cog_tms_zoom_range_resolved(tiler, cog, t.id, rpc.as_ref())?,
+            None => asset.zoom_range(tiler, t, ortho).await?,
+        };
+        let z0 = req_minzoom.unwrap_or(dmin);
+        entries.push((t.id, z0, req_maxzoom.unwrap_or(dmax).max(z0)));
+    }
+    Ok(entries)
 }
 
 /// Load 1..=MAX_STAC_EPOCHS STAC items concurrently from `stac_cache` / `store`.
@@ -681,14 +691,15 @@ pub fn parse_temporal_windows_native(
 }
 
 /// Build `/stac/info.geojson` Feature JSON for single- or multi-epoch STAC items.
+/// `asset_bounds`, when given, replaces whatever footprint the items state.
 pub fn build_stac_info_geojson(
     items: &[Arc<crate::stac::StacItem>],
     props: serde_json::Map<String, Value>,
-    multi_epoch_bounds: Option<[f64; 4]>,
+    asset_bounds: Option<[f64; 4]>,
 ) -> Value {
     let world = [-180.0, -90.0, 180.0, 90.0];
     let (geometry, bbox) = match items {
-        [item] => {
+        [item] if asset_bounds.is_none() => {
             let bbox = item
                 .bbox
                 .or_else(|| {
@@ -699,7 +710,7 @@ pub fn build_stac_info_geojson(
                 .unwrap_or(world);
             (item.geometry.clone(), bbox)
         }
-        _ => (None, multi_epoch_bounds.unwrap_or(world)),
+        _ => (None, asset_bounds.unwrap_or(world)),
     };
     let (bbox, geometry) = match geometry {
         Some(geom) => (bbox, geom),

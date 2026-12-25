@@ -75,3 +75,26 @@ fn rpc00b_web_mercator_zoom_range_is_ordered_and_deep() {
     let (minz, maxz) = model.web_mercator_zoom_range(4096, 4096, 250.0);
     assert!(minz <= maxz && maxz >= 14);
 }
+
+#[test]
+fn interior_terrain_footprint_widens_the_web_mercator_grid() {
+    let model = realistic_cubic_rpc();
+    let ground = |col: f64, row: f64| {
+        let (s, l) = model.corner_to_rpc_samp_line(col, row);
+        Some(model.inverse_pixel_h(s, l, 250.0))
+    };
+    let flat = model
+        .wgs84_bounds(1024, 1024, 250.0)
+        .to_unwrapped_bounds()
+        .to_array();
+    // Same perimeter, but terrain inside pushes the footprint to four times the extent.
+    let [w, s, e, n] = flat;
+    let (dx, dy) = (1.5 * (e - w), 1.5 * (n - s));
+    let zooms = |bounds: [f64; 4]| {
+        crate::rpc_web_mercator_zoom_range_with(&model, 1024, 1024, 250.0, &|| bounds, &ground)
+    };
+    let (min, max) = zooms(flat);
+    let (wide_min, wide_max) = zooms([w - dx, s - dy, e + dx, n + dy]);
+    assert_eq!(wide_max, max);
+    assert!(wide_min < min, "{wide_min} vs {min}");
+}
