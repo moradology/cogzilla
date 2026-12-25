@@ -133,7 +133,7 @@ pub(crate) fn exact_zonal_eval_bytes(
 }
 
 /// Exact grid evaluation with all rendered f32 band planes retained.
-#[cfg(any(test, feature = "polygon-stats"))]
+#[cfg(any(test, feature = "zonal"))]
 pub(crate) fn exact_grid_stats_bytes(
     width: usize,
     height: usize,

@@ -638,7 +638,9 @@ fn finish_crop_export(
     crop.buffer_mut()
         .reconcile_crop_nodata(req.render.nodata, req.render.unscale);
     on_progress("encoding", 0.85);
-    let out = crop.encode_geotiff(retype_to, req.include_mask, gt_opts)?;
+    // Mixed-type and other unscaled crops are `Float32`, even if their samples were read in `f64`.
+    let target = retype_to.unwrap_or(SampleType::Float32);
+    let out = crop.encode_geotiff(Some(target), req.include_mask, gt_opts)?;
     on_progress("done", 1.0);
     Ok(out.bytes)
 }
@@ -915,8 +917,11 @@ impl WasmEngine {
             .await;
         }
 
-        // Plain crop: read RasterBuffer and encode preserving native SampleType (when not unscaled).
-        let retype_to = (!req.render.unscale).then(|| reader.cog.index.full_res().sample_type);
+        // Plain crop: keep the source type. Unscaled samples are fractional, so of those only
+        // `Float64` keeps its type: `Float32` would turn `1e39` into `inf` (#3088).
+        let source_type = reader.cog.index.full_res().sample_type;
+        let retype_to =
+            (!req.render.unscale || source_type == SampleType::Float64).then_some(source_type);
         let read_opts =
             build_crop_read_opts(req, &reader.cog, resample, &geobox, gt_opts, retype_to)?;
         let explicit = req.render.bidx.clone().map(|bidx| bidx.into_vec());

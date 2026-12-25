@@ -517,6 +517,70 @@ async fn zarr_speckle_seam_continuity_across_read_and_render_raw_f32() {
 }
 
 #[tokio::test]
+async fn zarr_read_reports_the_nodata_override_3088() {
+    let f64_le = |v: &[f64]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let raw = [7., -9999., 8., 9.];
+    for (dtype, chunk) in [
+        ("<f4", f32_le_bytes(&raw.map(|v| v as f32))),
+        ("<f8", f64_le(&raw)),
+    ] {
+        let mem = MemoryByteStore::new();
+        let uri = "mem://override.zarr";
+        let fixture = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+            .array_meta(
+                "temp",
+                &[2, 2],
+                &[2, 2],
+                dtype,
+                &["y", "x"],
+                json!(-9999),
+                json!({}),
+            )
+            .chunk("temp", &[0, 0], chunk);
+        insert_fixture(&mem, uri, fixture);
+        let reader = ZarrReader::open(
+            &mem,
+            &Arc::new(ZarrCaches::new()),
+            GpuSlot::none(),
+            None,
+            uri,
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default(),
+        )
+        .await
+        .unwrap();
+        let grid = |bounds| GeoBox::from_bbox(bounds, CrsModel::WGS84, 2, 2).unwrap();
+        for (nodata_override, nodata, mask) in [
+            (None, -9999., [255, 0, 255, 255]),
+            // Zarr masks the override in addition to the fill value.
+            (Some(8.), 8., [255, 0, 0, 255]),
+        ] {
+            let prog = crate::ExprProgram::compile("b1").unwrap();
+            for bands in [BandSelection::All, BandSelection::Expr(prog)] {
+                let opts = ReadOpts {
+                    bands,
+                    nodata_override,
+                    resample: ResampleMode::Nearest,
+                    ..ReadOpts::default()
+                };
+                let buf = reader.read(&grid([0., 0., 2., 2.]), &opts).await.unwrap();
+                assert_eq!(buf.band_meta()[0].nodata, Some(nodata), "{dtype}");
+                assert_eq!(buf.mask().to_alpha_vec(4), mask, "{dtype}");
+                // A grid that misses the array.
+                let buf = reader
+                    .read(&grid([50., 50., 52., 52.]), &opts)
+                    .await
+                    .unwrap();
+                assert_eq!(buf.band_meta()[0].nodata, Some(nodata), "{dtype}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn zarr_read_expr_preserves_nodata() {
     let mem = MemoryByteStore::new();
     let uri = "mem://expr.zarr";

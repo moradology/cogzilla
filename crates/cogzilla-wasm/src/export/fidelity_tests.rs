@@ -265,6 +265,30 @@ async fn wide_dtypes_export_bit_exact() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+#[tokio::test]
+async fn unscaled_float64_crops_stay_float64_3088() {
+    // Beyond the range and the precision of `Float32`; the last pixel is missing.
+    let values = [1e39, 16_777_217., -9999.];
+    for (scaling, expected) in [
+        (None, [1e39, 16_777_217.]),
+        (Some((0, 2., 1.)), [2e39 + 1., 33_554_435.]),
+    ] {
+        for return_mask in [Value::Null, json!(true), json!(false)] {
+            let mut src = source("float64", 1, &values).nodata("-9999");
+            if let Some(scaling) = scaling {
+                src = src.gdal_metadata(scaling_xml(&[scaling]));
+            }
+            let request = json!({"unscale": true, "return_mask": return_mask});
+            let out = export(src, "float64", request).await;
+            let ifd = out.index.full_res();
+            assert_eq!(ifd.sample_type, SampleType::Float64);
+            assert_eq!(out.band(0)[..2], expected);
+            assert_eq!(out.gdal_mask(0), [255, 255, 0]);
+            assert_eq!(out.index.scales_f64[0], 1.);
+        }
+    }
+}
+
 fn scaling_xml(items: &[(u16, f64, f64)]) -> String {
     let item = |&(b, scale, offset): &(u16, f64, f64)| {
         format!(
@@ -300,7 +324,8 @@ async fn raw_crops_keep_band_scaling_and_unscaled_crops_drop_it() {
         }
         // Applied scaling must not be recorded again.
         let src = source(dtype, 1, &[10., 20.]).gdal_metadata(scaling_xml(&[(0, 0.5, 7.)]));
-        let out = export(src, "float32", json!({"unscale": true})).await;
+        let out_dtype = if dtype == "float64" { dtype } else { "float32" };
+        let out = export(src, out_dtype, json!({"unscale": true})).await;
         assert_eq!(out.band(0), [12., 17.]);
         assert_eq!(
             (out.index.scales_f64[0], out.index.offsets_f64[0]),

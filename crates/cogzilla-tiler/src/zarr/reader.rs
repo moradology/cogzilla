@@ -456,6 +456,8 @@ impl<S: ByteStore> ZarrReader<S> {
             crate::zarr::grid_coords::WindowLayout::new(out_w as usize, out_h as usize, halo)
                 .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         let n_px = pre_layout.core_len();
+        let mut band_meta = self.asset.band_meta();
+        band_meta.nodata = opts.nodata_override.or(band_meta.nodata);
         let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
             dst_crs: &geobox.crs,
             dst_bounds: north_up.bbox(),
@@ -477,7 +479,7 @@ impl<S: ByteStore> ZarrReader<S> {
                     data: RasterPlanes::F32(slab),
                 },
                 mask: RasterMask::AlphaU8(vec![0u8; n_px]),
-                band_meta: vec![self.asset.band_meta()],
+                band_meta: vec![band_meta],
             });
         };
 
@@ -512,7 +514,7 @@ impl<S: ByteStore> ZarrReader<S> {
                     data: RasterPlanes::F64(vals),
                 },
                 mask,
-                band_meta: vec![self.asset.band_meta()],
+                band_meta: vec![band_meta],
             });
         }
 
@@ -567,7 +569,7 @@ impl<S: ByteStore> ZarrReader<S> {
                 data: RasterPlanes::from_f32_planes(&[&plane]),
             },
             mask,
-            band_meta: vec![self.asset.band_meta()],
+            band_meta: vec![band_meta],
         })
     }
 

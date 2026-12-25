@@ -2795,3 +2795,154 @@ async fn native_crop_nan_follows_the_selected_overview_mask_3109() {
         assert_eq!(written_mask_3109(&crop.bytes), [255; 4], "{label}");
     }
 }
+
+/// Wide samples keep their value and validity: `f32` turns `1e39` into `inf` and rounds
+/// `16777217` (#3088).
+#[tokio::test]
+async fn wide_reads_keep_f64_values_and_validity_3088() {
+    let nd = 16_777_217.0;
+    let tc = TileCoord::new(3, 2, 3);
+    let bounds = tile_bounds_3857(tc).into();
+    let world = GeoBox::from_bbox([0., 0., 3., 1.], CrsModel::WGS84, 3, 1).unwrap();
+    let tile = GeoBox::from_bbox(bounds, CrsModel::WEB_MERCATOR, 256, 256).unwrap();
+    for (kind, first) in [
+        (SampleType::Float64, 1e39),
+        (SampleType::Float64, -1e39),
+        (SampleType::Int32, nd - 1.0),
+        (SampleType::Uint32, 4_294_967_295.0),
+        (SampleType::Int64, 9_007_199_254_740_991.0),
+        (SampleType::Uint64, 9_007_199_254_740_991.0),
+    ] {
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://row.tif",
+            GeoTiffBuilder::new(3, 1)
+                .bounds([0., 0., 3., 1.])
+                .nodata(Some(nd))
+                .build_typed_f64(kind, 1, &[first, nd, nd + 2.0]),
+        );
+        store.insert(
+            "mem://tile.tif",
+            GeoTiffBuilder::new(256, 256)
+                .epsg(3857)
+                .bounds(bounds)
+                .nodata(Some(nd))
+                .build_typed_f64_fn(kind, 1, |_, x, _| if x == 1 { nd } else { first }),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 1 << 22));
+        let row = CogReader::open(ctx.clone(), "mem://row.tif").await.unwrap();
+        let xyz = CogReader::open(ctx, "mem://tile.tif").await.unwrap();
+        assert_eq!(row.try_info().unwrap().nodata, Some(nd));
+        let nearest = ReadOpts {
+            resample: ResampleMode::Nearest,
+            ..Default::default()
+        };
+
+        let buf = row.read(&world, &nearest).await.unwrap();
+        let values = buf.band_f64_slice(0).expect("f64 planes");
+        assert_eq!((values[0], values[2]), (first, nd + 2.0), "{kind:?}");
+        assert!(values[1].is_nan());
+        assert_eq!(buf.mask().to_alpha_vec(3), [255, 0, 255], "{kind:?}");
+        assert_eq!(buf.band_meta()[0].nodata, Some(nd));
+
+        let opts = ReadOpts {
+            return_mask: false,
+            ..nearest.clone()
+        };
+        let buf = row.read(&world, &opts).await.unwrap();
+        assert_eq!(buf.band_f64_slice(0).unwrap()[0], first);
+        assert!(matches!(buf.mask(), RasterMask::AllValid));
+
+        let opts = ReadOpts {
+            nodata_override: Some(nd + 2.0),
+            ..nearest.clone()
+        };
+        let buf = row.read(&world, &opts).await.unwrap();
+        assert_eq!(buf.band_f64_slice(0).unwrap()[..2], [first, nd]);
+        assert_eq!(buf.mask().to_alpha_vec(3), [255, 255, 0], "{kind:?}");
+        assert_eq!(buf.band_meta()[0].nodata, Some(nd + 2.0));
+
+        // Unscaled reads apply the scale in f64 as well.
+        let mut index = (*row.cog.index).clone();
+        index.scales = vec![1.0];
+        index.offsets = vec![2.0];
+        index.scales_f64 = vec![1.0];
+        index.offsets_f64 = vec![2.0];
+        let scaled = OpenedCog::from_index(row.cog.id, "mem://row.tif", index);
+        let scaled = CogReader::from_opened(row.ctx.clone(), Arc::new(scaled));
+        let opts = ReadOpts {
+            unscale: true,
+            ..nearest.clone()
+        };
+        let buf = scaled.read(&world, &opts).await.unwrap();
+        assert_eq!(buf.band_f64_slice(0).unwrap()[2], nd + 4.0, "{kind:?}");
+        assert_eq!(buf.mask().to_alpha_vec(3), [255, 0, 255], "{kind:?}");
+
+        // The XYZ fast path samples in f32, so wide types must not take it.
+        let buf = xyz.read(&tile, &nearest).await.unwrap();
+        assert_eq!(buf.band_f64_slice(0).expect("f64 tile")[0], first);
+        assert_eq!(buf.mask().to_alpha_vec(256 * 256)[..3], [255, 0, 255]);
+
+        // Expressions and grids that are not north-up still compute in f32.
+        let expr = ReadOpts {
+            bands: BandSelection::Expr(crate::ExprProgram::compile("b1*0+1").unwrap()),
+            ..nearest.clone()
+        };
+        let buf = row.read(&world, &expr).await.unwrap();
+        assert!(buf.band_f32_slice(0).is_some());
+        let south_up = cogzilla_raster::Affine2D {
+            a: 1.,
+            b: 0.,
+            c: 0.,
+            d: 0.,
+            e: 1.,
+            f: 0.,
+        };
+        let south_up = GeoBox::new(CrsModel::WGS84, south_up, 3, 1).unwrap();
+        let buf = row.read(&south_up, &nearest).await.unwrap();
+        assert_eq!(buf.band_f32_slice(0).unwrap()[2], (nd + 2.0) as f32);
+    }
+}
+
+/// `read(nodata=...)` reports the value it masked by, not the one in the file (#3088).
+#[tokio::test]
+async fn read_reports_the_nodata_override_3088() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://byte.tif",
+        GeoTiffBuilder::new(2, 1).nodata(Some(0.0)).build_typed_f64(
+            SampleType::Uint8,
+            1,
+            &[0.0, 1.0],
+        ),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let reader = CogReader::open(ctx, "mem://byte.tif").await.unwrap();
+    let grid = GeoBox::from_bbox([0., 0., 2., 1.], CrsModel::WGS84, 2, 1).unwrap();
+    for (nodata_override, nodata, mask) in [(None, 0.0, [0, 255]), (Some(1.0), 1.0, [255, 0])] {
+        let opts = ReadOpts {
+            nodata_override,
+            resample: ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let buf = reader.read(&grid, &opts).await.unwrap();
+        assert_eq!(buf.band_meta()[0].nodata, Some(nodata));
+        assert_eq!(buf.mask().to_alpha_vec(2), mask);
+
+        // Expression bands have no nodata of their own, so they report only an override.
+        let prog = crate::ExprProgram::compile("b1*2").unwrap();
+        for bands in [
+            BandSelection::Expr(prog.clone()),
+            BandSelection::ExprMulti(vec![prog.clone(), prog.clone()]),
+        ] {
+            let opts = ReadOpts {
+                bands,
+                ..opts.clone()
+            };
+            let buf = reader.read(&grid, &opts).await.unwrap();
+            assert!(buf.band_meta().iter().all(|m| m.nodata == nodata_override));
+            assert_eq!(buf.mask().to_alpha_vec(2), mask);
+        }
+    }
+    assert_eq!(reader.info().nodata, Some(0.0));
+}
