@@ -314,6 +314,7 @@ async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets
         None,
         1024,
         None,
+        crate::retry::RangeCoverage::Complete,
     )
     .await
     .unwrap_err();
@@ -435,6 +436,7 @@ async fn s3_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_upda
             Some("bytes=0-7"),
             8,
             None,
+            crate::retry::RangeCoverage::Complete,
         )
         .await
         .unwrap_err();
@@ -597,7 +599,15 @@ async fn s3_503_stalled_error_body_drops_connection_and_releases_permit_before_r
 
     let rr = tokio::time::timeout(
         Duration::from_secs(5),
-        fetch_s3(&ctx, "test-bucket", "retry.tif", Some("bytes=0-3"), 4, None),
+        fetch_s3(
+            &ctx,
+            "test-bucket",
+            "retry.tif",
+            Some("bytes=0-3"),
+            4,
+            None,
+            crate::retry::RangeCoverage::Complete,
+        ),
     )
     .await
     .expect("S3 503 retry test timed out")
@@ -644,6 +654,7 @@ async fn s3_get_range_check_headers_redacts_url_in_source_changed_error() {
             Some("bytes=0-3"),
             4,
             Some(&validator),
+            crate::retry::RangeCoverage::Complete,
         )
         .await
         .unwrap_err();
@@ -692,6 +703,7 @@ async fn pinned_range_error(
         Some("bytes=4096-8191"),
         4096,
         Some(&validator),
+        crate::retry::RangeCoverage::Complete,
     )
     .await
     .unwrap_err();
@@ -743,9 +755,17 @@ async fn s3_mixed_case_and_unparseable_range_headers_reject_200_1901() {
     };
 
     for rng in ["Bytes=5-9", "items=0-9"] {
-        let err = fetch_s3(&ctx, "test-bucket", "obj.bin", Some(rng), 1024, None)
-            .await
-            .unwrap_err();
+        let err = fetch_s3(
+            &ctx,
+            "test-bucket",
+            "obj.bin",
+            Some(rng),
+            1024,
+            None,
+            crate::retry::RangeCoverage::Complete,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, IoError::RangeNotSupported { .. }),
             "expected RangeNotSupported for Range: {rng:?} on 200 OK, got {err:?}"

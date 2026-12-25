@@ -139,6 +139,7 @@ async fn gcs_and_azure_range_fetches_retry_503_and_send_auth_headers() {
         None,
         None,
         None,
+        crate::retry::RangeCoverage::Complete,
     )
     .await
     .unwrap();
@@ -167,9 +168,17 @@ async fn gcs_and_azure_range_fetches_retry_503_and_send_auth_headers() {
         metrics: &metrics,
         limiter: &limiter,
     };
-    let az_bytes = fetch_azure(&az_ctx, &az_target, Some((0, 8)), None, None, None)
-        .await
-        .unwrap();
+    let az_bytes = fetch_azure(
+        &az_ctx,
+        &az_target,
+        Some((0, 8)),
+        None,
+        None,
+        None,
+        crate::retry::RangeCoverage::Complete,
+    )
+    .await
+    .unwrap();
     assert_eq!(az_bytes.bytes.as_ref(), b"AZR_DATA");
 }
 
@@ -335,6 +344,7 @@ async fn ss1_azure_imds_and_gcs_hmac_and_sa_jwt_work_end_to_end() {
         None,
         None,
         None,
+        crate::retry::RangeCoverage::Complete,
     )
     .await
     .unwrap();
@@ -475,6 +485,7 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
         None,
         None,
         None,
+        crate::retry::RangeCoverage::Complete,
     )
     .await
     .unwrap_err();
@@ -521,6 +532,7 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
         None,
         None,
         None,
+        crate::retry::RangeCoverage::Complete,
     )
     .await
     .unwrap_err();
@@ -609,6 +621,7 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
             None,
             None,
             None,
+            crate::retry::RangeCoverage::Complete,
         )
         .await
         .unwrap_err();
@@ -681,6 +694,7 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
             None,
             None,
             None,
+            crate::retry::RangeCoverage::Complete,
         )
         .await
         .unwrap_err();

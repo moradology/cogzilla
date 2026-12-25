@@ -11,6 +11,7 @@ use sha2::Sha256;
 
 use crate::error::{IoError, IoMetrics, RangeResponse, RemoteValidator};
 use crate::limiter::AimdLimiter;
+use crate::retry::RangeCoverage;
 #[doc(hidden)]
 pub use crate::retry::read_response_capped;
 use crate::s3::{
@@ -1278,6 +1279,7 @@ impl<'a, A> CloudCall<'a, A> {
         range_hdr_override: Option<&str>,
         max_bytes: Option<usize>,
         validator: Option<&RemoteValidator>,
+        coverage: RangeCoverage,
         sign: impl Fn(
             &A,
             reqwest::RequestBuilder,
@@ -1295,7 +1297,9 @@ impl<'a, A> CloudCall<'a, A> {
             || {
                 let mut req = self.client.get(&self.url);
                 if let Some(rh) = &range_hdr {
-                    req = req.header("Range", rh);
+                    req = req
+                        .header("Range", rh)
+                        .header("Accept-Encoding", "identity");
                 }
                 if let Some(etag) = strong_etag {
                     req = req.header("If-Match", etag);
@@ -1311,6 +1315,7 @@ impl<'a, A> CloudCall<'a, A> {
             },
             shape_override,
             None,
+            coverage,
             self.limiter,
             self.metrics,
             self.overall_deadline,
@@ -1338,7 +1343,11 @@ impl<'a, A> CloudCall<'a, A> {
         };
         crate::retry::execute_revalidate_with_retry_until(
             || {
-                let mut req = self.client.get(&self.url).header("Range", "bytes=0-0");
+                let mut req = self
+                    .client
+                    .get(&self.url)
+                    .header("Range", "bytes=0-0")
+                    .header("Accept-Encoding", "identity");
                 if !if_none_match.is_empty() {
                     req = req.header("If-None-Match", if_none_match);
                 } else if !if_modified_since.is_empty() {
@@ -1450,6 +1459,7 @@ async fn list_gcs_page(
             None,
             Some(crate::xml::RESPONSE_CAP),
             None,
+            RangeCoverage::Complete,
             |auth, req, _, _| {
                 Ok(apply_gcs_auth_headers(
                     req,
@@ -1546,33 +1556,40 @@ async fn list_azure_page(
     }
     let body = azure_call(ctx, clean_url, url)
         .await?
-        .get(None, None, Some(crate::xml::RESPONSE_CAP), None, |managed_bearer, mut req, _, _| {
-            req = req.header("x-ms-version", AZURE_API_VERSION);
-            if !cfg.no_sign && cfg.sas_token.is_none() {
-                if let Some(tok) = cfg.bearer_token.as_deref().or(managed_bearer.as_deref()) {
-                    req = req.header("Authorization", format!("Bearer {tok}"));
-                } else if let Some(key) = &cfg.access_key {
-                    let date_hdr = format_rfc1123_now();
-                    req = req.header("x-ms-date", &date_hdr);
-                    let key_bytes = STANDARD.decode(key.trim()).ok().ok_or_else(|| {
-                        IoError::InvalidUri("invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string())
-                    })?;
-                    let canon_hdrs = format!("x-ms-date:{date_hdr}\nx-ms-version:{AZURE_API_VERSION}\n");
-                    let canon_res = format!(
-                        "/{}{path_prefix}/{}\ncomp:list{marker_resource}\nmaxresults:{capped}\nprefix:{}\nrestype:container",
-                        target.account, target.container, target.blob
-                    );
-                    let sts = format!("GET\n\n\n\n\n\n\n\n\n\n\n\n{canon_hdrs}{canon_res}");
-                    let mut mac = HmacSha256::new_from_slice(&key_bytes).map_err(|_| {
-                        IoError::InvalidUri("invalid AZURE_STORAGE_ACCESS_KEY".to_string())
-                    })?;
-                    mac.update(sts.as_bytes());
-                    let sig = STANDARD.encode(mac.finalize().into_bytes());
-                    req = req.header("Authorization", format!("SharedKey {}:{sig}", target.account));
+        .get(
+            None,
+            None,
+            Some(crate::xml::RESPONSE_CAP),
+            None,
+            RangeCoverage::Complete,
+            |managed_bearer, mut req, _, _| {
+                req = req.header("x-ms-version", AZURE_API_VERSION);
+                if !cfg.no_sign && cfg.sas_token.is_none() {
+                    if let Some(tok) = cfg.bearer_token.as_deref().or(managed_bearer.as_deref()) {
+                        req = req.header("Authorization", format!("Bearer {tok}"));
+                    } else if let Some(key) = &cfg.access_key {
+                        let date_hdr = format_rfc1123_now();
+                        req = req.header("x-ms-date", &date_hdr);
+                        let key_bytes = STANDARD.decode(key.trim()).ok().ok_or_else(|| {
+                            IoError::InvalidUri("invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string())
+                        })?;
+                        let canon_hdrs = format!("x-ms-date:{date_hdr}\nx-ms-version:{AZURE_API_VERSION}\n");
+                        let canon_res = format!(
+                            "/{}{path_prefix}/{}\ncomp:list{marker_resource}\nmaxresults:{capped}\nprefix:{}\nrestype:container",
+                            target.account, target.container, target.blob
+                        );
+                        let sts = format!("GET\n\n\n\n\n\n\n\n\n\n\n\n{canon_hdrs}{canon_res}");
+                        let mut mac = HmacSha256::new_from_slice(&key_bytes).map_err(|_| {
+                            IoError::InvalidUri("invalid AZURE_STORAGE_ACCESS_KEY".to_string())
+                        })?;
+                        mac.update(sts.as_bytes());
+                        let sig = STANDARD.encode(mac.finalize().into_bytes());
+                        req = req.header("Authorization", format!("SharedKey {}:{sig}", target.account));
+                    }
                 }
-            }
-            Ok(req)
-        })
+                Ok(req)
+            },
+        )
         .await?
         .bytes;
     crate::xml::azure_listing_page(&body)
@@ -1625,6 +1642,7 @@ pub(crate) async fn revalidate_gcs_object(
 
 /// GET a Google Cloud Storage object: `range` (`[start, end)`) or an explicit `range_hdr`
 /// (e.g. a suffix), capped at `max_bytes`, enforcing an optional `If-Match` / `validator`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_gcs(
     ctx: &GcsRequestContext<'_>,
     bucket: &str,
@@ -1633,6 +1651,7 @@ pub(crate) async fn fetch_gcs(
     range_hdr: Option<&str>,
     max_bytes: Option<usize>,
     validator: Option<&RemoteValidator>,
+    coverage: RangeCoverage,
 ) -> Result<RangeResponse, IoError> {
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
     let url = format!("{}{}", ctx.cfg.endpoint, canonical_uri);
@@ -1643,6 +1662,7 @@ pub(crate) async fn fetch_gcs(
             range_hdr,
             max_bytes,
             validator,
+            coverage,
             |auth, req, range_hdr, _| {
                 Ok(apply_gcs_auth_headers(
                     req,
@@ -1818,6 +1838,7 @@ pub(crate) async fn revalidate_azure_object(
 
 /// GET an Azure blob: `range` (`[start, end)`) or an explicit `range_hdr` (e.g. a suffix),
 /// capped at `max_bytes`, enforcing an optional `If-Match` / `validator`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_azure(
     ctx: &AzureRequestContext<'_>,
     target: &AzureTarget,
@@ -1825,6 +1846,7 @@ pub(crate) async fn fetch_azure(
     range_hdr: Option<&str>,
     max_bytes: Option<usize>,
     validator: Option<&RemoteValidator>,
+    coverage: RangeCoverage,
 ) -> Result<RangeResponse, IoError> {
     let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target)?;
     azure_call(ctx, clean_url, url)
@@ -1834,6 +1856,7 @@ pub(crate) async fn fetch_azure(
             range_hdr,
             max_bytes,
             validator,
+            coverage,
             |bearer, req, range_hdr, strong_etag| {
                 apply_azure_blob_auth_headers(
                     req,

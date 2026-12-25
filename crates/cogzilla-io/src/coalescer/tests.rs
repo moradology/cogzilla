@@ -1003,6 +1003,8 @@ async fn classified_partial_body_validates_before_publishing_and_checks_tail() {
             pin.as_ref(),
             Some(8),
             Some(8),
+            Some(8),
+            crate::retry::RangeCoverage::Complete,
             Some((&flight, (10, 18))),
             context,
         ));

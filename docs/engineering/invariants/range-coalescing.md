@@ -13,6 +13,7 @@ paths:
   - crates/cogzilla-io/src/coalescer.rs
   - crates/cogzilla-io/src/middleware/coalesce.rs
   - crates/cogzilla-io/src/retry.rs
+  - crates/cogzilla-io/src/proj_grids.rs
   - crates/cogzilla-io/src/store/block_fetch.rs
   - crates/cogzilla-io/src/store/uri.rs
   - crates/cogzilla-io/src/store.rs
@@ -68,6 +69,14 @@ enforced_by:
   - examples/wasm-demo/test_fetch_response.mjs
   - examples/wasm-demo/test_shared_fetch_pool.mjs
   - benches/wasm/test_fetch_pool_adversarial.mjs
+  - crates/cogzilla-io/src/retry/tests.rs::truncated_or_mismatched_206_is_rejected_on_single_range_reads_3086
+  - crates/cogzilla-io/src/retry/tests.rs::cleanly_framed_short_chunked_206_is_rejected_3086
+  - crates/cogzilla-io/src/retry/tests.rs::truncated_206_on_suffix_whole_and_s3_reads_is_rejected_3086
+  - crates/cogzilla-io/src/retry/tests.rs::truncated_206_never_enters_the_range_cache_3086
+  - crates/cogzilla-io/src/retry/tests.rs::range_requests_ask_for_identity_encoding_3086
+  - crates/cogzilla-io/src/retry/tests.rs::whole_get_rejects_anything_but_a_complete_206_3086
+  - crates/cogzilla-io/src/retry/tests.rs::coalesced_cloud_read_serves_slices_covered_by_a_shorter_206_3086
+  - crates/cogzilla-io/src/proj_grids/tests.rs::grid_206_must_be_complete_or_clamped_at_eof_3086
   - unenforced
 ---
 
@@ -95,6 +104,8 @@ Both native (`cogzilla-io`) and browser (`cogzilla-wasm`) coalescers merge concu
 7. **Active spans and streaming delivery.** A covered read can attach immediately to an active span for the same object generation and validator. A native HTTP 206 can publish complete interior slices once the headers establish the requested extent and validator. The final slice waits for body framing to complete. A valid shorter 206 serves covered slices and applies the usual EOF rules to the rest. After publishing an interior slice, a transient body read error can replay the GET for outstanding waiters only under a strong ETag pin. Satisfying or cancelling one waiter preserves the GET while another waiter needs bytes.
 8. **One batching budget across schedulers.** Native range reads attach to compatible active spans immediately. Each pending batch honors the earliest scoped `BatchingBudget` deadline of its callers, including late arrivals. Metatile row renders use `already_batched()` so downstream misses dispatch without another intentional wait. Only a mergeable arrival can extend the idle window, up to the absolute deadline. A saturated wire span or item/byte threshold flushes the batch.
 9. **Invalidation starts a new generation.** A read that starts after `ByteStore::invalidate_source` or `invalidate_all_sources` returns must not join a pending batch or active span from before it. `CoalescedStore` detaches the URI's registry entry, so unrelated URIs keep coalescing and no generation map can grow. Wrappers forward the call to the inner store before retiring their own state, otherwise a read in the wrapper's new generation could cache bytes from an old inner GET (#3483).
+10. **Buffered 206 reads are complete or fail (#3086).** A native ranged or suffix read with no streaming sink must deliver a body matching its `Content-Range`, and that range must cover the request, clamped at a known total. An unknown total (`bytes a-b/*`) is no evidence of EOF, so a bounded request needs every byte. Without `Content-Range`, a ranged body must have the requested length. A whole-object GET accepts only `bytes 0-(total-1)/total`. `ProjGridStore` applies the same checks. Failures happen before the bytes can be returned or cached. A coalesced S3, GCS, or Azure flight is the exception to request coverage only: it accepts a shorter `Content-Range` with a matching body, and contract 7 applies when slicing per waiter.
+11. **Range requests address identity bytes (#3086).** Native range GETs send `Accept-Encoding: identity` so an origin or proxy does not apply offsets to a compressed representation.
 
 The COG tile handler enables dynamic metatiles when `COGZILLA_DYNAMIC_METATILE_MS` is positive (milliseconds, default `0`, maximum `100`). Single-source 8-bit PNG, JPEG, and WebP requests qualify when the style needs a halo, GPU acceleration is available, or the source affine has rotation or shear. Auto-format, 16-bit PNG, user-buffered tiles, variable-width matrices, vertical shifts, and external RPC DEMs use the individual tile path. Adjacent requests can share an RGBA strip across formats when both the individual tiles and the widened strip select the same overview. Isolated tiles skip the timer. An enclosing batching deadline caps the collection window, including when a later caller shortens it.
 

@@ -7,6 +7,8 @@
 //! accepted. Each reply carries the file's validator so callers can pin one generation.
 
 use crate::error::IoError;
+use crate::range_classify::{ReadShape, ResponseHead, ValidatorHeaders};
+use crate::retry::{RangeCoverage, buffered_body_len};
 use bytes::{Bytes, BytesMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -138,6 +140,7 @@ impl ProjGridStore {
                 reqwest::header::RANGE,
                 format!("bytes={offset}-{end_inclusive}"),
             )
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
             .await?;
         let status = resp.status().as_u16();
@@ -160,6 +163,8 @@ impl ProjGridStore {
                 .map(|s| Some(s.to_string()))
                 .map_err(|_| IoError::RangeNotSupported { url: url.clone() })
         };
+        // Exact body length of a `206`; a `200` fallback is only bounded by `want`.
+        let mut expected = None;
         match status {
             206 => {
                 let content_type = strict_header(reqwest::header::CONTENT_TYPE)?;
@@ -171,6 +176,23 @@ impl ProjGridStore {
                 ) {
                     return Err(IoError::RangeNotSupported { url });
                 }
+                let head = ResponseHead {
+                    status,
+                    content_length: resp.content_length(),
+                    content_type: content_type.as_deref(),
+                    content_range: content_range.as_deref(),
+                    validators: ValidatorHeaders::default(),
+                };
+                expected = buffered_body_len(
+                    &head,
+                    ReadShape::From(offset),
+                    Some(len),
+                    content_range
+                        .as_deref()
+                        .and_then(crate::error::parse_content_range_total_str),
+                    RangeCoverage::Complete,
+                    &url,
+                )?;
             }
             // A full `200` reply is only usable from the start of the file.
             200 if offset == 0 => {}
@@ -186,11 +208,27 @@ impl ProjGridStore {
         let validator =
             header(reqwest::header::ETAG).or_else(|| header(reqwest::header::LAST_MODIFIED));
         let mut buf = BytesMut::new();
-        while buf.len() < want {
-            match resp.chunk().await? {
-                Some(c) => buf.extend_from_slice(&c[..c.len().min(want - buf.len())]),
-                None => break,
+        // A `206` is read to the end so that an overlong body is caught.
+        while expected.is_some() || buf.len() < want {
+            let Some(c) = resp.chunk().await? else {
+                break;
+            };
+            match expected {
+                Some(n) if (buf.len() + c.len()) as u64 > n => {
+                    buf.extend_from_slice(&c);
+                    break;
+                }
+                Some(_) => buf.extend_from_slice(&c),
+                None => buf.extend_from_slice(&c[..c.len().min(want - buf.len())]),
             }
+        }
+        if let Some(n) = expected
+            && buf.len() as u64 != n
+        {
+            return Err(IoError::Transport(format!(
+                "206 body length mismatch for {url}: expected {n} bytes, received {}",
+                buf.len()
+            )));
         }
         Ok(GridRange {
             bytes: buf.freeze(),
