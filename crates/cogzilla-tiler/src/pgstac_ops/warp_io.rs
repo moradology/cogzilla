@@ -306,8 +306,8 @@ impl PlaneFloat for f32 {
         v as f32
     }
     #[inline]
-    fn own_nodata(cog: &OpenedCog, _own_f64: Option<f64>) -> Option<Self> {
-        cog.index.nodata.filter(|n| !n.is_nan())
+    fn own_nodata(cog: &OpenedCog, own_f64: Option<f64>) -> Option<Self> {
+        own_f64.and(cog.index.nodata).filter(|n| !n.is_nan())
     }
     #[inline]
     fn sample_checked(src: &cogzilla_kernel::BandSource<'_>, col: i32, row: i32) -> Self {
@@ -426,10 +426,7 @@ pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
         } = prep;
         let cog = cog_for_planes;
         let ifd = &cog.index.ifds[level];
-        let own_f64 = cog
-            .index
-            .nodata_f64
-            .or_else(|| cog.index.nodata.map(f64::from));
+        let own_f64 = cog.ifd_sample_nodata(ifd);
         let post_nodata = nodata.filter(|&named| {
             !own_f64.is_some_and(|o| o == named || (o.is_nan() && named.is_nan()))
         });

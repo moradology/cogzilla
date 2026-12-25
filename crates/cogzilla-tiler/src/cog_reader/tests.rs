@@ -2318,3 +2318,480 @@ async fn read_picks_the_overview_gdal_picks_3183() {
     let pixels = buf.band_to_f32(0).unwrap();
     assert_eq!(pixels[..6], [0.0, 3.0, 6.0, 6.0, 9.0, 12.0]);
 }
+
+#[tokio::test]
+async fn zero_scale_with_offset_applies_on_every_rgb_path_3109() {
+    use crate::reader::DatasetReader;
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+
+    let bbox = [0.0, 0.0, 1.0, 1.0];
+    let base = RawTiffBuilder::new(1, 1)
+        .bands(3)
+        .photometric(2)
+        .geo_bbox(4326, bbox)
+        .gdal_metadata(
+            r#"<GDALMetadata>
+            <Item name="SCALE" sample="0" role="scale">2</Item>
+            <Item name="SCALE" sample="1" role="scale">0</Item>
+            <Item name="SCALE" sample="2" role="scale">-1</Item>
+            <Item name="OFFSET" sample="0" role="offset">1</Item>
+            <Item name="OFFSET" sample="1" role="offset">70</Item>
+            <Item name="OFFSET" sample="2" role="offset">100</Item>
+            </GDALMetadata>"#,
+        );
+    let le16 = [10u16, 2, 4].map(u16::to_le_bytes).concat();
+    let files = [
+        base.clone().pixels_u8(&[10, 2, 4]),
+        base.clone()
+            .bps(16)
+            .sample_format(2)
+            .pixels_bytes(le16.clone()),
+        base.clone().bps(16).sample_format(1).pixels_bytes(le16),
+        base.clone().pixels_i32(&[10, 2, 4]),
+        base.clone()
+            .bps(32)
+            .sample_format(3)
+            .pixels_bytes([10f32, 2.0, 4.0].map(f32::to_le_bytes).concat()),
+    ];
+    for (i, file) in files.into_iter().enumerate() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://zero-scale.tif", file.build());
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://zero-scale.tif").await.unwrap();
+        let geobox = GeoBox::from_bbox(bbox, CrsModel::WGS84, 1, 1).unwrap();
+
+        let opts = ReadOpts {
+            unscale: true,
+            resample: ResampleMode::Nearest,
+            ..ReadOpts::default()
+        };
+        let buf = reader.read(&geobox, &opts).await.unwrap();
+        for (band, want) in [21.0, 70.0, 96.0].into_iter().enumerate() {
+            assert_eq!(buf.band_to_f32(band).unwrap(), [want], "read, dtype {i}");
+        }
+
+        let point_opts = crate::plan::PointOpts {
+            unscale: true,
+            ..Default::default()
+        };
+        let point = reader.point(0.5, 0.5, &point_opts).await.unwrap();
+        assert_eq!(
+            point.values,
+            [Some(21.0), Some(70.0), Some(96.0)],
+            "point, dtype {i}"
+        );
+
+        #[cfg(feature = "zonal")]
+        {
+            let stats_opts = crate::plan::DatasetStatsOpts {
+                unscale: true,
+                ..Default::default()
+            };
+            let stats = reader.statistics(&stats_opts).await.unwrap();
+            for (band, want) in [("b1", 21.0), ("b2", 70.0), ("b3", 96.0)] {
+                let got = &stats.bands[band];
+                assert_eq!(
+                    [got.min, got.max].map(|v| v.map(|v| v.as_f64())),
+                    [Some(want); 2],
+                    "statistics, dtype {i}"
+                );
+            }
+        }
+
+        // The same zero-scale band alone.
+        let plan = RenderPlan {
+            style: band_style(2, (0.0, 255.0), ColormapName::Grayscale),
+            format: TilerOutputFormat::Raster(OutputFormat::RawRgba),
+            resample: ResampleMode::Nearest,
+            unscale: true,
+            ..RenderPlan::default()
+        };
+        let out = reader.render(&geobox, &plan).await.unwrap();
+        assert_eq!(out.bytes[..], [70, 70, 70, 255], "single band, dtype {i}");
+
+        for format in [OutputFormat::RawRgba, OutputFormat::Png] {
+            let plan = RenderPlan {
+                style: rgb_style([1, 2, 3], [0.0; 3], [255.0; 3]),
+                format: TilerOutputFormat::Raster(format),
+                resample: ResampleMode::Nearest,
+                unscale: true,
+                ..RenderPlan::default()
+            };
+            let out = reader.render(&geobox, &plan).await.unwrap();
+            let rgba = match format {
+                OutputFormat::Png => cogzilla_codec::png::decode_png_rgba(&out.bytes).unwrap().2,
+                _ => out.bytes.to_vec(),
+            };
+            assert_eq!(rgba, [21, 70, 96, 255], "{format:?}, dtype {i}");
+        }
+    }
+}
+
+/// 1x1 `UInt8` blocks holding a genuine 0: raw, DEFLATE, ZSTD, LERC, LERC_DEFLATE and LERC_ZSTD,
+/// as `(compression, LercParameters, payload)`.
+#[cfg(feature = "full-codecs")]
+fn zero_pixel_payloads_3109() -> Vec<(u16, Option<u32>, Vec<u8>)> {
+    // LERC2 v4, 1x1x1 `Byte`, all valid, constant 0.
+    let mut lerc = b"Lerc2 ".to_vec();
+    lerc.extend_from_slice(&4i32.to_le_bytes());
+    lerc.extend_from_slice(&[0; 4]); // checksum
+    for v in [1i32, 1, 1, 1, 8, 66, 1] {
+        lerc.extend_from_slice(&v.to_le_bytes());
+    }
+    lerc.extend_from_slice(&[0; 24]); // max_z_error, z_min, z_max
+    lerc.extend_from_slice(&0i32.to_le_bytes()); // no validity bitmap
+    assert_eq!(lerc.len(), 70);
+    lerc[34..38].copy_from_slice(&70i32.to_le_bytes());
+    let (mut sum1, mut sum2) = (0xffffu32, 0xffffu32);
+    for pair in lerc[14..].chunks(2) {
+        sum1 += (u32::from(pair[0]) << 8) + pair.get(1).map_or(0, |&b| u32::from(b));
+        sum2 += sum1;
+    }
+    for _ in 0..2 {
+        sum1 = (sum1 & 0xffff) + (sum1 >> 16);
+        sum2 = (sum2 & 0xffff) + (sum2 >> 16);
+    }
+    lerc[10..14].copy_from_slice(&((sum2 << 16) | sum1).to_le_bytes());
+    vec![
+        (1, None, vec![0]),
+        (8, None, cogzilla_codec::compress_zlib(&[0]).unwrap()),
+        (50000, None, cogzilla_codec::compress_zstd(&[0], 3).unwrap()),
+        (34887, None, lerc.clone()),
+        (
+            34887,
+            Some(1),
+            cogzilla_codec::compress_zlib(&lerc).unwrap(),
+        ),
+        (
+            34887,
+            Some(2),
+            cogzilla_codec::compress_zstd(&lerc, 3).unwrap(),
+        ),
+    ]
+}
+
+#[cfg(feature = "full-codecs")]
+#[tokio::test]
+async fn internal_mask_takes_precedence_over_gdal_nodata_3109() {
+    use crate::reader::DatasetReader;
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+
+    let bbox = [0.0, 0.0, 1.0, 1.0];
+    let geobox = GeoBox::from_bbox(bbox, CrsModel::WGS84, 1, 1).unwrap();
+    for (case, (compression, lerc_params, payload)) in
+        zero_pixel_payloads_3109().into_iter().enumerate()
+    {
+        for masked_valid in [true, false] {
+            let mut image = RawTiffBuilder::new(1, 1)
+                .compression(compression)
+                .nodata("0")
+                .geo_bbox(4326, bbox)
+                .pixels_bytes(payload.clone());
+            if let Some(extra) = lerc_params {
+                let params = [4u32, extra].map(u32::to_le_bytes).concat();
+                image = image.extra_tag(50674, 4, 2, params);
+            }
+            let mask = RawTiffBuilder::new(1, 1)
+                .bps(8)
+                .photometric(4)
+                .new_subfile_type(4)
+                .pixels_u8(&[if masked_valid { 255 } else { 0 }]);
+            let store = MemoryByteStore::new();
+            store.insert("mem://mask-nodata.tif", image.page(mask).build());
+            let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+            let reader = CogReader::open(ctx, "mem://mask-nodata.tif").await.unwrap();
+            assert!(reader.cog.index.full_res().has_usable_mask_ifd());
+            assert_eq!(reader.try_info().unwrap().nodata, Some(0.0));
+
+            // The mask decides unless the caller names a nodata value, even the file's own.
+            for nodata_override in [None, Some(0.0)] {
+                let valid = masked_valid && nodata_override.is_none();
+                let want = valid.then_some(0.0);
+                let label = format!("case {case}, mask {masked_valid}, {nodata_override:?}");
+
+                let opts = ReadOpts {
+                    resample: ResampleMode::Nearest,
+                    nodata_override,
+                    ..ReadOpts::default()
+                };
+                let buf = reader.read(&geobox, &opts).await.unwrap();
+                assert_eq!(buf.mask().is_all_valid(), valid, "read: {label}");
+
+                let point_opts = crate::plan::PointOpts {
+                    nodata_override,
+                    ..Default::default()
+                };
+                let point = reader.point(0.5, 0.5, &point_opts).await.unwrap();
+                assert_eq!(point.values, [want], "point: {label}");
+
+                #[cfg(feature = "zonal")]
+                {
+                    let stats_opts = crate::plan::DatasetStatsOpts {
+                        nodata_override,
+                        ..Default::default()
+                    };
+                    let stats = reader.statistics(&stats_opts).await.unwrap();
+                    assert_eq!(
+                        stats.bands["b1"].min.map(|v| v.as_f64()),
+                        want,
+                        "statistics: {label}"
+                    );
+                }
+
+                for return_mask in [true, false] {
+                    let plan = RenderPlan {
+                        style: band_style(1, (0.0, 255.0), ColormapName::Grayscale),
+                        format: TilerOutputFormat::Raster(OutputFormat::RawRgba),
+                        resample: ResampleMode::Nearest,
+                        nodata_override,
+                        return_mask,
+                        ..RenderPlan::default()
+                    };
+                    let out = reader.render(&geobox, &plan).await.unwrap();
+                    if return_mask {
+                        assert_eq!(out.bytes[3] == 255, valid, "render: {label}");
+                    } else {
+                        assert_eq!(out.bytes[..3], [0; 3], "render unmasked: {label}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Resampled statistics, GeoTIFF output and overviews follow the same precedence. An overview
+/// without a mask of its own falls back to nodata, as in GDAL.
+#[tokio::test]
+async fn resampled_reads_of_masked_zeros_ignore_gdal_nodata_3109() {
+    use crate::reader::DatasetReader;
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+
+    let bbox = [0.0, 0.0, 4.0, 4.0];
+    let mask = |side: u32, subfile: u32| {
+        RawTiffBuilder::new(side, side)
+            .photometric(4)
+            .new_subfile_type(subfile)
+            .pixels_u8(&vec![255; (side * side) as usize])
+    };
+    let image = RawTiffBuilder::new(4, 4)
+        .nodata("0")
+        .geo_bbox(4326, bbox)
+        .pixels_u8(&[0; 16]);
+    let overview = RawTiffBuilder::new(2, 2)
+        .nodata("0")
+        .new_subfile_type(1)
+        .pixels_u8(&[0; 4]);
+    let full_only = image.clone().page(mask(4, 4)).build();
+    let masked_overview = image
+        .clone()
+        .page(mask(4, 4))
+        .page(overview.clone())
+        .page(mask(2, 5))
+        .build();
+    let bare_overview = image.page(mask(4, 4)).page(overview).build();
+
+    for (label, file, overview_valid) in [
+        ("no overview", full_only, true),
+        ("masked overview", masked_overview, true),
+        ("overview without mask", bare_overview, false),
+    ] {
+        let store = MemoryByteStore::new();
+        store.insert("mem://masked.tif", file);
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://masked.tif").await.unwrap();
+
+        let geobox = GeoBox::from_bbox(bbox, CrsModel::WGS84, 2, 2).unwrap();
+        for resample in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+            let opts = ReadOpts {
+                resample,
+                ..ReadOpts::default()
+            };
+            let buf = reader.read(&geobox, &opts).await.unwrap();
+            assert_eq!(
+                buf.mask().is_all_valid(),
+                overview_valid,
+                "{label}, {resample:?}"
+            );
+        }
+
+        #[cfg(feature = "zonal")]
+        {
+            let stats_opts = crate::plan::DatasetStatsOpts {
+                max_size: 2,
+                ..Default::default()
+            };
+            let stats = reader.statistics(&stats_opts).await.unwrap();
+            assert_eq!(
+                stats.bands["b1"].min.map(|v| v.as_f64()),
+                overview_valid.then_some(0.0),
+                "{label}: resampled statistics"
+            );
+        }
+
+        #[cfg(feature = "writer")]
+        {
+            let native = GeoBox::from_bbox(bbox, CrsModel::WGS84, 4, 4).unwrap();
+            let plan = RenderPlan {
+                style: band_style(1, (0.0, 255.0), ColormapName::Grayscale),
+                format: TilerOutputFormat::GeoTiff(Default::default()),
+                resample: ResampleMode::Nearest,
+                ..RenderPlan::default()
+            };
+            let out = reader.render(&native, &plan).await.unwrap();
+            let written = cogzilla_tiff::parse_cog(&out.bytes).unwrap();
+            let store = MemoryByteStore::new();
+            store.insert("mem://written.tif", out.bytes.clone());
+            let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+            let again = CogReader::open(ctx, "mem://written.tif").await.unwrap();
+            let buf = again.read(&native, &ReadOpts::default()).await.unwrap();
+            assert!(
+                buf.mask().is_all_valid(),
+                "{label}: GeoTIFF output, nodata {:?}, mask {}",
+                written.nodata,
+                written.full_res().has_usable_mask_ifd()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "writer")]
+/// The dataset mask of a small single-tile GeoTIFF.
+fn written_mask_3109(tif: &[u8]) -> Vec<u8> {
+    let index = cogzilla_tiff::parse_cog(tif).unwrap();
+    let full = index.full_res();
+    let mask = full.mask_ifd.as_ref().expect("mask IFD");
+    let (offset, len) = mask.tile_byte_range(0).unwrap();
+    let bytes = &tif[offset as usize..][..len as usize];
+    let rows = mask.block_height(0);
+    let decoded = cogzilla_codec::decode_mask_tile_rows(bytes, &mask.layout, rows).unwrap();
+    decoded
+        .chunks(mask.tile_width as usize)
+        .take(full.height as usize)
+        .flat_map(|row| &row[..full.width as usize])
+        .copied()
+        .collect()
+}
+
+/// Each level follows its own mask: here only the overview has one.
+#[tokio::test]
+async fn overview_only_mask_governs_overview_reads_3109() {
+    use crate::reader::DatasetReader;
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+
+    let bbox = [0.0, 0.0, 8.0, 8.0];
+    let image = RawTiffBuilder::new(8, 8)
+        .nodata("0")
+        .geo_bbox(4326, bbox)
+        .pixels_u8(&[0; 64]);
+    let overview = RawTiffBuilder::new(4, 4)
+        .nodata("0")
+        .new_subfile_type(1)
+        .pixels_u8(&[0; 16]);
+    let mask = RawTiffBuilder::new(4, 4)
+        .photometric(4)
+        .new_subfile_type(5)
+        .pixels_u8(&[255; 16]);
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://overview-mask.tif",
+        image.page(overview).page(mask).build(),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+    let reader = CogReader::open(ctx, "mem://overview-mask.tif")
+        .await
+        .unwrap();
+    assert!(!reader.cog.index.full_res().has_usable_mask_ifd());
+    assert!(reader.cog.index.ifds[1].has_usable_mask_ifd());
+
+    // Size 3 reads the overview too, then resamples it.
+    for (side, valid) in [(8, false), (4, true), (3, true)] {
+        let geobox = GeoBox::from_bbox(bbox, CrsModel::WGS84, side, side).unwrap();
+        let opts = ReadOpts {
+            resample: ResampleMode::Nearest,
+            ..ReadOpts::default()
+        };
+        let buf = reader.read(&geobox, &opts).await.unwrap();
+        assert_eq!(buf.mask().is_all_valid(), valid, "read {side}");
+        #[cfg(feature = "writer")]
+        {
+            let crop = reader
+                .read_native_crop(&geobox, None, None, &opts)
+                .await
+                .unwrap()
+                .encode_geotiff(None, Some(true), Default::default())
+                .unwrap();
+            assert_eq!(
+                written_mask_3109(&crop.bytes),
+                vec![if valid { 255 } else { 0 }; (side * side) as usize],
+                "crop {side}"
+            );
+        }
+
+        #[cfg(feature = "zonal")]
+        for resample in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+            let mut stats_opts = crate::plan::DatasetStatsOpts {
+                max_size: side,
+                ..Default::default()
+            };
+            stats_opts.stats.resample = resample;
+            let stats = reader.statistics(&stats_opts).await.unwrap();
+            assert_eq!(
+                stats.bands["b1"].min.map(|v| v.as_f64()),
+                valid.then_some(0.0),
+                "statistics {side}, {resample:?}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "writer")]
+/// `NaN` in a crop of an overview is read against that overview's mask, not the full image's.
+#[tokio::test]
+async fn native_crop_nan_follows_the_selected_overview_mask_3109() {
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+
+    let bbox = [0.0, 0.0, 4.0, 4.0];
+    let floats = |side: u32, v: f32, nodata: &str| {
+        RawTiffBuilder::new(side, side)
+            .bps(32)
+            .sample_format(3)
+            .nodata(nodata)
+            .pixels_bytes(v.to_le_bytes().repeat((side * side) as usize))
+    };
+    let mask = |side: u32, subfile: u32, v: u8| {
+        RawTiffBuilder::new(side, side)
+            .photometric(4)
+            .new_subfile_type(subfile)
+            .pixels_u8(&vec![v; (side * side) as usize])
+    };
+    // Only the overview has a mask, which shows its NaN.
+    let overview_mask = floats(4, 1.0, "nan")
+        .geo_bbox(4326, bbox)
+        .page(floats(2, f32::NAN, "nan").new_subfile_type(1))
+        .page(mask(2, 5, 255))
+        .build();
+    // Only the full image has a mask; its overview's NaN differs from the nodata value.
+    let full_mask = floats(4, 1.0, "-9999")
+        .geo_bbox(4326, bbox)
+        .page(mask(4, 4, 0))
+        .page(floats(2, f32::NAN, "-9999").new_subfile_type(1))
+        .build();
+    for (label, file) in [("overview mask", overview_mask), ("full mask", full_mask)] {
+        let store = MemoryByteStore::new();
+        store.insert("mem://nan.tif", file);
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://nan.tif").await.unwrap();
+        let geobox = GeoBox::from_bbox(bbox, CrsModel::WGS84, 2, 2).unwrap();
+        let opts = ReadOpts {
+            resample: ResampleMode::Nearest,
+            ..ReadOpts::default()
+        };
+        let crop = reader
+            .read_native_crop(&geobox, None, None, &opts)
+            .await
+            .unwrap()
+            .encode_geotiff(None, Some(true), Default::default())
+            .unwrap();
+        assert_eq!(written_mask_3109(&crop.bytes), [255; 4], "{label}");
+    }
+}

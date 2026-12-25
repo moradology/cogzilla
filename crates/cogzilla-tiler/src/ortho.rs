@@ -800,7 +800,7 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
         height_offset,
         lon_domain: full_lon_domain,
         subcell_relief,
-        nodata: crate::cog_reader::cog_nodata(&dem_cog),
+        nodata: dem_cog.ifd_sample_nodata(dem_ifd),
     })
 }
 

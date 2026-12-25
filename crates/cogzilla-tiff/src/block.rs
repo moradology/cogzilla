@@ -365,7 +365,9 @@ impl IfdMeta {
 
     /// Resolve nodata and masking for a tile in TIFF storage order. A direct read of a planar
     /// alpha tile uses the default (absent) nodata value. An internal mask takes precedence
-    /// over both alpha and dataset `GDAL_NODATA` while preserving intrinsic LERC validity.
+    /// over alpha while preserving intrinsic LERC validity. It also replaces the file's
+    /// `GDAL_NODATA` but not a caller's override, which only the caller can tell apart: pass
+    /// `nodata` as absent for the former.
     #[inline]
     pub fn tile_decode_policy<T: Default>(
         &self,
@@ -987,10 +989,16 @@ impl CogIndex {
             .ok_or(TiffError::Corrupt("tile byte range overflows u64"))?;
 
         let tile_idx = ifd.tile_index(tx, ty, band_zero);
-        let (nodata, mode) =
-            ifd.tile_decode_policy(Some(tile_idx), self.typed_nodata(ifd.sample_type), true);
+        // GDAL ignores the file's nodata beside a mask.
+        let masked = ifd.has_usable_mask_ifd();
+        let typed = self.typed_nodata(ifd.sample_type).filter(|_| !masked);
+        let (nodata, mode) = ifd.tile_decode_policy(Some(tile_idx), typed, true);
         // The typed value is absent for some nodata that still replaces alpha, such as fractions.
-        let tile_nodata = self.tile_nodata();
+        let tile_nodata = if masked {
+            TileNodata::default()
+        } else {
+            self.tile_nodata()
+        };
         let mode = if tile_nodata.replaces_alpha(ifd.sample_type) {
             TileDecodeMode::IgnoreAlpha
         } else {

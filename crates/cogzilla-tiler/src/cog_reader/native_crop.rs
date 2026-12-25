@@ -104,10 +104,12 @@ impl<S: CogBlockStore> CogReader<S> {
                 (required || !is_opaque(&buf, full.sample_type)).then_some((buf, kind))
             }
         };
+        // The mask of the level the reads below come from, which may be an overview.
+        let level = self.read_level(geobox, opts)?;
         // Masking would erase the colors stored under zero alpha, and would leave the zeros of
         // premultiplied colors out of an average that alpha counts them in.
         let unmasked = alpha.as_ref().is_some_and(|(_, kind)| {
-            full.mask_ifd.is_none()
+            level.mask_ifd.is_none()
                 && (opts.resample == ResampleMode::Nearest || *kind == AlphaKind::Associated)
         });
         let data_opts = ReadOpts {
@@ -115,7 +117,10 @@ impl<S: CogBlockStore> CogReader<S> {
             ..opts.clone()
         };
         let mut data = self.read_exact(geobox, data_bands, &data_opts).await?;
-        let valid_nan = self.valid_nan(geobox, data_bands, opts, &data).await?;
+        let masked = level.mask_ifd.is_some();
+        let valid_nan = self
+            .valid_nan(geobox, data_bands, opts, &data, masked)
+            .await?;
         if data_opts.return_mask {
             data.mask = sample_mask(&data, data.bands(), valid_nan.as_deref());
         }
@@ -128,6 +133,29 @@ impl<S: CogBlockStore> CogReader<S> {
             alpha,
             valid_nan,
         })
+    }
+
+    /// The level a read of `geobox` takes its samples from.
+    fn read_level(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> Result<&cogzilla_tiff::IfdMeta, TilerError> {
+        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
+        let rpc = crate::ortho::resolve_cog_rpc(&self.cog, &opts.ortho)?;
+        let (_, ifd_idx, ..) = crate::bbox::select_ifd_for_bbox_with_affine(
+            &self.ctx,
+            &self.cog,
+            grid.envelope(),
+            grid.general_affine(),
+            &geobox.crs,
+            opts.resample,
+            false,
+            geobox.width as usize,
+            geobox.height as usize,
+            rpc.as_ref(),
+        )?;
+        Ok(&self.cog.index.ifds[ifd_idx])
     }
 
     /// Whether the pixels of `geobox` are pixels of the full-resolution source.
@@ -164,6 +192,7 @@ impl<S: CogBlockStore> CogReader<S> {
         bands: &[u16],
         opts: &ReadOpts,
         data: &RasterBuffer,
+        masked: bool,
     ) -> Result<Option<Vec<bool>>, TilerError> {
         let full = self.cog.index.full_res();
         // GDAL ignores the nodata of a file beside its mask. Without either, `NaN` is missing.
@@ -171,7 +200,7 @@ impl<S: CogBlockStore> CogReader<S> {
             Some(nodata) => nodata,
             None => cog_nodata(&self.cog).unwrap_or(f64::NAN),
         };
-        let mask_decides = full.mask_ifd.is_some() && opts.nodata_override.is_none();
+        let mask_decides = masked && opts.nodata_override.is_none();
         if nodata.is_nan() && !mask_decides {
             return Ok(None);
         }
@@ -203,7 +232,7 @@ impl<S: CogBlockStore> CogReader<S> {
         };
         let mut valid =
             crate::exact_f64::present_samples(&self.ctx, &cog, &request, nodata).await?;
-        let shown = match self.ctx.mask_view(&self.cog) {
+        let shown = match masked.then(|| self.ctx.mask_view(&self.cog)).flatten() {
             None => None,
             Some(mask) => {
                 let request = crate::exact_f64::ExactF64RenderRequest {

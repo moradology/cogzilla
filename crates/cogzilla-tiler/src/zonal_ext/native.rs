@@ -291,12 +291,7 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
                     band_in_tile: in_block,
                     tile_w: asset_ifd.tile_width as usize,
                     tile_h: asset_ifd.tile_height as usize,
-                    eff_nodata: nodata_override.or_else(|| {
-                        asset_cog
-                            .index
-                            .nodata_f64
-                            .or_else(|| asset_cog.index.nodata.map(f64::from))
-                    }),
+                    eff_nodata: nodata_override.or_else(|| asset_cog.ifd_sample_nodata(asset_ifd)),
                     scale_off: scale_offset_f64(asset_cog, b0, unscale),
                 },
             )?;
@@ -684,12 +679,7 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
             )?;
         }
         scene_buf.fill(f32::NAN);
-        let eff_nodata = nodata_override.or_else(|| {
-            asset_cog
-                .index
-                .nodata_f64
-                .or_else(|| asset_cog.index.nodata.map(f64::from))
-        });
+        let eff_nodata = nodata_override.or_else(|| asset_cog.ifd_sample_nodata(asset_ifd));
         let (all_tiles, is_planar) = win
             .fetch_cog_tiles(ctx, asset_cog, ifd_idx, &planes)
             .await?;

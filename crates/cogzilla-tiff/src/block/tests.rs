@@ -757,3 +757,29 @@ fn complex_int_near_integer_nodata_does_not_mask_opaque_colliding_sample_3330() 
         );
     }
 }
+
+#[test]
+fn tiff_block_internal_mask_replaces_gdal_nodata_3109() {
+    use crate::fixture::RawTiffBuilder;
+
+    let mask = RawTiffBuilder::new(2, 1)
+        .photometric(4)
+        .new_subfile_type(4)
+        .pixels_u8(&[255, 0]);
+    let tiff = RawTiffBuilder::new(2, 1)
+        .nodata("0")
+        .pixels_u8(&[0, 0])
+        .page(mask)
+        .build();
+    let idx = parse_cog(&tiff).expect("parse masked TIFF");
+    let decoded = idx
+        .block(0, (0, 0), BandIndex::new(1).unwrap())
+        .unwrap()
+        .expect("populated block")
+        .decode_from_slice(&tiff)
+        .expect("decode masked block");
+    assert_eq!(
+        [0, 1].map(|i| decoded.is_valid(i)),
+        [Some(true), Some(false)]
+    );
+}

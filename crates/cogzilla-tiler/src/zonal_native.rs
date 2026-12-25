@@ -809,20 +809,10 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     });
     let use_f64 = opts.expressions.is_none()
         && (ifd.sample_type.needs_f64() || has_f64_band || unscale_needs_f64);
-    let eff_nodata_f64 = nodata_override
-        .or(cog.index.nodata_f64)
-        .or_else(|| cog.index.nodata.map(f64::from));
+    let eff_nodata_f64 = nodata_override.or_else(|| cog.ifd_sample_nodata(ifd));
     let eff_nodata = nodata_override.or_else(|| {
-        if let Some(nd64) = cog.index.nodata_f64
-            && !nd64.is_nan()
-            && f64::from(nd64 as f32) != nd64
-        {
-            None
-        } else {
-            cog.index
-                .nodata_f64
-                .or_else(|| cog.index.nodata.map(f64::from))
-        }
+        cog.ifd_sample_nodata(ifd)
+            .filter(|&nd| nd.is_nan() || f64::from(nd as f32) == nd)
     });
 
     let crs_owned = crs.clone();
