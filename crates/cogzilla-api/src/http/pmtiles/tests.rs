@@ -204,7 +204,7 @@ async fn pmtiles_info_and_geojson_bounds_and_crs_always_agree() {
         assert_eq!(gj["type"].as_str(), Some("Feature"));
         assert_bounds_close(
             parse_bounds(&gj["bbox"]),
-            expected_wgs84,
+            expected_bounds,
             &format!("geojson bbox '{qs}'"),
         );
         let ring = gj["geometry"]["coordinates"][0].as_array().unwrap();
@@ -216,7 +216,7 @@ async fn pmtiles_info_and_geojson_bounds_and_crs_always_agree() {
                 ring[2][0].as_f64().unwrap(),
                 ring[2][1].as_f64().unwrap(),
             ],
-            expected_wgs84,
+            expected_bounds,
             &format!("geojson geometry '{qs}'"),
         );
         assert_eq!(

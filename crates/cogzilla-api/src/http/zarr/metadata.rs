@@ -63,10 +63,12 @@ pub(super) async fn handle_info(
         }
     }
     if as_geojson {
-        Ok(json_ok(
-            &cogzilla_tiler::zarr::build_zarr_info_geojson(info, wgs84),
-            "application/geo+json",
-        ))
+        let mut feature = cogzilla_tiler::zarr::build_zarr_info_geojson(info, wgs84);
+        crate::http::parsing::set_info_geojson_footprint_from_properties(
+            &mut feature,
+            q.common.bounds_crs.as_ref(),
+        );
+        Ok(json_ok(&feature, "application/geo+json"))
     } else {
         Ok(json_ok(&info, "application/json"))
     }

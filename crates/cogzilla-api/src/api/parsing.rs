@@ -648,6 +648,8 @@ pub(crate) fn filter_tile_query(raw_query: &str, extra_drop: &[&str]) -> String 
         .filter(|pair| {
             let k = query_key(pair.split('=').next().unwrap_or(""));
             !pair.is_empty()
+                // TiTiler drops the TMS selector case-insensitively; it is already in the path.
+                && !k.eq_ignore_ascii_case("TileMatrixSetId")
                 && !matches!(
                     k.as_ref(),
                     "minzoom" | "maxzoom" | "tile_format" | "tile_scale"
@@ -797,6 +799,42 @@ pub fn apply_info_bounds_crs_with_native(
             serde_json::json!(format!("http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"));
     }
     Ok(())
+}
+
+/// Set an `info.geojson` Feature's top-level `bbox` and `geometry` to `bounds`, which are already
+/// expressed in `crs`. Geographic bounds keep the antimeridian wrapping/splitting of
+/// [`cogzilla_tiler::wgs84_bbox_geometry`]; projected bounds become a plain Polygon.
+pub fn set_info_geojson_footprint(
+    feature: &mut serde_json::Value,
+    bounds: [f64; 4],
+    crs: &cogzilla_tiler::CrsModel,
+) {
+    let (bbox, geometry) = if crs.is_geographic() {
+        cogzilla_tiler::wgs84_bbox_geometry(bounds)
+    } else {
+        let [w, s, e, n] = bounds;
+        let ring = [[w, s], [e, s], [e, n], [w, n], [w, s]];
+        (
+            bounds,
+            serde_json::json!({ "type": "Polygon", "coordinates": [ring] }),
+        )
+    };
+    feature["bbox"] = serde_json::json!(bbox);
+    feature["geometry"] = geometry;
+}
+
+/// Move an `info.geojson` Feature's footprint to the `crs=` override, taking the bounds already
+/// written to `properties.bounds`.
+pub fn set_info_geojson_footprint_from_properties(
+    feature: &mut serde_json::Value,
+    bounds_crs: Option<&(cogzilla_tiler::CrsModel, u16)>,
+) {
+    if let Some((crs, _)) = bounds_crs
+        && let Ok(bounds) =
+            <[f64; 4] as serde::Deserialize>::deserialize(&feature["properties"]["bounds"])
+    {
+        set_info_geojson_footprint(feature, bounds, crs);
+    }
 }
 
 pub fn apply_info_bounds_crs(

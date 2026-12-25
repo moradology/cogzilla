@@ -53,7 +53,8 @@ pub(super) use core_parsing::{
     apply_info_bounds_crs, apply_info_bounds_crs_with_native, normalize_mosaic_segs, parse_bbox4,
     parse_pixel_selection, parse_point_coord, parse_u8_like, parse_u16_like, parse_u32_like,
     parse_wxh_ext, parse_y_scale_ext, percent_decode, percent_decode_opts, project_bounds_to_crs,
-    route_applies_algorithm, route_supports_pixel_selection,
+    route_applies_algorithm, route_supports_pixel_selection, set_info_geojson_footprint,
+    set_info_geojson_footprint_from_properties,
 };
 
 pub(super) type ParsedTilePath<'a> = (u8, u32, u32, Option<u32>, Option<&'a str>);

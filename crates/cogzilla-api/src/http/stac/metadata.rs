@@ -107,8 +107,14 @@ pub(super) async fn handle_info(
     } else {
         None
     };
-    let feat =
+    let mut feat =
         cogzilla_tiler::stac::route_ops::build_stac_info_geojson(raw.items(), map, asset_bounds);
+    if let Some((ref dst, _)) = pq.bounds_crs
+        && let Ok(wgs84) = <[f64; 4] as serde::Deserialize>::deserialize(&feat["bbox"])
+    {
+        let bounds = reproject_wgs84_bounds(wgs84, dst)?;
+        crate::http::parsing::set_info_geojson_footprint(&mut feat, bounds, dst);
+    }
     Ok((Bytes::from(feat.to_string()), "application/geo+json"))
 }
 

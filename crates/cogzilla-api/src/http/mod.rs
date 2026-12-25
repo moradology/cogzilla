@@ -31,6 +31,8 @@ mod finalize;
 mod format;
 pub(crate) mod geo;
 mod html;
+#[cfg(test)]
+mod issue_3110_tests;
 mod metrics;
 mod mosaic_bitemporal;
 mod mosaic_composite;
